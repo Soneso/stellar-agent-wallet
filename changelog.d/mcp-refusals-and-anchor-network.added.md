@@ -1,0 +1,2 @@
+- `stellar_sep6_deposit_info` and `stellar_sep24_interactive_url` return `warnings`, an array that says when the network of the anchor was not checked. This is the case for a direct transfer-server URL and for a stellar.toml without `NETWORK_PASSPHRASE`.
+- Library callers: `stellar_agent_sep43::signing::check_message`, `stellar_agent_sep53::check_message_length`, and `stellar_agent_anchor::assert_same_domain_or_https_fqdn` check an input before a key load or a request. `stellar_agent_mpp::service::stored_without_audit_row` renders an audit error after a stored change.

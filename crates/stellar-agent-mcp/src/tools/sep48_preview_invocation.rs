@@ -85,6 +85,7 @@ pub struct Sep48PreviewInvocationArgs {
 /// Returns a tool-level error when:
 /// - Neither `transaction_xdr` nor (`contract_id` + `function`) are supplied.
 /// - XDR decoding fails.
+/// - The RPC credential of the profile is missing, unreadable or unusable.
 /// - The RPC is unreachable.
 /// - The contract has no SEP-48 spec section.
 /// - The requested function is absent from the spec.
@@ -133,9 +134,6 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Resolve the RPC URL from the active profile.
-        let rpc_url = self.context.rpc_url.as_str();
-
         // ── Decode invocation (Mode A: from XDR; Mode B: from explicit fields) ──
         let (contract_strkey, function_name, arg_vals) = if let Some(xdr) = &args.transaction_xdr {
             match decode_invoke_host_function(xdr) {
@@ -160,7 +158,11 @@ impl WalletServer {
         };
 
         // ── Fetch spec ─────────────────────────────────────────────────────────
-        let entries = match fetch_contract_spec(rpc_url, &contract_strkey).await {
+        let client = match self.context.primary_client() {
+            Ok(client) => client,
+            Err(error) => return crate::tools::common::rpc_client_failure(&error),
+        };
+        let entries = match fetch_contract_spec(&client, &contract_strkey).await {
             Ok(e) => e,
             Err(e) => {
                 return Ok(crate::tools::common::business_error_result(

@@ -17,7 +17,7 @@
     reason = "test-only; panics acceptable in unit tests"
 )]
 
-use stellar_agent_anchor::test_helpers::assert_same_domain_or_https_fqdn;
+use stellar_agent_anchor::assert_same_domain_or_https_fqdn;
 use stellar_agent_anchor::{AnchorError, Sep6Info};
 
 // ─────────────────────────────────────────────────────────────────────────────

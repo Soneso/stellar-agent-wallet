@@ -1200,8 +1200,8 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 
 `stellar_sep24_interactive_url` performs the interactive deposit/withdraw
 hand-off by `POST .../transactions/{op}/interactive` with a caller-supplied
-SEP-10/45 JWT, and returns the interactive URL, transaction id, and a hand-off
-note. The wallet never opens, scrapes, or follows the URL and transmits no KYC
+SEP-10/45 JWT, and returns the interactive URL, transaction id, a hand-off note,
+and `warnings`. The wallet never opens, scrapes, or follows the URL and transmits no KYC
 field.
 
 `anchor.sep24_invalid_interactive_url` means that the anchor returned an address
@@ -1209,6 +1209,12 @@ that is not HTTPS or carries a user name or password. Do not open an address
 from another source instead; report the refusal to the anchor. When
 `handoff_note` names a host outside the anchor domain, the person confirms that
 host with the anchor before they enter data.
+
+`sep24.chain_anchor_network_mismatch` from either anchor tool means that the
+stellar.toml of the anchor declares another network than `chain_id`. Use an
+anchor of the profile's network, or ask the operator for a profile of the other
+one. When `warnings` says that the network was not checked, confirm the network
+with the anchor before the person opens the URL.
 
 Wire-contract note for anyone building the request the wallet relays: the
 interactive POST body must be sent as `application/json` (form-urlencoded is
@@ -1240,6 +1246,12 @@ the path. Approval/state/signing failures include
 the approval again. A missing, expired, rejected or replaced approval returns
 `mpp.approval_invalid`. The same code covers a different transport, authority,
 target or simulated fee. Check the approval and prepared charge before proceeding.
+
+The MPP calls that read the ledger, `stellar_sep47_discover` and
+`stellar_sep48_preview_invocation` send the RPC credential of the profile.
+`auth.keyring_not_found` means that its keyring entry is missing, and
+`network.rpc_credential_refused` that its value cannot be used. No request left.
+Ask the operator to store it with `stellar-agent profile enroll-rpc-credential`.
 
 A commit that cannot read the latest ledger returns `mpp.simulation_failed`
 before it claims the authorization, so the authorization stays usable. A failed
@@ -1281,6 +1293,21 @@ code rather than `mpp.state_unavailable`. The remedy is a different one: the MPP
 `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch` (reason
 `unauthenticated_tail` included), `audit.tip_anchor_missing`, and
 `audit.log_binding_changed` from an MPP verb exactly as the rows above say.
+
+An audit error of `stellar_mpp_record_receipt` or
+`stellar_mpp_reconcile_transaction` with `details.state_stored: true` means that
+the receipt or the outcome is stored; only its audit row is not confirmed. The
+commands `mpp receipt record` and `mpp settlement reconcile` answer alike. When
+the audit log works again, repeat the call:
+
+- The same receipt changes no state and writes the row. Another receipt refuses
+  with `mpp.receipt_conflict`. Then reconcile the transaction.
+- A repeated reconciliation asks the RPC server again and writes the row. If the
+  server no longer holds the transaction, it answers
+  `mpp.reconciliation_unavailable`, and the stored outcome stays. Read it with
+  `stellar_mpp_authorization_status`.
+
+If the failed write reached the log file, the repeat adds a second row.
 
 `mpp state prune` on a profile with no MPP history succeeds with `pruned: 0`
 once the profile's audit key is minted (`stellar-agent profile

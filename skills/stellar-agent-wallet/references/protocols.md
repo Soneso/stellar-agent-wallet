@@ -93,7 +93,7 @@ Tool `stellar_sep6_deposit_info` (read-only):
 | `asset_code` | string | no | passed as `?asset_code=` |
 | `lang` | string | no | RFC 4646; sent only when given |
 
-When the anchor leaves out a feature, `features` holds the default of the standard: `account_creation` is `true` and `claimable_balances` is `false`.
+Returns the capabilities of the anchor and `warnings`. When the anchor leaves out a feature, `features` holds the default of the standard: `account_creation` is `true` and `claimable_balances` is `false`.
 
 Tool `stellar_sep24_interactive_url`:
 
@@ -111,7 +111,9 @@ Tool `stellar_sep24_interactive_url`:
 | `claimable_balances_ok` | bool | no | deposit only; sent as `claimable_balance_supported` with the string `"true"` or `"false"` |
 | `jwt` | string | yes | SEP-10 or SEP-45 Bearer JWT from web-auth; never logged |
 
-Returns: `interactive_url`, `transaction_id`, `handoff_note`, `will_auto_open` (always `false`), `operation`, and `asset_code`. `interactive_url` is HTTPS and has no user name or password; any other address refuses with `anchor.sep24_invalid_interactive_url`. An anchor can host the page with a provider, so another host is no refusal. When the host is neither the anchor domain nor below it, `handoff_note` names the host. Show `handoff_note` to the person, and let them confirm the host with the anchor before they enter data.
+Returns: `interactive_url`, `transaction_id`, `handoff_note`, `will_auto_open` (always `false`), `operation`, `asset_code`, and `warnings`. `interactive_url` is HTTPS and has no user name or password; any other address refuses with `anchor.sep24_invalid_interactive_url`. An anchor can host the page with a provider, so another host is no refusal. When the host is neither the anchor domain nor below it, `handoff_note` names the host. Show `handoff_note` to the person, and let them confirm the host with the anchor before they enter data.
+
+Both tools compare the `NETWORK_PASSPHRASE` of the anchor's stellar.toml with `chain_id`. Another network refuses with `sep24.chain_anchor_network_mismatch`, before `GET /info` and before the interactive session. `warnings` is an array of strings and is empty after a match. A direct URL or a file without the field gives one warning: the network of the anchor was not checked. Show `warnings` to the person before they open the URL.
 
 Both tools do NOT transmit any SEP-9 KYC field. The arg structs have none by design. SEP-6 is structurally incapable of calling `/deposit`, `/withdraw`, `/deposit-exchange`, `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`. The wallet does not perform SEP-10/45 itself (the caller supplies the opaque JWT) and never opens, scrapes, or follows the interactive URL. Same-domain SSRF bind: the resolved transfer-server host must equal the operator-typed anchor domain or be a subdomain of it; the anchor domain is validated as a public FQDN first. A host name that resolves to a private or reserved address refuses with `anchor.fetch_failed`.
 
@@ -173,7 +175,7 @@ Steps 1 through 12 of the 13-point validation are enforced; step 13 (footprint `
 
 Discovers the SEPs a contract claims to implement by reading the `sep` entry of its `contractmetav0` metadata (comma-separated, leading zeros stripped, e.g. `"41,40"`).
 
-Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, without duplicates, numbers first in numeric order and then other identifiers as text; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. Submits nothing; modifies no chain state.
+Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, without duplicates, numbers first in numeric order and then other identifiers as text; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Submits nothing; modifies no chain state.
 
 ## SEP-48: Contract Interface Specification
 
@@ -188,7 +190,7 @@ Tool `stellar_sep48_preview_invocation` (read-only):
 | `function` | string, optional | Mode B: function name |
 | `chain_id` | string, required | resolves the RPC endpoint |
 
-At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. A function that declares two parameters of one name refuses with `sep48.render_failed`. The typed preview is non-authoritative display only and does not gate signing.
+At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. A function that declares two parameters of one name refuses with `sep48.render_failed`. The typed preview is non-authoritative display only and does not gate signing.
 
 ## SEP-53: signed messages
 

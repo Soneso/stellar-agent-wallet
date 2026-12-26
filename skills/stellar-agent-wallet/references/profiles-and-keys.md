@@ -610,11 +610,12 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `mpp charge authorize`, `mpp settlement reconcile`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
+`stellar_sep47_discover`, `stellar_sep48_preview_invocation`, `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`, and `stellar_mpp_reconcile_transaction` send it on every read.
 The cross-check witness sends the oracle credential.
 `balances` takes `--rpc-url` without a profile and sends none.
-The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account, DeFi, and MPP commands and tools send none either.
+The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account and DeFi commands and tools send none either.
 The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 
 A missing entry reports `auth.keyring_not_found`.

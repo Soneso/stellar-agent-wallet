@@ -319,7 +319,9 @@ async fn cli_authorize_preview_matches_the_library_preview() {
         selected,
         &profile.mcp_signer_default.account,
         &profile.network_passphrase,
-        &StellarSponsoredRpc::new(&profile.rpc_url).expect("library RPC"),
+        &StellarSponsoredRpc::new(
+            stellar_agent_network::StellarRpcClient::new(&profile.rpc_url).expect("library RPC"),
+        ),
     )
     .await
     .expect("library preparation");

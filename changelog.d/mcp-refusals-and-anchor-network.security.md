@@ -1,0 +1,1 @@
+- `sep24.chain_anchor_network_mismatch` quotes, escapes, and shortens the network text that the anchor wrote in its stellar.toml. The full text reached the agent before.

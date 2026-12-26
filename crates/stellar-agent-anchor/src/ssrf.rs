@@ -66,8 +66,6 @@ use crate::error::AnchorError;
 ///   or single-label name.
 /// - [`AnchorError::TransferServerHostMismatch`]: host does not match the
 ///   anchor domain or any subdomain of it.
-// `mod ssrf` is `pub(crate)` in production and `pub` under `test-helpers` in
-// `src/lib.rs`, so integration tests can call this function directly.
 pub fn assert_same_domain_or_https_fqdn(
     transfer_server_url: &str,
     anchor_domain: Option<&str>,

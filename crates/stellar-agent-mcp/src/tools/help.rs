@@ -320,6 +320,16 @@ macro_rules! unclaimed_status {
 }
 pub(super) use unclaimed_status;
 
+/// For the tools that answer an audit error with `stored_without_audit_row`, whose message names
+/// the next step.
+macro_rules! state_stored {
+    () => {
+        "When an error carries details.state_stored true, the result is stored: follow the \
+         error's message."
+    };
+}
+pub(super) use state_stored;
+
 // ── Contracts, anchors and messages ──────────────────────────────────────────
 
 macro_rules! message_encoding {
@@ -336,6 +346,17 @@ macro_rules! anchor_domain {
     };
 }
 pub(super) use anchor_domain;
+
+/// For the tools that call the transfer server of an anchor. The wallet reads the anchor's network
+/// from its stellar.toml, which a direct URL does not have and which may leave the network out.
+macro_rules! anchor_network {
+    () => {
+        "sep24.chain_anchor_network_mismatch: the anchor serves another network; ask the owner for \
+         another anchor. When warnings has an entry, the anchor's network was not checked: tell the \
+         owner."
+    };
+}
+pub(super) use anchor_network;
 
 macro_rules! language {
     () => {

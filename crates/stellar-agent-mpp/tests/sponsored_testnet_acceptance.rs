@@ -346,13 +346,14 @@ async fn released_server_accepts_wallet_credential_and_settles_exact_transfer() 
         selected.clone(),
         &payer,
         "Public Global Stellar Network ; September 2015",
-        &StellarSponsoredRpc::new(RPC_URL).expect("sponsored RPC"),
+        &StellarSponsoredRpc::new(StellarRpcClient::new(RPC_URL).expect("sponsored RPC")),
     )
     .await
     .expect_err("mainnet must be refused");
     assert_eq!(mainnet_refusal.code(), "mpp.network_forbidden");
 
-    let sponsored_rpc = StellarSponsoredRpc::new(RPC_URL).expect("sponsored RPC");
+    let sponsored_rpc =
+        StellarSponsoredRpc::new(StellarRpcClient::new(RPC_URL).expect("sponsored RPC"));
     let prepared = prepare_sponsored(selected, &payer, TESTNET_PASSPHRASE, &sponsored_rpc)
         .await
         .expect("production sponsored prepare");
@@ -487,7 +488,8 @@ async fn released_server_accepts_wallet_credential_and_settles_exact_transfer() 
     assert_eq!(observed.status(), AuthorizationStatus::ReceiptObserved);
     assert!(matches!(observed.ledger_outcome(), LedgerOutcome::Unknown));
 
-    let reconciliation_rpc = StellarReconciliationRpc::new(RPC_URL).expect("reconciliation RPC");
+    let reconciliation_rpc =
+        StellarReconciliationRpc::new(StellarRpcClient::new(RPC_URL).expect("reconciliation RPC"));
     let reconciled = reconcile_transaction(
         &state,
         &preview.authorization_id,
@@ -678,7 +680,7 @@ async fn owner_signed_v1_period_cap_refuses_charge_before_signing() {
     let selected = select_and_validate(&input, now_unix()).expect("released challenge");
     assert_eq!(selected.request().amount(), i128::from(AMOUNT_STROOPS));
     assert_eq!(selected.request().currency(), NATIVE_SAC_TESTNET);
-    let rpc = StellarSponsoredRpc::new(RPC_URL).expect("sponsored RPC");
+    let rpc = StellarSponsoredRpc::new(StellarRpcClient::new(RPC_URL).expect("sponsored RPC"));
     let prepared = prepare_sponsored(selected, &payer, TESTNET_PASSPHRASE, &rpc)
         .await
         .expect("production sponsored prepare");

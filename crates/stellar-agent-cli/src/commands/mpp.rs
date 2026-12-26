@@ -32,8 +32,9 @@ use stellar_agent_mpp::{
     mpp_value_effects, parse_receipt, persist_prepared_authorization, prepare_sponsored,
     reconcile_transaction, select_and_validate,
     service::{
-        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, commit_with_audit,
-        open_and_verify_approval, open_mpp_approval_store, write_receipt_row, write_settlement_row,
+        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, StoredChange,
+        commit_with_audit, open_and_verify_approval, open_mpp_approval_store,
+        stored_without_audit_row, write_receipt_row, write_settlement_row,
     },
 };
 use stellar_agent_network::{
@@ -61,6 +62,13 @@ const MAX_REASON_BYTES: u64 = 4 * 1024;
 /// whitespace the command trims. The help of `--reference-stdin` names this
 /// limit.
 const MAX_REFERENCE_BYTES: u64 = 128;
+
+// The command names that `render_wallet_error` takes.
+const AUTHORIZE: &str = "mpp charge authorize";
+const STATUS: &str = "mpp authorization status";
+const RECORD_RECEIPT: &str = "mpp receipt record";
+const RECONCILE: &str = "mpp settlement reconcile";
+const PRUNE: &str = "mpp state prune";
 
 /// MPP command group.
 #[derive(Debug, Args)]
@@ -174,6 +182,11 @@ enum MppReceiptCommand {
     ///
     /// A receipt is only the word of the service. `mpp settlement reconcile` checks the payment
     /// on the chain.
+    ///
+    /// An audit error with `state_stored: true` means that the receipt is stored and only its
+    /// audit row is not confirmed. When the audit log works again, run the command again with the
+    /// same receipt: it changes nothing else and writes the row. Another receipt refuses with
+    /// `mpp.receipt_conflict`.
     Record(MppReceiptArgs),
 }
 
@@ -220,6 +233,11 @@ enum MppSettlementCommand {
     ///
     /// The wallet looks up the transaction, compares it with the authorization and stores the
     /// result.
+    ///
+    /// An audit error with `state_stored: true` means that the result is stored and only its audit
+    /// row is not confirmed. `mpp authorization status` shows the result. When the audit log works
+    /// again, run the command again to write the row. If the RPC server no longer holds the
+    /// transaction, that answers `mpp.reconciliation_unavailable` and the stored result stays.
     Reconcile(MppReconcileArgs),
 }
 
@@ -307,7 +325,7 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         Err(error) => return render_profile_error(&MppProfileError::Access(error)),
     };
     if let Err(error) = ensure_cli_write_supported(&profile, &profile_name) {
-        return render_wallet_error(&error);
+        return render_wallet_error(AUTHORIZE, &error);
     }
     let context = match testnet_context(&profile) {
         Ok(context) => context,
@@ -316,10 +334,10 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
 
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(AUTHORIZE, &error),
     };
     if let Err(error) = init_platform_keyring_store() {
-        return render_wallet_error(&error);
+        return render_wallet_error(AUTHORIZE, &error);
     }
     if let Some(approval_id) = args.approval_id.as_deref() {
         let state = match MppAuthorizationStore::open_for_read(
@@ -361,9 +379,9 @@ async fn prepare_and_authorize_without_state(
         Ok(selected) => selected,
         Err(error) => return render_error(&error),
     };
-    let rpc = match StellarSponsoredRpc::new(&context.rpc_url) {
-        Ok(rpc) => rpc,
-        Err(error) => return render_error(&error),
+    let rpc = match context.primary_client() {
+        Ok(client) => StellarSponsoredRpc::new(client),
+        Err(error) => return render_wallet_error(AUTHORIZE, &error),
     };
     let prepared = match prepare_sponsored(
         selected,
@@ -465,7 +483,7 @@ async fn commit_cli(
     crate::commands::submission_record::observe_intents(profile, profile_name).await;
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(AUTHORIZE, &error),
     };
     let now_unix = (now_ms / 1_000).cast_signed();
     let engine =
@@ -520,14 +538,14 @@ async fn commit_cli(
     // charge is in the log before the signing key loads, unless the drain
     // defers the batch. Fail closed: a refused drain stops the signing.
     if let Err(error) = drain_consent_rows_before_signing(profile, profile_name) {
-        return render_wallet_error(&error);
+        return render_wallet_error(AUTHORIZE, &error);
     }
     // The identity record must serve this profile before the lazy handle can
     // read the seed at the signing call. MPP runs on testnet only.
     if let Err(error) =
         stellar_agent_network::keyring::read_and_check_signer_binding(profile_name, profile, None)
     {
-        return render_wallet_error(&error);
+        return render_wallet_error(AUTHORIZE, &error);
     }
     let signer = match lazy_signer_from_keyring(
         &profile.mcp_signer_default,
@@ -536,14 +554,14 @@ async fn commit_cli(
         Ok(signer) => signer,
         Err(_) => return render_error(&MppError::signing_failed()),
     };
-    let rpc = match StellarSponsoredRpc::new(&context.rpc_url) {
-        Ok(rpc) => rpc,
-        Err(error) => return render_error(&error),
+    let rpc = match context.primary_client() {
+        Ok(client) => StellarSponsoredRpc::new(client),
+        Err(error) => return render_wallet_error(AUTHORIZE, &error),
     };
     let descriptor = policy_descriptor(context, COMMIT_TOOL);
     let commit_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(AUTHORIZE, &error),
     };
     match commit_with_audit(
         state,
@@ -570,7 +588,7 @@ async fn commit_cli(
             }));
             0
         }
-        Err(CommitError::Wallet(wallet_error)) => render_wallet_error(&wallet_error),
+        Err(CommitError::Wallet(wallet_error)) => render_wallet_error(AUTHORIZE, &wallet_error),
         Err(CommitError::Mpp(error)) => render_error(&error),
     }
 }
@@ -584,10 +602,10 @@ fn status(args: &MppStatusArgs) -> i32 {
     };
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(STATUS, &error),
     };
     if let Err(error) = init_platform_keyring_store() {
-        return render_wallet_error(&error);
+        return render_wallet_error(STATUS, &error);
     }
     let state = match MppAuthorizationStore::open_for_read(
         &profile_name,
@@ -619,10 +637,10 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
     };
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(RECORD_RECEIPT, &error),
     };
     if let Err(error) = init_platform_keyring_store() {
-        return render_wallet_error(&error);
+        return render_wallet_error(RECORD_RECEIPT, &error);
     }
     let bytes = match read_selected_input(args.receipt_file.as_deref(), MAX_INPUT_BYTES) {
         Ok(bytes) => bytes,
@@ -666,7 +684,14 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         &receipt,
         &input,
     ) {
-        return render_wallet_error(&error);
+        print_json(&stored_without_audit_row(
+            &error,
+            &args.authorization_id,
+            StoredChange::Receipt {
+                reconcile: "stellar-agent mpp settlement reconcile",
+            },
+        ));
+        return 1;
     }
     print_success(json!({
         "authorization_id": record.authorization_id(),
@@ -687,10 +712,10 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
 
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(RECONCILE, &error),
     };
     if let Err(error) = init_platform_keyring_store() {
-        return render_wallet_error(&error);
+        return render_wallet_error(RECONCILE, &error);
     }
     let reference = match read_selected_input(args.reference_file.as_deref(), MAX_REFERENCE_BYTES) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -708,9 +733,9 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
         Err(error) => return render_error(&error),
     };
-    let rpc = match StellarReconciliationRpc::new(&context.rpc_url) {
-        Ok(rpc) => rpc,
-        Err(error) => return render_error(&error),
+    let rpc = match context.primary_client() {
+        Ok(client) => StellarReconciliationRpc::new(client),
+        Err(error) => return render_wallet_error(RECONCILE, &error),
     };
     let now_unix = (now_ms / 1_000).cast_signed();
     let result =
@@ -723,7 +748,14 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
     if let Err(error) =
         write_settlement_row(&profile, &profile_name, BindingCheck::Enforce, &result)
     {
-        return render_wallet_error(&error);
+        print_json(&stored_without_audit_row(
+            &error,
+            &args.authorization_id,
+            StoredChange::LedgerOutcome {
+                status: "stellar-agent mpp authorization status",
+            },
+        ));
+        return 1;
     }
     print_success(result);
     0
@@ -738,19 +770,22 @@ fn prune(args: &MppPruneArgs) -> i32 {
 
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
-        Err(error) => return render_wallet_error(&error),
+        Err(error) => return render_wallet_error(PRUNE, &error),
     };
     let reason = match read_selected_input(args.reason_file.as_deref(), MAX_REASON_BYTES) {
         Ok(reason) => reason,
         Err(error) => return render_error(&error),
     };
     if reason.trim_ascii().is_empty() {
-        return render_wallet_error(&WalletError::Validation(ValidationError::EmptyInput {
-            field: "--reason-stdin or --reason-file",
-        }));
+        return render_wallet_error(
+            PRUNE,
+            &WalletError::Validation(ValidationError::EmptyInput {
+                field: "--reason-stdin or --reason-file",
+            }),
+        );
     }
     if let Err(error) = init_platform_keyring_store() {
-        return render_wallet_error(&error);
+        return render_wallet_error(PRUNE, &error);
     }
     let state = match MppAuthorizationStore::open_for_read(
         &args.profile,
@@ -775,7 +810,7 @@ fn prune(args: &MppPruneArgs) -> i32 {
         stellar_agent_core::audit_log::BindingCheck::Enforce,
         AuditEntry::new_tool_invocation(audit),
     ) {
-        return render_wallet_error(&error);
+        return render_wallet_error(PRUNE, &error);
     }
     // The maintenance request is recorded before the outcome is known, so the
     // audit trail carries the operator's reason whether or not there was
@@ -981,12 +1016,11 @@ fn load_mpp_attestation_key(
 }
 
 /// Renders policy, audit, clock, key store and argument refusals with their
-/// wallet code and diagnostic.
-fn render_wallet_error(error: &WalletError) -> i32 {
+/// wallet code and diagnostic. A policy refusal starts with the name of
+/// `command`.
+fn render_wallet_error(command: &str, error: &WalletError) -> i32 {
     print_json(&crate::commands::submission_record::error_envelope(
-        error,
-        "",
-        "mpp charge authorize",
+        error, "", command,
     ));
     1
 }
@@ -1828,7 +1862,9 @@ pub(in crate::commands) mod tests {
     ) {
         let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
         let selected = select_and_validate(&sponsored_challenge(round), now).expect("challenge");
-        let rpc = StellarSponsoredRpc::new(&profile.rpc_url).expect("RPC");
+        let rpc = StellarSponsoredRpc::new(
+            stellar_agent_network::StellarRpcClient::new(&profile.rpc_url).expect("RPC"),
+        );
         let prepared = prepare_sponsored(
             selected,
             &profile.mcp_signer_default.account,
@@ -1933,6 +1969,23 @@ pub(in crate::commands) mod tests {
         RENDERED.with(|rendered| rendered.borrow().last().expect("command envelope").clone())
     }
 
+    /// A policy refusal starts with the name of the command that ran.
+    #[test]
+    fn a_policy_refusal_names_its_command() {
+        let error = WalletError::PolicyDenied {
+            reason: Box::new(stellar_agent_core::policy::DenyReason::EvaluationError {
+                detail: "fixture".to_owned(),
+            }),
+        };
+        for command in [AUTHORIZE, RECONCILE] {
+            assert_eq!(render_wallet_error(command, &error), 1);
+            assert_eq!(
+                last_rendered()["error"]["message"],
+                format!("{command} operation denied by operator policy: fixture")
+            );
+        }
+    }
+
     /// Commits `record` under the current clock and returns the exit code.
     async fn commit(
         profile: &Profile,
@@ -2015,7 +2068,9 @@ pub(in crate::commands) mod tests {
         stellar_agent_core::profile::loader::save(name, &case.profile).expect("save GC profile");
         let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
         let selected = select_and_validate(&sponsored_challenge(1), now).expect("GC challenge");
-        let rpc = StellarSponsoredRpc::new(&case.profile.rpc_url).expect("GC RPC");
+        let rpc = StellarSponsoredRpc::new(
+            stellar_agent_network::StellarRpcClient::new(&case.profile.rpc_url).expect("GC RPC"),
+        );
         let prepared = prepare_sponsored(
             selected,
             &case.profile.mcp_signer_default.account,
@@ -2435,22 +2490,36 @@ pub(in crate::commands) mod tests {
     /// Runs a command once while the audit log is cut off, then again with the
     /// log restored, and returns the stored authorization as the refused run
     /// left it.
+    ///
+    /// The refusal says that the state is stored and ends with `next_step`,
+    /// and the repeated run changes nothing in the stored authorization.
     async fn refused_then_repeated(
         profile: &Profile,
         state: &MppAuthorizationStore,
         record: &stellar_agent_mpp::AuthorizationRecord,
+        next_step: &str,
         run: impl AsyncFn() -> i32,
     ) -> stellar_agent_mpp::AuthorizationRecord {
         let anchored = fs::read(&profile.audit_log_path).expect("anchored log");
         fs::write(&profile.audit_log_path, b"").expect("cut the audit log off");
         assert_eq!(run().await, 1);
+        let error = last_rendered()["error"].take();
+        assert_eq!(error["code"], "audit.tip_anchor_mismatch");
         assert_eq!(
-            last_rendered()["error"]["code"],
-            "audit.tip_anchor_mismatch"
+            error["details"],
+            json!({"state_stored": true, "authorization_id": record.authorization_id()})
         );
+        let message = error["message"].as_str().expect("message");
+        assert!(message.ends_with(next_step), "{message}");
         let refused = state.load(record.authorization_id()).expect("record");
         fs::write(&profile.audit_log_path, anchored).expect("restore the audit log");
         assert_eq!(run().await, 0);
+        let repeated = state.load(record.authorization_id()).expect("record");
+        assert_eq!(
+            serde_json::to_value(repeated).expect("record JSON"),
+            serde_json::to_value(&refused).expect("record JSON"),
+            "the repeated run changes no state"
+        );
         refused
     }
 
@@ -2471,10 +2540,18 @@ pub(in crate::commands) mod tests {
             receipt_stdin: false,
             receipt_file: Some(receipt_file),
         };
-        let refused = refused_then_repeated(&case.profile, &state, &record, async || {
-            record_receipt(&args)
-        })
-        .await;
+        let next_step = ". The receipt is stored; its audit row is not confirmed. When the audit \
+                         log works again, repeat this call with the same receipt to write the \
+                         row. Then call stellar-agent mpp settlement reconcile.";
+        let refused =
+            refused_then_repeated(&case.profile, &state, &record, next_step, async || {
+                record_receipt(&args)
+            })
+            .await;
+        assert_eq!(
+            refused.status(),
+            stellar_agent_mpp::AuthorizationStatus::ReceiptObserved
+        );
         assert_eq!(
             refused
                 .host_observation()
@@ -2585,10 +2662,18 @@ pub(in crate::commands) mod tests {
         const NAME: &str = "cli-settlement-row";
         let (case, state, record) = authorized_charge(NAME, [0x6d; 32], 8).await;
         let hash = serve_settlement(&case).await;
-        let refused = refused_then_repeated(&case.profile, &state, &record, async || {
-            reconcile_by_file(&case, NAME, &record, &hash).await
-        })
-        .await;
+        let next_step = ". The outcome is stored; its audit row is not confirmed. Read it with \
+                         stellar-agent mpp authorization status. When the audit log works again, \
+                         repeat this call to write the row.";
+        let refused =
+            refused_then_repeated(&case.profile, &state, &record, next_step, async || {
+                reconcile_by_file(&case, NAME, &record, &hash).await
+            })
+            .await;
+        assert_eq!(
+            refused.status(),
+            stellar_agent_mpp::AuthorizationStatus::Settled
+        );
         assert!(matches!(
             refused.ledger_outcome(),
             stellar_agent_mpp::state::LedgerOutcome::Settled { ledger: 1_234, .. }
@@ -2607,6 +2692,161 @@ pub(in crate::commands) mod tests {
         );
         assert_eq!(row["ledger"], 1_234);
         assert_eq!(row["verified_outcome"], "settled");
+    }
+
+    /// The value and the header of the RPC credential of the tests below.
+    const RPC_CREDENTIAL: &str = "mpp-rpc-credential";
+    const RPC_CREDENTIAL_HEADER: &str = "X-API-Key";
+
+    /// Names an RPC credential in `profile` and stores `value` for it, or
+    /// leaves the entry absent, then saves the profile as `name`.
+    fn save_with_rpc_credential(profile: &mut Profile, name: &str, value: Option<&str>) {
+        use stellar_agent_core::profile::schema::{
+            KeyringEntryRef, PrimaryProviderRecord, RpcCredentialPlacement,
+        };
+        let entry = KeyringEntryRef::new("stellar-agent-rpc-mpp-test", "primary");
+        let stored = keyring_core::Entry::new(&entry.service, &entry.account).expect("entry");
+        match value {
+            Some(value) => stored.set_password(value).expect("store the credential"),
+            // The entry is absent on the first call.
+            None => drop(stored.delete_credential()),
+        }
+        let placement = RpcCredentialPlacement::Header {
+            name: RPC_CREDENTIAL_HEADER.to_owned(),
+        };
+        profile
+            .providers
+            .get_or_insert_with(Default::default)
+            .primary = Some(
+            PrimaryProviderRecord::new("Primary RPC", "127.0.0.1")
+                .with_credential(entry, placement),
+        );
+        stellar_agent_core::profile::loader::save(name, profile).expect("save profile");
+    }
+
+    /// Reconciles `authorization_id` with a transaction hash.
+    async fn reconcile_hash(home: &Path, name: &str, authorization_id: &str) -> i32 {
+        let reference_file = home.join("reference.txt");
+        fs::write(&reference_file, "ab".repeat(32)).expect("write reference");
+        reconcile(MppReconcileArgs {
+            profile: Some(name.to_owned()),
+            authorization_id: authorization_id.to_owned(),
+            reference_stdin: false,
+            reference_file: Some(reference_file),
+        })
+        .await
+    }
+
+    /// A charge and a reconciliation send the credential on every request to
+    /// an endpoint that answers HTTP 401 without it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_mpp_commands_send_the_primary_credential() {
+        const NAME: &str = "cli-credential";
+        let mut case = stage_case(NAME, [0x6e; 32], true, |_, _| {}).await;
+        let keyed = |request: &wiremock::Request| {
+            request
+                .headers
+                .get(RPC_CREDENTIAL_HEADER)
+                .is_some_and(|value| value.as_bytes() == RPC_CREDENTIAL.as_bytes())
+        };
+        wiremock::Mock::given(move |request: &wiremock::Request| !keyed(request))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .with_priority(1)
+            .mount(&case._mock)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(
+            json!({"method": "getTransaction"}),
+        ))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            json!({"status": "NOT_FOUND", "latestLedger": 2000, "oldestLedger": 1}),
+        ))
+        .with_priority(2)
+        .mount(&case._mock)
+        .await;
+        save_with_rpc_credential(&mut case.profile, NAME, Some(RPC_CREDENTIAL));
+
+        let args = MppAuthorizeArgs {
+            profile: Some(NAME.to_owned()),
+            ..challenge_args(case._home.path(), &sponsored_challenge(13))
+        };
+        assert_eq!(authorize(args).await, 0, "{}", last_rendered());
+        assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let id = last_rendered()["data"]["authorization_id"]
+            .as_str()
+            .expect("authorization_id")
+            .to_owned();
+        assert_eq!(reconcile_hash(case._home.path(), NAME, &id).await, 1);
+        assert_eq!(
+            last_rendered()["error"]["code"],
+            "mpp.reconciliation_unavailable"
+        );
+        let requests = case._mock.received_requests().await.expect("requests");
+        assert!(requests.iter().all(keyed));
+    }
+
+    /// Without a usable client the charge, its commit and the reconciliation
+    /// answer the fault and send no request.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_mpp_commands_report_a_primary_client_fault() {
+        const NAME: &str = "cli-client-fault";
+        let case = stage_case(NAME, [0x6f; 32], true, |_, _| {}).await;
+        let (state, record) = prepare_charge(&case.profile, NAME, 14, None).await;
+        let before = case
+            ._mock
+            .received_requests()
+            .await
+            .expect("requests")
+            .len();
+        let authorize_args = || MppAuthorizeArgs {
+            profile: Some(NAME.to_owned()),
+            ..challenge_args(case._home.path(), &sponsored_challenge(15))
+        };
+        for (value, code) in [
+            (None, "auth.keyring_not_found"),
+            (Some(""), "network.rpc_credential_refused"),
+        ] {
+            let mut profile = case.profile.clone();
+            save_with_rpc_credential(&mut profile, NAME, value);
+            assert_eq!(authorize(authorize_args()).await, 1);
+            assert_eq!(last_rendered()["error"]["code"], code, "authorize");
+            assert_eq!(commit(&profile, NAME, &state, &record).await, 1);
+            assert_eq!(last_rendered()["error"]["code"], code, "commit");
+            let id = record.authorization_id();
+            assert_eq!(reconcile_hash(case._home.path(), NAME, id).await, 1);
+            assert_eq!(last_rendered()["error"]["code"], code, "reconcile");
+        }
+
+        // A profile file with this URL does not load, so the steps after the
+        // load take the profile from here.
+        let mut profile = case.profile.clone();
+        profile.rpc_url = "ftp://transport.invalid".to_owned();
+        let context = testnet_context(&profile).ok().expect("context");
+        let now_ms = stellar_agent_network::clock::now_ms().expect("clock");
+        let args = authorize_args();
+        let authorized =
+            prepare_and_authorize_without_state(&context, &args, NAME, &profile, now_ms).await;
+        assert_eq!(authorized, 1);
+        assert_eq!(
+            last_rendered()["error"]["code"],
+            "network.rpc_unreachable",
+            "authorize"
+        );
+        assert_eq!(commit(&profile, NAME, &state, &record).await, 1);
+        assert_eq!(
+            last_rendered()["error"]["code"],
+            "network.rpc_unreachable",
+            "commit"
+        );
+        assert_eq!(
+            case._mock
+                .received_requests()
+                .await
+                .expect("requests")
+                .len(),
+            before
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

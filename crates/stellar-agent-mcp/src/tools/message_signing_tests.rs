@@ -1,4 +1,5 @@
-//! Offline fixtures shared by the two message-signing tool test modules.
+//! Offline fixtures shared by the two message-signing tool test modules, and
+//! the tests of the order that both tools share.
 
 #![allow(
     clippy::unwrap_used,
@@ -330,4 +331,131 @@ pub(super) fn assert_refusal(result: &rmcp::model::CallToolResult, expected: &st
     assert_eq!(code, expected);
     assert!(!text.contains("\"signature\"") && !text.contains("\"signedMessage\""));
     assert!(!text.contains("unlock") && !text.contains("keyring load failed"));
+}
+
+// ── The count between the checks and the key load ────────────────────────────
+
+/// One call of a message-signing tool.
+#[derive(Debug)]
+enum SignCall<'a> {
+    Sep43 {
+        message: &'a str,
+        address: Option<&'a str>,
+        network_passphrase: Option<&'a str>,
+    },
+    Sep53 {
+        message: &'a str,
+    },
+}
+
+impl SignCall<'_> {
+    async fn run(&self, server: &crate::server::WalletServer) -> rmcp::model::CallToolResult {
+        match self {
+            Self::Sep43 {
+                message,
+                address,
+                network_passphrase,
+            } => {
+                let args = serde_json::json!({
+                    "chain_id": "stellar:testnet",
+                    "message": message,
+                    "address": address,
+                    "network_passphrase": network_passphrase,
+                });
+                server
+                    .call_stellar_sep43_sign_message(serde_json::from_value(args).unwrap())
+                    .await
+            }
+            Self::Sep53 { message } => {
+                let args = serde_json::json!({
+                    "chain_id": "stellar:testnet",
+                    "message": message,
+                });
+                server
+                    .call_stellar_sep53_sign_message(serde_json::from_value(args).unwrap())
+                    .await
+            }
+        }
+        .unwrap()
+    }
+}
+
+/// A wallet whose rule allows one signature of the tool of `call` a minute.
+async fn one_call_a_minute(call: &SignCall<'_>) -> super::sep43_effects::tests::Fixture {
+    use super::sep43_effects::tests::{Fixture, rate, rule};
+    let tool = match call {
+        SignCall::Sep43 { .. } => "stellar_sep43_sign_message",
+        SignCall::Sep53 { .. } => "stellar_sep53_sign_message",
+    };
+    Fixture::new(vec![rule(tool, vec![rate(1)], false)]).await
+}
+
+/// A fault of the call alone refuses with its code while no key is stored, and
+/// costs no quota.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_fault_of_the_call_costs_no_quota_and_reads_no_key() {
+    let oversized = "a".repeat(stellar_agent_sep53::MAX_MESSAGE_BYTES + 1);
+    let other = stellar_strkey::ed25519::PublicKey([0x77; 32]).to_string();
+    let sep43 = |message, address, network_passphrase| SignCall::Sep43 {
+        message,
+        address,
+        network_passphrase,
+    };
+    let mainnet = Some(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE);
+    let long = oversized.as_str();
+    for (call, code) in [
+        (sep43("", None, None), "sep43.invalid_message"),
+        (sep43(long, None, None), "sep43.invalid_message"),
+        (
+            sep43(MESSAGE, Some(other.as_str()), None),
+            "sep43.invalid_address",
+        ),
+        (
+            sep43(MESSAGE, None, mainnet),
+            "sep43.invalid_network_passphrase",
+        ),
+        (SignCall::Sep53 { message: long }, "sep53.sign_failed"),
+    ] {
+        let fx = one_call_a_minute(&call).await;
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        assert_refusal(&call.run(&fx.server).await, code);
+        assert_eq!(fx.usage("rate_limit").1, 0, "{code}");
+    }
+}
+
+/// The count falls between the checks before the signature and the key load: a
+/// missing audit key costs no quota, and a missing signing key keeps the count.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_failed_key_load_stays_counted_and_a_failed_preflight_does_not() {
+    let sep43 = SignCall::Sep43 {
+        message: MESSAGE,
+        address: None,
+        network_passphrase: None,
+    };
+    let sep53 = SignCall::Sep53 { message: MESSAGE };
+    for (call, missing_audit_key, code, count) in [
+        (&sep43, true, "audit.chain_key_unavailable", 0),
+        (&sep43, false, "sep43.wallet_unlock_failed", 1),
+        (&sep53, true, "audit.chain_key_unavailable", 0),
+        (&sep53, false, "sep53.keyring_load_failed", 1),
+    ] {
+        let fx = one_call_a_minute(call).await;
+        let entry = if missing_audit_key {
+            &fx.profile.audit_log_hash_chain_key_id
+        } else {
+            &fx.profile.mcp_signer_default
+        };
+        keyring_core::Entry::new(&entry.service, &entry.account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+        let result = call.run(&fx.server).await;
+        let (got, _, text) = super::common::assert_business_envelope(&result);
+        assert_eq!(got, code, "{text}");
+        assert_eq!(fx.usage("rate_limit").1, count, "{call:?} {code}");
+    }
 }

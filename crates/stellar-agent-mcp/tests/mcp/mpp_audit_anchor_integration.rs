@@ -412,7 +412,9 @@ async fn cli_and_mcp_authorization_fingerprint_and_preview_match() {
     )
     .expect("typed CLI input");
     let selected = select_and_validate(&cli_input, now_unix).expect("CLI selection");
-    let rpc = StellarSponsoredRpc::new(&profile.rpc_url).expect("CLI RPC");
+    let rpc = StellarSponsoredRpc::new(
+        stellar_agent_network::StellarRpcClient::new(&profile.rpc_url).expect("CLI RPC"),
+    );
     let prepared = prepare_sponsored(
         selected,
         &profile.mcp_signer_default.account,
@@ -1786,11 +1788,15 @@ fn open_state(fixture: &MppFixture, name: &str) -> stellar_agent_mpp::MppAuthori
 
 /// Calls `tool` once while the audit log is cut off, then again with the log
 /// restored, and returns the stored authorization as the refused call left it.
+///
+/// The refusal says that the state is stored and ends with `next_step`, and
+/// the repeated call changes nothing in the stored authorization.
 async fn refused_then_repeated(
     fixture: &MppFixture,
     name: &str,
     tool: &str,
     arguments: serde_json::Value,
+    next_step: &str,
 ) -> stellar_agent_mpp::AuthorizationRecord {
     let log = &fixture.profile.audit_log_path;
     let anchored = std::fs::read(log).expect("anchored log");
@@ -1803,17 +1809,41 @@ async fn refused_then_repeated(
         crate::proof_rows::business_code(&refused).as_deref(),
         Ok("audit.tip_anchor_mismatch")
     );
-    let record = open_state(fixture, name)
-        .load(
-            arguments["authorization_id"]
-                .as_str()
-                .expect("authorization_id"),
-        )
-        .expect("record");
+    let envelope: serde_json::Value = serde_json::from_str(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("the refusal is text"),
+    )
+    .expect("the refusal is an envelope");
+    assert_eq!(
+        envelope["error"]["details"],
+        serde_json::json!({
+            "state_stored": true,
+            "authorization_id": arguments["authorization_id"],
+        })
+    );
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(message.ends_with(next_step), "{message}");
+    let state = open_state(fixture, name);
+    let load = || {
+        state
+            .load(
+                arguments["authorization_id"]
+                    .as_str()
+                    .expect("authorization_id"),
+            )
+            .expect("record")
+    };
+    let record = load();
 
     std::fs::write(log, anchored).expect("restore the audit log");
     let repeated = client.request("tools/call", call).await;
     assert_ne!(repeated["result"]["isError"], true, "{repeated}");
+    assert_eq!(
+        serde_json::to_value(load()).expect("record JSON"),
+        serde_json::to_value(&record).expect("record JSON"),
+        "the repeated call changes no state"
+    );
     record
 }
 
@@ -1838,8 +1868,15 @@ async fn mpp_receipt_row_failure_is_answered_and_a_repeat_writes_one_row() {
             "authorization_id": id,
             "receipt": {"transport": "http", "value": URL_SAFE_NO_PAD.encode(MPP_RECEIPT)},
         }),
+        ". The receipt is stored; its audit row is not confirmed. When the audit log works again, \
+         repeat this call with the same receipt to write the row. Then call \
+         stellar_mpp_reconcile_transaction.",
     )
     .await;
+    assert_eq!(
+        record.status(),
+        stellar_agent_mpp::AuthorizationStatus::ReceiptObserved
+    );
     assert_eq!(
         record
             .host_observation()
@@ -1959,8 +1996,15 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
         NAME,
         "stellar_mpp_reconcile_transaction",
         serde_json::json!({"authorization_id": id, "transaction_hash": hash}),
+        ". The outcome is stored; its audit row is not confirmed. Read it with \
+         stellar_mpp_authorization_status. When the audit log works again, repeat this call to \
+         write the row.",
     )
     .await;
+    assert_eq!(
+        record.status(),
+        stellar_agent_mpp::AuthorizationStatus::Settled
+    );
     assert!(matches!(
         record.ledger_outcome(),
         stellar_agent_mpp::state::LedgerOutcome::Settled { ledger: 1_234, .. }
@@ -2323,4 +2367,101 @@ async fn split_mpp_approval_prepare_records_commit_request() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+}
+
+// ── The RPC credential of the profile ────────────────────────────────────────
+
+/// Reconciles `id` against a transaction hash.
+async fn reconcile(
+    server: &WalletServer,
+    id: &str,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    server
+        .call_stellar_mpp_reconcile_transaction(id.to_owned(), "ab".repeat(32))
+        .await
+}
+
+/// Prepare, commit and reconcile send the credential on every request to an
+/// endpoint that answers HTTP 401 without it.
+#[tokio::test]
+#[serial]
+async fn the_mpp_tools_send_the_primary_credential() {
+    const NAME: &str = "mpp-credential";
+    let mut fixture = mpp_fixture(NAME, [0xab; 32], true, |r, _| r).await;
+    crate::common::require_rpc_credential(&fixture._mock).await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method": "getTransaction"}),
+        ))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            serde_json::json!({"status": "NOT_FOUND", "latestLedger": 2000, "oldestLedger": 1}),
+        ))
+        .with_priority(2)
+        .mount(&fixture._mock)
+        .await;
+    crate::common::bind_rpc_credential(
+        &mut fixture.profile,
+        stellar_agent_core::profile::schema::ProviderRole::Primary,
+        true,
+    );
+    fixture.server = WalletServer::new(fixture.profile.clone()).expect("WalletServer::new");
+
+    let charge = authorized_charge(&fixture, NAME, 19).await;
+    let id = charge["authorization_id"]
+        .as_str()
+        .expect("authorization_id");
+    let answer = reconcile(&fixture.server, id)
+        .await
+        .expect("no protocol error");
+    let (code, _, text) = crate::common::assert_business_envelope(&answer);
+    assert_eq!(code, "mpp.reconciliation_unavailable", "{text}");
+
+    let trace = crate::common::credential_trace(&fixture._mock).await;
+    for expected in ["simulateTransaction", "getTransaction"] {
+        assert!(
+            trace.iter().any(|(method, _)| method == expected),
+            "{expected}: {trace:?}"
+        );
+    }
+    assert!(trace.iter().all(|(_, keyed)| *keyed), "{trace:?}");
+}
+
+/// Without a usable client the three tools answer the fault and send no
+/// request.
+#[tokio::test]
+#[serial]
+async fn the_mpp_tools_report_a_primary_client_fault() {
+    const NAME: &str = "mpp-client-fault";
+    let fixture = mpp_fixture(NAME, [0xac; 32], true, |r, _| r).await;
+    for (round, fault) in (20..).zip(crate::common::PrimaryClientFault::ALL) {
+        let data = prepare(&fixture.server, NAME, challenge(round)).await;
+        let id = data["authorization"]["authorization_id"]
+            .as_str()
+            .expect("authorization_id");
+        let before = crate::common::received_methods(&fixture._mock).await.len();
+        let mut profile = fixture.profile.clone();
+        fault.apply(&mut profile);
+        let server = WalletServer::new(profile).expect("WalletServer::new");
+
+        let prepared = server
+            .call_stellar_mpp_charge_prepare(NAME.to_owned(), challenge(round + 10))
+            .await;
+        fault.assert_answer("stellar_mpp_charge_prepare", prepared);
+        let committed = server
+            .call_stellar_mpp_charge_commit(
+                id.to_owned(),
+                data["nonce"].as_str().expect("nonce").to_owned(),
+                data["nonce_expires_at_unix_ms"].as_u64().expect("expiry"),
+            )
+            .await;
+        fault.assert_answer("stellar_mpp_charge_commit", committed);
+        fault.assert_answer(
+            "stellar_mpp_reconcile_transaction",
+            reconcile(&server, id).await,
+        );
+        assert_eq!(
+            crate::common::received_methods(&fixture._mock).await.len(),
+            before
+        );
+    }
 }

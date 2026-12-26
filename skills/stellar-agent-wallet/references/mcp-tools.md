@@ -1309,13 +1309,24 @@ Arguments:
 SEP-45 is the contract-account authentication scheme used by the SEP-10/45 JWT
 that `stellar_sep24_interactive_url` consumes; it has no standalone tool.
 
+`stellar_sep47_discover` and `stellar_sep48_preview_invocation` read with the RPC
+credential of the profile. A missing credential refuses with
+`auth.keyring_not_found`, and an unusable one with
+`network.rpc_credential_refused`, before any request.
+
 ## SEP-6, SEP-7, SEP-24
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns decoded capabilities including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
+| `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns decoded capabilities including `authentication_required` per asset, and `warnings`. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching `stellar.toml` and verifying the ed25519 origin signature. The preview names the origin domain only when that signature is verified. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. The URL is HTTPS; the note names a host outside the anchor domain. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, a hand-off note, and `warnings`. The URL is HTTPS; the note names a host outside the anchor domain. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
+
+Both anchor tools refuse an anchor that declares another network than `chain_id`
+with `sep24.chain_anchor_network_mismatch`. `warnings` is an array of strings. It
+is empty after a match and says otherwise that the network of the anchor was not
+checked. Show the `warnings` of `stellar_sep24_interactive_url` to the person
+before they open the URL.
 
 Arguments:
 
@@ -1549,8 +1560,8 @@ protected testnet. Toolsets cannot route MPP calls.
 |---|---|---|
 | `stellar_mpp_charge_prepare` | `profile`, tagged `challenge` | Redacted exact-term preview, authorization ID, process nonce and expiry. Never signs. The challenge needs an `expires` at most six minutes ahead. |
 | `stellar_mpp_charge_commit` | `authorization_id`, `nonce`, `expires_at_unix_ms` | One sensitive HTTP/native-MCP credential. Accepts no replacement terms. |
-| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Host-observation state only, not settlement proof. |
-| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase 64-hex `transaction_hash` | Verified `settled`/`failed` outcome and ledger. `failed` speaks about the named transaction, not about the charge: the server can still settle the charge with another transaction until the signature expires. |
+| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Host-observation state only, not settlement proof. An audit error with `state_stored` means that the receipt is stored. |
+| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase 64-hex `transaction_hash` | Verified `settled`/`failed` outcome and ledger. `failed` speaks about the named transaction, not about the charge: the server can still settle the charge with another transaction until the signature expires. An audit error with `state_stored` means that the outcome is stored. |
 | `stellar_mpp_authorization_status` | `authorization_id` | Redacted lifecycle, accounting, receipt and ledger axes. |
 
 The `challenge` tag is `transport: "http"` with `www_authenticate`, optional

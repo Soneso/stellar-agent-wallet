@@ -19,9 +19,9 @@ use stellar_agent_mpp::{
     authorization_status, mpp_value_effects, parse_receipt, persist_prepared_authorization,
     prepare_sponsored, reconcile_transaction, select_and_validate,
     service::{
-        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, commit_with_audit,
-        open_and_verify_approval, open_mpp_approval_store, unix_secs_to_ms, write_receipt_row,
-        write_settlement_row,
+        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, StoredChange,
+        commit_with_audit, open_and_verify_approval, open_mpp_approval_store,
+        stored_without_audit_row, unix_secs_to_ms, write_receipt_row, write_settlement_row,
     },
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
@@ -32,8 +32,9 @@ use crate::{
     server::WalletServer,
     tools::common::{
         DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-        commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key, mint_nonce,
-        nonce_mint_error_result, policy_denial_error_result, verify_nonce_hmac,
+        commit_envelope_and_verify_nonce, envelope_error_result, ledger_err_result,
+        load_attestation_key, mint_nonce, nonce_mint_error_result, policy_denial_error_result,
+        rpc_client_failure, verify_nonce_hmac,
     },
 };
 
@@ -133,9 +134,9 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let payer = self.profile.mcp_signer_default.account.as_str();
-        let rpc = match StellarSponsoredRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarSponsoredRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
         let prepared =
             match prepare_sponsored(selected, payer, self.context.network_passphrase(), &rpc).await
@@ -428,9 +429,9 @@ impl WalletServer {
             Ok(signer) => signer,
             Err(_) => return Ok(mpp_signing_error()),
         };
-        let rpc = match StellarSponsoredRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarSponsoredRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
         let descriptor = match self.policy_descriptor(COMMIT_TOOL) {
             Some(descriptor) => descriptor,
@@ -504,9 +505,12 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_record_receipt",
-        description = "Store the receipt that a server returned for an MPP payment. It is the \
+        description = concat!(
+            "Store the receipt that a server returned for an MPP payment. It is the \
             server's word and proves nothing: ledger_settlement stays unknown. Then check the \
-            payment with stellar_mpp_reconcile_transaction.",
+            payment with stellar_mpp_reconcile_transaction. ",
+            help::state_stored!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_record_receipt(
@@ -552,7 +556,13 @@ impl WalletServer {
             &receipt,
             &args.receipt,
         ) {
-            return Ok(business_error_result(error.code(), error.message()));
+            return Ok(envelope_error_result(&stored_without_audit_row(
+                &error,
+                &args.authorization_id,
+                StoredChange::Receipt {
+                    reconcile: "stellar_mpp_reconcile_transaction",
+                },
+            )));
         }
         Ok(success(json!({
             "authorization_id": record.authorization_id(),
@@ -571,7 +581,8 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_reconcile_transaction",
-        description = "Check on the ledger whether a transaction settled an MPP payment, and store \
+        description = concat!(
+            "Check on the ledger whether a transaction settled an MPP payment, and store \
             the result, also for a payment that is authorized_withheld, indeterminate or \
             expired_unresolved. outcome settled: paid. outcome failed: this transaction moved no \
             money, but the server can still settle the same payment with another one. Make no new \
@@ -581,7 +592,9 @@ impl WalletServer {
             mpp.authorization_replayed: the wallet never signed this payment. \
             mpp.receipt_conflict: the wallet has already stored another result; ask \
             stellar_mpp_authorization_status. After either one do not pay again and tell the \
-            owner. To check other payments, use stellar_transaction_status.",
+            owner. To check other payments, use stellar_transaction_status. ",
+            help::state_stored!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_reconcile_transaction(
@@ -611,9 +624,9 @@ impl WalletServer {
             Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let rpc = match StellarReconciliationRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarReconciliationRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
         let result = match reconcile_transaction(
             &state,
@@ -630,7 +643,13 @@ impl WalletServer {
         if let Err(error) =
             write_settlement_row(&self.profile, &profile_name, self.audit_binding, &result)
         {
-            return Ok(business_error_result(error.code(), error.message()));
+            return Ok(envelope_error_result(&stored_without_audit_row(
+                &error,
+                &args.authorization_id,
+                StoredChange::LedgerOutcome {
+                    status: "stellar_mpp_authorization_status",
+                },
+            )));
         }
         Ok(success(result))
     }
@@ -745,6 +764,25 @@ impl WalletServer {
         }))
         .await
     }
+
+    /// Invokes `stellar_mpp_reconcile_transaction`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the tool returns at the protocol layer; a business refusal is an
+    /// `Ok` result carrying the error envelope.
+    #[doc(hidden)]
+    pub async fn call_stellar_mpp_reconcile_transaction(
+        &self,
+        authorization_id: String,
+        transaction_hash: String,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        self.stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+            authorization_id,
+            transaction_hash,
+        }))
+        .await
+    }
 }
 
 /// The success envelope of `value` as a tool result.
@@ -758,7 +796,7 @@ pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
 }
 
 fn mpp_error_result(error: &MppError) -> CallToolResult {
-    super::common::envelope_error_result(&error.envelope())
+    envelope_error_result(&error.envelope())
 }
 
 fn mpp_state_error() -> CallToolResult {

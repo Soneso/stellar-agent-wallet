@@ -614,6 +614,33 @@ fn mainnet_signing_forbidden() -> Sep43Error {
     }
 }
 
+/// Refuses a `signMessage` message that is empty or longer than
+/// [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
+///
+/// The `signMessage` method runs this check before it signs. A caller that
+/// loads a key or counts the call runs it earlier, so a refused message costs
+/// neither.
+///
+/// # Errors
+///
+/// [`Sep43Error::InvalidMessage`] naming the fault.
+pub fn check_message(message_bytes: &[u8]) -> Result<(), Sep43Error> {
+    if message_bytes.is_empty() {
+        return Err(Sep43Error::InvalidMessage {
+            detail: "message must not be empty".to_owned(),
+        });
+    }
+    if message_bytes.len() > stellar_agent_sep53::MAX_MESSAGE_BYTES {
+        return Err(Sep43Error::InvalidMessage {
+            detail: format!(
+                "message exceeds the maximum of {} bytes",
+                stellar_agent_sep53::MAX_MESSAGE_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Signs an arbitrary message byte slice for SEP-43 `signMessage`.
 ///
 /// Builds the SEP-53 message payload `SHA256("Stellar Signed Message:\n" ‖
@@ -638,8 +665,8 @@ fn mainnet_signing_forbidden() -> Sep43Error {
 ///   passphrase. The `signMessage` entry already refuses a mainnet profile
 ///   before it calls this function; this check is defense in depth, so the
 ///   primitive refuses mainnet on its own.
-/// - Returns [`Sep43Error::InvalidMessage`] if `message_bytes` is empty or
-///   exceeds [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
+/// - Returns the refusal of [`check_message`] for an empty or oversized
+///   message.
 ///
 /// # Errors
 ///
@@ -658,19 +685,7 @@ pub(super) async fn sign_message_bytes(
     network_passphrase: &str,
 ) -> Result<(String, String), Sep43Error> {
     refuse_mainnet(network_passphrase)?;
-    if message_bytes.is_empty() {
-        return Err(Sep43Error::InvalidMessage {
-            detail: "message must not be empty".to_owned(),
-        });
-    }
-    if message_bytes.len() > stellar_agent_sep53::MAX_MESSAGE_BYTES {
-        return Err(Sep43Error::InvalidMessage {
-            detail: format!(
-                "message exceeds the maximum of {} bytes",
-                stellar_agent_sep53::MAX_MESSAGE_BYTES
-            ),
-        });
-    }
+    check_message(message_bytes)?;
 
     // The one SEP-53 digest implementation, SHA-256("Stellar Signed
     // Message:\n" ‖ message), signed in the message domain; any SEP-53

@@ -1,0 +1,4 @@
+- `stellar_sep43_sign_message`, `stellar_sep53_sign_message`, and `stellar_sep24_interactive_url` refuse a faulty call before they count it against `rate_limit`. Examples are an empty or oversized message, another address or passphrase, and a missing or unusable transfer server.
+- The MPP commands and tools, `stellar_sep47_discover`, and `stellar_sep48_preview_invocation` send the RPC credential of the profile. A provider that needs a key refused them before.
+- `stellar_mpp_record_receipt`, `stellar_mpp_reconcile_transaction`, `mpp receipt record`, and `mpp settlement reconcile` say when the state is stored and only its audit row is not confirmed. The audit error carries `state_stored` and `authorization_id`, and its text names the next step.
+- `stellar_x402_authenticated_payment` reports a payload that cannot be encoded as `x402.payment_build_failed`, like its other build failures.

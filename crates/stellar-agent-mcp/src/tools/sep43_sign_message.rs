@@ -27,7 +27,7 @@ use crate::server::WalletServer;
 /// - `chain_id`: CAIP-2 chain identifier.
 /// - `message`: UTF-8 message to sign (must be non-empty).
 /// - `network_passphrase`: optional network passphrase; if provided, must match the active profile.
-/// - `address`: optional signer address; if provided must match active signer.
+/// - `address`: optional signer address; if provided, must match the active signer.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
@@ -75,7 +75,8 @@ pub struct Sep43SignMessageArgs {
 ///
 /// Returns a tool-level error when:
 /// - `chain_id` does not match the profile.
-/// - `message` is empty.
+/// - `address` or `network_passphrase` does not match the profile.
+/// - `message` is empty or exceeds the maximum allowed size.
 /// - The signer is overlaid, conflicts with local scope, or belongs to a sibling with mainnet protections.
 /// - The profiles directory or a sibling cannot be read, or a sibling carries an invalid `protections` value.
 /// - The audit writer or signer keyring entry cannot be loaded.
@@ -136,10 +137,25 @@ impl WalletServer {
             }
         }
 
+        // A refusal of the call alone comes before the count and the key load.
+        if let Err(error) = self
+            .sep43_check_caller(args.address.as_deref(), args.network_passphrase.as_deref())
+            .and_then(|()| stellar_agent_sep43::signing::check_message(args.message.as_bytes()))
+        {
+            return Ok(crate::tools::common::business_error_result(
+                error.wire_code(),
+                error.to_string(),
+            ));
+        }
+
         let audit_writer = match self.message_signing_preflight() {
             Ok(writer) => writer,
             Err(refusal) => return Ok(refusal),
         };
+
+        if let Err(error) = self.admit_own_rule("stellar_sep43_sign_message") {
+            return error.into_result();
+        }
 
         use stellar_agent_sep43::module::ModuleAdapter;
 
@@ -148,9 +164,6 @@ impl WalletServer {
             Err(refusal) => return Ok(refusal),
         };
 
-        if let Err(error) = self.admit_own_rule("stellar_sep43_sign_message") {
-            return error.into_result();
-        }
         match module
             .sign_message(
                 &args.message,
@@ -300,9 +313,8 @@ mod tests {
     /// envelope carrying the canonical `network.mainnet_write_forbidden` wire
     /// code, and it MUST NOT contain a `signedMessage`.
     ///
-    /// The keyring mock is intentionally NOT installed, and the message asserts
-    /// the refusal did not reach the keyring (no `keyring`/`unlock` string), so a
-    /// regressed guard that let signing proceed via a leaked key path fails here.
+    /// The mock keyring is empty, so a call that passes the guard reports a
+    /// keyring fault. The answer names none (no `keyring`/`unlock` string).
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]

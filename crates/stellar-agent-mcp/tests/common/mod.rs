@@ -1395,6 +1395,72 @@ pub fn bind_rpc_credential_for(
     }
 }
 
+/// Why a tool gets no client for the primary endpoint of its profile.
+#[allow(
+    dead_code,
+    reason = "shared across integration-test binaries; unused in some"
+)]
+#[derive(Clone, Copy, Debug)]
+pub enum PrimaryClientFault {
+    /// The keyring lacks the entry the profile names.
+    MissingEntry,
+    /// The entry holds an empty value.
+    UnusableCredential,
+    /// The transport refuses the URL of the profile.
+    RefusedUrl,
+}
+
+#[allow(
+    dead_code,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "shared across integration-test binaries; assertions name the fault"
+)]
+impl PrimaryClientFault {
+    pub const ALL: [Self; 3] = [
+        Self::MissingEntry,
+        Self::UnusableCredential,
+        Self::RefusedUrl,
+    ];
+
+    /// Gives `profile` this fault under the installed mock keyring.
+    pub fn apply(self, profile: &mut stellar_agent_core::profile::schema::Profile) {
+        use stellar_agent_core::profile::schema::ProviderRole::Primary;
+        if matches!(self, Self::RefusedUrl) {
+            profile.rpc_url = "ftp://transport.invalid".to_owned();
+            return;
+        }
+        bind_rpc_credential(profile, Primary, true);
+        let entry = rpc_credential_entry(Primary);
+        let entry =
+            keyring_core::Entry::new(&entry.service, &entry.account).expect("credential entry");
+        match self {
+            Self::MissingEntry => entry.delete_credential().expect("delete the credential"),
+            _ => entry.set_password("").expect("empty the credential"),
+        }
+    }
+
+    /// Asserts the answer of a tool to this fault: a business refusal for a
+    /// credential, and a protocol error for the URL.
+    pub fn assert_answer(self, tool: &str, answer: Result<CallToolResult, rmcp::ErrorData>) {
+        let code = match self {
+            Self::MissingEntry => "auth.keyring_not_found",
+            Self::UnusableCredential => "network.rpc_credential_refused",
+            Self::RefusedUrl => {
+                let error = answer.expect_err("a refused URL is a protocol error");
+                assert!(
+                    error.message.contains("rpc_client_error"),
+                    "{tool}: {error}"
+                );
+                return;
+            }
+        };
+        let answer = answer.unwrap_or_else(|error| panic!("{tool} {self:?}: {error}"));
+        let (got, _, text) = assert_business_envelope(&answer);
+        assert_eq!(got, code, "{tool} {self:?}: {text}");
+    }
+}
+
 /// The JSON-RPC methods `server` received, each with whether it carried
 /// [`RPC_CREDENTIAL`].
 #[allow(

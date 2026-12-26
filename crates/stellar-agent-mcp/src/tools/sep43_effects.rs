@@ -3,9 +3,10 @@
 //!
 //! [`WalletServer::sep43_sign_supplied`] runs, in order: protected-profile
 //! refusal, address forms and the free place for a signature, the tool's own
-//! rule, the caller's address and passphrase, the effects decision, the RPC client of a submission, audit
-//! pre-flight, admission, signer, signature. Every protected profile, mainnet
-//! or testnet, is refused first, before any effect. The decoder in
+//! rule, the caller's address and passphrase, the effects decision, the RPC
+//! client of a submission, audit pre-flight, admission, signer, signature.
+//! Every protected profile, mainnet or testnet, is refused first, before any
+//! effect. The decoder in
 //! [`stellar_agent_core::policy::transaction_effects`] classifies every
 //! operation of the wallet and of each other source whose signer set, read
 //! in this call, lists the wallet key. Each payment leg is then decided by the
@@ -371,8 +372,8 @@ impl AccountReservesView for SpentAccountView<'_> {
 impl WalletServer {
     /// Refuses a caller `address` when the profile signer account is no
     /// G-strkey or is another account, then a caller `network_passphrase`
-    /// that is not the profile's.
-    fn sep43_check_caller(
+    /// that is not the profile's. It reads the profile only, no key.
+    pub(super) fn sep43_check_caller(
         &self,
         address: Option<&str>,
         network_passphrase: Option<&str>,

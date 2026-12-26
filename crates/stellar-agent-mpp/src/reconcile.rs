@@ -62,15 +62,11 @@ pub struct StellarReconciliationRpc {
 }
 
 impl StellarReconciliationRpc {
-    /// Constructs a client for an operator-configured RPC URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns `mpp.reconciliation_unavailable` when the URL is invalid.
-    pub fn new(rpc_url: &str) -> Result<Self, MppError> {
-        Ok(Self {
-            client: StellarRpcClient::new(rpc_url).map_err(|_error| unavailable())?,
-        })
+    /// Wraps `client`. The caller builds it from the wallet profile, so it
+    /// carries the profile's RPC credential.
+    #[must_use]
+    pub const fn new(client: StellarRpcClient) -> Self {
+        Self { client }
     }
 }
 
@@ -592,7 +588,8 @@ mod tests {
         // The endpoint reports the outer hash for both requests.
         let server =
             serve_transaction(&[&inner_hash, &outer_hash], &outer_hash, &encoded(&outer)).await;
-        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+        let rpc =
+            StellarReconciliationRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
         for hash in [inner_hash, outer_hash] {
             let result = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
                 .await
@@ -634,7 +631,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("other-hash").await;
         let server = serve_transaction(&[MPP_TX_HASH], MPP_TX_HASH, &encoded(&envelope)).await;
-        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+        let rpc =
+            StellarReconciliationRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
 
         let error = reconcile_transaction(&state, &id, MPP_TX_HASH, NOW + 2, &rpc)
             .await
@@ -1109,7 +1107,8 @@ mod tests {
         let (_directory, state, id, envelope) = authorized_fixture("raw-meta").await;
         let hash = hash_of(&envelope);
         let server = serve_transaction(&[&hash], &hash, &encoded(&envelope)).await;
-        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+        let rpc =
+            StellarReconciliationRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
 
         let result = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
             .await
@@ -1131,7 +1130,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, _envelope) = authorized_fixture("raw-envelope").await;
         let server = serve_transaction(&[MPP_TX_HASH], MPP_TX_HASH, "AAAA").await;
-        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+        let rpc =
+            StellarReconciliationRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
 
         let error = reconcile_transaction(&state, &id, MPP_TX_HASH, NOW + 2, &rpc)
             .await

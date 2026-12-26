@@ -25,6 +25,7 @@
 )]
 
 use serde_json::Value;
+use stellar_agent_network::StellarRpcClient;
 use stellar_agent_sep48::{Sep48Error, discover_claimed_seps, fetch_contract_spec};
 use stellar_agent_test_support::{KeyedLedgerEntriesResponder, xdr_fixtures};
 use stellar_xdr::{Hash, LedgerKey, LedgerKeyContractCode, Limits, WriteXdr};
@@ -47,6 +48,11 @@ fn contract(seed: u8) -> String {
         .to_string()
         .as_str()
         .to_owned()
+}
+
+/// The client of the endpoint at `url`, without a credential.
+fn client(url: &str) -> StellarRpcClient {
+    StellarRpcClient::new(url).expect("the mock endpoint URL is valid")
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -223,7 +229,7 @@ async fn fetch_contract_spec_happy_path_with_mocked_rpc() {
     let wasm = seeded(BASE_WASM, "happy_path");
     let server = serve([wasm_instance(&contract, sha256(&wasm)), code_entry(&wasm)]).await;
 
-    let entries = fetch_contract_spec(&server.uri(), &contract)
+    let entries = fetch_contract_spec(&client(&server.uri()), &contract)
         .await
         .expect("fetch_contract_spec must succeed with valid mocked RPC");
 
@@ -240,7 +246,7 @@ async fn fetch_contract_spec_absent_instance_returns_rpc_failure() {
     let contract = contract(3);
     let server = serve([]).await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert_eq!(
         reason,
@@ -259,7 +265,7 @@ async fn fetch_contract_spec_malformed_instance_xdr_returns_rpc_failure() {
     instance["xdr"] = Value::String("not-valid-xdr".to_owned());
     let server = serve([instance]).await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert!(
         reason.contains("contract instance entry does not decode"),
@@ -276,7 +282,7 @@ async fn fetch_contract_spec_sac_instance_returns_rpc_failure_with_sac_reason() 
     ))])
     .await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert_eq!(
         reason,
@@ -294,7 +300,7 @@ async fn fetch_contract_spec_missing_code_entry_returns_rpc_failure() {
     let wasm = seeded(BASE_WASM, "missing_code_entry");
     let server = serve([wasm_instance(&contract, sha256(&wasm))]).await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert!(
         reason.starts_with("no code ledger entry for Wasm hash "),
@@ -309,7 +315,7 @@ async fn fetch_contract_spec_wasm_without_spec_section_returns_spec_missing() {
     let wasm = seeded(MINIMAL_WASM, "without_spec_section");
     let server = serve([wasm_instance(&contract, sha256(&wasm)), code_entry(&wasm)]).await;
 
-    let result = fetch_contract_spec(&server.uri(), &contract).await;
+    let result = fetch_contract_spec(&client(&server.uri()), &contract).await;
 
     assert!(
         matches!(result, Err(Sep48Error::SpecSectionMissing)),
@@ -323,7 +329,7 @@ async fn fetch_contract_spec_wasm_without_spec_section_returns_spec_missing() {
 async fn refused_contract_ids_stay_out_of_the_error() {
     let server = serve([]).await;
     for contract in ["credmarker7", "abcd\u{e9}credmarker7\u{e9}\u{e9}\u{e9}"] {
-        let Err(err) = fetch_contract_spec(&server.uri(), contract).await else {
+        let Err(err) = fetch_contract_spec(&client(&server.uri()), contract).await else {
             panic!("the contract id must be refused");
         };
         assert_eq!(
@@ -346,7 +352,7 @@ async fn refused_contract_ids_stay_out_of_the_error() {
 async fn fetch_contract_spec_invalid_contract_strkey_returns_error() {
     let server = serve([]).await;
 
-    let result = fetch_contract_spec(&server.uri(), "not-a-strkey").await;
+    let result = fetch_contract_spec(&client(&server.uri()), "not-a-strkey").await;
 
     match result {
         Err(Sep48Error::InvalidContractAddress) => {}
@@ -359,17 +365,6 @@ async fn fetch_contract_spec_invalid_contract_strkey_returns_error() {
             .expect("recording")
             .is_empty(),
         "an invalid address must be refused before any RPC request"
-    );
-}
-
-/// An unparseable RPC URL is refused before any network activity.
-#[tokio::test]
-async fn fetch_contract_spec_invalid_rpc_url_returns_rpc_failure() {
-    let contract = contract(10);
-    let result = fetch_contract_spec("://not-a-valid-url", &contract).await;
-    assert!(
-        matches!(result, Err(Sep48Error::RpcFetchFailure { .. })),
-        "unparseable RPC URL must return RpcFetchFailure, got: {result:?}"
     );
 }
 
@@ -387,7 +382,7 @@ async fn fetch_contract_spec_server_down_reason_is_redacted() {
     };
     let url = format!("http://admin:s3cr3t@127.0.0.1:{port}/private-path?key=SECRET");
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&url, &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&url), &contract).await);
 
     assert!(
         !reason.to_ascii_lowercase().contains("http://"),
@@ -413,12 +408,12 @@ async fn fetch_contract_spec_second_call_resolves_instance_and_hits_cache() {
     let hash = sha256(&wasm);
 
     let first_server = serve([wasm_instance(&contract, hash), code_entry(&wasm)]).await;
-    let first = fetch_contract_spec(&first_server.uri(), &contract)
+    let first = fetch_contract_spec(&client(&first_server.uri()), &contract)
         .await
         .expect("first call must succeed");
 
     let instance_only = serve([wasm_instance(&contract, hash)]).await;
-    let second = fetch_contract_spec(&instance_only.uri(), &contract)
+    let second = fetch_contract_spec(&client(&instance_only.uri()), &contract)
         .await
         .expect("second call must be served from the cache");
 
@@ -449,7 +444,7 @@ async fn fetch_contract_spec_garbage_wasm_returns_wasm_parse_failure() {
     ])
     .await;
 
-    match fetch_contract_spec(&server.uri(), &contract).await {
+    match fetch_contract_spec(&client(&server.uri()), &contract).await {
         Err(Sep48Error::WasmParseFailure { reason }) => assert!(
             reason.contains("reading wasm"),
             "garbage Wasm must produce 'reading wasm' parse-failure reason, got: {reason}"
@@ -467,7 +462,7 @@ async fn fetch_contract_spec_empty_spec_section_returns_spec_missing() {
     let wasm = seeded(&wasm, "empty_spec_section");
     let server = serve([wasm_instance(&contract, sha256(&wasm)), code_entry(&wasm)]).await;
 
-    let result = fetch_contract_spec(&server.uri(), &contract).await;
+    let result = fetch_contract_spec(&client(&server.uri()), &contract).await;
 
     assert!(
         matches!(result, Err(Sep48Error::SpecSectionMissing)),
@@ -494,10 +489,10 @@ async fn contracts_sharing_a_wasm_hash_cause_one_code_fetch() {
     ])
     .await;
 
-    let a = fetch_contract_spec(&server.uri(), &first)
+    let a = fetch_contract_spec(&client(&server.uri()), &first)
         .await
         .expect("first contract");
-    let b = fetch_contract_spec(&server.uri(), &second)
+    let b = fetch_contract_spec(&client(&server.uri()), &second)
         .await
         .expect("second contract");
 
@@ -526,7 +521,7 @@ async fn external_reference_resolves_through_tag_entry() {
     ])
     .await;
 
-    let entries = fetch_contract_spec(&server.uri(), &contract)
+    let entries = fetch_contract_spec(&client(&server.uri()), &contract)
         .await
         .expect("an external reference with a live tag entry must resolve");
 
@@ -548,7 +543,7 @@ async fn external_reference_repointed_tag_returns_new_spec() {
         code_entry(&old_code),
     ])
     .await;
-    let first = fetch_contract_spec(&before.uri(), &contract)
+    let first = fetch_contract_spec(&client(&before.uri()), &contract)
         .await
         .expect("spec before the repoint");
     assert_eq!(function_names(&first), ["alpha"]);
@@ -559,7 +554,7 @@ async fn external_reference_repointed_tag_returns_new_spec() {
         code_entry(&new_code),
     ])
     .await;
-    let second = fetch_contract_spec(&after.uri(), &contract)
+    let second = fetch_contract_spec(&client(&after.uri()), &contract)
         .await
         .expect("spec after the repoint");
     assert_eq!(
@@ -576,7 +571,7 @@ async fn external_reference_without_tag_entry_is_refused() {
     let contract = contract(42);
     let server = serve([external_ref_instance(&contract, b"token\n")]).await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert_eq!(
         reason,
@@ -606,7 +601,7 @@ async fn discover_external_reference_resolves_through_tag_entry() {
     ])
     .await;
 
-    let seps = discover_claimed_seps(&server.uri(), &contract)
+    let seps = discover_claimed_seps(&client(&server.uri()), &contract)
         .await
         .expect("discovery of an external reference must resolve");
 
@@ -619,7 +614,7 @@ async fn discover_external_reference_without_tag_entry_is_refused() {
     let contract = contract(44);
     let server = serve([external_ref_instance(&contract, b"token")]).await;
 
-    let reason = expect_rpc_failure(discover_claimed_seps(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(discover_claimed_seps(&client(&server.uri()), &contract).await);
 
     assert!(reason.ends_with("with no live tag entry"), "got: {reason}");
 }
@@ -631,7 +626,7 @@ async fn discover_claimed_seps_wasm_without_meta_section_returns_empty() {
     let wasm = seeded(MINIMAL_WASM, "discover_without_meta");
     let server = serve([wasm_instance(&contract, sha256(&wasm)), code_entry(&wasm)]).await;
 
-    let seps = discover_claimed_seps(&server.uri(), &contract)
+    let seps = discover_claimed_seps(&client(&server.uri()), &contract)
         .await
         .expect("discovery must succeed for valid Wasm");
 
@@ -661,7 +656,7 @@ async fn code_entry_under_another_key_is_ignored() {
         .serve()
         .await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
 
     assert!(
         reason.starts_with("no code ledger entry for Wasm hash "),
@@ -686,14 +681,15 @@ async fn code_entry_with_mismatched_hash_is_refused_and_not_cached() {
     ])
     .await;
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&server.uri(), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(&server.uri()), &contract).await);
     assert!(
         reason.starts_with("code hash mismatch: "),
         "bytes that do not hash to the key must be refused, got: {reason}"
     );
 
     let instance_only = serve([wasm_instance(&contract, hash)]).await;
-    let reason = expect_rpc_failure(fetch_contract_spec(&instance_only.uri(), &contract).await);
+    let reason =
+        expect_rpc_failure(fetch_contract_spec(&client(&instance_only.uri()), &contract).await);
     assert!(
         reason.starts_with("no code ledger entry for Wasm hash "),
         "a refused fetch must not populate the cache, got: {reason}"

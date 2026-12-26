@@ -31,8 +31,9 @@ use crate::server::WalletServer;
 ///
 /// # Schema
 ///
-/// - `contract_id` — C-strkey of the contract to inspect.
-/// - `chain_id` — CAIP-2 chain identifier used to resolve the RPC endpoint.
+/// - `contract_id`: C-strkey of the contract to inspect.
+/// - `chain_id`: CAIP-2 chain identifier; it must match the profile, which
+///   names the RPC endpoint.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep47DiscoverArgs {
@@ -63,6 +64,7 @@ pub struct Sep47DiscoverArgs {
 ///
 /// Returns a tool-level error when:
 /// - `contract_id` is not a valid C-strkey.
+/// - The RPC credential of the profile is missing, unreadable or unusable.
 /// - The RPC endpoint is unreachable.
 /// - The WASM cannot be fetched.
 ///
@@ -108,10 +110,12 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Resolve the RPC URL from the active profile.
-        let rpc_url = self.context.rpc_url.as_str();
+        let client = match self.context.primary_client() {
+            Ok(client) => client,
+            Err(error) => return crate::tools::common::rpc_client_failure(&error),
+        };
 
-        match discover_claimed_seps(rpc_url, &args.contract_id).await {
+        match discover_claimed_seps(&client, &args.contract_id).await {
             Ok(seps) => {
                 let envelope =
                     stellar_agent_core::envelope::Envelope::ok(json!({ "supported_seps": seps }));

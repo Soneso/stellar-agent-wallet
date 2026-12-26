@@ -13,6 +13,7 @@ use stellar_agent_core::{
         store::{PendingApproval, PendingApprovalStore},
     },
     audit_log::{AuditEntry, BindingCheck, PolicyDecision, ValueLegRecord},
+    envelope::Envelope,
     error::WalletError,
     observability::RedactedStrkey,
     policy::{
@@ -1017,6 +1018,7 @@ pub async fn commit_with_audit(
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+/// The receipt is stored by then: answer with [`stored_without_audit_row`].
 pub fn write_receipt_row(
     profile: &Profile,
     profile_name: &str,
@@ -1051,6 +1053,7 @@ pub fn write_receipt_row(
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+/// The outcome is stored by then: answer with [`stored_without_audit_row`].
 pub fn write_settlement_row(
     profile: &Profile,
     profile_name: &str,
@@ -1065,6 +1068,54 @@ pub fn write_settlement_row(
         uuid::Uuid::new_v4().to_string(),
     );
     audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
+}
+
+/// What a call stored before its audit row failed, with the name of the tool or
+/// command its caller uses next.
+#[derive(Clone, Copy, Debug)]
+pub enum StoredChange<'a> {
+    /// A receipt. The caller reconciles the payment with `reconcile`.
+    Receipt {
+        /// The tool or command that reconciles a transaction.
+        reconcile: &'a str,
+    },
+    /// The outcome of a reconciled transaction. The caller reads it with
+    /// `status`.
+    LedgerOutcome {
+        /// The tool or command that shows the status of an authorization.
+        status: &'a str,
+    },
+}
+
+/// Renders the `error` of [`write_receipt_row`] or [`write_settlement_row`]
+/// after `change` is stored under `authorization_id`.
+///
+/// The answer keeps the audit code and text, and says that the state is stored
+/// and how to write the missing row. Its details carry `state_stored: true` and
+/// `authorization_id`, so a caller does not take the call for undone.
+#[must_use]
+pub fn stored_without_audit_row(
+    error: &WalletError,
+    authorization_id: &str,
+    change: StoredChange<'_>,
+) -> Envelope<()> {
+    let audit = error.message();
+    let message = match change {
+        StoredChange::Receipt { reconcile } => format!(
+            "{audit}. The receipt is stored; its audit row is not confirmed. When the audit log \
+             works again, repeat this call with the same receipt to write the row. Then call \
+             {reconcile}."
+        ),
+        StoredChange::LedgerOutcome { status } => format!(
+            "{audit}. The outcome is stored; its audit row is not confirmed. Read it with \
+             {status}. When the audit log works again, repeat this call to write the row."
+        ),
+    };
+    Envelope::err_raw_with_details(
+        error.code(),
+        message,
+        serde_json::json!({ "state_stored": true, "authorization_id": authorization_id }),
+    )
 }
 
 /// Returns the checked record without changing its state. Every commit checks
