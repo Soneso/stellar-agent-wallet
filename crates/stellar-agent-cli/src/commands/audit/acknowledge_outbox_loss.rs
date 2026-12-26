@@ -822,19 +822,13 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use std::io::Write as _;
+        use stellar_agent_core::audit_log::outbox::test_seam::commit_every_line;
 
         keyring_mock::install().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (args, profile) = fixture(dir.path());
         let permissions = Permissions::seed(dir.path());
-        AuditOutbox::for_log(
-            &profile.audit_log_path,
-            KeyringTipAnchorStore::shared(
-                &profile.audit_log_hash_chain_key_id,
-                &profile.audit_log_path,
-            ),
-        )
-        .append(&AuditEntry::new_tool_invocation(NewToolInvocation::new(
+        let mut row = serde_json::to_vec(&AuditEntry::new_tool_invocation(NewToolInvocation::new(
             "stellar_pay_commit",
             "stellar:testnet",
             vec![],
@@ -842,6 +836,9 @@ mod tests {
             "queued-tool-row".to_owned(),
         )))
         .unwrap();
+        row.push(b'\n');
+        std::fs::write(outbox_path(&profile.audit_log_path), row).unwrap();
+        commit_every_line(&profile.audit_log_path, &commitment_store(&profile)).unwrap();
         std::fs::OpenOptions::new()
             .append(true)
             .open(outbox_path(&profile.audit_log_path))

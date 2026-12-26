@@ -119,8 +119,9 @@
 //!
 //! Delivery is at least once. Unkeyed legacy appends commit their queued count
 //! and chain head in the tip-anchor store. Unreserved keyed appends write
-//! HMAC-tagged rows without reading or writing keyring commitments or owner
-//! state. Reservation-bearing consent appends bind exact `Queued` evidence
+//! HMAC-tagged rows and store no keyring commitment or owner state. They read
+//! the commitment only for a queue without a generation line that ends without
+//! a newline. Reservation-bearing consent appends bind exact `Queued` evidence
 //! under owner state, which draining anchored writers advance to `Delivered`.
 //!
 //! # Redaction discipline

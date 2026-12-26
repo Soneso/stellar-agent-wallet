@@ -364,6 +364,9 @@ mod tests {
         }
     }
 
+    /// After the first rename a rerun installs the stage, unless a queue
+    /// stands beside the retired file: the files then look like those of a
+    /// finished binding, and the rerun refuses and changes nothing.
     #[test]
     fn a_rerun_after_the_first_rename_installs_the_stage() {
         let (_dir, path, store, bytes) = fixture();
@@ -376,6 +379,28 @@ mod tests {
         // A refused stale appender can leave an empty active file between the
         // two renames.
         std::fs::write(outbox_path(&path), []).unwrap();
+        let refused = bind(&path, &store).unwrap_err().to_string();
+        assert!(
+            refused.contains("move the staged file aside and rerun"),
+            "{refused}"
+        );
+        assert!(std::fs::read(outbox_path(&path)).unwrap().is_empty());
+        assert_eq!(std::fs::read(&retired).unwrap(), bytes);
+        let staged = sibling(&path, "audit.jsonl.outbox.g1");
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+
+        // With the stage aside, the empty queue is reported as a loss.
+        let aside = sibling(&path, "saved-stage");
+        std::fs::rename(&staged, &aside).unwrap();
+        assert!(matches!(
+            bind(&path, &store),
+            Err(WriterError::OutboxRowsMissing {
+                recorded: 1,
+                found: 0
+            })
+        ));
+        std::fs::rename(&aside, &staged).unwrap();
+        std::fs::remove_file(outbox_path(&path)).unwrap();
         let report = bind(&path, &store).unwrap();
         assert_eq!(report.generation, 1);
         assert_eq!(

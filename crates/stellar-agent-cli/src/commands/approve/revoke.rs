@@ -194,8 +194,7 @@ impl RevocationCalls for &DurableRevocations {
         let writer = match &self.row_sink {
             Some(row_sink) => match row_sink().map_err(|_| ())? {
                 OperatorRowSink::Writer(writer) => writer,
-                // The outbox accepts the row, but its drain refuses the kind
-                // and with it every later payment.
+                // The outbox takes operator rows only and refuses this kind.
                 OperatorRowSink::Outbox(_) => return Err(()),
             },
             None => {

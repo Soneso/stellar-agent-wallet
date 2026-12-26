@@ -941,7 +941,13 @@ fn owner_binding_recovers_every_stage_boundary() {
             .unwrap();
         }
         if boundary == 6 {
-            fs::write(outbox_path(&path), b"foreign current queue\n").unwrap();
+            // A queue beside the retired file refuses the rerun, which would
+            // replace it. Without that queue the rerun continues.
+            let foreign = b"foreign current queue\n";
+            fs::write(outbox_path(&path), foreign).unwrap();
+            assert_stage_beside_queue_refuses(&path, &store);
+            assert_eq!(fs::read(outbox_path(&path)).unwrap(), foreign);
+            fs::remove_file(outbox_path(&path)).unwrap();
         }
         if boundary != 5 {
             let mut binding =
@@ -2494,6 +2500,162 @@ fn an_appender_paused_before_opening_the_file_refuses_a_new_generation() {
     ));
     assert_eq!(fs::read(outbox.path()).unwrap(), bytes);
     assert_eq!(store.load_outbox_state(2).unwrap(), state);
+}
+
+/// The bytes of every file in the directory of the log, with empty bytes for
+/// each `.lock` file because Windows refuses to read a lock file that is held.
+fn files_beside(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| {
+            let file = entry.unwrap().path();
+            let bytes = if file.extension().is_some_and(|ext| ext == "lock") {
+                Vec::new()
+            } else {
+                fs::read(&file).unwrap()
+            };
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// Opening for the binding refuses, names the stage of generation 2, and
+/// changes no file, no record and no queue state.
+fn assert_stage_beside_queue_refuses(path: &Path, store: &Arc<InMemoryTipAnchorStore>) {
+    let durable = || {
+        (
+            files_beside(path),
+            store.load_carrier_record().unwrap(),
+            store.outbox_item_writes(),
+        )
+    };
+    let before = durable();
+    let refused = AuditWriter::open_for_carrier_binding(path.to_path_buf(), access(store))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "audit log I/O error: a queue is already installed beside the staged file \
+         audit.jsonl.outbox.g2; move the staged file aside and rerun"
+    );
+    assert_eq!(durable(), before);
+}
+
+/// While a binding that stored its record has not installed its stage, each
+/// kind of append refuses and leaves every file as it is. After the rerun a new
+/// append is delivered.
+#[test]
+fn an_append_refuses_beside_an_unfinished_binding() {
+    for retired in [false, true] {
+        let (_dir, path, store) = fixture();
+        let unkeyed = AuditOutbox::for_log(&path, store.clone());
+        let keyed = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
+        unkeyed.append(&row("R")).unwrap();
+        let mut binding =
+            AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+        binding.binding_fail_after_retire = retired;
+        let stopped = if retired {
+            binding.bind_carriers()
+        } else {
+            binding.bind_carriers_with_fault(4)
+        };
+        assert!(stopped.is_err());
+        drop(binding);
+        assert_eq!(outbox_path(&path).exists(), !retired);
+        let before = files_beside(&path);
+        for outbox in [&unkeyed, &keyed] {
+            let refused = outbox.append(&row("lost"));
+            assert!(
+                matches!(refused, Err(WriterError::CarrierBindingIncomplete)),
+                "retired {retired}: {refused:?}"
+            );
+            assert_eq!(files_beside(&path), before, "retired {retired}");
+        }
+        AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+            .unwrap()
+            .bind_carriers()
+            .unwrap();
+        unkeyed.append(&row("unkeyed")).unwrap();
+        keyed.append(&row("keyed")).unwrap();
+        drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+        for id in ["R", "unkeyed", "keyed"] {
+            assert_eq!(count_id(&path, id), 1, "retired {retired}: {id}");
+        }
+    }
+}
+
+/// A stage put back beside a finished binding refuses the rerun, before the
+/// open and after it, and changes no file. With the stage moved aside, the
+/// binding carries the row queued since, and it drains. The same holds when the
+/// log had no queue to retire.
+#[test]
+fn a_restored_stage_never_replaces_an_installed_queue() {
+    for queued in [&["R"][..], &[]] {
+        assert_restored_stage_refuses(queued);
+    }
+}
+
+fn assert_restored_stage_refuses(queued: &[&str]) {
+    let (_dir, path, store) = fixture();
+    let outbox = AuditOutbox::for_log(&path, store.clone());
+    for id in queued {
+        outbox.append(&row(id)).unwrap();
+    }
+    let bound = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(bound.retired_file.is_none(), queued.is_empty());
+    let stage = carriers::generation_path(&path, 2);
+    let staged = fs::read(outbox_path(&path)).unwrap();
+    queue_owned(&path, &store, "later", 0);
+
+    let mut open = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    fs::write(&stage, &staged).unwrap();
+    let before = files_beside(&path);
+    let refused = open.bind_carriers();
+    assert!(
+        matches!(&refused, Err(WriterError::Io(error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists),
+        "{refused:?}"
+    );
+    assert_eq!(files_beside(&path), before);
+    drop(open);
+    assert_stage_beside_queue_refuses(&path, &store);
+    assert!(matches!(
+        outbox.append(&row("refused")),
+        Err(WriterError::CarrierBindingIncomplete)
+    ));
+    assert_eq!(files_beside(&path), before);
+
+    fs::rename(&stage, sidecar_path(&stage, ".saved")).unwrap();
+    let report = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.carried_rows, queued.len() as u64 + 1);
+    drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+    for id in queued.iter().chain(&["later"]) {
+        assert_eq!(count_id(&path, id), 1, "{id}");
+    }
+}
+
+/// The binding syncs the lock files and their directory first: a failed
+/// directory sync leaves an old stage in place and stores no record.
+#[test]
+fn a_binding_syncs_its_carriers_before_it_changes_anything() {
+    let (_dir, path, store) = fixture();
+    let old_stage = carriers::generation_path(&path, 9);
+    fs::write(&old_stage, b"old").unwrap();
+    let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    let record = store.load_carrier_record().unwrap();
+    test_seam::arm_sync_failure(&path, test_seam::SyncStep::Directory);
+    assert!(matches!(binding.bind_carriers(), Err(WriterError::Io(_))));
+    assert_eq!(fs::read(&old_stage).unwrap(), b"old");
+    assert_eq!(store.load_carrier_record().unwrap(), record);
+    binding.bind_carriers().unwrap();
+    assert!(!old_stage.exists());
 }
 
 /// Another process takes the chosen retired name after the binding records

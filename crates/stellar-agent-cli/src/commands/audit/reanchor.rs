@@ -629,6 +629,28 @@ mod tests {
         ))
     }
 
+    /// Writes a committed row that is not an operator row to the outbox of
+    /// `profile` and returns the bytes of the outbox. An append refuses such a
+    /// row, and so does the drain.
+    fn queue_undeliverable_row(profile: &Profile) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&sample_entry()).expect("row");
+        bytes.push(b'\n');
+        std::fs::write(
+            stellar_agent_core::audit_log::outbox_path(&profile.audit_log_path),
+            &bytes,
+        )
+        .expect("outbox");
+        stellar_agent_core::audit_log::outbox::test_seam::commit_every_line(
+            &profile.audit_log_path,
+            &stellar_agent_network::keyring::KeyringTipAnchorStore::new(
+                &profile.audit_log_hash_chain_key_id,
+                &profile.audit_log_path,
+            ),
+        )
+        .expect("commitment");
+        bytes
+    }
+
     /// Builds a keyed profile over a temp-dir audit log and rolls its log back
     /// behind the anchor, which is the state the repair verb exists to fix.
     fn rolled_back_profile(name: &'static str, dir: &std::path::Path) -> Profile {
@@ -1826,16 +1848,7 @@ mod tests {
                 roll_back(&new);
             }
             let before = log_rows(&new);
-            let outbox = AuditOutbox::for_log(
-                &new.audit_log_path,
-                stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-                    &new.audit_log_hash_chain_key_id,
-                    &new.audit_log_path,
-                ),
-            );
-            // A committed row that is not an operator row: the drain refuses it.
-            outbox.append(&sample_entry()).expect("queue");
-            let bytes = std::fs::read(outbox.path()).expect("outbox");
+            let bytes = queue_undeliverable_row(&new);
 
             let data = run_reanchor(&args_with("bind-outbox-unusable", rollback, true), &new)
                 .expect("the repair stands");
@@ -2178,16 +2191,7 @@ mod tests {
         keyring_mock::install().expect("mock keyring store");
         let dir = tempfile::tempdir().expect("tmp dir");
         let profile = rolled_back_profile("reanchor-outbox-unusable", dir.path());
-        let outbox = AuditOutbox::for_log(
-            &profile.audit_log_path,
-            stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-                &profile.audit_log_hash_chain_key_id,
-                &profile.audit_log_path,
-            ),
-        );
-        // A committed row that is not an operator row: the drain refuses it.
-        outbox.append(&sample_entry()).expect("queue");
-        let bytes = std::fs::read(outbox.path()).expect("outbox");
+        let bytes = queue_undeliverable_row(&profile);
 
         let mut writer = open_repair_writer(&profile, "reanchor-outbox-unusable").expect("open");
         let report = writer.reanchor().expect("the repair succeeds");
@@ -2212,7 +2216,10 @@ mod tests {
         );
 
         // Removing the committed row still refuses after a successful tip repair.
-        std::fs::remove_file(outbox.path()).expect("move the outbox aside");
+        std::fs::remove_file(stellar_agent_core::audit_log::outbox_path(
+            &profile.audit_log_path,
+        ))
+        .expect("move the outbox aside");
         let key = load_audit_hmac_key(&profile, "reanchor-outbox-unusable").expect("load key");
         let store = TestAnchorStore::shared(
             &profile.audit_log_hash_chain_key_id,

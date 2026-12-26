@@ -320,7 +320,9 @@ Without a carrier record, generation 0 uses `<tip-account>-outbox`.
 The retired watch reads the account selected by `retired.generation` using the same rule (section 8.4).
 An unkeyed append checks the committed prefix, syncs its new line, then stores the updated commitment.
 A failed state write truncates the line back and refuses the append.
-A keyed append writes a tagged row and neither reads nor stores a commitment.
+A keyed append writes a tagged row and stores no commitment.
+It reads the commitment only when the queue has no generation line and ends without a newline.
+It then refuses with `audit.outbox_rows_missing` when a committed row is missing, and leaves the queue unchanged; restore the newline when only that is lost.
 
 **Legacy state only.** **Drain order.** A draining writer checks the commitment, appends committed rows, stores zero state, then truncates the outbox.
 Section 8.6 describes owner-state drains, including the validated tagged generation-zero suffix beyond a raw committed legacy prefix.
@@ -338,6 +340,7 @@ A command that consumes an approval acquires the writer after it reads the appro
 The next drain recognizes that batch, truncates the outbox, and appends nothing.
 A crash before reset can repeat appends; repeated rows retain their `request_id`.
 An append that never returned `Ok` can leave a torn final segment; the next append or drain discards it with a warning.
+An append discards it only behind every committed row.
 
 **A row alone does not prove persisted consent.** The consent row is written, or queued, before the approval is persisted.
 A crash before replacement leaves a row without an attestation; a persistence failure after replacement can leave both on disk.
@@ -397,7 +400,8 @@ The acknowledgement also applies under owner state, as section 8.6 describes.
 The keyring records a committed prefix that the outbox does not hold unchanged and in order.
 Every keyed writer acquisition and every draining write refuses.
 An unkeyed append also refuses, so it cannot persist consent into a divergent queue.
-A keyed append queues its tagged row, and the next drain refuses the divergent queue.
+A keyed append also refuses when the queue has no generation line and ends without a newline.
+Otherwise it queues its tagged row, and the next drain refuses the divergent queue.
 
 Stop processes using the profile and preserve the outbox for inspection.
 After investigating, the operator runs:
@@ -516,7 +520,8 @@ file to retire. When a retired file exists, keep it while investigating stale
 holders.
 
 An interruption leaves a staged file that refuses every other open with
-`audit.carrier_binding_incomplete`. Only names `<log>.outbox.g<N>` with a
+`audit.carrier_binding_incomplete`. Once the record names the staged
+generation, every append to the queue refuses with the same code. Only names `<log>.outbox.g<N>` with a
 canonical number are stages; a file such as `<log>.outbox.gz` is never removed.
 Before the record names the staged generation, a rerun discards the stage and
 repeats the procedure, so an interruption there can leave an extra
@@ -529,6 +534,10 @@ verified before anything changes, and the stage stays throughout, so the
 binding remains marked incomplete until the renames finish. That rerun leaves
 the retired watch to the next ordinary acquisition, which refuses while a
 changed retired watched state is not acknowledged.
+When `<log>.outbox` exists beside the stage, and the recorded retired file
+exists or the log had no outbox file to retire, the rerun refuses and changes
+nothing: move the staged file aside and run the command again, which then
+carries the rows of the installed queue or reports their loss.
 
 An interrupted binding recognizes a delivery by a holder without owner state
 when its commitment is zero and every source row matches the active log tail
@@ -855,7 +864,8 @@ changed outside the wallet. Restoring keyring access does not clear it. Every
 drain, every keyed acquisition, every unkeyed append, and
 `audit acknowledge-outbox-loss` refuse with this sub-code, and nothing is
 read as "nothing queued". A keyed append without a consent-evidence
-reservation reads no commitment and queues its tagged row; the next drain
+reservation queues its tagged row without a read of the commitment, unless the
+queue has no generation line and ends without a newline; the next drain
 refuses.
 
 1. Stop the processes that use the profile: the MCP server, `approve serve`,

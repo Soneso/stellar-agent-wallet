@@ -842,10 +842,7 @@ fn enroll_at_open(
         return Err(WriterError::CarriersUnbound);
     }
     let [writer, drain, outbox] = carriers;
-    for carrier in carriers {
-        carrier.sync_all()?;
-    }
-    super::outbox::sync_parent_dir(path)?;
+    sync_carriers(path, carriers)?;
     store.store_carrier_record(&CarrierRecord {
         generation: ENROLLED_GENERATION,
         writer: writer.identity()?,
@@ -853,6 +850,20 @@ fn enroll_at_open(
         outbox_lock: outbox.identity()?,
         retired: None,
     })?;
+    Ok(())
+}
+
+/// Syncs the held `carriers` of the log at `path` and their directory, so that
+/// the identities a record then stores name durable files.
+///
+/// # Errors
+///
+/// [`WriterError::Io`] when a sync fails.
+fn sync_carriers(path: &Path, carriers: [&AuditWriterLock; 3]) -> Result<(), WriterError> {
+    for carrier in carriers {
+        carrier.sync_all()?;
+    }
+    super::outbox::sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -1522,16 +1533,19 @@ impl AuditWriter {
         }
         let drains = tip_anchor.is_some() && anchor_mode != TipAnchorOpenMode::Repair;
 
-        // A binding refuses a damaged queue before the data file exists, so
-        // the refusal changes nothing. A staged file of the recorded
-        // generation is the queue the binding installs instead.
+        // A binding refuses a damaged queue, and a stage beside an installed
+        // queue, before the data file exists, so the refusal changes nothing.
+        // Otherwise a staged file of the recorded generation is the queue the
+        // binding installs instead.
         if anchor_mode == TipAnchorOpenMode::BindCarriers
             && let OpenedCarriers::Held(HeldCarriers::Recovery { outbox, .. }) = &opened
             && let Some(store) = tip_anchor.as_ref()
         {
-            let generation = store
-                .load_carrier_record()?
-                .map_or(0, |record| record.generation);
+            let record = store.load_carrier_record()?;
+            if let Some(record) = &record {
+                carriers::refuse_stage_beside_installed_queue(&path, record)?;
+            }
+            let generation = record.map_or(0, |record| record.generation);
             if !carriers::entry_exists(&carriers::generation_path(&path, generation))? {
                 let batch = super::outbox::OutboxBatch::read_for_recovery(
                     &path,
@@ -2187,7 +2201,9 @@ impl AuditWriter {
     ///
     /// Only a writer from [`AuditWriter::open_for_carrier_binding`] binds, with
     /// every wallet process stopped. From the current generation G (0 for a
-    /// log without a record) the binding:
+    /// log without a record) the binding first syncs the three lock files and
+    /// their directory, so that the record of step 4 names durable files, and
+    /// then:
     ///
     /// 1. checks that the outbox holds its committed prefix followed only by
     ///    tagged rows authenticated at their lines, and that the evidence image
@@ -2213,12 +2229,17 @@ impl AuditWriter {
     /// Those rows are verified before anything changes, and the stage
     /// exists throughout, so the binding stays marked incomplete until step 5
     /// installs it.
+    /// When a queue file exists beside the stage, and the recorded retired file
+    /// exists or there was no queue to retire, the files do not tell a finished
+    /// binding from an open one, and the binding refuses.
     ///
     /// # Errors
     ///
     /// - [`WriterError::Io`] of kind `InvalidInput` on a writer opened any
     ///   other way, before anything is read or written.
     /// - [`WriterError::TipAnchorUnavailable`] without an attached store.
+    /// - [`WriterError::Io`] of kind `AlreadyExists` for a stage beside an
+    ///   installed queue. Nothing is changed.
     /// - [`WriterError::RetiredOutboxChanged`] when the generation an earlier
     ///   binding retired changed; acknowledge that loss first.
     /// - [`WriterError::OutboxRowsMissing`] when the file the rows are read
@@ -2260,12 +2281,15 @@ impl AuditWriter {
                 drain,
                 writer,
                 ..
-            } if self.carrier_binding => BindingCarriers {
-                outbox: Arc::clone(outbox),
-                writer: writer.identity()?,
-                drain: drain.identity()?,
-                outbox_lock: outbox.identity()?,
-            },
+            } if self.carrier_binding => {
+                sync_carriers(&self.path, [writer, drain, outbox])?;
+                BindingCarriers {
+                    outbox: Arc::clone(outbox),
+                    writer: writer.identity()?,
+                    drain: drain.identity()?,
+                    outbox_lock: outbox.identity()?,
+                }
+            }
             _ => {
                 return Err(WriterError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2278,6 +2302,9 @@ impl AuditWriter {
             .clone()
             .ok_or(WriterError::TipAnchorUnavailable)?;
         let current = store.load_carrier_record()?;
+        if let Some(record) = &current {
+            carriers::refuse_stage_beside_installed_queue(&self.path, record)?;
+        }
         let stages = carriers::staged_files(&self.path)?;
         if let Some(record) = &current
             && let Some(retired) = &record.retired
@@ -7334,7 +7361,8 @@ pub enum WriterError {
     #[error("audit.carriers_busy: stop every wallet process before audit carrier recovery")]
     CarriersBusy,
     /// A staged outbox generation exists: a binding has not finished. Only
-    /// `audit bind-carriers` opens the log until it does.
+    /// `audit bind-carriers` opens the log until it does, and no row is queued
+    /// once the record names that generation.
     #[error(
         "audit.carrier_binding_incomplete: stop every wallet process and rerun `stellar-agent audit bind-carriers`"
     )]
@@ -7721,21 +7749,21 @@ pub enum WriterError {
     #[error("approval revocation failed: {0}")]
     RevocationFailed(#[source] ApprovalError),
 
-    /// A complete line of the audit outbox holds a row other than an operator
-    /// row.
+    /// A row at a complete line of the audit outbox, or a row to append to it,
+    /// is no operator row.
     ///
     /// The outbox carries only `approval_attested`,
     /// `approval_attested_remote`, `approval_rejected`,
     /// `approval_rejected_remote`, `profile_halted`, and `profile_resumed`
-    /// rows; any other kind there was not queued by the wallet. The drain
-    /// refused and left the outbox unchanged. Recovery is in
+    /// rows. A drain refuses any other kind, so an append does too. Both leave
+    /// the outbox unchanged. Recovery for a row on disk is in
     /// `docs/maintainers/audit-log-recovery.md`.
     #[error(
-        "audit.outbox_unusable: line {line} of the audit outbox holds a row that is not an \
-         operator row; the outbox is left unchanged"
+        "audit.outbox_unusable: line {line} of the audit outbox can hold only an operator row, \
+         and this row is not one; the outbox is left unchanged"
     )]
     OutboxRowKindRefused {
-        /// One-based number of the line.
+        /// One-based number of the line that holds the row or would get it.
         line: usize,
     },
 

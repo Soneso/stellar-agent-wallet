@@ -65,9 +65,13 @@
 //! untagged lines included. With one, G is its generation and S is the row's
 //! position after it. Both are assigned under the outbox lock.
 //!
-//! An unreserved keyed append neither reads nor writes a keyring commitment or owner
-//! state. Under the outbox lock it reads an existing file, checks the carrier
-//! generation, authenticates a first generation line and checks the quota.
+//! An unreserved keyed append writes no keyring commitment and neither reads nor
+//! writes owner state. Under the outbox lock it reads an existing file, checks the
+//! carrier generation, authenticates a first generation line and checks the quota.
+//! It reads the commitment in one case only: a queue without a generation line
+//! that ends without a newline. That tail can be a committed row of an untagged
+//! queue that lost its newline, so the append refuses, with the file unchanged,
+//! unless the complete lines hold the whole committed prefix.
 //! It then measures and encodes its row. A generation line that does not
 //! verify under the held key triggers one reload of the audit key; the
 //! reloaded key then also tags this row. It writes and syncs its row, syncs
@@ -85,7 +89,12 @@
 //! therefore refuses the append with the file unchanged. After its row is
 //! written and synced, it stores the new count and chain head.
 //!
-//! Admission, row measurement, and encoding precede every write.
+//! While the staged file of the recorded generation exists, a binding has not
+//! finished. Both kinds of append then refuse with
+//! [`WriterError::CarrierBindingIncomplete`] before they read the queue, since
+//! the rerun of the binding replaces it.
+//!
+//! Admission, the checks of the row, and encoding precede every write.
 //! Reserved appends then commit Queued evidence under the same carrier.
 //! The first queue write creates a missing file or drops a torn tail, a final segment
 //! with no terminating newline. Such a segment is an append that never
@@ -101,9 +110,11 @@
 //! next with [`WriterError::OutboxFull`]; it never evicts a queued row. It
 //! measures the row as a keyed writer appends it, entry tag included, and
 //! refuses a row over [`MAX_ROW_BYTES`] with
-//! [`WriterError::OutboxRowTooLarge`]. Neither refusal appends the candidate
-//! row or stores its consent, and every admitted row fits the writer's byte
-//! cap. Both refuse before the first write, so the outbox stays as it was.
+//! [`WriterError::OutboxRowTooLarge`]. It then refuses a row that is no operator
+//! row with [`WriterError::OutboxRowKindRefused`], since such a row would block
+//! every later drain. No refusal appends the candidate row or stores its
+//! consent, and every admitted row fits the writer's byte cap. All three refuse
+//! before the first write, so the outbox stays as it was.
 //!
 //! Every reader of the queue opens a regular file only, without following a
 //! link, and reads no more than a full queue can hold. Any other entry at the
@@ -288,6 +299,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+use super::carriers;
 use super::consent_evidence::{
     self, EvidenceImage, EvidenceRecord, EvidenceReservation, MAX_EVIDENCE_ENTRIES, OutboxEvidence,
     RecordState, Selected,
@@ -603,6 +615,22 @@ fn committed_prefix<'l, 'b>(lines: &'l [&'b [u8]], state: &OutboxState) -> Optio
         .filter(|prefix| OutboxState::over(prefix).head == state.head)
 }
 
+/// [`committed_prefix`], or the refusal that names the committed and the found
+/// counts.
+///
+/// # Errors
+///
+/// [`WriterError::OutboxRowsMissing`] when the prefix is missing or changed.
+fn require_committed_prefix<'l, 'b>(
+    lines: &'l [&'b [u8]],
+    state: &OutboxState,
+) -> Result<&'l [&'b [u8]], WriterError> {
+    committed_prefix(lines, state).ok_or(WriterError::OutboxRowsMissing {
+        recorded: state.pending,
+        found: lines.len() as u64,
+    })
+}
+
 /// How the tagged rows past a legacy commitment are checked.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SuffixCheck<'k> {
@@ -633,10 +661,7 @@ fn validate_legacy_queue(
     state: &OutboxState,
     check: SuffixCheck<'_>,
 ) -> Result<Vec<AuditEntry>, WriterError> {
-    let prefix = committed_prefix(lines, state).ok_or(WriterError::OutboxRowsMissing {
-        recorded: state.pending,
-        found: lines.len() as u64,
-    })?;
+    let prefix = require_committed_prefix(lines, state)?;
     lines
         .iter()
         .enumerate()
@@ -1727,16 +1752,21 @@ impl AuditOutbox {
     ///   The row is then not queued.
     /// - [`WriterError::RetiredOutboxChanged`], for an unkeyed outbox, when the
     ///   retired generation's watched state changed after the binding.
+    /// - [`WriterError::CarrierBindingIncomplete`] when a binding stored its
+    ///   record and has not installed its staged file. The queue is not read.
     /// - [`WriterError::OutboxRowsMissing`], for an unkeyed outbox, when
     ///   committed rows are lost or changed, a missing file included, or when
-    ///   a complete line follows them. The file is neither created nor changed.
+    ///   a complete line follows them. For a keyed outbox, when the queue has no
+    ///   generation line, ends without a newline, and its complete lines do not
+    ///   hold every committed row. The file is neither created nor changed.
     /// - [`WriterError::OutboxUnusable`] when the outbox is not a regular file or
     ///   is over the read limit, and, for a keyed outbox, when the first
     ///   generation line does not parse, has no reloadable key, or does not
     ///   verify under the held or the reloaded key.
     /// - [`WriterError::OutboxFull`] when the outbox holds [`MAX_OUTBOX_ROWS`]
-    ///   rows, and [`WriterError::OutboxRowTooLarge`] when the row exceeds the
-    ///   writer's row cap. Neither appends the candidate row.
+    ///   rows, [`WriterError::OutboxRowTooLarge`] when the row exceeds the
+    ///   writer's row cap, and [`WriterError::OutboxRowKindRefused`] when it is
+    ///   no operator row. None appends the candidate row.
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read or
     ///   stored, or the audit key cannot be reloaded.
     /// - [`WriterError::Serialise`] when the entry cannot be serialized.
@@ -1783,7 +1813,8 @@ impl AuditOutbox {
     /// Loads the state of one append under an outbox lock already held.
     ///
     /// An unkeyed append uses the commitment of the generation `lock` was
-    /// taken under. A keyed append reads no commitment.
+    /// taken under. A keyed append reads that commitment only to decide whether
+    /// it may drop a torn tail; see [`Self::prepare_keyed`].
     pub(crate) fn prepare_append_locked(
         &self,
         lock: BoundCarrierLock,
@@ -1791,6 +1822,14 @@ impl AuditOutbox {
         utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
         })?;
+        // The rerun of an unfinished binding installs its stage over the queue,
+        // so a row queued now would be lost.
+        if carriers::entry_exists(&carriers::generation_path(
+            &self.log_path,
+            lock.generation(),
+        ))? {
+            return Err(WriterError::CarrierBindingIncomplete);
+        }
         if let Some(key) = &self.key {
             return self.prepare_keyed(lock, key);
         }
@@ -1827,6 +1866,7 @@ impl AuditOutbox {
             outbox: self,
             file,
             extent: Extent::of(&bytes),
+            line: lines.len() + 1,
             coordinates: Coordinates::Committed(OutboxState::over(&lines)),
             lock: Arc::new(lock),
         })
@@ -1834,8 +1874,9 @@ impl AuditOutbox {
 
     /// Prepares a keyed append under `lock`: reads an existing file, checks
     /// the carrier generation, authenticates a first generation line, and
-    /// checks the quota. It writes nothing and reads no commitment or owner
-    /// state.
+    /// checks the quota. It writes nothing and reads no owner state. It reads
+    /// the commitment only for a queue without a generation line that ends
+    /// without a newline.
     fn prepare_keyed(
         &self,
         lock: BoundCarrierLock,
@@ -1843,8 +1884,14 @@ impl AuditOutbox {
     ) -> Result<PreparedOutboxAppend<'_>, WriterError> {
         let (file, bytes) = open_existing_outbox(&self.path, FileAccess::ReadWrite)?;
         lock.check_generation(self.state.as_ref())?;
-        let lines = parse_lines(&bytes).lines;
+        let ParsedLines { lines, torn_bytes } = parse_lines(&bytes);
         let header = first_generation(&lines)?;
+        // An untagged queue of an older version can hold a committed last row
+        // that lost its newline. The torn-tail repair would cut that row,
+        // turning a restorable file into a loss.
+        if header.is_none() && torn_bytes > 0 {
+            require_committed_prefix(&lines, &load_state(self.state.as_ref(), lock.generation())?)?;
+        }
         let (g, key) = match header {
             Some((g, tag)) => (g, self.generation_key(key, g, &tag)?),
             None => (0, key.clone()),
@@ -1864,6 +1911,7 @@ impl AuditOutbox {
             outbox: self,
             file,
             extent: Extent::of(&bytes),
+            line: lines.len() + 1,
             coordinates: Coordinates::Keyed {
                 key,
                 g,
@@ -1912,6 +1960,8 @@ pub(crate) struct PreparedOutboxAppend<'a> {
     /// The open outbox, or `None` when no file exists yet.
     file: Option<File>,
     extent: Extent,
+    /// One-based physical line the row gets, a generation line included.
+    line: usize,
     coordinates: Coordinates,
     /// The outbox lock, held until the append returns; its generation selects
     /// the commitment an unkeyed append stores and is checked again after a
@@ -1946,8 +1996,8 @@ impl PreparedOutboxAppend<'_> {
     /// Writes one row while retaining the acquired lock, and commits it for
     /// an unkeyed outbox.
     ///
-    /// The row's measure and encoding run before the first write, so their
-    /// refusals leave the outbox as preparation found it. The first write
+    /// The checks and the encoding of the row run before the first write, so
+    /// their refusals leave the outbox as preparation found it. The first write
     /// creates a missing file or drops a torn tail.
     pub(crate) fn append(self, entry: &AuditEntry) -> Result<(), WriterError> {
         self.append_row(entry, 0, || Ok(((), None)))
@@ -1982,7 +2032,7 @@ impl PreparedOutboxAppend<'_> {
                 cap: MAX_ROW_BYTES,
             });
         }
-        refuse_undeliverable_row(entry)?;
+        refuse_undeliverable_row(entry, self.line)?;
         let (result, reference) = reference()?;
         let mut line = match &self.coordinates {
             Coordinates::Keyed { key, g, s } => encode_tagged_row(key, *g, *s, r, entry),
@@ -2144,18 +2194,23 @@ const MAX_OWNER_V1_RECENT_DIGESTS: usize = 15;
 
 /// Refuses `entry` with [`WriterError::OutboxRowTooLarge`] when the row a
 /// draining writer appends for it would be longer than
-/// [`super::writer::MAX_ROW_BYTES`].
+/// [`super::writer::MAX_ROW_BYTES`], and with
+/// [`WriterError::OutboxRowKindRefused`] when it is no operator row. `line` is
+/// the physical line that the row would get.
 ///
 /// The measure is the writer's own, with an entry tag counted, so every
 /// admitted row fits the byte cap of whichever draining writer delivers it.
-fn refuse_undeliverable_row(entry: &AuditEntry) -> Result<(), WriterError> {
+/// A queued row of another kind would refuse every later drain.
+fn refuse_undeliverable_row(entry: &AuditEntry, line: usize) -> Result<(), WriterError> {
     let mut measured = entry.clone();
-    match super::writer::refuse_oversized_row(&mut measured, true) {
-        Err(WriterError::RowTooLarge { bytes, cap }) => {
-            Err(WriterError::OutboxRowTooLarge { bytes, cap })
-        }
+    super::writer::refuse_oversized_row(&mut measured, true).map_err(|error| match error {
+        WriterError::RowTooLarge { bytes, cap } => WriterError::OutboxRowTooLarge { bytes, cap },
         other => other,
+    })?;
+    if !is_operator_row(entry) {
+        return Err(WriterError::OutboxRowKindRefused { line });
     }
+    Ok(())
 }
 
 /// Creates the file at `path` for reading and writing, with mode `0600` on Unix.
@@ -2859,11 +2914,7 @@ impl OutboxBatch {
         lines: &[&[u8]],
         key: Option<&[u8; 32]>,
     ) -> Result<OwnerDelivery, WriterError> {
-        let prefix =
-            committed_prefix(lines, &self.state).ok_or(WriterError::OutboxRowsMissing {
-                recorded: self.state.pending,
-                found: lines.len() as u64,
-            })?;
+        let prefix = require_committed_prefix(lines, &self.state)?;
         let mut rows = Vec::with_capacity(lines.len());
         let mut entries = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
@@ -4289,6 +4340,21 @@ pub mod test_seam {
         super::encode_tagged_row(key, g, s, r, entry)
     }
 
+    /// Commits every complete line of the outbox of the log at `log_path` as it
+    /// stands, for a fixture that writes the queue bytes itself. The commitment
+    /// is the one of generation 1, which a first keyed open enrolls.
+    ///
+    /// # Errors
+    /// Returns the read error of the outbox and the store error.
+    pub fn commit_every_line(
+        log_path: &Path,
+        store: &dyn super::TipAnchorStore,
+    ) -> Result<(), super::WriterError> {
+        let bytes = std::fs::read(super::outbox_path(log_path))?;
+        let state = super::OutboxState::over(&super::parse_lines(&bytes).lines);
+        Ok(store.store_outbox_state(1, &state)?)
+    }
+
     /// Authenticates generation headers in complete lines without newlines.
     ///
     /// # Errors
@@ -4731,6 +4797,7 @@ mod tests {
     use tempfile::TempDir;
     use zeroize::Zeroizing;
 
+    use super::test_seam::commit_every_line;
     use super::*;
     use crate::audit_log::entry::NewToolInvocation;
     use crate::audit_log::schema::PolicyDecision;
@@ -5278,7 +5345,7 @@ mod tests {
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
         fs::write(outbox_path(path), bytes).unwrap();
-        commit_every_line(path, store);
+        commit_every_line(path, store.as_ref()).unwrap();
     }
 
     fn assert_tagged_refusal(line: &[u8], expected: &WriterError) {
@@ -5647,7 +5714,7 @@ mod tests {
         let (_dir, path, store, mut writer) = keyed_fixture();
         let header = test_seam::generation_line(&ROW_KEY, 7);
         fs::write(outbox_path(&path), &header).unwrap();
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         assert_eq!(
             inspect_outbox(&path).unwrap(),
             OutboxInspection {
@@ -5864,9 +5931,13 @@ mod tests {
         assert_eq!(writer.drain_outbox().unwrap(), entries.len());
         let ids = request_ids(&path);
         assert_eq!(&ids[ids.len() - 4..], ["local", "remote", "halt", "resume"]);
-        outbox.append(&own_row("refused")).unwrap();
+        // An append refuses such a row, so the test writes it. It is physical
+        // line 2, after the generation line.
+        plant_uncommitted(
+            &path,
+            &encode_tagged_row(&ROW_KEY, 1, 1, 0, &own_row("refused")).unwrap(),
+        );
         let before = fs::read(&path).unwrap();
-        // The refused row is physical line 2, after the generation line.
         assert!(matches!(
             writer.drain_outbox(),
             Err(WriterError::OutboxRowKindRefused { line: 2 })
@@ -5967,8 +6038,9 @@ mod tests {
             let before = outbox_bytes(&path);
             let state = store.load_outbox_state(1).unwrap();
             if fault == 3 {
-                // A keyed append touches neither the commitment nor the owner
-                // state, so forbidding both item APIs leaves it admitted.
+                // A keyed append to a queue that ends with a newline touches
+                // neither the commitment nor the owner state, so forbidding
+                // both item APIs leaves it admitted.
                 store.forbid_outbox_items(true);
                 outbox.append(&row("accepted")).unwrap();
                 store.forbid_outbox_items(false);
@@ -6033,6 +6105,99 @@ mod tests {
             assert_eq!(outbox_bytes(&path), torn, "keyed {keyed}: torn tail kept");
             assert_eq!(store.load_outbox_state(1).unwrap(), state, "keyed {keyed}");
         }
+    }
+
+    /// A row of a kind that no drain takes refuses before the first write, with
+    /// the line it would get. The queue and the evidence stay, and a later
+    /// operator row drains.
+    #[test]
+    fn a_row_that_no_drain_takes_is_never_queued() {
+        let refuse = |outbox: &AuditOutbox, line: usize| {
+            let error = outbox.append(&own_row("refused")).unwrap_err();
+            assert!(
+                matches!(error, WriterError::OutboxRowKindRefused { line: got } if got == line),
+                "{error:?}"
+            );
+        };
+
+        let (_dir, path, store, mut writer) = initialized();
+        enqueue(&path, &store, &["cutover"]);
+        assert_eq!(writer.drain_outbox().unwrap(), 1);
+        enqueue(&path, &store, &["kept"]);
+        let outbox = keyed_outbox(&path, &store);
+        let reservation = outbox.reserve_evidence([1; 32], 9_000, 0).unwrap();
+        let before = durable(&path, &store);
+        assert_eq!(parse_lines(&before.1).lines.len(), 2, "header and one row");
+        refuse(&outbox, 3);
+        let error = outbox
+            .clone()
+            .with_evidence_reservation(reservation)
+            .append_queued(&own_row("reserved"))
+            .unwrap_err();
+        assert!(
+            matches!(error, WriterError::OutboxRowKindRefused { line: 3 }),
+            "{error:?}"
+        );
+        assert_eq!(durable(&path, &store), before);
+        outbox.append(&row("later")).unwrap();
+        assert_eq!(writer.drain_outbox().unwrap(), 2);
+
+        let dir = TempDir::new().unwrap();
+        let path = log_path(&dir);
+        let store = bound_store(&path);
+        let mut writer = open_draining(&path, &store);
+        let outbox = AuditOutbox::for_log(&path, store.clone());
+        refuse(&outbox, 1);
+        assert!(!outbox_path(&path).exists(), "nothing created");
+        outbox.append(&row("kept")).unwrap();
+        let bytes = outbox_bytes(&path);
+        let state = store.load_outbox_state(1).unwrap();
+        refuse(&outbox, 2);
+        assert_eq!(outbox_bytes(&path), bytes);
+        assert_eq!(store.load_outbox_state(1).unwrap(), state);
+        outbox.append(&row("later")).unwrap();
+        assert_eq!(writer.drain_outbox().unwrap(), 2);
+    }
+
+    /// A keyed append behind an untagged committed row that lost its newline
+    /// refuses with the file unchanged; with the newline restored, both rows
+    /// drain. A torn tail behind the whole committed prefix and a tagged row is
+    /// dropped.
+    #[test]
+    fn a_keyed_append_never_cuts_a_committed_row() {
+        let (_dir, path, store, mut writer) = keyed_fixture();
+        AuditOutbox::for_log(&path, store.clone())
+            .append(&row("committed"))
+            .unwrap();
+        let whole = outbox_bytes(&path);
+        let cut = &whole[..whole.len() - 1];
+        fs::write(outbox_path(&path), cut).unwrap();
+        let outbox = keyed_outbox(&path, &store);
+        let refused = outbox.append(&row("keyed"));
+        assert!(
+            matches!(
+                refused,
+                Err(WriterError::OutboxRowsMissing {
+                    recorded: 1,
+                    found: 0
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(outbox_bytes(&path), cut);
+
+        fs::write(outbox_path(&path), &whole).unwrap();
+        outbox.append(&row("keyed")).unwrap();
+        let mut torn = outbox_bytes(&path);
+        torn.extend_from_slice(b"{\"k\":\"row\",");
+        fs::write(outbox_path(&path), torn).unwrap();
+        outbox.append(&row("after-the-torn-tail")).unwrap();
+        assert_eq!(writer.drain_outbox().unwrap(), 3);
+        let ids = request_ids(&path);
+        assert_eq!(
+            &ids[ids.len() - 3..],
+            ["committed", "keyed", "after-the-torn-tail"]
+        );
     }
 
     /// A keyed append syncs the directory before it acknowledges the row,
@@ -6121,7 +6286,7 @@ mod tests {
             })
         ));
         assert_eq!(outbox_bytes(&path), uncommitted);
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         raw.append(&entries[2]).unwrap();
         assert_eq!(writer.drain_outbox().unwrap(), 3);
         let rows = log_rows(&path);
@@ -6255,16 +6420,6 @@ mod tests {
 
     fn outbox_bytes(path: &Path) -> Vec<u8> {
         fs::read(outbox_path(path)).unwrap_or_default()
-    }
-
-    /// Commits every complete line of the outbox as it stands, as a
-    /// commitment over those exact bytes would.
-    fn commit_every_line(path: &Path, store: &InMemoryTipAnchorStore) {
-        let bytes = outbox_bytes(path);
-        let lines = parse_lines(&bytes).lines;
-        store
-            .store_outbox_state(1, &OutboxState::over(&lines))
-            .unwrap();
     }
 
     /// Appends `line` and its newline to the outbox and syncs it without
@@ -6447,7 +6602,7 @@ mod tests {
         drop(file);
         // A committed line that does not parse: only a committed line reaches
         // the parse, since a line past the commitment refuses before it.
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         let before = outbox_bytes(&path);
 
         let mut writer = AuditWriter::open_for_reanchor(path.clone(), None, store.clone()).unwrap();
@@ -6490,7 +6645,7 @@ mod tests {
             let store = bound_store(&path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(outbox_path(&path), line.as_bytes()).unwrap();
-            commit_every_line(&path, &store);
+            commit_every_line(&path, store.as_ref()).unwrap();
 
             let mut writer =
                 AuditWriter::open_for_reanchor(path.clone(), None, store.clone()).unwrap();
@@ -7274,9 +7429,8 @@ mod tests {
             None,
             "revoke",
         );
-        AuditOutbox::for_log(&path, store.clone())
-            .append(&entry)
-            .unwrap();
+        plant_uncommitted(&path, &serde_json::to_vec(&entry).unwrap());
+        commit_every_line(&path, store.as_ref()).unwrap();
         let outbox = outbox_bytes(&path);
         let log = fs::read(&path).unwrap();
         let state = store.load_outbox_state(1).unwrap();
@@ -7309,9 +7463,8 @@ mod tests {
             None,
             "planted-failed",
         );
-        AuditOutbox::for_log(&path, store.clone())
-            .append(&failed)
-            .unwrap();
+        plant_uncommitted(&path, &serde_json::to_vec(&failed).unwrap());
+        commit_every_line(&path, store.as_ref()).unwrap();
         let outbox = outbox_bytes(&path);
         let log = fs::read(&path).unwrap();
         let err = writer.drain_outbox().unwrap_err();
@@ -7667,7 +7820,7 @@ mod tests {
             .unwrap();
         file.write_all(b"not an audit entry\n").unwrap();
         drop(file);
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         plant_uncommitted(&path, &serde_json::to_vec(&row("past")).unwrap());
         drop(writer);
         let outbox = outbox_bytes(&path);
@@ -9079,7 +9232,7 @@ mod tests {
             })
         );
         fs::write(outbox_path(&path), &published).unwrap();
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         let error = check_outbox_commitment(&path, store.as_ref()).unwrap_err();
         assert_eq!(
             format!("{error:?}"),
@@ -9548,7 +9701,7 @@ mod tests {
         assert!(matches!(writer.drain_outbox(), Err(WriterError::Io(_))));
         // An unkeyed client imports a raw row and commits every line.
         plant_uncommitted(&path, b"not JSON");
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         let log = fs::read(&path).unwrap();
         let queued = outbox_bytes(&path);
         let owner = store.load_outbox_owner_state(1).unwrap();
@@ -9562,7 +9715,7 @@ mod tests {
         // After the cutover completed, a rewritten commitment refuses too.
         let (_dir, path, store, mut writer) = cut_over_fixture();
         plant_uncommitted(&path, &serde_json::to_vec(&row("imported")).unwrap());
-        commit_every_line(&path, &store);
+        commit_every_line(&path, store.as_ref()).unwrap();
         let log = fs::read(&path).unwrap();
         let error = writer.drain_outbox().unwrap_err();
         assert_eq!(format!("{error:?}"), format!("{refusal:?}"));
@@ -12186,14 +12339,6 @@ mod tests {
                 ("release", outbox.release_evidence([1; 32])),
                 ("advance", outbox.advance_evidence_floor(5).map(drop)),
                 ("floor", outbox.evidence_time_floor().map(drop)),
-                (
-                    "append",
-                    outbox
-                        .clone()
-                        .with_evidence_reservation(reservation.clone())
-                        .append_queued(&row("staged"))
-                        .map(drop),
-                ),
                 ("verify", check_outbox_commitment(&path, store.as_ref())),
             ] {
                 assert!(
@@ -12201,6 +12346,20 @@ mod tests {
                     "stop {stop}: {call}: {result:?}"
                 );
             }
+            // After the record names the stage, an append refuses before it
+            // reaches the evidence.
+            let append = outbox
+                .clone()
+                .with_evidence_reservation(reservation)
+                .append_queued(&row("staged"))
+                .unwrap_err();
+            assert!(
+                match stop {
+                    2 => matches!(append, WriterError::CarrierRecoveryRequired { .. }),
+                    _ => matches!(append, WriterError::CarrierBindingIncomplete),
+                },
+                "stop {stop}: {append:?}"
+            );
             assert_eq!(durable(&path, &store), before, "stop {stop}");
         }
     }

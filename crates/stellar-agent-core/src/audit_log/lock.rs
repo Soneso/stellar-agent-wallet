@@ -224,8 +224,9 @@ impl AuditWriterLock {
     /// Locks the outbox carrier for a keyed queue append and checks its
     /// identity under that lock, without the retired watch.
     ///
-    /// A keyed append reads and writes no commitment, so the retired watch
-    /// belongs to the drain, which runs it on every acquisition.
+    /// A keyed append stores no commitment and reads at most the one of its own
+    /// generation, so the retired watch belongs to the drain, which runs it on
+    /// every acquisition.
     ///
     /// # Errors
     ///
