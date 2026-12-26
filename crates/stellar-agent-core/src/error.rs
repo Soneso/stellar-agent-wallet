@@ -1637,6 +1637,33 @@ pub enum ValidationError {
     )]
     ProfileAlreadyExists,
 
+    /// The audit log and policy window of the new profile name belong to
+    /// another profile, because both names reduce to one file stem.
+    ///
+    /// Wire code: `validation.profile_state_name_taken`.
+    #[error(
+        "profile `{other}` already uses the state files this name would use; choose another --profile name"
+    )]
+    ProfileStateNameTaken {
+        /// The profile that uses the state files.
+        other: String,
+    },
+
+    /// Another command holds the lock of the profile file, so this write did not
+    /// happen. Earlier writes of the same command stay.
+    ///
+    /// Wire code: `profile.busy`.
+    #[error("{PROFILE_BUSY_REASON}; run the command again")]
+    ProfileBusy,
+
+    /// A pin found another signer address in the profile file and kept it.
+    ///
+    /// Wire code: `profile.signer_already_pinned`.
+    #[error(
+        "the profile already names another signer; see its address with `stellar-agent profile show <NAME>`"
+    )]
+    ProfileSignerAlreadyPinned,
+
     /// The network flag must assert the loaded profile's chain.
     #[error(
         "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile <name>`."
@@ -2786,6 +2813,13 @@ fn fee_above_cap_text(per_op: DerivedFee, cap: u32, fee_source: &FeeSource) -> S
 /// The report code for a queued consent row, not an error.
 pub const AUDIT_OUTBOX_QUEUED: &str = "audit.outbox_queued";
 
+/// The reason [`ValidationError::ProfileBusy`] gives before it names the command
+/// to run. `pool init` names another command after it.
+pub const PROFILE_BUSY_REASON: &str = "another command is changing this profile";
+
+/// Wire code of [`ValidationError::ProfileSignerAlreadyPinned`].
+pub const PROFILE_SIGNER_ALREADY_PINNED: &str = "profile.signer_already_pinned";
+
 impl ValidationError {
     /// An [`Self::AddressInvalid`] that names an argument or field which must
     /// hold a `G...` or `M...` account address. See [`AddressField::argument`].
@@ -2849,6 +2883,9 @@ impl ValidationError {
             Self::MainnetRpcUrlRequired { .. } => "validation.mainnet_rpc_url_required",
             Self::ProviderAttestationInvalid { .. } => "validation.provider_attestation_invalid",
             Self::ProfileAlreadyExists { .. } => "validation.profile_already_exists",
+            Self::ProfileStateNameTaken { .. } => "validation.profile_state_name_taken",
+            Self::ProfileBusy => "profile.busy",
+            Self::ProfileSignerAlreadyPinned => PROFILE_SIGNER_ALREADY_PINNED,
             // Profile taxonomy code on a validation-class variant: the code
             // names the subsystem (profile.*) while the category stays
             // Validation, as `AuditLogNotFound` does for audit.*.
@@ -5153,6 +5190,17 @@ mod tests {
             (
                 ValidationError::ProfileAlreadyExists,
                 "validation.profile_already_exists",
+            ),
+            (
+                ValidationError::ProfileStateNameTaken {
+                    other: "a.b".to_owned(),
+                },
+                "validation.profile_state_name_taken",
+            ),
+            (ValidationError::ProfileBusy, "profile.busy"),
+            (
+                ValidationError::ProfileSignerAlreadyPinned,
+                "profile.signer_already_pinned",
             ),
             (
                 ValidationError::ProfileNonOverlayableField { field: "chain_id" },

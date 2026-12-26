@@ -1013,6 +1013,14 @@ pub enum ReceiptStoreError {
         /// The requested status or operation name.
         to: &'static str,
     },
+
+    /// The profile name is not safe as a path component. The rejected name is
+    /// not kept.
+    #[error("the profile name is not a valid profile name: {reason}")]
+    InvalidName {
+        /// Why it was rejected.
+        reason: &'static str,
+    },
 }
 
 /// What [`ReceiptStoreError::InvalidTransition`] reports as `from` when no
@@ -1403,6 +1411,8 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
+    /// - [`ReceiptStoreError::InvalidName`] if `profile_name` is not safe as a
+    ///   path component; nothing is created.
     /// - [`ReceiptStoreError::Io`] if the receipts directory cannot be created.
     /// - [`ReceiptStoreError::Json`] if the file contains invalid JSON or a
     ///   receipt stored under a key other than its envelope hash.
@@ -1421,10 +1431,14 @@ impl ReceiptStore {
     ///
     /// # Errors
     ///
+    /// - [`ReceiptStoreError::InvalidName`] if `profile_name` is not safe as a
+    ///   path component; nothing is created.
     /// - [`ReceiptStoreError::Io`] if `dir` cannot be created.
     /// - [`ReceiptStoreError::Json`] if the file contains invalid JSON or a
     ///   receipt stored under a key other than its envelope hash.
     pub fn open_at(dir: &Path, profile_name: &str) -> Result<Self, ReceiptStoreError> {
+        super::validate_path_component_ascii_safe(profile_name)
+            .map_err(|reason| ReceiptStoreError::InvalidName { reason })?;
         std::fs::create_dir_all(dir).map_err(|e| ReceiptStoreError::Io {
             path: dir.to_path_buf(),
             source: e,
@@ -2936,11 +2950,6 @@ fn check_transition(
 /// the rename can silently lose the Pending row; a fresh-process invocation
 /// then has no stale-Pending guard and resubmits → double-apply window for
 /// envelopes with `max_time == 0`.
-///
-/// Note: `profile::loader::save` uses the same temp+rename pattern but omits
-/// `sync_all` because profile TOML files are not crash-recovery-critical
-/// (a lost profile write is a nuisance; a lost receipt is a safety invariant
-/// violation).  Consistency is intentionally asymmetric here.
 ///
 /// Must be called with the guard already held.
 fn persist_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptStoreError> {
@@ -4708,6 +4717,17 @@ mod tests {
         assert!(!new_dir.exists());
         ReceiptStore::open_at(&new_dir, "x").unwrap();
         assert!(new_dir.exists(), "open_at must create the directory");
+    }
+
+    #[test]
+    fn open_at_refuses_a_name_that_leaves_the_directory_and_creates_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let error = ReceiptStore::open_at(&base.path().join("receipts"), "../x").unwrap_err();
+        assert!(
+            matches!(error, ReceiptStoreError::InvalidName { .. }),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
     }
 
     // ── Multiple distinct profiles in the same directory ──────────────────────

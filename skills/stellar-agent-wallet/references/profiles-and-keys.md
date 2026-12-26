@@ -98,7 +98,9 @@ and `profile enable-mainnet` require an explicit `--profile <NAME>`. `fees stats
 was given and no `default.toml` exists yet, both fall back to an in-memory
 testnet configuration: the MCP server so it can still serve read-only
 requests, the CLI so `pay`, `claim`, and `accounts create` work before any
-profile is authored. This fallback is never written to disk, and a profile that
+profile is authored. A `default.toml` that exists but cannot be read, or a link
+without a target in its place, is refused and never replaced by the fallback.
+This fallback is never written to disk, and a profile that
 was named but has no file is refused by the CLI and the MCP server rather than replaced by
 it.
 
@@ -120,6 +122,18 @@ file carrying such a name cannot be selected. Recover with
 steps that command prints. The signer binding, keyring coordinates, and signed
 policy scope name the profile they serve. Renaming or copying the file does not
 transfer them to the new profile.
+
+Two valid names can share state files. In the names of the audit log, the
+spending-window file, and the profile lock, each character other than a letter,
+a digit, `_`, or `-` becomes `_`, so `a.b` and `a_b` share them. `profile init`
+refuses a new name whose state files another profile uses, with
+`validation.profile_state_name_taken`, or with `profile.deletion_pending` while an
+interrupted deletion still holds those files. In a pair that exists already, only the
+profile that wrote the spending window can use it.
+
+One command at a time changes a profile file. A command that finds the lock of the
+file held tries again for a moment, then exits `1` with `profile.busy` and does
+not write its change. The changes keep the comments and the order of the file.
 
 A profile file is bound to its name by its keyring coordinates. Renaming or
 copying `<a>.toml` to `<b>.toml` does not create profile `b`; the CLI and the
@@ -619,8 +633,8 @@ A key the endpoint re-encodes, truncates, or splits is not caught.
 
 ### Channel-pool state
 
-`pool init` writes these three fields and changes no other key. It writes the
-whole file again, with keys sorted within each table and comments dropped.
+`pool init` writes these three fields and changes no other key. The rest of the
+file keeps its comments and its order.
 They hold public data; the pool master seed stays in the keyring.
 
 | Field | Type | Required | Default | Description |
@@ -1034,9 +1048,9 @@ environment snapshot. Local expected-address and raw-pin refusals precede keyrin
 initialization. Repair classifies its single stored identity snapshot before
 reading any seed. A profile without an enrolled signer holds the placeholder `"default"` in
 `mcp_signer_default.account`; enrollment replaces it with the derived address
-before it writes the keyring entry. That write changes only `account` and
-writes the whole profile file again, with keys sorted within each table and
-comments dropped. A refused keyring write leaves `account` set to the new
+before it writes the keyring entry. That write changes only `account`; comments
+and order of the file stay. While another command changes the file, it refuses
+with `profile.busy`; run the command again. A refused keyring write leaves `account` set to the new
 address; once the keyring is reachable, a re-run with the same seed completes
 the enrollment. A profile whose `account` already pins a G-strkey, from a
 prior enrollment or set by hand, is left untouched, and enrollment refuses if

@@ -15,6 +15,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::file_lock::{HeldFileLock, try_lock_existing};
 use stellar_agent_core::profile::{
+    loader::{self, ProfileSaveError},
     ownership::{
         OwnershipDocument, OwnershipError, PROFILE_STORAGE_DIRECTORIES, ProfileInventory,
         check_deletion_directory, check_deletion_path, file_identity_matches, normalized_path,
@@ -179,8 +180,10 @@ where
     })?;
     let dir = configured_root.join("profiles");
     check_paths(name, &root, &configured_root, false)?;
-    let document_path = root.join("profiles").join(format!("{name}.toml"));
-    let record_path = document_path.with_extension("delete.json");
+    let document_path = root
+        .join("profiles")
+        .join(format!("{name}.{}", loader::PROFILE_FILE_EXTENSION));
+    let record_path = document_path.with_extension(loader::DELETION_RECORD_EXTENSION);
     let resume = present(&record_path)?;
     let document = if resume {
         None
@@ -327,7 +330,6 @@ where
         record.inventory.audit_path.is_some(),
     )?;
     validate_record(&mut record, name, &root, false)?;
-    check_document(&record, &document_path, resume)?;
     retain_shared(&mut record, &root, &configured_root, &document_path)?;
     copy_report(&record, data);
     let document_kept = !record
@@ -343,7 +345,28 @@ where
         record.inventory.files.push(document_path.clone());
     }
     validate_record(&mut record, name, &root, false)?;
-    let mut locks = take_locks(&record.inventory.locks, &root)?;
+    // The profile lock is created when it is absent, so it is not one of the
+    // existing locks. A profile with the same stem can also keep it out of the
+    // inventory; the deletion holds it in both cases.
+    let profile_lock = loader::profile_lock_path(&root.join("profiles"), name);
+    let other_locks: Vec<_> = record
+        .inventory
+        .locks
+        .iter()
+        .filter(|path| !same_path(path, &profile_lock))
+        .cloned()
+        .collect();
+    let mut locks = take_locks(&other_locks, &root)?;
+    locks.push(
+        loader::lock_profile_for_deletion(name, &root.join("profiles")).map_err(|error| {
+            WalletError::Validation(match error {
+                ProfileSaveError::Busy => ValidationError::ProfileDeleteLocked,
+                _ => ValidationError::ProfileDeleteIo,
+            })
+        })?,
+    );
+    // Under the lock: no editor can change the document after this check.
+    check_document(&record, &document_path, resume)?;
     validate_location(&record_path, &root, "recorded location")?;
     write_record(&record_path, &record)?;
     let result = (|| {
@@ -436,12 +459,17 @@ fn check_paths(
     }
     let profiles = root.join("profiles");
     for (suffix, kind) in [
-        ("toml", "profile document"),
-        ("delete.json", "deletion record"),
+        (loader::PROFILE_FILE_EXTENSION, "profile document"),
+        (loader::DELETION_RECORD_EXTENSION, "deletion record"),
         ("halt", "halt file"),
     ] {
         check_deletion_path(&profiles.join(format!("{name}.{suffix}")), root, kind)?;
     }
+    check_deletion_path(
+        &loader::profile_lock_path(&profiles, name),
+        root,
+        "profile lock",
+    )?;
     check_deletion_directory(&root.join("counterparty").join(name), root, None)?;
     if default_audit {
         let audit = profile_state_path(root, "audit", name, "jsonl");
@@ -654,7 +682,9 @@ fn validate_record(
     {
         validate_location(path, root, "recorded location")?;
     }
-    let record_path = root.join("profiles").join(format!("{name}.delete.json"));
+    let record_path = root
+        .join("profiles")
+        .join(format!("{name}.{}", loader::DELETION_RECORD_EXTENSION));
     let storage_files = record
         .storage_scope
         .as_ref()
@@ -785,7 +815,10 @@ fn siblings(
     {
         let entry = entry.map_err(|_| OwnershipError("sibling directory entry unreadable"))?;
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "toml") {
+        if path
+            .extension()
+            .is_none_or(|e| e != loader::PROFILE_FILE_EXTENSION)
+        {
             continue;
         }
         let sibling = path
@@ -799,8 +832,8 @@ fn siblings(
         documents.push((sibling.to_owned(), document));
     }
     if name != "default"
-        && !present(&dir.join("default.toml"))?
-        && !present(&dir.join("default.delete.json"))?
+        && !present(&dir.join(format!("default.{}", loader::PROFILE_FILE_EXTENSION)))?
+        && !present(&dir.join(format!("default.{}", loader::DELETION_RECORD_EXTENSION)))?
     {
         let cli = OwnershipDocument::from_profile(
             "default",
@@ -1273,6 +1306,9 @@ fn remove_inventory(
         data.removed.push(inventory.display_path(path));
         checkpoint("file")?;
     }
+    // Released first: Windows removes no lock file that is open. A writer of the
+    // profile that takes the lock from here on finds the deletion record under it
+    // and refuses.
     locks.clear();
     for path in &inventory.locks {
         remove_file(path, root)?;

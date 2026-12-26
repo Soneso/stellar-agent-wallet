@@ -64,8 +64,9 @@ pub fn read_ownership_document(
 ) -> Result<OwnershipDocument, OwnershipError> {
     super::validate_path_component_ascii_safe(name)
         .map_err(|_| OwnershipError("invalid profile name"))?;
-    let bytes = std::fs::read(dir.join(format!("{name}.toml")))
-        .map_err(|_| OwnershipError("document cannot be read"))?;
+    let bytes =
+        std::fs::read(dir.join(format!("{name}.{}", super::loader::PROFILE_FILE_EXTENSION)))
+            .map_err(|_| OwnershipError("document cannot be read"))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| OwnershipError("invalid document encoding"))?;
     let table: toml::Table = toml::from_str(text).map_err(|_| OwnershipError("invalid TOML"))?;
@@ -371,12 +372,13 @@ pub fn profile_inventory(
             }
             "profiles" => {
                 inventory.files.extend([
-                    path.join(format!("{name}.toml")),
+                    path.join(format!("{name}.{}", super::loader::PROFILE_FILE_EXTENSION)),
                     path.join(format!("{name}.halt")),
                 ]);
-                inventory
-                    .locks
-                    .push(path.join(format!("{name}.pool-init.lock")));
+                inventory.locks.extend([
+                    path.join(format!("{name}.pool-init.lock")),
+                    super::loader::profile_lock_path(&path, name),
+                ]);
             }
             "policies" | "passkeys" => {
                 let file = path.join(format!("{name}.toml"));

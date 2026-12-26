@@ -28,12 +28,14 @@
 //! - **Placeholder** (`account` is exactly the literal `"default"`): this is
 //!   the coordinate's first enrollment.  `loader::pin_signer_account` patches
 //!   ONLY `mcp_signer_default.account` in the on-disk document to the derived
-//!   G-strkey (every other stored key survives verbatim), BEFORE the keyring
+//!   G-strkey (every other line survives verbatim), BEFORE the keyring
 //!   write, so `signer_from_keyring` resolves correctly the moment the
 //!   profile is next loaded.  Persisting the account first keeps the flow
 //!   convergent: if the process dies between the two writes, the account
 //!   already equals the derived address, so re-running enroll-signer takes
-//!   the "pinned" branch below and simply retries the keyring write.  Every
+//!   the "pinned" branch below and simply retries the keyring write.  The pin
+//!   refuses with `profile.signer_already_pinned` when another command pinned
+//!   a different address after this run read the coordinate.  Every
 //!   local identity refusal precedes the pin. Later storage failures can leave
 //!   a pinned account or an incomplete enrollment, as described below.
 //! - **Pinned** (`account` parses as a G-strkey, set by a prior enrollment
@@ -748,17 +750,17 @@ where
     // Only `mcp_signer_default.account` changes in the stored document.
     if account_populated {
         pin_signer(profile_name, &address).map_err(|e| {
-            let error = match &e {
-                loader::ProfileSaveError::DeletionPending(error) => {
-                    WalletError::Validation(error.to_validation_error())
-                }
-                _ => WalletError::Internal(InternalError::UnexpectedState {
-                    detail: format!(
-                        "failed to persist the derived signer address into profile \
-                         '{profile_name}': {e}"
-                    ),
-                }),
-            };
+            let error = e.to_validation_error().map_or_else(
+                || {
+                    WalletError::Internal(InternalError::UnexpectedState {
+                        detail: format!(
+                            "failed to persist the derived signer address into profile \
+                             '{profile_name}': {e}"
+                        ),
+                    })
+                },
+                WalletError::Validation,
+            );
             Envelope::<()>::err(&error)
         })?;
     }
@@ -1083,22 +1085,32 @@ mod tests {
     }
 
     fn identity_profile(account: &str, posture: u8) -> Profile {
-        let mut profile = Profile::builder_testnet_named(
-            "enroll-signer-test",
-            "stellar-agent-signer-enroll-signer-test",
-            account,
-            "stellar-agent-nonce-enroll-signer-test",
-            "default",
-        )
-        .protections(if posture == 0 {
-            None
+        let signer_service = "stellar-agent-signer-enroll-signer-test";
+        let nonce_service = "stellar-agent-nonce-enroll-signer-test";
+        let mut profile = if posture == 2 {
+            Profile::builder_mainnet_named(
+                "enroll-signer-test",
+                "https://rpc.example.invalid",
+                signer_service,
+                account,
+                nonce_service,
+                "default",
+            )
+            .build()
         } else {
-            Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-        })
-        .build();
-        if posture == 2 {
-            profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-        }
+            Profile::builder_testnet_named(
+                "enroll-signer-test",
+                signer_service,
+                account,
+                nonce_service,
+                "default",
+            )
+            .protections(
+                (posture == 1)
+                    .then_some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            )
+            .build()
+        };
         profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
         profile
     }
@@ -1122,8 +1134,31 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn pending_deletion_during_signer_pin_keeps_its_code() {
-        for during_read in [false, true] {
+    async fn a_refused_signer_pin_keeps_its_code() {
+        type Refusal = fn() -> loader::ProfileSaveError;
+        fn deletion_pending() -> loader::ProfileLoadError {
+            loader::ProfileLoadError::DeletionPending {
+                record: "enroll-signer-test.delete.json".into(),
+            }
+        }
+        // `None` refuses the read before the pin.
+        let pins: [(Option<Refusal>, &str); 5] = [
+            (None, "profile.deletion_pending"),
+            (
+                Some(|| deletion_pending().into()),
+                "profile.deletion_pending",
+            ),
+            (Some(|| loader::ProfileSaveError::Busy), "profile.busy"),
+            (
+                Some(|| loader::ProfileSaveError::SignerAlreadyPinned),
+                "profile.signer_already_pinned",
+            ),
+            (
+                Some(|| loader::ProfileLoadError::NotFound.into()),
+                "validation.profile_not_found",
+            ),
+        ];
+        for (pin, code) in pins {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             keyring_mock::install().unwrap();
@@ -1135,21 +1170,13 @@ mod tests {
                 &args("UNUSED", None, false),
                 |_| Ok(profile.clone()),
                 |_| {
-                    if during_read {
-                        Err(loader::ProfileLoadError::DeletionPending {
-                            record: "enroll-signer-test.delete.json".into(),
-                        })
+                    if pin.is_none() {
+                        Err(deletion_pending())
                     } else {
                         Ok(profile.mcp_signer_default.clone())
                     }
                 },
-                |_, _| {
-                    Err(loader::ProfileSaveError::DeletionPending(
-                        loader::ProfileLoadError::DeletionPending {
-                            record: "enroll-signer-test.delete.json".into(),
-                        },
-                    ))
-                },
+                |_, _| Err(pin.unwrap()()),
                 || Ok(()),
                 |_| Ok(secret.clone()),
                 write_keyring_string,
@@ -1157,10 +1184,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, 1);
-            assert_eq!(
-                render::single_json_document(&out)["error"]["code"],
-                "profile.deletion_pending"
-            );
+            assert_eq!(render::single_json_document(&out)["error"]["code"], code);
             assert!(mutations.mutations().is_empty());
         }
     }

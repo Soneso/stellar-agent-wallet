@@ -360,19 +360,17 @@ where
 
     // 7. The record gains the reference before the keyring write.
     if record_patched && let Err(e) = patch_record(&name, role, &entry, &placement) {
-        if let ProfileSaveError::DeletionPending(error) = &e {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err(&WalletError::Validation(error.to_validation_error())),
-                1,
-            );
-        }
-        let error = WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "failed to add the credential reference to [{}] of profile '{name}': {e}",
-                role.record_field()
-            ),
-        });
+        let error = e.to_validation_error().map_or_else(
+            || {
+                WalletError::Internal(InternalError::UnexpectedState {
+                    detail: format!(
+                        "failed to add the credential reference to [{}] of profile '{name}': {e}",
+                        role.record_field()
+                    ),
+                })
+            },
+            WalletError::Validation,
+        );
         return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
     }
 
@@ -603,9 +601,26 @@ mod tests {
             .map(|value| value.as_str().to_owned())
     }
 
+    type Refusal = fn() -> ProfileSaveError;
+
     #[test]
     #[serial]
-    fn pending_deletion_during_credential_patch_keeps_its_code() {
+    fn a_refused_credential_patch_keeps_its_code() {
+        fn deletion_pending() -> ProfileSaveError {
+            ProfileSaveError::DeletionPending(ProfileLoadError::DeletionPending {
+                record: "p.delete.json".into(),
+            })
+        }
+        let refusals: [(Refusal, &str); 2] = [
+            (deletion_pending, "profile.deletion_pending"),
+            (|| ProfileSaveError::Busy, "profile.busy"),
+        ];
+        for (refusal, code) in refusals {
+            assert_credential_patch_refusal(refusal, code);
+        }
+    }
+
+    fn assert_credential_patch_refusal(refusal: Refusal, code: &str) {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         keyring_mock::install().unwrap();
@@ -626,22 +641,13 @@ mod tests {
                     placement,
                 )
             },
-            |_, _, _, _| {
-                Err(ProfileSaveError::DeletionPending(
-                    ProfileLoadError::DeletionPending {
-                        record: "p.delete.json".into(),
-                    },
-                ))
-            },
+            |_, _, _, _| Err(refusal()),
             || Ok(()),
             ValueSource::Stdin(&mut Cursor::new(b"fixture")),
             &mut out,
         );
         assert_eq!(status, 1);
-        assert_eq!(
-            error_code(&String::from_utf8(out).unwrap()),
-            "profile.deletion_pending"
-        );
+        assert_eq!(error_code(&String::from_utf8(out).unwrap()), code);
         assert!(mutations.mutations().is_empty());
     }
 

@@ -177,7 +177,9 @@ On startup the process, in order:
 3. Installs the redacting log subscriber on `stderr`.
 4. Loads the selected profile. When no profile was named (neither `--profile`
    nor `STELLAR_AGENT_PROFILE`) and no profile file exists yet, it synthesizes
-   a testnet fallback profile (the first-run case). A profile that was named but
+   a testnet fallback profile (the first-run case). A `default.toml` that exists
+   but cannot be read, or a link without a target in its place, is refused and
+   never replaced by the fallback. A profile that was named but
    has no file is refused: the fallback is a testnet, `noop`-engine
    configuration, so substituting it would answer on the wrong network and
    downgrade the profile's policy engine.

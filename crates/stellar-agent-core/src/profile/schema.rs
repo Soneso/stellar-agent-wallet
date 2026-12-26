@@ -3923,9 +3923,15 @@ pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirEr
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's data-local directory.
-pub fn default_counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, StateDirError> {
+/// - [`ProfileLoadError::InvalidName`](super::loader::ProfileLoadError::InvalidName)
+///   when `profile_name` is not safe as a path component.
+/// - [`ProfileLoadError::NoStateDir`](super::loader::ProfileLoadError::NoStateDir)
+///   when the platform directories library cannot determine the user's
+///   data-local directory.
+pub fn default_counterparty_cache_dir(
+    profile_name: &str,
+) -> Result<PathBuf, super::loader::ProfileLoadError> {
+    super::loader::guard_name_for_load(profile_name)?;
     Ok(canonical_data_root()?
         .join("counterparty")
         .join(profile_name))
@@ -4011,6 +4017,21 @@ mod tests {
             let _env = ScopedEnvVar::new("STELLAR_AGENT_HOME", Some(links.path().as_os_str()));
             assert!(canonical_data_root().is_err());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_counterparty_cache_name_that_leaves_the_directory_is_refused() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        assert!(matches!(
+            default_counterparty_cache_dir("../x"),
+            Err(crate::profile::loader::ProfileLoadError::InvalidName { .. })
+        ));
+        assert_eq!(
+            default_counterparty_cache_dir("x").unwrap(),
+            sandbox.path().join("counterparty").join("x")
+        );
     }
 
     #[test]

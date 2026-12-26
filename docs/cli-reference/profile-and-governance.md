@@ -94,8 +94,12 @@ A prior audit binding names only a path digest; its old files cannot be located.
 Anonymous temporary files in shared store directories also stay; the output names those directories.
 Unattributable audit names and unreadable directory inventories stay and are reported as undetermined or unlocatable.
 
-After confirmation, deletion verifies the document digest and checks sharing again, then tries each existing lock once.
+After confirmation, deletion checks sharing again, tries each existing lock once, and takes the lock of the profile file.
+Under that lock it verifies the document digest.
+Deletion creates the lock of the profile file when it is absent and tries it again for a moment.
+That file is `profiles/<NAME>.profile.lock`, with the replaced characters of [Profile names](../profiles.md#profile-names): `a.b` uses `a_b.profile.lock`.
 A held lock refuses without changing state.
+A profile lock that another profile shares stays on disk.
 It atomically records the deletion in `profiles/<NAME>.delete.json`, removes the profile document, then removes entries, files, locks, and empty directories.
 Dependent entries precede their root keys; audit bindings go last.
 The record contains ownership metadata and the document digest, never the document or credential-bearing URLs.
@@ -126,6 +130,7 @@ Errors keep this data and exit `1`; successful deletion exits `0`.
 | Code | Recovery |
 |---|---|
 | `profile.deletion_pending` | Resume with `profile delete`; the message names the record. |
+| `profile.busy` | Another command is changing the profile file. Commands that write the file report this code; deletion reports `profile.delete_locked`. Run the command again, or the `pool init --resume` command that the message names. |
 | `profile.ownership_undetermined` | Repair unreadable ownership metadata, sibling documents, audit bindings, or carrier records before retrying. |
 | `profile.delete_requires_protected` | Add `--protected` for mainnet or protected testnet. |
 | `profile.delete_unused_protected` | Remove `--protected` for standard testnet. |
@@ -217,17 +222,18 @@ The flag parser refuses a malformed `--rpc-url`, or one that carries credentials
 3. `validation.config_invalid` if `--network mainnet` is combined with `--protections standard`.
 4. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
 5. `validation.profile_already_exists` if the profile file exists with other content or is not a regular file, or if the place of the file cannot be read.
-6. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
-7. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
-8. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
-9. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
-10. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
-11. `internal.unexpected_state` if the generated policy body does not load.
-12. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
-13. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
-14. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
+6. `validation.profile_state_name_taken` if the name is new and another profile uses the state files of the name, as `a.b` and `a_b` do (see [Profile names](../profiles.md#profile-names)). `profile.deletion_pending` if an interrupted deletion still holds those files; finish it with `profile delete` and the name in the message. `validation.config_invalid` if the `profiles` directory cannot be read.
+7. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
+8. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
+9. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
+10. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
+11. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
+12. `internal.unexpected_state` if the generated policy body does not load.
+13. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
+14. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
+15. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 13 write nothing, and refusal 14 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written.
+Each exits `1`. Refusals 1 to 14 write nothing, and refusal 15 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
 
 A key write or an enrollment that fails afterwards keeps the codes of `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key`, and `enroll-signer`. An existing nonce or attestation key that cannot be used refuses with a `nonce.*` or `approval.*` code. The message says what exists and what to run next, unless the refusal names its own remedy or the same command would meet it again.
 
@@ -241,7 +247,7 @@ For protected V1 profiles, `init` lists a review step for the generated policy f
 stellar-agent profile list
 ```
 
-Read-only. Reads the OS-conventional profile directory and returns the known profile names, sorted, as a JSON array. Takes no profile selector.
+Read-only. Reads the OS-conventional profile directory and returns the known profile names, sorted, as a JSON array. Takes no profile selector. A directory that cannot be read exits `1` with `validation.config_invalid`; no partial list is printed.
 
 ```json
 {"ok":true,"data":["default","mainnet-ops"],"request_id":"..."}
@@ -293,6 +299,7 @@ A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged:
 - `validation.profile_not_found` if the profile file does not exist.
 - `validation.mainnet_rpc_url_required` for a v1 mainnet file without `rpc_url`, because mainnet has no default endpoint. Add `rpc_url` to the v1 file and run the command again.
 - `validation.config_invalid` for an endpoint URL that breaks the endpoint rule (see [Loader source order](../profiles.md#loader-source-order)), or for a file that cannot be read.
+- `profile.busy` while another command changes the profile file. Run the command again.
 
 ### `profile enroll-signer`
 
@@ -331,7 +338,7 @@ both builds and grants no runtime write authority.
 - `--force`: replace an already-enrolled entry (refused without it when one exists).
 - `--repair-identity`: write only the signer identity record of an existing enrollment; see below. Excludes `--secret-env` and `--force`.
 
-The coordinate's `account` field is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must equal the seed's public address. Enrollment classifies the field from its raw on-disk value (environment overlays never influence what gets persisted) and resolves three cases. A profile without an enrolled signer holds the literal placeholder `"default"`. Enrollment pins the derived address into `account` before it writes the keyring entry. The pin changes only that value, and it writes the whole profile file again: keys come out sorted within each table, and comments are dropped. Once `account` holds a G-strkey, enrollment refuses on a mismatch and prints the address to set `account` to. The profile TOML is left untouched. Any other value (a mistyped or truncated pin) is refused with `enroll_signer.account_malformed` rather than replaced. Every refusal, including an unset secret variable, leaves the file unmodified. A refused keyring write after the pin leaves `[mcp_signer_default].account` set to the new address and no seed stored. Once the keyring is reachable, run the command again with the same seed to complete the enrollment; another seed refuses on the mismatch. On success the data object reports the derived `public_address`, the `keyring_service`/`keyring_account` written, `replaced` (with `previous_address` when an entry was replaced), and `account_populated` (`true` when the placeholder was just pinned):
+The coordinate's `account` field is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must equal the seed's public address. Enrollment classifies the field from its raw on-disk value (environment overlays never influence what gets persisted) and resolves three cases. A profile without an enrolled signer holds the literal placeholder `"default"`. Enrollment pins the derived address into `account` before it writes the keyring entry. The pin changes only that value; comments, order, and line endings of the file stay. If another command pinned a different address in the meantime, enrollment refuses with `profile.signer_already_pinned`. While another command changes the file, it refuses with `profile.busy`. Once `account` holds a G-strkey, enrollment refuses on a mismatch and prints the address to set `account` to. The profile TOML is left untouched. Any other value (a mistyped or truncated pin) is refused with `enroll_signer.account_malformed` rather than replaced. Every refusal, including an unset secret variable, leaves the file unmodified. A refused keyring write after the pin leaves `[mcp_signer_default].account` set to the new address and no seed stored. Once the keyring is reachable, run the command again with the same seed to complete the enrollment; another seed refuses on the mismatch. On success the data object reports the derived `public_address`, the `keyring_service`/`keyring_account` written, `replaced` (with `previous_address` when an entry was replaced), and `account_populated` (`true` when the placeholder was just pinned):
 
 ```json
 {"ok":true,"data":{"profile":"default","enrolled":true,"public_address":"G...","keyring_service":"stellar-agent-signer-default","keyring_account":"G...","replaced":false,"account_populated":true,"identity_keyring_account":"enrolled-identity"},"request_id":"..."}
@@ -453,6 +460,7 @@ Exits `1` on refusal. Every refusal before the keyring write leaves the file and
 - `enroll_rpc_credential.entry_exists`: a key is stored at the entry and `--force` is absent.
 - `enroll_rpc_credential.terminal_required`: standard input is not a terminal and `--stdin` is absent.
 - `enroll_rpc_credential.input_unreadable`: the input could not be read, or the standard input is not UTF-8 text.
+- `profile.busy`: another command is changing the profile file. Run the command again.
 - `network.rpc_credential_refused`: the key is empty, longer than 1024 bytes, or holds a control character.
 - A keyring error: the platform keyring is unavailable or refused the write.
 
@@ -761,7 +769,7 @@ Then the preview is written and the authoring guard is taken. A held guard refus
 
 The command writes `Policy owner seed (hidden): ` to stderr and reads the seed from the terminal without echo. It does not read the owner seed from an environment variable. A prompt that cannot be written, or a seed that cannot be read, refuses with `profile.policy_owner_prompt_required`. Ctrl-C at the prompt can leave terminal echo off; `stty sane` restores it. Text that is not an S-strkey refuses with `sign_policy.invalid_owner_seed`, and a seed of another owner with `sign_policy.owner_key_mismatch`. The mismatch message names the derived address and the enrolled fingerprint. When memory locking is required, a failed lock refuses with `sign_policy.owner_seed_unlock_failed`.
 
-The prompt can wait for minutes, and a hand edit, a profile save, or a pin advance takes no authoring guard. After the prompt and before signing, the command repeats the checks of the file, the profile, the pin, and the prepared body. The signed body must equal the previewed body, and the rendered text must verify against the enrolled owner. Either failure refuses with `sign_policy.policy_body_invalid`. The command then reloads the profile once more and takes the policy-state lock, which every pin writer takes. Under that lock it compares the pin, reads the file again, advances an existing pin to the signed body, and replaces the file atomically. The lock order is the authoring lock, then the policy-state lock. A difference refuses with `profile.policy_changed_during_edit`; a write failure refuses with `sign_policy.policy_file_write_failed`.
+The prompt can wait for minutes, and a hand edit, a profile save, or a pin advance takes no authoring guard. After the prompt and before signing, the command repeats the checks of the file, the profile, the pin, and the prepared body. The signed body must equal the previewed body, and the rendered text must verify against the enrolled owner. Either failure refuses with `sign_policy.policy_body_invalid`. The command then reloads the profile once more and takes the policy-state lock, which every pin writer takes. Under that lock it compares the pin, reads the file again, advances an existing pin to the signed body, and replaces the file atomically. The lock order is the authoring lock, then the policy-state lock. The lock of the profile file, which this command does not take, comes last. A difference refuses with `profile.policy_changed_during_edit`; a write failure refuses with `sign_policy.policy_file_write_failed`.
 
 **Draft path.** An unsigned body carries no authority, so the command reads no keyring entry, pin, or seed, and needs no terminal. The edited draft must pass the loader's unsigned checks for the profile, or it refuses with `sign_policy.policy_body_invalid`. The draft keeps its own sequence and gains no `signature`. Both builds check the protected-policy minimum and the fields under either protections-table spelling when the owner signs the draft. After the preview, the command takes the guard, reads the file and the profile again, and replaces the file. A difference refuses with `profile.policy_changed_during_edit`. Every draft outcome writes `Next: stellar-agent profile sign-policy --profile <NAME> --secret-env <VAR>` to stderr.
 
@@ -788,6 +796,7 @@ Success exits 0 with one JSON envelope. The last stderr line is
 Refusal exits 65 with one stderr line `refused: <code>` and an error envelope.
 Loader refusals retain their validation codes. Protected keys use
 `profile.fragment_key_refused`. Profile access and I/O failures exit 1.
+So does `profile.busy`, while another command changes the profile file; run the command again.
 
 ### `profile enable-mainnet`
 

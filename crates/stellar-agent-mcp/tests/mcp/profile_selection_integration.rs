@@ -714,6 +714,24 @@ fn a_protected_testnet_default_profile_needs_the_flag() {
     assert_eq!(session.active_network_passphrase(), TESTNET_PASSPHRASE);
 }
 
+/// Something at the place of the default profile that is no readable file
+/// refuses the start. It never selects the first-run testnet profile.
+#[test]
+fn an_unusable_default_profile_file_refuses_startup() {
+    for state in stellar_agent_test_support::profile_fixtures::UnusableDefaultProfile::ALL
+        .iter()
+        .copied()
+    {
+        let home = ProfileHome::new();
+        state.create(home.dir.path()).unwrap();
+        let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
+        assert!(
+            stderr.contains("the profile file cannot be read"),
+            "{state:?}: {stderr}"
+        );
+    }
+}
+
 /// Trust-root overlays refuse MCP startup on a testnet profile, naming the
 /// key.
 #[test]

@@ -62,6 +62,12 @@ fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
             KEY_REFUSED.0,
             &Envelope::<()>::err_raw(KEY_REFUSED.0, KEY_REFUSED.1),
         ),
+        Err(ProfileFragmentError::Busy) => {
+            render_json(&Envelope::<()>::err(&WalletError::Validation(
+                ValidationError::ProfileBusy,
+            )));
+            1
+        }
         Err(ProfileFragmentError::Load(error)) => {
             let error = WalletError::Validation(error.to_validation_error());
             refused(error.code(), &Envelope::<()>::err(&error))
@@ -210,7 +216,8 @@ mod tests {
                 super::super::INVALID_INPUT_EXIT_CODE
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            // The profile and its lock file: no candidate stays.
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         }
     }
 
@@ -254,6 +261,56 @@ mod tests {
         }
     }
 
+    /// A file that loads only under a variable of this process is refused: every
+    /// other command would refuse what the edit writes.
+    #[test]
+    #[serial_test::serial]
+    fn apply_fragment_refuses_a_file_that_only_a_variable_makes_valid() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        if let Some((stdout, _)) = crate::common::test_support::capture_with_env(
+            "apply_fragment_refuses_a_file_that_only_a_variable_makes_valid",
+            &[("STELLAR_AGENT_RPC_URL", "https://rpc.example.invalid")],
+        ) {
+            assert!(stdout.contains("validation.config_invalid"), "{stdout}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut stored = Profile::builder_testnet("signer", "account", "nonce", "account").build();
+        stored.rpc_url = "not an endpoint".to_owned();
+        let path =
+            stellar_agent_core::profile::loader::save_to_dir("main", &stored, dir.path()).unwrap();
+        stellar_agent_core::profile::loader::load_from_dir("main", dir.path(), None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = apply_fragment_on_disk("main", dir.path(), "[providers]\n", None);
+        assert_eq!(report(result), super::super::INVALID_INPUT_EXIT_CODE);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_held_profile_lock_reports_busy_with_exit_code_1() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        if let Some((stdout, _)) = capture(
+            "commands::profile::apply_fragment::tests::a_held_profile_lock_reports_busy_with_exit_code_1",
+        ) {
+            assert!(stdout.contains("\"profile.busy\""), "{stdout}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        profile(dir.path());
+        let _held =
+            stellar_agent_core::profile::loader::lock_profile_for_deletion("main", dir.path())
+                .unwrap();
+        assert_eq!(
+            report(apply_fragment_on_disk("main", dir.path(), FRAGMENT, None)),
+            1
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn apply_fragment_ignores_environment_overlays() {
@@ -272,7 +329,7 @@ mod tests {
         let path = profile(dir.path());
         let before: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let loaded = apply_fragment_on_disk("main", dir.path(), FRAGMENT, None).unwrap();
-        assert_eq!(loaded.submit_timeout_seconds, Some(41));
+        assert_eq!(loaded.submit_timeout_seconds, None);
         let after: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             after.get("submit_timeout_seconds"),

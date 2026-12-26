@@ -155,7 +155,8 @@ A profile is selected by name (the file stem). The CLI and the MCP server resolv
 the same way: an explicit `--profile <NAME>`, then the `STELLAR_AGENT_PROFILE`
 environment variable, then `default`. When no name was given and no
 `default.toml` exists yet, both fall back to an in-memory testnet
-configuration. The fallback lets the MCP server serve read-only requests and
+configuration. A `default.toml` that exists but cannot be read is refused, and so
+is a link without a target at `default.toml` or at the `profiles` directory. The fallback lets the MCP server serve read-only requests and
 the CLI run `pay`, `claim`, and `accounts create` before any profile is
 authored. This fallback is never written to disk. A profile that was named but
 has no file is refused by the CLI and the MCP server rather than replaced by that fallback:
@@ -260,7 +261,17 @@ binaries validate it before building any path. A name must be:
   two console devices on the whole name only, so `conin$.toml` and `myconin$`
   stay valid names.
 
-The last three rules refuse names that work on one host and not on another.
+Two valid names can share state files. In the names of the audit log, the
+spending-window file, and the profile lock, each character other than a letter,
+a digit, `_`, or `-` becomes `_`. The profiles `a.b` and `a_b` therefore share
+`audit/a_b.jsonl` and `policy/a_b.window`. `profile init` refuses a new name whose
+state files another profile uses, with `validation.profile_state_name_taken`.
+Choose another name. While an interrupted deletion still holds those files, it
+refuses with `profile.deletion_pending`; finish that deletion first. For a pair
+that exists already, see
+[Retire a profile](#retire-a-profile).
+
+The last three rules in the list refuse names that work on one host and not on another.
 `<profile_dir>/NUL.toml` opens the NUL device on Windows rather than a file, so
 a write to that path is discarded and a read returns nothing, while the path
 itself still reports as present. A name beginning with `-` is read as the next
@@ -369,11 +380,18 @@ After merging, the loader resolves derived fields and validates:
   inheriting a default engine.
 
 Overlays are load-time-only. Commands that update an existing profile
-(`profile enroll-signer`, `pool init`) change only the keys they own in the
-on-disk document, then write the whole file again: keys come out sorted within
-each table, and comments are dropped. The merged view is never written back,
+(`profile enroll-signer`, `profile enroll-rpc-credential`,
+`profile apply-fragment`, `pool init`) change only the keys they own in the
+on-disk document. Every other line stays as it is, with its comments, its order,
+and its line endings. The changed file must load without environment overrides;
+otherwise the command refuses and writes nothing. The merged view is never written back,
 so a transient override cannot become persistent configuration and derived
 defaults are not materialized into the stored file.
+
+One command at a time changes a profile file. A command that finds the lock of the
+file held tries again for a moment, then exits `1` with `profile.busy` and does not
+write its change. Run it again. After `pool init` has stored a checkpoint, run the
+`--resume` command that the message names.
 
 Enabled writes require an explicit nondefault mainnet profile whose stored
 chain, normalized endpoint host, and oracle host match its installation
@@ -777,8 +795,8 @@ A key the endpoint re-encodes, truncates, or splits is not caught.
 
 ### Channel-pool state
 
-`pool init` writes these three fields and changes no other key. It writes the
-whole file again, with keys sorted within each table and comments dropped.
+`pool init` writes these three fields and changes no other key. The rest of the
+file keeps its comments and its order.
 They hold public data; the pool master seed stays in the keyring.
 
 | Field | Type | Required | Default | Description |
@@ -999,9 +1017,20 @@ digit, `_`, or `-` becomes `_`.
 | `mpp/<digest>.state` | MPP state, where `<digest>` is the lowercase hex SHA-256 of the profile name |
 
 Lock files whose names begin with `<name>.` sit in the same directories, such as
-`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. A
-`policy/policy-state-<digest>.lock` file takes its name from the window key, not
-from the profile.
+`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. The lock of the
+profile file is `profiles/<name>.profile.lock`, with the character rule of the
+audit and window file names. A `policy/policy-state-<digest>.lock` file takes its
+name from the window key, not from the profile.
+
+Profiles whose names differ only in replaced characters, such as `a.b` and `a_b`,
+share one window file and one default audit log. Their limits never mix, because
+each window starts with a tag under the window key of its own profile. Only the
+profile that wrote the window can use it. The other one refuses: with
+`policy.window_state_unverifiable` when it is protected, and with the
+authentication error of the window when it is standard, which payments report as
+`policy.engine_unavailable`. The audit log is keyed per profile in the same way.
+To end the sharing, create a profile under another name and retire one of the
+pair.
 
 The keyring entries under their default coordinates:
 

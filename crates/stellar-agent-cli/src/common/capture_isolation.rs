@@ -26,7 +26,7 @@ fn capture_isolates_profile_environment() -> Result<(), Box<dyn std::error::Erro
         let stdout = String::from_utf8(output.stdout)?;
         let stderr = String::from_utf8(output.stderr)?;
         assert!(output.status.success(), "{var}: {stdout}\n{stderr}");
-        assert!(stdout.contains("4 passed"), "{var}: {stdout}");
+        assert!(stdout.contains("6 passed"), "{var}: {stdout}");
     }
     Ok(())
 }
