@@ -103,7 +103,8 @@ pub enum IoSource {
     AuditWriterSetup,
     /// Halt marker write or removal by `profile halt` and `profile resume`.
     HaltMarker,
-    /// Profile file save by `profile migrate`.
+    /// Save of a profile file, by every command that reports it with
+    /// [`ProfileSaveError::to_wallet_error`](crate::profile::loader::ProfileSaveError::to_wallet_error).
     ProfileSave,
 }
 

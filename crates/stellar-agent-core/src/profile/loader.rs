@@ -1405,8 +1405,9 @@ pub fn profile_lock_path(dir: &Path, name: &str) -> PathBuf {
 /// - [`ProfileSaveError::Busy`] when the lock stays held through the last
 ///   attempt, and on Windows when another process keeps the lock file from being
 ///   opened that long.
-/// - [`ProfileSaveError::Io`] when the lock file cannot be opened or is no
-///   regular file. A link at its place is refused and its target stays as it is.
+/// - [`ProfileSaveError::LockUnusable`] when the lock file cannot be opened or is
+///   no regular file. A link at its place is refused and its target stays as it
+///   is.
 pub fn lock_profile_for_deletion(name: &str, dir: &Path) -> Result<HeldFileLock, ProfileSaveError> {
     guard_name_for_load(name)?;
     with_retry(is_busy, || try_lock_profile(name, dir))
@@ -1494,10 +1495,7 @@ fn unopened_lock(error: &std::io::Error) -> ProfileSaveError {
 
 /// The error of a lock file that cannot be opened, locked or inspected.
 fn unusable_lock(error: &std::io::Error) -> ProfileSaveError {
-    ProfileSaveError::Io(std::io::Error::new(
-        error.kind(),
-        format!("the lock file `<name>.profile.lock` of the profile cannot be used: {error}"),
-    ))
+    ProfileSaveError::LockUnusable { kind: error.kind() }
 }
 
 /// Creates `dir` when it is absent and takes the profile lock of `name` in it,
@@ -2110,9 +2108,11 @@ pub fn read_rpc_endpoints_on_disk(
 /// - [`ProfileSaveError::Load`] when the file is absent or cannot be read or
 ///   parsed, or when the new text does not load.
 /// - The error of `edit`.
-/// - [`ProfileSaveError::Io`] when the lock file or the profile file cannot be
-///   written. Every error leaves the file unchanged, except a failed flush of
-///   the directory after the rename.
+/// - [`ProfileSaveError::LockUnusable`] when the lock file cannot be used.
+/// - [`ProfileSaveError::Io`] when the profile file cannot be written.
+///
+/// Every error leaves the file unchanged, except a failed flush of the directory
+/// after the rename.
 fn edit_profile_on_disk(
     name: &str,
     dir: &Path,
@@ -2241,7 +2241,7 @@ pub fn set_provider_credential(
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::Io`] with `InvalidData` when the file lacks
+/// - [`ProfileSaveError::ProviderRecordRefused`] when the file lacks
 ///   `[providers.<role>]` or already sets `credential` or `placement`.
 /// - The errors of `edit_profile_on_disk`.
 pub fn set_provider_credential_on_disk(
@@ -2251,8 +2251,9 @@ pub fn set_provider_credential_on_disk(
     credential: &KeyringEntryRef,
     placement: &RpcCredentialPlacement,
 ) -> Result<PathBuf, ProfileSaveError> {
-    let invalid = |detail: String| {
-        ProfileSaveError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, detail))
+    let refused = |problem| ProfileSaveError::ProviderRecordRefused {
+        field: role.record_field(),
+        problem,
     };
     edit_profile_on_disk(name, dir, None, |doc| {
         let record = doc
@@ -2260,19 +2261,18 @@ pub fn set_provider_credential_on_disk(
             .and_then(|providers| providers.get_mut(role.as_str()))
             .filter(|record| record.is_table_like())
             .ok_or_else(|| {
-                invalid(format!(
-                    "the profile file has no [{}] table",
-                    role.record_field()
-                ))
+                refused(
+                    "is missing from the profile file; add it with operator and host, then run \
+                     the command again",
+                )
             })?;
         let names_credential = record.as_table_like().is_some_and(|table| {
             table.contains_key("credential") || table.contains_key("placement")
         });
         if names_credential {
-            return Err(invalid(format!(
-                "the profile file's [{}] already names a credential or a placement",
-                role.record_field()
-            )));
+            return Err(refused(
+                "already names a credential or a placement; run the command again",
+            ));
         }
         let credential = credential_inline_table(credential);
         let placement = placement_inline_table(placement);
@@ -2383,6 +2383,7 @@ impl From<ProfileSaveError> for ProfileFragmentError {
                 Self::Load(ProfileLoadError::InvalidName { reason })
             }
             ProfileSaveError::Io(error) => Self::Io(error),
+            ProfileSaveError::LockUnusable { kind } => Self::Io(std::io::Error::new(kind, error)),
             // An edit returns no other error; the cause stays in the source.
             other => Self::Io(std::io::Error::other(other)),
         }
@@ -2571,6 +2572,14 @@ pub enum ProfileSaveError {
     /// An I/O error occurred.
     #[error("I/O error writing profile: {0}")]
     Io(std::io::Error),
+    /// The lock file of the profile cannot be opened, locked or inspected, or
+    /// something other than a regular file stands at its place. Nothing is
+    /// written.
+    #[error("the lock file `<name>.profile.lock` of the profile cannot be used: {kind}")]
+    LockUnusable {
+        /// The kind of the I/O error. Its text is not kept.
+        kind: std::io::ErrorKind,
+    },
     /// Another command holds the profile lock.
     #[error("{PROFILE_BUSY_REASON}; run the command again")]
     Busy,
@@ -2581,6 +2590,15 @@ pub enum ProfileSaveError {
     /// The file names a signer other than the one to pin.
     #[error("the profile already names another signer")]
     SignerAlreadyPinned,
+    /// The provider record that a credential reference goes into is missing, or
+    /// it already names a credential or a placement. Nothing is written.
+    #[error("[{field}] {problem}")]
+    ProviderRecordRefused {
+        /// The table of the record, such as `providers.primary`.
+        field: &'static str,
+        /// What is wrong with it and what to do. Holds no text of the file.
+        problem: &'static str,
+    },
     /// Another profile uses the state files that belong to the new name.
     #[error(
         "profile `{other}` already uses the state files this name would use; choose another --profile name"
@@ -2616,8 +2634,8 @@ impl ProfileSaveError {
     /// Maps a refusal that the operator can resolve to its validation error, a
     /// loader refusal under the loader's own code.
     ///
-    /// `None` is a failed write or a failed serialization: each command reports
-    /// it with its own context.
+    /// `None` is an unknown profile directory, an unusable lock file, a failed
+    /// write or a failed serialization. [`Self::to_wallet_error`] reports it with the operation.
     #[must_use]
     pub fn to_validation_error(&self) -> Option<crate::error::ValidationError> {
         use crate::error::ValidationError;
@@ -2632,7 +2650,54 @@ impl ProfileSaveError {
                 other: other.clone(),
             }),
             Self::AlreadyExists { .. } => Some(ValidationError::ProfileAlreadyExists),
-            Self::NoStateDir(_) | Self::Serialize(_) | Self::Io(_) => None,
+            Self::ProviderRecordRefused { .. } => Some(ValidationError::ConfigInvalid {
+                component: "profile",
+                reason: self.to_string(),
+            }),
+            Self::NoStateDir(_) | Self::Serialize(_) | Self::Io(_) | Self::LockUnusable { .. } => {
+                None
+            }
+        }
+    }
+
+    /// The error a command reports when `operation`, which saves a profile,
+    /// fails.
+    ///
+    /// A refusal of [`Self::to_validation_error`] comes back unchanged. Any other
+    /// error reads `<operation>: <cause>`. A failed write, an unusable lock file
+    /// and an unknown profile directory report `io.profile_save`, a failed
+    /// serialization `internal.unexpected_state`. A failed write does not show that the old
+    /// file is still in place: the flush of the directory follows the rename.
+    #[must_use]
+    pub fn to_wallet_error(&self, operation: &str) -> crate::error::WalletError {
+        use crate::error::{InternalError, IoSource, WalletError};
+        if let Some(refusal) = self.to_validation_error() {
+            return WalletError::Validation(refusal);
+        }
+        let cause = match self {
+            // The error's own text can name the full path of the temporary file.
+            Self::Io(error) => error.kind().to_string(),
+            Self::LockUnusable { .. } => self.to_string(),
+            Self::NoStateDir(_) => "could not determine the profile directory".to_owned(),
+            // Only `Serialize` gets here: the refusals returned above. They are
+            // named so that a new variant does not compile without a decision.
+            Self::Serialize(_)
+            | Self::DeletionPending(_)
+            | Self::InvalidName { .. }
+            | Self::Busy
+            | Self::Load(_)
+            | Self::SignerAlreadyPinned
+            | Self::ProviderRecordRefused { .. }
+            | Self::StateNameTaken { .. }
+            | Self::AlreadyExists { .. } => {
+                return WalletError::Internal(InternalError::UnexpectedState {
+                    detail: format!("{operation}: {self}"),
+                });
+            }
+        };
+        WalletError::Io {
+            source_kind: IoSource::ProfileSave,
+            message: format!("{operation}: {cause}").into(),
         }
     }
 }
@@ -5001,6 +5066,49 @@ mod tests {
         assert!(message.contains("<HOME>"), "home prefix must be redacted");
         assert!(!message.contains(home.as_str()));
         assert!(message.contains("mapping-sentinel.toml"));
+    }
+
+    /// A command reports a refusal unchanged and any other save error with the
+    /// operation, without the path that an I/O error can hold.
+    #[test]
+    fn a_save_error_names_the_operation_and_no_path() {
+        let unserializable = || toml::to_string(&()).unwrap_err();
+        for (error, code, message) in [
+            (
+                ProfileSaveError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "/path-sentinel/.tmp1",
+                )),
+                "io.profile_save",
+                "io (profile save): saving failed: no storage space".to_owned(),
+            ),
+            (
+                ProfileSaveError::NoStateDir(crate::profile::schema::StateDirError),
+                "io.profile_save",
+                "io (profile save): saving failed: could not determine the profile directory"
+                    .to_owned(),
+            ),
+            (
+                ProfileSaveError::Serialize(unserializable()),
+                "internal.unexpected_state",
+                format!(
+                    "unexpected internal state: saving failed: {}",
+                    ProfileSaveError::Serialize(unserializable())
+                ),
+            ),
+            (
+                ProfileSaveError::Busy,
+                "profile.busy",
+                crate::error::ValidationError::ProfileBusy.to_string(),
+            ),
+        ] {
+            let reported = error.to_wallet_error("saving failed");
+            assert_eq!(
+                (reported.code(), reported.to_string()),
+                (code, message),
+                "{error:?}"
+            );
+        }
     }
 
     fn minimal_toml() -> &'static str {
@@ -9833,7 +9941,11 @@ mod tests {
                 &placement,
             )
             .unwrap_err();
-            assert!(matches!(missing, ProfileSaveError::Io(_)), "{missing}");
+            assert_eq!(
+                missing.to_wallet_error("unused").to_string(),
+                "configuration invalid for 'profile': [providers.primary] is missing from the \
+                 profile file; add it with operator and host, then run the command again"
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
 
             set_provider_credential_on_disk(
@@ -9875,7 +9987,11 @@ mod tests {
                 &placement,
             )
             .unwrap_err();
-            assert!(matches!(again, ProfileSaveError::Io(_)), "{again}");
+            assert_eq!(
+                again.to_wallet_error("unused").to_string(),
+                "configuration invalid for 'profile': [providers.oracle] already names a \
+                 credential or a placement; run the command again"
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
             assert!(matches!(
                 set_provider_credential_on_disk(
@@ -11147,8 +11263,11 @@ mod tests {
             for (what, edit) in EDITS {
                 let error = edit("edited", &dir).unwrap_err();
                 assert!(
-                    matches!(error, ProfileSaveError::Io(_))
-                        && error.to_string().contains(".profile.lock"),
+                    // The fragment edit carries the refusal as an I/O error.
+                    matches!(
+                        error,
+                        ProfileSaveError::LockUnusable { .. } | ProfileSaveError::Io(_)
+                    ) && error.to_string().contains(".profile.lock"),
                     "{what}: {error:?}"
                 );
             }

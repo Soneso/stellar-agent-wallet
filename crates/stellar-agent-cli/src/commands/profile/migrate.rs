@@ -9,8 +9,9 @@
 //! # Atomicity
 //!
 //! The migration writes to a temporary file in the same directory as the
-//! profile, then atomically renames it to the profile path.  A failure during
-//! migration leaves the original file in place.
+//! profile, then atomically renames it to the profile path.  A refusal leaves
+//! the original file in place.  A failed save can come after the rename, when
+//! the flush of the folder fails; the new file is then in place.
 //!
 //! **NFS/SMB/FUSE caveat:** `rename(2)` is atomic on single-host POSIX
 //! filesystems.  Networked filesystem mounts may have weaker rename semantics.
@@ -48,13 +49,13 @@
 //! reports `profile.deletion_pending`. While another command holds the profile
 //! lock, the migration reports `profile.busy`. A profile file that cannot be
 //! saved, or an unknown profile directory, reports `io.profile_save`. Any other
-//! failed save reports `internal.unexpected_state`. The profile stays unchanged
-//! on a refusal.
+//! failed save reports `internal.unexpected_state`. A validation refusal leaves
+//! the profile unchanged. After a failed save it can be the old or the new file.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, IoSource, ValidationError, WalletError};
+use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::loader::{ProfileSaveError, default_profile_dir};
 use stellar_agent_core::profile::migrate::{MigrateError, MigrateOutcome, migrate};
 
@@ -145,39 +146,25 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
 }
 
 /// The wallet error of a failed migration: the validation code of a refusal
-/// that the operator can resolve, `io.profile_save` for a save that the file
-/// system or a missing profile directory prevents, otherwise an internal error.
+/// that the operator can resolve, the error of
+/// [`ProfileSaveError::to_wallet_error`] for a failed save, otherwise an
+/// internal error.
 fn migration_error(error: &MigrateError) -> WalletError {
-    let save_failed = |message| WalletError::Io {
-        source_kind: IoSource::ProfileSave,
-        message,
-    };
-    let refusal = match error {
-        MigrateError::Load { source } => Some(source.to_validation_error()),
-        // The error's own text can name the full path of the temporary file.
-        MigrateError::Save {
-            source: ProfileSaveError::Io(error),
-        } => return save_failed(error.kind().to_string().into()),
-        MigrateError::Save {
-            source: ProfileSaveError::NoStateDir(_),
-        } => return save_failed("could not determine the profile directory".into()),
-        MigrateError::Save { source } => source.to_validation_error(),
+    match error {
+        MigrateError::Load { source } => WalletError::Validation(source.to_validation_error()),
+        MigrateError::Save { source } => {
+            source.to_wallet_error("migration failed to save the profile")
+        }
         MigrateError::UnknownVersion | MigrateError::UnknownKeys { .. } => {
-            Some(ValidationError::ConfigInvalid {
+            WalletError::Validation(ValidationError::ConfigInvalid {
                 component: "profile",
                 reason: error.to_string(),
             })
         }
-        _ => None,
-    };
-    refusal.map_or_else(
-        || {
-            WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("migration failed: {error}"),
-            })
-        },
-        WalletError::Validation,
-    )
+        _ => WalletError::Internal(InternalError::UnexpectedState {
+            detail: format!("migration failed: {error}"),
+        }),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

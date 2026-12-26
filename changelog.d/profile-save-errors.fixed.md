@@ -1,0 +1,1 @@
+- `profile init`, `profile enroll-signer`, and `profile enroll-rpc-credential` report a profile file that cannot be saved as `io.profile_save` with the kind of the error, as `profile migrate` does, instead of `internal.unexpected_state`.

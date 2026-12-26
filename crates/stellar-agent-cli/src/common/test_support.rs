@@ -65,6 +65,18 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
     result
 }
 
+/// Puts a directory at the place of the lock file of the profile `name` in
+/// `profiles`. The checks before the first write pass, and every write of the
+/// profile file fails.
+pub(crate) fn obstruct_profile_write(profiles: &std::path::Path, name: &str) {
+    let lock = stellar_agent_core::profile::loader::profile_lock_path(profiles, name);
+    // An earlier save leaves its lock file.
+    if lock.is_file() {
+        std::fs::remove_file(&lock).unwrap();
+    }
+    std::fs::create_dir_all(lock).unwrap();
+}
+
 /// Captures the real output streams of one unit-test process.
 pub(crate) fn capture(name: &str) -> Option<(String, String)> {
     capture_with_env(name, &[])

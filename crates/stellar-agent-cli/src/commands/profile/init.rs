@@ -173,6 +173,7 @@
 //!
 //! Returns exit code `1`, with these refusals in this order:
 //!
+//! - `io.profile_save` when no profile directory can be determined.
 //! - `validation.config_invalid` when the profile name is not a safe path
 //!   component.
 //! - `profile.deletion_pending` when a deletion record of the name exists.
@@ -216,8 +217,9 @@
 //!   appears before the no-clobber write, `validation.profile_state_name_taken`
 //!   when a profile that shares the state files appears before it, and
 //!   `profile.busy` while another command holds the profile lock.
-//! - An internal error when the profile write itself fails (I/O error,
-//!   unwritable directory).
+//! - `io.profile_save` when the profile write itself fails (I/O error,
+//!   unwritable directory). When only the last flush of the directory failed,
+//!   the profile file is in place, and a second run keeps it.
 //! - The refusals of the key writes and of the enrollment, under the codes of
 //!   `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key` and
 //!   `enroll-signer`; `nonce.*` and `approval.*` for an existing key that
@@ -302,6 +304,10 @@ const RESERVED_NAME_REMEDY: &str =
 /// keyed history while the store holds no audit key. The unusable-log error has
 /// one wire code for every condition, so only its detail tells them apart.
 const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
+
+/// The operation that a failed write of the profile file names. It holds no
+/// profile name, because the refusal must not repeat a name that was typed.
+const WRITE_OPERATION: &str = "failed to write the profile";
 
 /// The enrollment refusals that name their own remedy, or that every
 /// enrollment of this signer meets again.
@@ -451,9 +457,9 @@ pub(super) async fn run(args: &InitArgs) -> i32 {
     let profile_dir = match loader::default_profile_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            render::render_json(&internal_refusal(format!(
-                "could not determine profile directory: {e}"
-            )));
+            render::render_json(&Envelope::<()>::err(
+                &ProfileSaveError::NoStateDir(e).to_wallet_error(WRITE_OPERATION),
+            ));
             return 1;
         }
     };
@@ -594,7 +600,7 @@ fn prepare_profile(
     }
     loader::check_new_or_equal_in_dir(profile_name, &profile, profile_dir)
         .and_then(|()| loader::check_state_name_in_dir(profile_name, profile_dir))
-        .map_err(|error| save_refusal(&error))?;
+        .map_err(|error| error.to_wallet_error(WRITE_OPERATION))?;
     // The same rule the loader applies at load time, so `init` never persists
     // a file the loader would then refuse.
     profile.validate_endpoint_urls().map_err(|e| {
@@ -604,18 +610,6 @@ fn prepare_profile(
         })
     })?;
     Ok(profile)
-}
-
-/// The refusal of a profile file that cannot be written.
-fn save_refusal(error: &ProfileSaveError) -> WalletError {
-    error.to_validation_error().map_or_else(
-        || {
-            WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("failed to write the profile: {error}"),
-            })
-        },
-        WalletError::Validation,
-    )
 }
 
 /// Builds the profile `init` writes.
@@ -1263,7 +1257,7 @@ where
             write_policy_file(policy_dir, &profile_name, &generated.body)?;
         }
         let path = loader::save_new_or_equal_to_dir(&profile_name, &profile, profile_dir)
-            .map_err(|error| Envelope::<()>::err(&save_refusal(&error)))?;
+            .map_err(|error| Envelope::<()>::err(&error.to_wallet_error(WRITE_OPERATION)))?;
         create_missing_keys(&profile, &profile_name, init_keyring)?;
         let address = match signer {
             Some(signer) => Some(
@@ -1406,6 +1400,7 @@ mod tests {
 
     use std::path::PathBuf;
 
+    use crate::common::test_support::obstruct_profile_write;
     use stellar_agent_core::profile::loader::load_from_dir;
     use stellar_agent_core::profile::schema::signer_identity_entry_ref;
     use stellar_agent_network::keyring::read_keyring_string;
@@ -2099,11 +2094,10 @@ mod tests {
         let error = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
         assert_no_marker(&error, CREDENTIAL_MARKER);
         std::fs::remove_dir(&occupied).unwrap();
-        let lock = loader::profile_lock_path(&profiles_dir, CREDENTIAL_MARKER);
-        std::fs::create_dir(&lock).unwrap();
+        obstruct_profile_write(&profiles_dir, CREDENTIAL_MARKER);
         assert_eq!(run(&input).await, 1);
         let output = render::take_rendered_for_test();
-        assert_eq!(output[0]["error"]["code"], "internal.unexpected_state");
+        assert_eq!(output[0]["error"]["code"], "io.profile_save");
         let profile = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap();
         let error =
             loader::save_new_to_dir(CREDENTIAL_MARKER, &profile, &home.path().join("profiles"))
@@ -2111,7 +2105,7 @@ mod tests {
         assert_no_marker(&error, CREDENTIAL_MARKER);
         assert_eq!(
             output[0]["error"]["message"],
-            format!("unexpected internal state: failed to write the profile: {error}")
+            "io (profile save): failed to write the profile: the lock file `<name>.profile.lock` of the profile cannot be used: invalid input parameter"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
         stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
@@ -2209,7 +2203,7 @@ mod tests {
             for obstruction in ["policies", "profiles"] {
                 let dir = tempfile::tempdir().unwrap();
                 if obstruction == "profiles" {
-                    obstruct_profile_write(dir.path(), "failure");
+                    obstruct_profile_write(&dir.path().join("profiles"), "failure");
                 } else {
                     std::fs::write(dir.path().join(obstruction), "obstruction").unwrap();
                 }
@@ -2454,12 +2448,6 @@ mod tests {
 
     fn profile_path(dir: &Path, name: &str) -> PathBuf {
         dir.join("profiles").join(format!("{name}.toml"))
-    }
-
-    /// Lets the checks before the first write pass and the profile write fail.
-    fn obstruct_profile_write(dir: &Path, name: &str) {
-        let lock = loader::profile_lock_path(&dir.join("profiles"), name);
-        std::fs::create_dir_all(lock).unwrap();
     }
 
     /// The body `init` writes for a USDC preset.
@@ -3244,6 +3232,22 @@ mod tests {
         assert_nothing_written(dir.path(), "new");
     }
 
+    /// Without a state folder there is no profile directory to write to.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_missing_state_folder_reports_the_profile_save_code() {
+        let _home = crate::common::test_support::EnvGuard::cleared("STELLAR_AGENT_HOME".into());
+        render::take_rendered_for_test();
+        assert_eq!(run(&args("unplaced")).await, 1);
+        let output = render::take_rendered_for_test();
+        assert_eq!(output[0]["error"]["code"], "io.profile_save");
+        assert_eq!(
+            output[0]["error"]["message"],
+            "io (profile save): failed to write the profile: could not determine the profile \
+             directory"
+        );
+    }
+
     /// The policy file is written before the profile: when the profile
     /// cannot be written, the policy file exists and the refusal carries the
     /// preview.
@@ -3252,17 +3256,14 @@ mod tests {
     async fn policy_written_before_profile() {
         let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
-        obstruct_profile_write(dir.path(), "ordered");
+        obstruct_profile_write(&dir.path().join("profiles"), "ordered");
         let mut a = mainnet("ordered");
         a.unlisted_budget = Some(YesNo::No);
         let out = init_at(&a, dir.path(), false, queue(&[])).await;
-        assert_eq!(
-            (out.code, out.error_code()),
-            (1, "internal.unexpected_state")
-        );
+        assert_eq!((out.code, out.error_code()), (1, "io.profile_save"));
         assert!(
             out.message()
-                .starts_with("unexpected internal state: failed to write the profile: "),
+                .starts_with("io (profile save): failed to write the profile: "),
             "{}",
             out.message()
         );
@@ -4322,18 +4323,15 @@ mod tests {
         let seams = Seams {
             read_hidden: typed(&signer(4).0),
             pin_signer: Some(Box::new(|| {
-                ProfileSaveError::Io(io::Error::other("disk full"))
+                ProfileSaveError::Io(io::ErrorKind::StorageFull.into())
             })),
             ..Seams::default()
         };
         let out = init_at_terminal(&a, dir.path(), seams).await;
-        assert_eq!(
-            (out.code, out.error_code()),
-            (1, "internal.unexpected_state")
-        );
+        assert_eq!((out.code, out.error_code()), (1, "io.profile_save"));
         assert!(
             out.message()
-                .contains("disk full. The profile and its keys are ready.")
+                .contains("no storage space. The profile and its keys are ready.")
                 && out.message().ends_with(
                     " Enroll the signer with stellar-agent profile enroll-signer --profile \
                      late-refusal --secret-env <VAR>."

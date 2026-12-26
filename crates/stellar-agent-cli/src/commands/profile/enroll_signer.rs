@@ -35,7 +35,8 @@
 //!   already equals the derived address, so re-running enroll-signer takes
 //!   the "pinned" branch below and simply retries the keyring write.  The pin
 //!   refuses with `profile.signer_already_pinned` when another command pinned
-//!   a different address after this run read the coordinate.  Every
+//!   a different address after this run read the coordinate, and with
+//!   `io.profile_save` when the profile file cannot be saved.  Every
 //!   local identity refusal precedes the pin. Later storage failures can leave
 //!   a pinned account or an incomplete enrollment, as described below.
 //! - **Pinned** (`account` parses as a G-strkey, set by a prior enrollment
@@ -750,18 +751,9 @@ where
     // Only `mcp_signer_default.account` changes in the stored document.
     if account_populated {
         pin_signer(profile_name, &address).map_err(|e| {
-            let error = e.to_validation_error().map_or_else(
-                || {
-                    WalletError::Internal(InternalError::UnexpectedState {
-                        detail: format!(
-                            "failed to persist the derived signer address into profile \
-                             '{profile_name}': {e}"
-                        ),
-                    })
-                },
-                WalletError::Validation,
-            );
-            Envelope::<()>::err(&error)
+            Envelope::<()>::err(&e.to_wallet_error(&format!(
+                "failed to persist the derived signer address into profile '{profile_name}'"
+            )))
         })?;
     }
 
@@ -1115,7 +1107,7 @@ mod tests {
         profile
     }
 
-    use crate::common::test_support::EnvGuard;
+    use crate::common::test_support::{EnvGuard, obstruct_profile_write};
 
     fn args(secret_env: &str, expected: Option<&str>, force: bool) -> EnrollSignerArgs {
         EnrollSignerArgs {
@@ -1135,35 +1127,61 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_refused_signer_pin_keeps_its_code() {
-        type Refusal = fn() -> loader::ProfileSaveError;
+        type Pin = fn(&str, &str) -> Result<PathBuf, loader::ProfileSaveError>;
         fn deletion_pending() -> loader::ProfileLoadError {
             loader::ProfileLoadError::DeletionPending {
                 record: "enroll-signer-test.delete.json".into(),
             }
         }
-        // `None` refuses the read before the pin.
-        let pins: [(Option<Refusal>, &str); 5] = [
-            (None, "profile.deletion_pending"),
+        // `None` refuses the read before the pin. The third column is the message
+        // of a failed save.
+        let pins: [(Option<Pin>, &str, Option<&str>); 6] = [
+            (None, "profile.deletion_pending", None),
             (
-                Some(|| deletion_pending().into()),
+                Some(|_, _| Err(deletion_pending().into())),
                 "profile.deletion_pending",
+                None,
             ),
-            (Some(|| loader::ProfileSaveError::Busy), "profile.busy"),
             (
-                Some(|| loader::ProfileSaveError::SignerAlreadyPinned),
+                Some(|_, _| Err(loader::ProfileSaveError::Busy)),
+                "profile.busy",
+                None,
+            ),
+            (
+                Some(|_, _| Err(loader::ProfileSaveError::SignerAlreadyPinned)),
                 "profile.signer_already_pinned",
+                None,
             ),
             (
-                Some(|| loader::ProfileLoadError::NotFound.into()),
+                Some(|_, _| Err(loader::ProfileLoadError::NotFound.into())),
                 "validation.profile_not_found",
+                None,
+            ),
+            (
+                Some(|name, account| {
+                    obstruct_profile_write(&loader::default_profile_dir().unwrap(), name);
+                    loader::pin_signer_account(name, account)
+                }),
+                "io.profile_save",
+                Some(
+                    "io (profile save): failed to persist the derived signer address into \
+                     profile 'enroll-signer-test': the lock file `<name>.profile.lock` of the \
+                     profile cannot be used: invalid input parameter",
+                ),
             ),
         ];
-        for (pin, code) in pins {
+        for (pin, code, message) in pins {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             keyring_mock::install().unwrap();
             let (secret, _) = seed_material([0x71; 32]);
             let profile = profile_with_signer_account("default");
+            loader::save_to_dir(
+                "enroll-signer-test",
+                &profile,
+                &loader::default_profile_dir().unwrap(),
+            )
+            .unwrap();
             let mutations = keyring_mock::record_mutations().unwrap();
             let mut out = Vec::new();
             let status = run_with_dependencies(
@@ -1176,7 +1194,7 @@ mod tests {
                         Ok(profile.mcp_signer_default.clone())
                     }
                 },
-                |_, _| Err(pin.unwrap()()),
+                |name, account| pin.unwrap()(name, account),
                 || Ok(()),
                 |_| Ok(secret.clone()),
                 write_keyring_string,
@@ -1184,7 +1202,11 @@ mod tests {
             )
             .await;
             assert_eq!(status, 1);
-            assert_eq!(render::single_json_document(&out)["error"]["code"], code);
+            let refusal = render::single_json_document(&out);
+            assert_eq!(refusal["error"]["code"], code);
+            if let Some(message) = message {
+                assert_eq!(refusal["error"]["message"], message);
+            }
             assert!(mutations.mutations().is_empty());
         }
     }
