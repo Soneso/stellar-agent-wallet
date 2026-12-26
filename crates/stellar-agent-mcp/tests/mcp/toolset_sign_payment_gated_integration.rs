@@ -1880,8 +1880,8 @@ async fn grant_store_empty_after_synthetic_install() {
 // Test 1: first invoke (no grant) → FirstInvokeApprovalRequired + nonce
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// First invoke with no current grant returns `toolset.first_invoke_approval_required`
-/// and includes `approval_nonce` in the error payload.
+/// First invoke with no current grant returns `toolset.first_invoke_approval_required`,
+/// queues the approval that `approval_nonce` names, and tells who approves it and how.
 #[tokio::test]
 #[serial]
 async fn first_invoke_returns_approval_required() {
@@ -1913,32 +1913,16 @@ async fn first_invoke_returns_approval_required() {
         }),
     };
 
-    let result = server.call_stellar_toolset_invoke(args).await;
-    assert!(result.is_err(), "first invoke must fail with gate fired");
-    let err = result.unwrap_err();
-    let msg = error_message(&err);
-
-    assert!(
-        msg.contains("first_invoke_approval_required"),
-        "expected first_invoke_approval_required; got: {msg}"
-    );
-
-    // The payload must include approval_nonce.
+    let err = server.call_stellar_toolset_invoke(args).await.unwrap_err();
+    assert_first_invoke_queued(&err, approval_dir.path());
     let payload = error_payload(&err);
-    let nonce = payload
-        .get("approval_nonce")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert!(
-        !nonce.is_empty(),
-        "approval_nonce must be present in error payload"
-    );
-
-    // A ToolsetFirstInvokeGate pending approval was queued.
-    let pending_count = count_pending_approvals(approval_dir.path(), TEST_PROFILE_NAME);
+    let nonce = payload["approval_nonce"].as_str().unwrap();
     assert_eq!(
-        pending_count, 1,
-        "exactly one ToolsetFirstInvokeGate pending approval must have been queued"
+        payload["message"],
+        format!(
+            "toolset.first_invoke_approval_required: the owner runs `stellar-agent approve --id \
+             {nonce} --profile {TEST_PROFILE_NAME}`, then re-invoke"
+        )
     );
 }
 

@@ -371,7 +371,8 @@ async fn every_tool_that_is_not_read_only_refuses_while_halted_without_signer_or
             envelope_message(&response),
             format!(
                 "profile \"{PROFILE}\" is halted since 2026-10-31T12:00:00Z: suspected prompt \
-                 injection; run \"stellar-agent profile resume --profile {PROFILE}\" to lift it"
+                 injection; only the owner lifts the halt, with \"stellar-agent profile resume \
+                 --profile {PROFILE}\""
             ),
             "{tool}"
         );

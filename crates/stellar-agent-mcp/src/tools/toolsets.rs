@@ -965,8 +965,8 @@ impl WalletServer {
                     "toolset_name": &sn,
                     "capability": &capability,
                     "message": format!(
-                        "toolset.first_invoke_approval_required: run \
-                         `{}` then re-invoke",
+                        "toolset.first_invoke_approval_required: the owner runs \
+                         `{}`, then re-invoke",
                         stellar_agent_core::approval::approve_hint(&approval_nonce, &profile_name)
                     )
                 });

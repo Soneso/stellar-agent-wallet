@@ -5225,8 +5225,9 @@ mod tests {
         assert_eq!(
             approval["instructions"],
             format!(
-                "Run `{}` in a terminal, then repeat this call with approval_nonce",
-                stellar_agent_core::approval::approve_hint(&entry.approval_nonce, "operator")
+                "The owner runs `stellar-agent approve --id {} --profile operator` in their own \
+                 terminal, then repeat this call with approval_nonce",
+                entry.approval_nonce
             )
         );
         let ApprovalKind::X402Payment {

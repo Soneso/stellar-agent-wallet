@@ -446,9 +446,12 @@ fn init_preserves_standard_testnet_and_mainnet_v1() {
         ];
         if network == "mainnet" {
             args.extend(["--unlisted-budget", "no"]);
+        } else {
+            args.extend(["--output", "json"]);
         }
         let result = run_in(home.path(), &args);
         assert_eq!(result.code, 0, "{}", result.stdout);
+        assert_eq!(result.envelope["data"]["profile"], "p");
         assert!(home.path().join("profiles/p.toml").exists());
         assert_eq!(
             home.path().join("policies/p.toml").exists(),

@@ -505,7 +505,7 @@ pub enum WindowStoreError {
     /// did not record. The window file and its commitment stay unchanged.
     #[error(
         "the spending window cannot account for total-budget debits recorded by an earlier \
-         build; sign and install a new policy"
+         build; the owner signs and installs a new policy"
     )]
     TotalEpochRetired,
 

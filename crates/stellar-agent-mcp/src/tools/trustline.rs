@@ -269,7 +269,7 @@ impl WalletServer {
                     })?;
 
                 let message = format!(
-                    "{warning} Run `{hint}` to record the \
+                    "{warning}. The owner runs `{hint}` to record the \
                      clawback opt-in for asset {code} (issuer {issuer}; opt-in expires at \
                      {opt_in_expires} unix ms), then re-invoke stellar_trustline. Review pending \
                      approvals with `stellar-agent approve list --profile {word}`.",
@@ -1355,11 +1355,15 @@ pub(crate) mod tests {
         let opt_in = repeated_opt_in_request(&server, &first, &second);
         let refused = value(&first);
         let message = refused["error"]["message"].as_str().unwrap();
-        assert!(
-            message.ends_with(
-                r"Review pending approvals with `stellar-agent approve list --profile 'it'\''s mine'`."
-            ),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "issuer-clawback-enabled \u{2014} this issuer can recover tokens from your trustline. The owner runs `stellar-agent approve --id {} --profile 'it'\\''s mine'` to \
+                 record the clawback opt-in for asset USDC (issuer GBBD4...LFLA5; opt-in expires at {} \
+                 unix ms), then re-invoke stellar_trustline. Review pending approvals with \
+                 `stellar-agent approve list --profile 'it'\\''s mine'`.",
+                opt_in.approval_nonce, opt_in.expires_at_unix_ms
+            )
         );
         let mut store = PendingApprovalStore::open(override_store_path).unwrap();
         assert_eq!(store.len(), 1);

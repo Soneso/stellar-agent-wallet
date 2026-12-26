@@ -289,7 +289,7 @@ pub fn load_signed_policy_text(
         .get("signature")
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!(
-                "policy file has no `[signature]` table; sign it with \
+                "policy file has no `[signature]` table; the owner signs it with \
                  `{}`",
                 sign_policy_command(profile_name)
             ),
@@ -1888,7 +1888,7 @@ mod tests {
 
         assert_parse_failure(
             load_signed_policy(&path, "alice", &pk, TESTNET_PASSPHRASE),
-            "policy file has no `[signature]` table; sign it with \
+            "policy file has no `[signature]` table; the owner signs it with \
              `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`",
         );
     }
@@ -4014,7 +4014,7 @@ decision = "deny"
                 err.to_string(),
                 "owner signature invalid for profile alice; rules 0 and 2 carry `reason`, \
                  `ttl_secs` or `allow_opaque_signing`, which the policy signature covers; \
-                 review the policy and re-sign it with `stellar-agent profile sign-policy \
+                 the owner reviews the policy and signs it again with `stellar-agent profile sign-policy \
                  --profile alice --secret-env OWNER_SEED`",
                 "{key}"
             );

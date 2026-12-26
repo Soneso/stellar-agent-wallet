@@ -2978,8 +2978,8 @@ mod tests {
                 "failed".to_owned(),
                 Some(
                     "policy.policy_file_parse_failed: policy file parse failed: policy file has \
-                     no `[signature]` table; sign it with `stellar-agent profile sign-policy \
-                     --profile operator --secret-env OWNER_SEED`"
+                     no `[signature]` table; the owner signs it with `stellar-agent profile \
+                     sign-policy --profile operator --secret-env OWNER_SEED`"
                         .to_owned()
                 )
             )

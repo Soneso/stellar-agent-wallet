@@ -1167,7 +1167,7 @@ pub enum ValidationError {
     ///
     /// The module [`halt`](crate::profile::halt) says which actions refuse.
     #[error(
-        "profile \"{profile}\" is halted since {halted_at}{}; run \"stellar-agent profile resume --profile {word}\" to lift it",
+        "profile \"{profile}\" is halted since {halted_at}{}; only the owner lifts the halt, with \"stellar-agent profile resume --profile {word}\"",
         reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default(),
         word = shell_word(profile)
     )]
@@ -1186,7 +1186,7 @@ pub enum ValidationError {
     /// records the resume. The operator repairs or removes the file by hand, or
     /// replaces a link or a special file with `profile halt`.
     #[error(
-        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or removed",
+        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the owner repairs or removes the marker file",
         word = shell_word(profile)
     )]
     ProfileHaltUnreadable {
@@ -1825,7 +1825,7 @@ pub enum ValidationError {
     /// this build cannot count.
     #[error(
         "the spending window cannot account for total-budget debits recorded by an earlier \
-         build; sign and install a new policy"
+         build; the owner signs and installs a new policy"
     )]
     TotalEpochRetired,
 
@@ -1959,7 +1959,7 @@ impl FeeBound {
                 "raise classic_max_fee_per_op_stroops in the profile file and in a newly signed \
                  policy"
             }
-            Self::ApprovedRequest => "prepare the request again and approve it",
+            Self::ApprovedRequest => "prepare the request again and have the owner approve it",
         }
     }
 }
@@ -2663,8 +2663,8 @@ pub enum WitnessUnavailableReason {
     /// profile may take it from its file.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
-         a protected profile add \"{asset}\" = \"{}\" under cross_check_thresholds in the \
-         [protections] or [mainnet] table of the policy and sign the policy again; \
+         a protected profile the owner adds \"{asset}\" = \"{}\" under cross_check_thresholds in \
+         the [protections] or [mainnet] table of the policy and signs the policy again; \
          for any other profile add it to the [cross_check_thresholds] table of the profile file",
         crate::cross_check::SMALLEST_TOKEN_THRESHOLD
     )]
@@ -4270,6 +4270,11 @@ mod tests {
             assert_eq!(wallet_err.category(), ErrorCategory::Validation);
             assert_eq!(wallet_err.to_string(), expected_display);
         }
+        assert_eq!(
+            ValidationError::TotalEpochRetired.to_string(),
+            "the spending window cannot account for total-budget debits recorded by an earlier \
+             build; the owner signs and installs a new policy"
+        );
     }
 
     /// A fee the caller or the profile chose stays out of `FeeAboveCap`
@@ -4410,7 +4415,7 @@ mod tests {
             (
                 FeeBound::ApprovedRequest,
                 "the 400 stroops of the approved request",
-                "prepare the request again and approve it",
+                "prepare the request again and have the owner approve it",
             ),
         ];
         for (fee_source, template) in sources {
@@ -4482,8 +4487,9 @@ mod tests {
             .to_string(),
             format!(
                 "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; \
-                 for a protected profile add \"{asset}\" = \"1\" under cross_check_thresholds in \
-                 the [protections] or [mainnet] table of the policy and sign the policy again; \
+                 for a protected profile the owner adds \"{asset}\" = \"1\" under \
+                 cross_check_thresholds in the [protections] or [mainnet] table of the policy \
+                 and signs the policy again; \
                  for any other profile add it to the [cross_check_thresholds] table of the \
                  profile file"
             )
@@ -6756,7 +6762,7 @@ mod tests {
         };
         assert!(
             err.to_string()
-                .ends_with("stay refused until the marker file is repaired or removed"),
+                .ends_with("stay refused until the owner repairs or removes the marker file"),
             "{err}"
         );
     }

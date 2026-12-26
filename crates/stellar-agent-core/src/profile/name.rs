@@ -208,7 +208,9 @@ pub fn resolve_profile_name(arg: Option<&str>) -> ResolvedProfileName {
 /// The environment variable that names the profile without `--profile`.
 pub const PROFILE_ENV_VAR: &str = "STELLAR_AGENT_PROFILE";
 
-const MAX_PATH_COMPONENT_BYTES: usize = 64;
+/// The longest name that [`validate_path_component_ascii_safe`] accepts, in
+/// bytes. A text that holds a name can derive its own longest form from it.
+pub const MAX_PATH_COMPONENT_BYTES: usize = 64;
 
 /// Takes the environment value as an argument, because a test cannot set the
 /// variable without unsafe code.

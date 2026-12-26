@@ -1072,7 +1072,7 @@ fn signed_optional_keys_remedy(profile: &str, rules: &[usize]) -> String {
     };
     format!(
         "; {subject} `reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-         signature covers; review the policy and re-sign it with `{}`",
+         signature covers; the owner reviews the policy and signs it again with `{}`",
         crate::profile::name::sign_policy_command(profile)
     )
 }
@@ -1846,7 +1846,7 @@ mod tests {
             .to_string()
         };
         let remedy = "`reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-                      signature covers; review the policy and re-sign it with \
+                      signature covers; the owner reviews the policy and signs it again with \
                       `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
                       --secret-env OWNER_SEED`";
         assert_eq!(
