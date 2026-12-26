@@ -1,23 +1,4 @@
-//! SEP-43 `signTransaction` method dispatch.
-//!
-//! Signs a base64-encoded `TransactionEnvelope` XDR and returns the signed
-//! envelope with the signer's address.
-//!
-//! Reference: SEP-43 v1.2.1 `signTransaction`. Wallets-Kit canonical response shape:
-//! `{ signedTxXdr: string; signerAddress?: string }`.
-//!
-//! # Supported envelope types
-//!
-//! This method handles `TransactionEnvelope::Tx` (V1) and
-//! `TransactionEnvelope::TxFeeBump` envelopes via the SEP-23
-//! `attach_signature` call site.  Legacy `TxV0` envelopes are rejected with
-//! `Sep43Error::InvalidXdr`.  Smart-account submit-path routing is not handled
-//! by this path.
-//!
-//! # `TransactionEnvelope` byte layout
-//!
-//! stellar-xdr `TransactionEnvelope`: the Tx variant (`TransactionV1Envelope`)
-//! contains `VecM<DecoratedSignature, 20>` for the signatures list.
+//! The SEP-43 `signTransaction` method.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
@@ -26,40 +7,6 @@ use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_classic_transaction};
 
-/// Dispatches the SEP-43 `signTransaction` method.
-///
-/// Signs the `transaction_xdr` with the active profile signer and returns
-/// `{ "signedTxXdr": "...", "signerAddress": "G..." }`.
-///
-/// # Argument validation
-///
-/// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`]. A testnet profile with
-///   mainnet-equivalent protections is refused there too →
-///   [`Sep43Error::ProtectedSigningForbidden`].
-/// - If `network_passphrase` is `Some`, it must equal
-///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
-/// - If `address` is `Some`, it must be a valid strkey AND must equal the
-///   signing key's G-strkey; mismatch → [`Sep43Error::InvalidAddress`].
-///
-/// # Errors
-///
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet.
-/// - [`Sep43Error::ProtectedSigningForbidden`]: the profile selects
-///   mainnet-equivalent protections on testnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase mismatch.
-/// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
-///   or does not match the signing key.
-/// - [`Sep43Error::InvalidXdr`]: `transaction_xdr` is not a valid base64
-///   `TransactionEnvelope`, is a legacy `TxV0` envelope, or has no free place
-///   for a signature.
-/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
-/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
@@ -70,8 +17,6 @@ pub(super) async fn dispatch(
     refuse_mainnet(&profile.network_passphrase)?;
     refuse_protected(profile)?;
 
-    // The signing key is always an ed25519 G-key; resolve its G-strkey once for
-    // both the optional-address guard and the response.
     let (_, signer_address) = resolve_and_check_signer(signer, address).await?;
 
     let signed_xdr = sign_classic_transaction(

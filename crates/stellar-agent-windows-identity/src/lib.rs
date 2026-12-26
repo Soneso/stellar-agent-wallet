@@ -1,115 +1,91 @@
-//! Safe wrappers for Windows-only Win32 FFI: the process-user account SID
-//! lookup and DPAPI (`CryptProtectData`/`CryptUnprotectData`) CurrentUser-scope
-//! protect/unprotect.
+//! Safe wrappers for the Win32 calls the wallet needs.
 //!
-//! `stellar-agent-core` allows unsafe only in its seed-page allocation module.
-//! This small Windows-only crate
-//! contains the Win32 FFI these two callers need and exposes safe APIs.
+//! The unsafe code is kept here, so that the crates that use it can forbid or
+//! deny unsafe code.
 //!
-//! - `current_user_sid_string` reads the current process token's user
-//!   account SID. The SID binds approval attestations to the OS user that
-//!   created them, so an attestation blob minted by one user cannot be
-//!   replayed by another user on the same machine.
-//! - `create_owner_only_directory` creates a directory whose protected DACL
-//!   grants access to the current user only, inherited by everything created
-//!   inside it, and `admits_only_current_user` checks that a path's DACL
-//!   grants nothing to anyone else. The CLI writes its private browser
-//!   redirect file into such a directory. Both are Windows-only and have no
-//!   stub on other targets.
-//! - `dpapi_unprotect` opens DPAPI CurrentUser-scope blobs without entropy.
-//!   `dpapi_protect` seals them in Windows unit tests or with `test-helpers`.
-//!   `dpapi_protect_with_entropy` /
-//!   `dpapi_unprotect_with_entropy` add DPAPI's optional entropy, consumed
-//!   by `stellar-agent-headless-keyring`'s `dpapi` protection mode. All four calls
-//!   require access to the current user's DPAPI master key and pass
-//!   `CRYPTPROTECT_UI_FORBIDDEN` to prevent UI prompts.
-//!   Key-authenticated SSH sessions can lack master-key access; an interactive
-//!   desktop logon may help. The wallet's `headless-env` backend avoids this
-//!   dependency and requires its configured encryption key.
+//! - `current_user_sid_string` names the Windows user, so that an approval
+//!   attested by one user is not valid for another.
+//! - `create_owner_only_directory` and `admits_only_current_user` keep a file
+//!   private to the user.
+//! - `file_identity` tells whether two handles are the same file.
+//! - `dpapi_protect_with_entropy`, `dpapi_unprotect_with_entropy` and
+//!   `dpapi_unprotect` encrypt data for the user.
 //!
-//! Protect failures expose typed numeric Windows codes when available. The
-//! wallet reports `auth.keyring_platform_error` naming `CryptProtectData`.
-//! The headless keyring keeps unprotect failures detail-free, exposing no
-//! decryption reason or code to the wallet.
+//! The functions exist only on Windows.
 
-/// Errors returned by the Windows SID lookup wrapper.
+/// Why a SID, access list, directory or file identity call failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WindowsIdentityError {
-    /// A Win32 API returned failure. The code is from `GetLastError()`.
+    /// A Win32 call failed.
     #[error("{api} failed with Windows error {code}")]
     Win32 {
-        /// The Win32 API label.
+        /// The name of the call.
         api: &'static str,
-        /// The numeric `GetLastError()` value.
+        /// The Windows error code.
         code: u32,
     },
-    /// Win32 returned a null pointer where a valid pointer was required.
+    /// A Win32 call succeeded but returned a null pointer.
     #[error("{api} returned a null pointer")]
     NullPointer {
-        /// The Win32 API label.
+        /// The name of the call.
         api: &'static str,
     },
-    /// The returned SID string was not valid UTF-16.
+    /// The SID text was not valid UTF-16.
     #[error("SID string was not valid UTF-16")]
     InvalidUtf16,
-    /// A Win32 API returned a SID that is not valid or does not fit in the
-    /// data it returned.
+    /// A Win32 call returned a SID that is not valid or runs past its data.
     #[error("{api} returned an invalid SID")]
     InvalidSid {
-        /// The Win32 API label.
+        /// The name of the call.
         api: &'static str,
     },
-    /// A path passed to a Win32 API contains a NUL character.
+    /// The path contains a NUL character, where Win32 would cut it off.
     #[error("path contains a NUL character")]
     PathContainsNul,
 }
 
-/// Returns the current process token user's SID string, for example
-/// `S-1-5-21-...`.
+/// Returns the SID of the process's user, such as `S-1-5-21-...`.
 ///
 /// # Errors
 ///
-/// Returns [`WindowsIdentityError`] if any Win32 call fails or the returned SID
-/// string cannot be decoded.
+/// [`WindowsIdentityError`] when a Win32 call fails.
 #[cfg(target_os = "windows")]
 pub fn current_user_sid_string() -> Result<String, WindowsIdentityError> {
     windows::current_user_sid_string()
 }
 
-/// Creates `path` as a new directory whose DACL grants full access to the
-/// current process user only.
+/// Creates a directory whose access list admits only the current user.
 ///
-/// The DACL is protected, so nothing is inherited from the parent, and its
-/// single access-allowed ACE carries object and container inheritance, so
-/// every file and directory later created inside receives the same
-/// user-only ACE. The directory is created with that descriptor in one
-/// `CreateDirectoryW` call; there is no moment at which it exists with a
-/// broader DACL. An existing path, a symbolic link included, fails with
-/// `ERROR_ALREADY_EXISTS` and is never reused.
+/// Files and directories created inside get the same access list, and nothing is
+/// inherited from the parent. The list is set in the call that creates the
+/// directory, so there is no moment with wider access.
 ///
 /// # Errors
 ///
-/// Returns [`WindowsIdentityError`] if the SID lookup, the security-descriptor
-/// conversion, or the directory creation fails, or if `path` contains a NUL.
+/// [`WindowsIdentityError`] when a Win32 call fails or `path` contains a NUL. An
+/// existing `path`, also a link, is an error, so a directory that someone else
+/// prepared is never used.
 #[cfg(target_os = "windows")]
 pub fn create_owner_only_directory(path: &std::path::Path) -> Result<(), WindowsIdentityError> {
     windows::create_owner_only_directory(path)
 }
 
-/// Returns `true` iff the DACL of `path` holds only access-allowed ACEs for
-/// the current process user, at least one of them, and, when
-/// `require_protected` is set, is protected from inheritance.
+/// Returns whether each entry of the access list of `path` is a plain grant to the
+/// current user.
 ///
-/// Trustees are compared as binary SIDs with `EqualSid`, so the result does
-/// not depend on how a SID renders as text. A NULL or absent DACL, which
-/// grants everyone full access, and an empty DACL, which grants nothing, are
-/// refused, as is a DACL holding any ACE type other than access-allowed.
+/// With `require_protected` the list must also inherit nothing from the parent.
+///
+/// A missing list grants everyone access and gives `false`. An empty list also
+/// gives `false`. `true` means that the list names nobody else. It does not say
+/// which rights the user has, and the owner is not checked.
+///
+/// Users are compared as binary SIDs, because one SID can have several text forms.
 ///
 /// # Errors
 ///
-/// Returns [`WindowsIdentityError`] if the SID lookup or the DACL read fails,
-/// or if `path` contains a NUL.
+/// [`WindowsIdentityError`] when a Win32 call fails or `path` contains a NUL.
+/// The caller must treat an error like `false`.
 #[cfg(target_os = "windows")]
 pub fn admits_only_current_user(
     path: &std::path::Path,
@@ -118,25 +94,25 @@ pub fn admits_only_current_user(
     windows::admits_only_current_user(path, require_protected)
 }
 
-/// Errors returned by the DPAPI protect/unprotect wrappers.
+/// Why DPAPI did not seal or open a value.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DpapiError {
-    /// A DPAPI Win32 API returned failure. The code is from `GetLastError()`.
+    /// The DPAPI call failed.
     #[error("{api} failed with Windows error {code}")]
     Win32 {
-        /// The Win32 API label (`"CryptProtectData"` or `"CryptUnprotectData"`).
+        /// `CryptProtectData` or `CryptUnprotectData`.
         api: &'static str,
-        /// The numeric `GetLastError()` value.
+        /// The Windows error code.
         code: u32,
     },
-    /// DPAPI returned a null output buffer despite reporting success.
+    /// DPAPI reported success but returned no data.
     #[error("{api} reported success but returned a null buffer")]
     NullBuffer {
-        /// The Win32 API label.
+        /// The name of the call.
         api: &'static str,
     },
-    /// The input or entropy length exceeds DPAPI's `u32` length field.
+    /// The value or the entropy is longer than `u32::MAX` bytes.
     #[error("input exceeds the DPAPI maximum length")]
     InputTooLarge,
 }
@@ -158,44 +134,43 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, DpapiError> {
     dpapi::protect(plaintext, None)
 }
 
-/// Decrypts `ciphertext` previously produced by `dpapi_protect`.
+/// Decrypts a value that was sealed without entropy.
+///
+/// The returned bytes are not wiped on drop, so the caller must wrap them.
 ///
 /// # Errors
 ///
-/// Returns [`DpapiError`] if the underlying `CryptUnprotectData` call fails
-/// (including the fail-closed case of a corrupted or tampered blob: DPAPI
-/// blobs carry their own integrity protection, and a modified blob fails to
-/// unprotect rather than silently returning altered plaintext).
+/// [`DpapiError`] when the value is damaged, was sealed with entropy or by
+/// another user, or the user's master key is out of reach.
 #[cfg(target_os = "windows")]
 pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, DpapiError> {
     dpapi::unprotect(ciphertext, None)
 }
 
-/// Encrypts `plaintext` as `dpapi_protect` does, with `entropy` as DPAPI's
-/// optional entropy.
+/// Encrypts `plaintext` so that only the current user can open it, with the same
+/// `entropy`.
 ///
-/// The blob opens only through [`dpapi_unprotect_with_entropy`] with the same
-/// `entropy`, so a caller that passes what a value is stored under binds the
-/// blob to that place.
+/// Pass the name a value is stored under as `entropy`. A value moved to another
+/// name then does not open. The entropy is no protection against the same user: a
+/// process that knows it and can reach the master key can decrypt.
 ///
 /// # Errors
 ///
-/// Returns [`DpapiError`] if the underlying `CryptProtectData` call fails, or
-/// [`DpapiError::InputTooLarge`] when either input exceeds DPAPI's length
-/// field.
+/// [`DpapiError`] when the user's DPAPI master key is out of reach, as it can be
+/// in an SSH session with key authentication, or an input is too long.
 #[cfg(target_os = "windows")]
 pub fn dpapi_protect_with_entropy(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, DpapiError> {
     dpapi::protect(plaintext, Some(entropy))
 }
 
-/// Decrypts `ciphertext` produced by [`dpapi_protect_with_entropy`] with the
-/// same `entropy`.
+/// Decrypts a value of [`dpapi_protect_with_entropy`].
+///
+/// The returned bytes are not wiped on drop, so the caller must wrap them.
 ///
 /// # Errors
 ///
-/// Returns [`DpapiError`] if the underlying `CryptUnprotectData` call fails,
-/// which includes an `entropy` other than the one the blob was sealed with and
-/// a blob sealed with no entropy.
+/// [`DpapiError`] when the value is damaged, was sealed with other entropy or
+/// none or by another user, or the user's master key is out of reach.
 #[cfg(target_os = "windows")]
 pub fn dpapi_unprotect_with_entropy(
     ciphertext: &[u8],
@@ -204,9 +179,11 @@ pub fn dpapi_unprotect_with_entropy(
     dpapi::unprotect(ciphertext, Some(entropy))
 }
 
-/// Reads the volume serial number and the 64-bit file index of the file behind
-/// an open handle, which together identify the file on its volume
-/// independently of its path.
+/// Returns the volume serial number and file index of an open file.
+///
+/// On NTFS, two open handles with equal values are the same file, whatever its
+/// path. Compare only while both are open, because Windows can reuse the index of
+/// a deleted file.
 ///
 /// # Errors
 ///
@@ -216,8 +193,7 @@ pub fn file_identity(file: &std::fs::File) -> Result<(u32, u64), WindowsIdentity
     windows::file_identity(file)
 }
 
-// The Win32 FFI is the only place in the crate that needs unsafe; the workspace
-// `unsafe_code = "deny"` lint stays in force everywhere else.
+// Unsafe code is allowed in this module and in `dpapi` only.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows {
@@ -248,7 +224,6 @@ mod windows {
 
     use super::WindowsIdentityError;
 
-    /// See [`super::file_identity`].
     pub(super) fn file_identity(file: &std::fs::File) -> Result<(u32, u64), WindowsIdentityError> {
         // SAFETY: BY_HANDLE_FILE_INFORMATION contains integer fields and
         // FILETIME values, for which all-zero bytes are valid.
@@ -264,8 +239,7 @@ mod windows {
         ))
     }
 
-    /// Owns a `LocalAlloc`-backed allocation returned by a Win32 API and
-    /// releases it with `LocalFree` exactly once, on drop.
+    /// Memory that Win32 allocated, released with `LocalFree` on drop.
     struct LocalAllocation(*mut c_void);
 
     impl Drop for LocalAllocation {
@@ -281,7 +255,6 @@ mod windows {
         }
     }
 
-    /// `path` as a NUL-terminated UTF-16 string.
     fn wide_path(path: &Path) -> Result<Vec<u16>, WindowsIdentityError> {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
@@ -291,7 +264,6 @@ mod windows {
         Ok(wide)
     }
 
-    /// Converts `sddl` into a self-relative security descriptor.
     fn security_descriptor_from_sddl(sddl: &str) -> Result<LocalAllocation, WindowsIdentityError> {
         let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -342,7 +314,6 @@ mod windows {
         Ok(())
     }
 
-    /// Reads the DACL part of the security descriptor of `path`.
     fn path_security_descriptor(path: &Path) -> Result<LocalAllocation, WindowsIdentityError> {
         let wide = wide_path(path)?;
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -404,15 +375,13 @@ mod windows {
         Ok(dacl.admits_only(user, require_protected))
     }
 
-    /// The smallest SID: revision, sub-authority count and the six-byte
-    /// identifier authority, without a sub-authority.
+    /// A SID without sub-authorities: revision, count and six authority bytes.
     const MIN_SID_LEN: usize = 8;
 
-    /// A SID copied into an owned buffer.
+    /// A copied SID.
     ///
-    /// [`Sid::copy_from`] is the only constructor and validates the SID, so
-    /// the buffer always starts with a valid SID. The buffer is `u32`-backed
-    /// because the SID's sub-authorities are DWORDs.
+    /// [`Sid::copy_from`] validates it, so the buffer always starts with a valid SID.
+    /// The elements are `u32` because a SID's sub-authorities are.
     pub(super) struct Sid(Vec<u32>);
 
     impl Sid {
@@ -454,8 +423,6 @@ mod windows {
             self.0.as_ptr().cast_mut().cast::<c_void>()
         }
 
-        /// Returns `true` iff `self` and `other` are the same SID, as
-        /// `EqualSid` decides.
         pub(super) fn equals(&self, other: &Self) -> bool {
             // SAFETY: both buffers hold a valid SID (the `Sid` invariant) and
             // live for the call; `EqualSid` only reads them.
@@ -497,19 +464,14 @@ mod windows {
         }
     }
 
-    /// A DACL as the access check judges it.
     pub(super) struct Dacl {
-        /// The descriptor's `SE_DACL_PROTECTED` control bit: the DACL
-        /// inherits no ACE from the parent.
+        /// The list inherits nothing from the parent.
         pub(super) protected: bool,
-        /// The ACEs in order; `None` for a NULL or absent DACL, which grants
-        /// everyone full access.
+        /// `None` when there is no list, which grants everyone access.
         pub(super) entries: Option<Vec<AceEntry>>,
     }
 
-    /// One ACE of a [`Dacl`].
     pub(super) struct AceEntry {
-        /// The ACE type, for example `ACCESS_ALLOWED_ACE_TYPE`.
         pub(super) ace_type: u8,
         /// The inheritance flags, for example `OBJECT_INHERIT_ACE` or
         /// `INHERITED_ACE`.
@@ -518,18 +480,12 @@ mod windows {
         /// The access mask of an access-allowed ACE; zero for other types.
         #[cfg(test)]
         pub(super) mask: u32,
-        /// The trustee of an access-allowed ACE; `None` for other types and
-        /// for an ACE whose trustee is not a valid SID.
+        /// `None` for an entry that is not a plain grant or has no valid SID.
         pub(super) trustee: Option<Sid>,
     }
 
     impl Dacl {
-        /// Returns `true` iff the DACL holds at least one ACE, every ACE is
-        /// an access-allowed ACE whose trustee is `user`, and, when
-        /// `require_protected` is set, the DACL is protected.
-        ///
-        /// A NULL or absent DACL grants everyone full access and an empty
-        /// DACL grants nothing; both are refused.
+        /// The rule of [`super::admits_only_current_user`].
         fn admits_only(&self, user: &Sid, require_protected: bool) -> bool {
             if require_protected && !self.protected {
                 return false;
@@ -703,7 +659,6 @@ mod windows {
         }
     }
 
-    /// Reads the current process token's user SID.
     pub(super) fn current_user_sid() -> Result<Sid, WindowsIdentityError> {
         let mut token: HANDLE = null_mut();
         // SAFETY: `GetCurrentProcess` returns the current pseudo-handle and
@@ -833,9 +788,8 @@ mod windows {
     }
 }
 
-/// DPAPI CurrentUser-scope protect/unprotect. The Win32 FFI is the only place
-/// in this module that needs unsafe; the workspace `unsafe_code = "deny"`
-/// lint stays in force everywhere else.
+// Each call passes `CRYPTPROTECT_UI_FORBIDDEN`, so DPAPI fails where it would
+// show a prompt. A service has nobody to answer one.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod dpapi {
@@ -849,8 +803,8 @@ mod dpapi {
 
     use super::DpapiError;
 
-    /// Wraps a `LocalAlloc`-backed `CRYPT_INTEGER_BLOB` output buffer, freeing
-    /// it with `LocalFree` on drop.
+    /// Memory that DPAPI allocated. It can hold plaintext, so it is wiped before it
+    /// is released on drop.
     struct OutBlob(CRYPT_INTEGER_BLOB);
 
     impl Default for OutBlob {
@@ -879,8 +833,6 @@ mod dpapi {
         }
     }
 
-    /// Copies a `CRYPT_INTEGER_BLOB`'s bytes into an owned `Vec<u8>`.
-    ///
     /// # Safety
     ///
     /// `blob.pbData` must be non-null and point to at least `blob.cbData`
@@ -890,10 +842,8 @@ mod dpapi {
         unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec()
     }
 
-    /// Borrows `bytes` as a DPAPI input blob.
-    ///
-    /// DPAPI does not mutate an input blob despite the non-const pointer in
-    /// its type; casting away const matches the documented Win32 contract.
+    /// `bytes` as a DPAPI input. The pointer type is mutable, but DPAPI only reads
+    /// an input.
     fn input_blob(bytes: &[u8]) -> Result<CRYPT_INTEGER_BLOB, DpapiError> {
         Ok(CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(bytes.len()).map_err(|_| DpapiError::InputTooLarge)?,
@@ -901,7 +851,6 @@ mod dpapi {
         })
     }
 
-    /// The optional-entropy pointer DPAPI takes: null for no entropy.
     fn entropy_ptr(entropy: Option<&CRYPT_INTEGER_BLOB>) -> *const CRYPT_INTEGER_BLOB {
         entropy.map_or(null(), std::ptr::from_ref)
     }
@@ -969,9 +918,6 @@ mod dpapi {
             )
         };
         if ok == 0 {
-            // A tampered/corrupted blob surfaces here as an ordinary Win32
-            // failure (DPAPI blobs are self-authenticating): the fail-closed
-            // path callers rely on.
             // SAFETY: `GetLastError` has no preconditions.
             let code = unsafe { GetLastError() };
             return Err(DpapiError::Win32 {

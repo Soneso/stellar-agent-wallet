@@ -1,44 +1,32 @@
-//! Recursive `ClaimPredicate` evaluation against a Unix timestamp.
+//! Evaluates a `ClaimPredicate` at a Unix time and derives its time bounds.
 //!
-//! [`evaluate`] decides whether a [`stellar_xdr::ClaimPredicate`] is
-//! satisfied at a given point in time. `derive_window` extracts the
-//! claimability time window `[valid_from, valid_until]` that is exactly
-//! representable from the predicate's boolean structure, when one exists.
+//! # Refused forms
 //!
-//! # Fail-closed forms
+//! [`evaluate`] returns [`ClaimError::PredicateUnsupported`] when it reaches a
+//! form that stellar-core never stores in an entry:
 //!
-//! [`evaluate`] and `derive_window` both refuse (`evaluate` returns
-//! [`ClaimError::PredicateUnsupported`]; `derive_window` returns `None` for
-//! the affected bound) rather than guess at the following forms:
+//! - `BeforeRelativeTime`. stellar-core converts it to an absolute time when it
+//!   creates the entry (CAP-23), so the reference point is unknown here.
+//! - `Not` without an inner predicate.
+//! - `And` or `Or` with fewer than two sub-predicates.
+//! - Nesting deeper than `MAX_PREDICATE_DEPTH`.
 //!
-//! - `BeforeRelativeTime`: stellar-core normalizes a relative predicate to an
-//!   absolute one at `ClaimableBalanceEntry` creation time (CAP-23); a
-//!   *stored* entry carrying `BeforeRelativeTime` is out of protocol
-//!   contract and is refused rather than evaluated against an assumed
-//!   reference point.
-//! - `Not(None)`: the XDR schema allows a `Not` predicate with no inner
-//!   predicate; this has no defined truth value.
-//! - `And` / `Or` with fewer than 2 sub-predicates: the XDR schema allows
-//!   `VecM<ClaimPredicate, 2>` of length 0 or 1, which stellar-core never
-//!   produces; treated as malformed input.
-//! - Nesting beyond `MAX_PREDICATE_DEPTH`: defense in depth. XDR decode
-//!   in `stellar-agent-network` already bounds recursion via
-//!   `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`; this explicit bound
-//!   protects the evaluator independently of that decode-time limit.
+//! Like stellar-core, `And` stops at the first unsatisfied sub-predicate and
+//! `Or` at the first satisfied one. A refused form behind that point has no effect.
 
 use serde::{Deserialize, Serialize};
 use stellar_xdr::ClaimPredicate;
 
 use crate::error::ClaimError;
 
-/// Maximum recursion depth the evaluator descends before refusing with
-/// [`ClaimError::PredicateUnsupported`].
+/// The deepest nesting level that is evaluated; the root is level 0.
 ///
-/// Defense in depth alongside `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`
-/// (500), which already bounds recursion at XDR-decode time in `stellar-agent-network`.
+/// stellar-core stores at most four levels. The bound keeps the recursion
+/// short for an entry that a dishonest endpoint invents, because XDR decoding
+/// alone allows `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH` levels.
 const MAX_PREDICATE_DEPTH: u32 = 64;
 
-/// The verdict of evaluating a [`ClaimPredicate`] against a point in time.
+/// Whether a predicate holds at the evaluated time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateVerdict {
     /// The predicate is satisfied at the evaluated time.
@@ -48,35 +36,31 @@ pub enum PredicateVerdict {
 }
 
 impl PredicateVerdict {
-    /// Returns `true` when the verdict is [`PredicateVerdict::Satisfied`].
     #[must_use]
     pub(super) fn is_satisfied(self) -> bool {
         matches!(self, Self::Satisfied)
     }
 }
 
-/// The claimability time window derivable from a predicate's boolean
-/// structure.
+/// The time bounds that a predicate is known to require, in Unix seconds.
 ///
-/// Each bound is `None` when it is not exactly derivable through the
-/// predicate's structure. Callers must not treat `None` as "unbounded" for
-/// display purposes without noting the derivation was inexact.
+/// `None` means that no bound is known, not that the time is unbounded. A time
+/// inside the window can still be unclaimable: an `And` contributes only the
+/// bounds of the sub-predicates that have some.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClaimabilityWindow {
-    /// The earliest Unix time at which the predicate becomes satisfied, when
-    /// exactly derivable (from a `Not(BeforeAbsoluteTime(t))` lower bound).
+    /// The predicate is not satisfied before this time.
     pub valid_from: Option<u64>,
-    /// The Unix time at which the predicate stops being satisfied, when
-    /// exactly derivable (from a `BeforeAbsoluteTime(t)` upper bound).
+    /// The predicate is not satisfied at or after this time.
     pub valid_until: Option<u64>,
 }
 
-/// Evaluates `predicate` against `now` (a Unix timestamp).
+/// Evaluates `predicate` at `now`, in Unix seconds.
 ///
 /// # Errors
 ///
-/// Returns [`ClaimError::PredicateUnsupported`] for the fail-closed forms
-/// documented at the module level.
+/// Returns [`ClaimError::PredicateUnsupported`] when the evaluation reaches a
+/// refused form of the [module documentation](self).
 pub fn evaluate(predicate: &ClaimPredicate, now: u64) -> Result<PredicateVerdict, ClaimError> {
     let satisfied = evaluate_depth(predicate, now, 0)?;
     Ok(if satisfied {
@@ -140,10 +124,7 @@ fn evaluate_depth(predicate: &ClaimPredicate, now: u64, depth: u32) -> Result<bo
         },
 
         ClaimPredicate::BeforeAbsoluteTime(t) => {
-            // Compare in i128 so the u64 `now` and i64 `t` (which may be
-            // negative or exceed i64::MAX when reinterpreted, though the
-            // protocol never produces a negative absBefore in practice) never
-            // require a lossy cast in either direction.
+            // `i128` holds both the `u64` and the `i64` without a lossy cast.
             Ok(i128::from(now) < i128::from(*t))
         }
 
@@ -156,21 +137,14 @@ fn evaluate_depth(predicate: &ClaimPredicate, now: u64, depth: u32) -> Result<bo
     }
 }
 
-/// Extracts the claimability window `[valid_from, valid_until]` exactly
-/// derivable from `predicate`'s boolean structure.
+/// Derives the time bounds of `predicate`.
 ///
-/// Returns [`ClaimabilityWindow::default`] (both bounds `None`) for any
-/// structure not covered below, most notably `Or`, whose union of windows
-/// is generally not itself a single interval.
-///
-/// Derivable forms:
-/// - `BeforeAbsoluteTime(t)` with `t > 0` → `valid_until = Some(t)`.
-/// - `Not(Some(BeforeAbsoluteTime(t)))` with `t > 0` → `valid_from = Some(t)`
-///   (since `Not(now < t)` is `now >= t`).
-/// - `And(preds)` → the intersection of each sub-predicate's derivable
-///   window: `valid_from` is the maximum of the sub-windows' `valid_from`
-///   values present, `valid_until` is the minimum of the sub-windows'
-///   `valid_until` values present.
+/// It never refuses: a form without a known bound gives `None`. [`evaluate`]
+/// refuses the malformed forms that it reaches. `Or` gives no
+/// bound, because the union of two windows is in general not one interval.
+/// `And` gives the latest start and the earliest end. The start can lie at or
+/// after the end, and then the predicate is never satisfied. A time of zero or
+/// less gives no bound.
 #[must_use]
 pub(super) fn derive_window(predicate: &ClaimPredicate) -> ClaimabilityWindow {
     derive_window_depth(predicate, 0)

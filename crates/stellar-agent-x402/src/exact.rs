@@ -1,105 +1,59 @@
-//! Exact Stellar scheme orchestrator: constructs a signed SAC `transfer`
-//! payment payload compatible with the x402 v2 `PAYMENT-SIGNATURE` wire format.
+//! Builds and signs one `exact` payment on Stellar.
 //!
-//! # Flow
+//! # Steps of a payment
 //!
-//! ```text
-//! 1. Validate requirements
-//! 2. Endpoint identity (`getNetwork`), payee protocol check, and shared
-//!    operational readiness (`getHealth` + `getLedgers` close-time check)
-//!    under one cumulative 30-second pre-send budget intersected with
-//!    `identity_deadline`
-//! 3. Build SAC transfer InvokeHostFunction
-//! 4. Bounded `simulateTransaction` under the preparation budget: restoration,
-//!    fee bounds, transaction data, exactly one result, and the payer
-//!    authorization against the built transfer; harvest the nonce and
-//!    `latest_ledger`; compute `signature_expiration_ledger` (window of 1 to
-//!    60 ledgers)
-//! 5. Bounded cross-check witness: when the payment's value requires it, the
-//!    oracle simulates the same unsigned envelope and the answers are compared;
-//!    later shared operational readiness on the payment's client; ledger
-//!    consistency; on protected/mainnet paths, a pre-mint `getLatestLedger`
-//!    headroom check (`>= 6` ledgers, counted from the highest ledger observed
-//!    for the payment) and observation-time send-by check
-//!    (`send_by_ms > now_ms`), then uncancelled resolver mint guarded
-//!    immediately before post-resolver budget and send-by checks
-//! 6. Recheck original preparation deadline and `send_by_ms` after persistence
-//!    and pre-sign callbacks return; set expiration on the auth entry; sign
-//!    through SEP-43
-//! 7. Post-sign phase bounded by `min(phase_start + submit_timeout, send_by)`:
-//!    on protected/mainnet paths, one post-sign `getLatestLedger` headroom
-//!    check, counted from the highest ledger observed for the payment, before
-//!    `before_transmit`; wall-clock send-by recheck; caller's
-//!    `before_transmit`, intent consumption, and exposure
-//! 8. Bounded re-simulation with signed auth (mandatory footprint refresh),
-//!    rechecking the unchanged wall-clock `send_by_ms` immediately before the
-//!    first transmission and every busy retry: restoration, fee bounds,
-//!    transaction data, no authorization other than the signed entry, ledger
-//!    consistency
-//! 9. Build + serialize final TransactionEnvelope to base64 XDR; wall-clock
-//!    send-by recheck before returning payload (no ledger read after exposure)
-//! 10. Wrap in PaymentPayload; return it with the cross-check outcome
-//! ```
+//! 1. Check the requirements without a request.
+//! 2. Check the endpoint: its network, its support for the payee's address
+//!    form, and its readiness. A wrong or stale endpoint gets no simulation.
+//! 3. Build the token transfer and simulate it unsigned. The answer supplies
+//!    the nonce and the ledger from which the signature's expiration counts.
+//! 4. Let a second endpoint, the oracle, confirm the answer when that is
+//!    required. Check the readiness again, and that enough ledgers remain.
+//! 5. For an authorized payment, create the intent authorization.
+//! 6. Run the caller's hook before the signature, then sign the entry.
+//! 7. Check the time again, because signing can take long: an authorized payment
+//!    needs six remaining ledgers, and every payment must be before its send-by
+//!    time and the deadline of this phase. Then run the caller's
+//!    `before_transmit`. An authorized payment then consumes its intent and runs
+//!    the `expose` hook.
+//! 8. Simulate the transfer with the signed entry. Checking a signature can
+//!    touch more ledger entries than the unsigned simulation listed, and the
+//!    network rejects a transaction that leaves its listed entries.
+//! 9. Build the final envelope with the resources of step 8. An authorized
+//!    payment gets its release authorization.
 //!
-//! The flow matches the @x402/stellar reference implementation. The
-//! re-simulation in step 8 is the first time the signed authorization leaves
-//! the wallet, to the configured RPC. The transmit gate in step 7 is the last
-//! point at which the caller can withhold it.
+//! The requests of steps 2 to 6 have until the earlier of 30 seconds and the
+//! caller's `identity_deadline`. The requests of steps 7 to 9 have until the
+//! earlier of the caller's timeout and the send-by time, which is fixed before
+//! the signature and never extended. A hook or a store access can run past a
+//! deadline; the next check then refuses the payment.
 //!
-//! The library checks the primary endpoint's identity before simulation.
-//! It uses the same primary client for both simulations.
-//! Nothing is signed unless the first answer holds exactly one unsigned payer
-//! authorization for the transfer built in step 3, with no nested calls. The
-//! nonce, the `latest_ledger`, the resource data, and the fee come from that
-//! endpoint.
+//! # What leaves the wallet, and what it covers
 //!
-//! # Two authority paths
+//! The payer signs only the transfer that the wallet built, never an
+//! invocation from an answer. The nonce, the expiration ledger, the fee and
+//! the resources rest on the primary endpoint; the oracle supplies none of them.
 //!
-//! [`create_payment`], [`create_payment_with_pre_sign`], and
-//! [`create_payment_with_pre_sign_and_timeout`] sign a non-mainnet payment.
-//! The caller passes the payment's client and a prepared [`SorobanCrossCheck`],
-//! both built from the operator's profile, and the crate builds no client.
-//! Auth-entry signing goes through `stellar_agent_sep43::sign_soroban_auth_entry`.
+//! Step 8 sends the signed entry to the primary endpoint. From then on that
+//! endpoint can have the transfer executed until the entry expires, and the
+//! wallet cannot withdraw it. `before_transmit` is therefore the last common hook
+//! that can record or refuse a payment. An authorized payment has `expose` after
+//! it.
 //!
-//! [`create_payment_authorized`] and [`X402CheckedProofs::create_payment_with_timeout`]
-//! accept a checked testnet context in both builds. A mainnet context requires
-//! `mainnet-write`. The library verifies that the primary RPC serves the
-//! context's chain before the first simulation.
+//! # Two kinds of entry function
 //!
-//! Use `create_payment_with_timeout` to reuse your primary client and persist
-//! the final `send_by_ms` in the `before_sign` callback. The free function
-//! builds its primary client from the context and uses a 60-second timeout
-//! after signing. It enforces the deadline in memory without checking a
-//! stored deadline. When the payment requires a witness, the library builds
-//! the clients for the comparison from the checked context.
+//! [`create_payment`], [`create_payment_with_pre_sign`] and
+//! [`create_payment_with_pre_sign_and_timeout`] refuse mainnet and use the
+//! clients that the caller passes. The oracle is asked only when the value of
+//! the payment requires it.
 //!
-//! The library waits for the resolver even if the preparation deadline
-//! passes. If the resolver returns an authorization, the library guards it
-//! and checks the deadline before signing. It consumes the intent before
-//! sending the signed simulation. If the operation fails or is cancelled,
-//! the guard attempts to invalidate an authorization that is still open.
-//! A signed intent keeps its debit, even when it was never sent. No ledger
-//! read runs after exposure.
-//!
-//! Consume the returned release authorization before releasing the payload.
-//! Withhold it at or after `AuthorizedPayment.send_by_ms`.
-//! When you withhold the payload, invalidate the release authorization with
-//! [`stellar_agent_network::checked::resolve::invalidate_unconsumed`].
-//!
-//! When the payment's value requires the cross-check witness, the oracle
-//! simulates the same unsigned envelope before anything is signed. Its answer
-//! must hold the same authorization entries apart from the nonce and the
-//! expiration, a resource fee within the ceiling, and a ledger no more than
-//! two behind the primary's and before the signature expiration. That is
-//! independent evidence that the transfer simulates and that the ledger the
-//! expiration derives from is current. The oracle's answer is never signed and
-//! never replaces the primary's; the payload carries the primary's nonce and
-//! resource data.
-//!
-//! Authorized payments require an oracle on both chains. Below the
-//! simulation threshold the library checks the oracle's `getLatestLedger`
-//! answer against the same ledger bounds. Standard testnet payments use
-//! the oracle only when they require a witness.
+//! [`create_payment_authorized`] and
+//! [`X402CheckedProofs::create_payment_with_timeout`] need the proofs of a
+//! protected profile. They accept testnet in every build and mainnet only with
+//! the feature `mainnet-write`. The oracle must confirm at least the ledger of
+//! every payment. The signing call claims the intent before it reads the key,
+//! and from then on the amount stays counted against the spending limits, even
+//! when a later step fails.
 
 use std::time::Duration;
 
@@ -149,42 +103,31 @@ use crate::sac_transfer::{
 };
 use crate::wire::{ExactStellarPayloadV2, PaymentPayload, PaymentRequirements};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Longest validity, in seconds, the wallet signs a payment authorization for.
+/// The longest validity that the wallet signs, in seconds of estimated ledger
+/// time.
 ///
-/// `maxTimeoutSeconds` names a maximum, so a shorter signed validity meets it.
-/// A larger value is clamped to this one, which bounds the signature window
-/// at 60 ledgers.
+/// `maxTimeoutSeconds` is a maximum, so a shorter validity still meets it. The
+/// limit bounds the time in which a signed entry can be executed.
 const MAX_SIGNED_VALIDITY_SECONDS: u32 = 300;
 
-/// Detail returned when `PaymentRequirements::asset` is not a C-strkey.
 const ASSET_C_STRKEY_DETAIL: &str = "the asset must be a canonical C-strkey (contract)";
 
-/// Default post-sign timeout applied by [`create_payment`],
-/// [`create_payment_with_pre_sign`], and `create_payment_authorized`.
+/// The timeout of the requests after the signature when the caller gives none.
 const DEFAULT_POST_SIGN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Minimum ledger headroom (`expiration_ledger - latest_ledger`) required on
-/// protected/mainnet payments before mint and before signed transmission.
+/// The ledgers that must remain before the expiration of an authorized payment.
 const PROTECTED_HEADROOM_LEDGERS: u32 = 6;
 
-/// Estimated ledger close interval in milliseconds used to derive the
-/// observation-time wall-clock send-by bound.
 const LEDGER_ESTIMATE_MS: u64 = (ESTIMATED_LEDGER_CLOSE_SECONDS as u64) * 1_000;
 
-/// Protected/mainnet send margin in milliseconds subtracted from the estimated
-/// remaining ledger lifetime when computing the observation-time send-by bound.
+/// The part of the remaining ledger time that an authorized payment leaves
+/// unused, so that the facilitator can still submit before the expiration.
 const PROTECTED_SEND_MARGIN_MS: u64 = 30_000;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Transmit gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The gate can observe the signed RPC attempt and a later envelope build,
-/// even if payment construction fails before it can return the payload.
+/// Tells the caller how far the transmission of a signed payment got.
+///
+/// It stays readable when the payment fails after the signed entry may have been
+/// sent and no payload is returned.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PaymentTransmission {
     ledger: std::sync::OnceLock<u32>,
@@ -192,7 +135,10 @@ pub struct PaymentTransmission {
 }
 
 impl PaymentTransmission {
-    /// Returns evidence only once the signed simulation starts.
+    /// Returns `None` until the wallet is about to send the signed entry, and then
+    /// the expiration ledger and, once it is built, the envelope hash.
+    ///
+    /// `Some` does not show that the endpoint received the entry.
     pub fn request(&self) -> Option<stellar_agent_core::error::SignedRequest> {
         Some(stellar_agent_core::error::SignedRequest {
             ledger: Some(*self.ledger.get()?),
@@ -201,121 +147,76 @@ impl PaymentTransmission {
     }
 }
 
-/// The signed authorization [`create_payment`] is about to transmit, as its
-/// transmit gate sees it.
+/// The signed payment that is about to be sent, for the caller's gate.
 ///
-/// Every field describes the payload that leaves the wallet in the signed
-/// re-simulation. A caller records it durably before returning `Ok` from the
-/// gate. The struct carries no signature bytes and no key material.
+/// It holds no signature and no key. Record it durably before the gate returns
+/// `Ok`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuthorizationToTransmit<'a> {
-    /// Set at the first signed simulation, after the gate, exposure and deadline checks.
+    /// Shows later whether the signed entry may have been sent. Keep a clone of the
+    /// `Arc`.
     pub transmission: &'a std::sync::Arc<PaymentTransmission>,
-    /// x402 wire network of the signed authorization, bound to the active profile.
+    /// x402 network name.
     pub network: &'a str,
-    /// x402 scheme of the signed authorization; always `exact`.
+    /// Payment scheme; always `exact`.
     pub scheme: &'a str,
-    /// Payer G-strkey whose key signed the authorization.
+    /// G-strkey of the account that signed.
     pub payer: &'a str,
-    /// Recipient address the SAC `transfer` pays.
+    /// Strkey of the recipient, with its mux id.
     pub pay_to: &'a str,
-    /// SAC contract C-strkey of the transferred asset.
+    /// C-strkey of the token contract.
     pub asset: &'a str,
-    /// Transferred amount in the asset's atomic units.
+    /// Amount in the smallest units of the token.
     pub amount: i128,
-    /// Ledger after which the signed authorization stops being valid.
+    /// Last ledger at which the network accepts the signature.
     pub signature_expiration_ledger: u32,
-    /// The cross-check witness obtained before signing, when the payment's
-    /// value required one.
+    /// The oracle's confirmation of the simulation, when one was required.
     pub cross_check: Option<&'a CrossCheckWitness>,
-    /// The operation attempt the payment sends, when it runs under an
-    /// operation record.
+    /// The attempt that the `before_sign` hook returned.
     pub operation: Option<stellar_agent_network::OperationAttempt>,
-    /// This ID identifies the authorization used to sign the entries.
-    /// Payments without a stored authorization carry `None`.
+    /// The intent authorization of an authorized payment.
     pub authorization_id: Option<stellar_agent_network::checked::AuthorizationId>,
-    /// SHA-256 over the XDR of the signed authorization entries.
+    /// SHA-256 of the XDR vector of the signed authorization entries.
     pub signed_entries_sha256: [u8; 32],
 }
 
-/// A signed payment and the cross-check outcome of its construction.
+/// A signed payment and the result of the comparison with the oracle.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CreatedPayment {
-    /// The signed x402 payment payload.
+    /// The payload for the `PAYMENT-SIGNATURE` header.
     pub payload: PaymentPayload,
-    /// The cross-check outcome: passed with the oracle's witness, skipped,
-    /// or not required.
+    /// Whether the oracle confirmed the simulation.
     pub cross_check: CrossCheckOutcome,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// validate_requirements
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks `requirements` against the wallet's local rules and returns the
-/// transfer amount in atomic units.
+/// Checks the requirements of a testnet payment and returns the amount in the
+/// smallest units of the token.
 ///
-/// The check sends no request and touches no key, so a host can run it before
-/// it admits the payment against a spending window. [`create_payment`] runs it
-/// again on the requirements it receives.
+/// It sends no request and reads no key. Run it before the payment is counted
+/// against a spending limit, so that invalid requirements use up nothing.
+/// [`create_payment`] runs it again.
 ///
-/// The checks run in this order:
-///
-/// 1. `scheme` is `exact`.
-/// 2. `network` is `stellar:testnet` or `stellar:pubnet`, and its passphrase
-///    equals `profile_passphrase`.
-/// 3. Neither the passphrase nor `rpc_url` is mainnet.
-/// 4. `asset` is a C-strkey.
-/// 5. `extra.areFeesSponsored` is the JSON boolean `true`.
-/// 6. `amount` is an integer string above zero that fits `i128`.
-/// 7. `payTo` is a G-, C-, M-, or W-strkey.
-/// 8. `maxTimeoutSeconds` is at least one. A value above 300 is accepted, and
-///    [`create_payment`] signs a validity of 300 seconds for it.
-///
-/// A C-strkey `asset` is a contract address; the check does not establish
-/// that the contract is a Stellar Asset Contract.
+/// It does not show that `asset` is a token contract. A `maxTimeoutSeconds`
+/// above 300 is accepted, and the signature is then valid for 60 ledgers, as for
+/// 300.
 ///
 /// # Errors
 ///
-/// - [`X402Error::UnsupportedScheme`]: `scheme` is not `"exact"`.
-/// - [`X402Error::UnsupportedNetwork`]: `network` is not in
-///   `{stellar:pubnet, stellar:testnet}`.
-/// - [`X402Error::NetworkPassphraseMismatch`]: the network's passphrase is
-///   not `profile_passphrase`.
-/// - [`X402Error::MainnetSigningForbidden`]: the passphrase is mainnet, or
-///   `rpc_url` matches a mainnet host pattern.
-/// - [`X402Error::InvalidAssetAddress`]: `asset` is not a valid C-strkey.
-/// - [`X402Error::FeesNotSponsored`]: `extra.areFeesSponsored` is not `true`.
-/// - [`X402Error::AmountConversion`]: `amount` is not a positive `i128`.
-/// - [`X402Error::InvalidRecipientAddress`]: `payTo` is not a G-, C-, M-,
-///   or W-strkey.
-/// - [`X402Error::InvalidPaymentRequired`]: `maxTimeoutSeconds` is zero.
+/// Returns the first refusal, in this order:
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_x402::exact::validate_requirements;
-/// use stellar_agent_x402::wire::PaymentRequirements;
-///
-/// let requirements = PaymentRequirements {
-///     scheme: "exact".to_owned(),
-///     network: "stellar:testnet".to_owned(),
-///     asset: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_owned(),
-///     amount: "1000000".to_owned(),
-///     pay_to: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-///     max_timeout_seconds: 300,
-///     extra: serde_json::json!({ "areFeesSponsored": true }),
-/// };
-/// let amount = validate_requirements(
-///     &requirements,
-///     "Test SDF Network ; September 2015",
-///     "https://soroban-testnet.stellar.org",
-/// )
-/// .unwrap();
-/// assert_eq!(amount, 1_000_000);
-/// ```
+/// - [`X402Error::UnsupportedScheme`]
+/// - [`X402Error::UnsupportedNetwork`]
+/// - [`X402Error::NetworkPassphraseMismatch`] when the network is not the one
+///   of `profile_passphrase`
+/// - [`X402Error::MainnetSigningForbidden`] for the mainnet passphrase or an
+///   `rpc_url` that looks like a mainnet endpoint
+/// - [`X402Error::InvalidAssetAddress`]
+/// - [`X402Error::FeesNotSponsored`]
+/// - [`X402Error::AmountConversion`]
+/// - [`X402Error::InvalidRecipientAddress`]
+/// - [`X402Error::InvalidPaymentRequired`] for a `maxTimeoutSeconds` of zero
 pub fn validate_requirements(
     requirements: &PaymentRequirements,
     profile_passphrase: &str,
@@ -324,10 +225,14 @@ pub fn validate_requirements(
     validate_requirements_inner(requirements, profile_passphrase, Some(rpc_url))
 }
 
-/// Validates a payment without accessing keys, storage, or a network endpoint.
+/// Does the checks of [`validate_requirements`] without the mainnet refusal.
+///
+/// Use it for a payment that carries its own authorization for the chain.
 ///
 /// # Errors
-/// Refuses scheme, network, asset, sponsorship, amount, recipient, or timeout errors.
+///
+/// Returns the errors of [`validate_requirements`] except
+/// [`X402Error::MainnetSigningForbidden`].
 pub fn validate_requirements_for_payment(
     requirements: &PaymentRequirements,
     profile_passphrase: &str,
@@ -344,15 +249,11 @@ fn validate_requirements_inner(
         return Err(X402Error::UnsupportedScheme);
     }
 
-    // The x402 wire says "stellar:pubnet" where the wallet's CAIP-2 says
-    // "stellar:mainnet"; the passphrase is the common ground.
     let network_passphrase = x402_network_to_passphrase(&requirements.network)?;
     if network_passphrase != profile_passphrase {
         return Err(X402Error::NetworkPassphraseMismatch);
     }
 
-    // A mainnet passphrase or a mainnet-pattern endpoint never reaches the
-    // signer or the endpoint.
     if let Some(rpc_url) = mainnet_check_rpc_url {
         refuse_mainnet_write(network_passphrase, rpc_url).map_err(|_| {
             X402Error::MainnetSigningForbidden {
@@ -363,15 +264,12 @@ fn validate_requirements_inner(
 
     parse_c_strkey(&requirements.asset, ASSET_C_STRKEY_DETAIL)?;
 
-    // The reference implementation tests `extra.areFeesSponsored` for
-    // JavaScript truthiness, which accepts `"true"`, `1`, or any non-null
-    // value. The wallet requires the JSON boolean `true` and refuses the
-    // ambiguous encodings.
+    // `@x402/stellar` accepts any truthy value, such as `"true"` or `1`. The
+    // wallet refuses them, because their meaning is not certain.
     if requirements.extra.get("areFeesSponsored") != Some(&serde_json::Value::Bool(true)) {
         return Err(X402Error::FeesNotSponsored);
     }
 
-    // The wire amount is already in atomic units; no decimals are applied.
     let amount: i128 =
         requirements
             .amount
@@ -396,11 +294,15 @@ fn validate_requirements_inner(
     Ok(amount)
 }
 
-/// Checks whether the endpoint protocol supports the payee's address form.
+/// Refuses a W payee when the endpoint's network does not support W addresses.
+///
+/// Run it before the payment is counted against a spending limit. The payment
+/// functions check the same again on their own endpoint.
 ///
 /// # Errors
+///
 /// Returns [`X402Error::MuxedContractProtocolUnsupported`] for a W payee below
-/// protocol 30. The endpoint identity's network and range checks apply first.
+/// protocol 30.
 pub fn check_payee_protocol(pay_to: &str, identity: &EndpointIdentity) -> Result<(), X402Error> {
     if matches!(Strkey::from_string(pay_to), Ok(Strkey::MuxedContract(_)))
         && !identity.admits_muxed_contract()
@@ -412,10 +314,12 @@ pub fn check_payee_protocol(pay_to: &str, identity: &EndpointIdentity) -> Result
     Ok(())
 }
 
-/// Builds the single transfer root whose digest and approval bind the payment.
+/// Builds the invocation that the payer signs and that an approval binds.
 ///
 /// # Errors
-/// Refuses invalid payment requirements or payer address.
+///
+/// Returns the errors of [`validate_requirements_for_payment`], and
+/// [`X402Error::InvalidPayerAddress`] when `payer` is not a G-strkey.
 pub fn payment_root(
     requirements: &PaymentRequirements,
     payer: &str,
@@ -430,10 +334,16 @@ pub fn payment_root(
     })
 }
 
-/// Computes the network-bound payment intent from requirements and the enrolled payer.
+/// Computes the digest that identifies a payment: network, token, payer,
+/// recipient with its mux id, and amount.
+///
+/// Two requests with these same terms have the same digest. Bind anything
+/// else, such as a home domain, separately.
 ///
 /// # Errors
-/// Refuses invalid requirements, payer, or root serialization.
+///
+/// Returns the errors of [`payment_root`], and
+/// [`X402Error::TransactionBuildFailed`] when the invocation does not encode.
 pub fn intent_digest(
     requirements: &PaymentRequirements,
     payer: &str,
@@ -448,9 +358,7 @@ pub fn intent_digest(
     )
 }
 
-/// This bundle holds the proofs and audit readiness for one payment.
-/// For an authenticated payment, pass the SEP-10 receipt for the same
-/// chain to [`Self::with_authenticated`].
+/// The proofs that authorize one payment of a protected profile.
 pub struct X402CheckedProofs<'a, C: CheckedChain = Mainnet> {
     context: &'a CheckedWriteContext<C>,
     policy: &'a stellar_agent_core::protected::verified_policy::VerifiedPolicy,
@@ -466,7 +374,8 @@ pub struct X402CheckedProofs<'a, C: CheckedChain = Mainnet> {
 }
 
 impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
-    /// Binds one-use readiness to the startup and action proofs.
+    /// Collects the proofs. An authenticated payment also needs
+    /// [`Self::with_authenticated`].
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -497,9 +406,8 @@ impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
         }
     }
 
-    /// Links the intent authorization to the next attempt of an operation
-    /// record: the mint carries `link`, and that attempt alone can claim the
-    /// authorization.
+    /// Ties the authorization to the next attempt of an operation record. No
+    /// other attempt can then use it.
     #[must_use]
     pub fn with_operation(
         mut self,
@@ -509,11 +417,8 @@ impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
         self
     }
 
-    /// Adds the receipt of the consumed message authorization that the
-    /// authenticated payment's intent continues.
-    ///
-    /// The intent resolver borrows it as the intent's parent, and it drops
-    /// when the payment call returns.
+    /// Adds the receipt of the SEP-10 sign-in for the same chain. A payment
+    /// whose consumer is an authenticated payment is refused without it.
     #[must_use]
     pub fn with_authenticated(
         mut self,
@@ -523,9 +428,9 @@ impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
         self
     }
 
-    /// Records a ledger height the caller already observed for this payment
-    /// (such as a pre-SEP-10 readiness check) so headroom and ledger
-    /// consistency checks count from at least that height.
+    /// Tells the payment about a ledger that the caller has already seen, such
+    /// as in a readiness check before the sign-in. The remaining ledgers then
+    /// count from at least this one.
     #[must_use]
     pub fn with_observed_ledger(mut self, ledger: u32) -> Self {
         self.prior_observed_ledger = Some(
@@ -535,33 +440,25 @@ impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
         self
     }
 
-    /// This method reuses your primary `client` to build and sign the payment.
-    /// Use `before_sign` to persist the final `send_by_ms` on the attempt.
-    /// The `submit_timeout` limits the time available after signing.
+    /// Builds and signs the payment with the caller's `client` and timeout.
     ///
-    /// Preparation ends at the earlier of `identity_deadline` and the shared
-    /// 30-second deadline. Before authorization and again after signing, the
-    /// library reads the latest ledger and requires six ledgers of headroom
-    /// above the highest ledger observed. It includes both readiness checks,
-    /// the first simulation, the oracle and any ledger you passed to
-    /// [`Self::with_observed_ledger`]. With exactly six ledgers left before
-    /// authorization, the send deadline has already arrived. The method
-    /// returns [`X402Error::Deadline`] without reserving funds.
+    /// `before_sign` gets the final send-by time in Unix milliseconds, so that
+    /// the caller can store it with the attempt. It runs after the intent
+    /// authorization exists and before the signature. `submit_timeout` limits the
+    /// requests after the signature. [`create_payment`] describes
+    /// `before_transmit`, and [`BeforeExposure`] describes `expose`.
     ///
-    /// After `before_sign` returns, the original preparation deadline and
-    /// `send_by_ms` are rechecked immediately before signing. After signing,
-    /// the signed re-simulation and payload release are bounded by the earlier
-    /// of `signed_phase_start + submit_timeout` and the fixed `send_by_ms`,
-    /// rechecking the unchanged wall-clock `send_by_ms` before the first
-    /// signed transmission and before every busy retry. No ledger read runs
-    /// after exposure; callers releasing the payload check the
-    /// [`AuthorizedPayment::send_by_ms`] field against the wallet clock.
+    /// The caller must handle the result as [`AuthorizedPayment`] describes.
     ///
     /// # Errors
-    /// Returns validation, endpoint identity, shared readiness/clock,
-    /// simulation, witness, deadline, margin, signing, audit, or typed
-    /// authorization refusals. A signed intent keeps its debit on later
-    /// failure, even when it was never sent.
+    ///
+    /// Returns the errors of [`create_payment`], [`X402Error::CheckedAuthorization`]
+    /// or [`X402Error::ProtectedAuthorizationRefused`] when an authorization is
+    /// refused, and whatever a hook returns. The check of the requirements does not
+    /// refuse mainnet here: apart from errors that a hook returns, only the signer
+    /// can cause [`X402Error::MainnetSigningForbidden`]. When exactly six ledgers
+    /// are left at the check before the intent, the error is
+    /// [`X402Error::Deadline`], and nothing is reserved.
     #[allow(
         clippy::too_many_arguments,
         reason = "authorized payment entry with caller-supplied primary client, explicit timeout, and bound-aware pre-sign callback"
@@ -613,10 +510,11 @@ impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
     }
 }
 
-/// Runs after the intent authorization is minted and before the entry is
-/// signed. It returns the operation attempt it committed as `Sending`, or
-/// `None` for a payment without an operation record. An error returns at
-/// once and nothing is signed.
+/// Runs after the intent authorization exists and before the signature.
+///
+/// It returns the attempt that it recorded as `Sending`, or `None` for a
+/// payment without an operation record. Its error is returned unchanged, and
+/// nothing is signed.
 pub type BeforeSign<'h> = Box<
     dyn FnOnce(
             stellar_agent_network::checked::AuthorizationId,
@@ -625,18 +523,19 @@ pub type BeforeSign<'h> = Box<
         + 'h,
 >;
 
-/// Runs after the transmit gate and the intent consumption, immediately
-/// before the signed re-simulation first sends the signed entries. It
-/// commits the attempt's exposure and consumes nothing. An error returns at
-/// once and nothing is sent.
+/// Runs after `before_transmit` and the use of the intent, immediately before
+/// the signed entry is first sent.
+///
+/// It records that the attempt is exposed. Its error is returned unchanged, and
+/// nothing is sent.
 pub type BeforeExposure<'h> =
     Box<dyn FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error> + Send + 'h>;
 
-/// The operation steps of an authorized payment.
+/// The hooks of [`create_payment_authorized`].
 pub struct OperationHooks<'h> {
-    /// The step before the signature.
+    /// Runs before the signature.
     pub before_sign: BeforeSign<'h>,
-    /// The step before the first transmission of the signed entries.
+    /// Runs before the signed entry is first sent.
     pub expose: BeforeExposure<'h>,
 }
 
@@ -646,39 +545,42 @@ impl std::fmt::Debug for OperationHooks<'_> {
     }
 }
 
-/// A payment whose child authorization must be consumed before payload release.
+/// A signed payment that the caller may not release yet.
+///
+/// Before it hands out the payload, the caller must, in this order:
+///
+/// 1. Check that `send_by_ms` has not come.
+/// 2. Consume `authorization` for this envelope with
+///    [`stellar_agent_network::checked::resolve::consume_soroban_submit`].
+/// 3. Consume the pending approval, if the payment has one.
+/// 4. Check `send_by_ms` again, because steps 2 and 3 can take long.
+///
+/// To withhold the payload before step 2 succeeds, it closes the unused
+/// authorization with [`stellar_agent_network::checked::resolve::invalidate_unconsumed`].
+/// After step 2 there is nothing left to close.
 pub struct AuthorizedPayment<C: CheckedChain = Mainnet> {
-    /// The privately constructed payload and cross-check result.
+    /// The signed payment.
     pub payment: CreatedPayment,
-    /// One-use authority for releasing exactly this final envelope.
+    /// The one-use authorization to release exactly this envelope.
     pub authorization: Authorization<C, X402Submit>,
-    /// Fixed wall-clock send-by bound in Unix milliseconds after which the
-    /// signed payload must be withheld rather than released.
-    ///
-    /// This equals the authorization-capped bound enforced in memory during
-    /// signed transmission and, for [`X402CheckedProofs::create_payment_with_timeout`],
-    /// supplied to the `before_sign` persistence callback. Reading it never
-    /// recomputes or extends the bound.
+    /// The time in Unix milliseconds from which the payload must not be
+    /// released. [`X402CheckedProofs::create_payment_with_timeout`] passes the
+    /// same time to `before_sign`.
     pub send_by_ms: u64,
 }
 
-/// This function builds and signs a payment for the chain in `proofs.context`.
-/// It builds one primary client from that context and verifies the endpoint's
-/// chain and protocol before simulation. It allows up to 60 seconds after
-/// signing and checks the send deadline before transmission and return.
+/// Builds and signs the payment with a client from the checked context.
 ///
-/// The `before_sign` hook runs after authorization and before signing.
-/// The library consumes the intent after `before_transmit` succeeds and
-/// calls `expose` before sending the signed simulation. You must consume
-/// the returned submit authorization before releasing the payload.
+/// The deadline of the requests after the signature is at most 60 seconds away.
+/// The `before_sign` hook does not get the send-by time; use
+/// [`X402CheckedProofs::create_payment_with_timeout`] to store it.
 ///
-/// This function enforces the deadline in memory. To persist it across
-/// restarts, use [`X402CheckedProofs::create_payment_with_timeout`].
+/// The caller must handle the result as [`AuthorizedPayment`] describes.
 ///
 /// # Errors
-/// Returns validation, endpoint identity, shared readiness/clock, simulation,
-/// witness, deadline, margin, signing, audit, or typed authorization refusals.
-/// A signed intent keeps its debit on later failure, even when it was never sent.
+///
+/// Returns the errors of [`X402CheckedProofs::create_payment_with_timeout`],
+/// and [`X402Error::EndpointIdentity`] when the client cannot be built.
 pub async fn create_payment_authorized<C: CheckedChain>(
     requirements: &PaymentRequirements,
     consumer: stellar_agent_network::checked::CheckedConsumer,
@@ -734,13 +636,13 @@ enum FailurePoint {
     Transferred,
 }
 
-/// The failure point of an authorized entry-sign refusal, classified as the
-/// classic signing path classifies its attach refusal.
+/// Chooses the stage under which a failed signature closes the intent.
 ///
-/// The SEP-43 signer reports a key it cannot use, such as an absent or
-/// unreadable seed, as [`stellar_agent_sep43::Sep43Error::SignerUnavailable`].
-/// Every other SEP-43 refusal, a refusal on the hardware device and an
-/// authorization refusal included, is a sign refusal.
+/// Only `SignerUnavailable` marks the signer as unavailable. A rejection on the
+/// hardware device and an authorization refusal both count as `SignRefused`.
+///
+/// The SEP-43 signer reports a missing, unreadable or wrong seed as
+/// [`stellar_agent_sep43::Sep43Error::SignerUnavailable`].
 fn signing_failure_point(error: &stellar_agent_sep43::Sep43Error) -> FailurePoint {
     FailurePoint::Signing {
         unavailable: matches!(
@@ -764,6 +666,14 @@ fn invalidation_stage(
     })
 }
 
+/// Tries to close an authorization when the payment ends before the caller gets
+/// it. When the store fails, the authorization may stay open, and the payment
+/// still returns its own error.
+///
+/// Closing frees the reserved amount only while the authorization is open. Once
+/// the signing call has claimed the intent, the amount stays counted and the
+/// refused closing is logged. The release authorization of step 9 is a new
+/// record, which is open until the caller consumes it.
 struct OpenAuthorization<'a, C: CheckedChain> {
     context: &'a CheckedWriteContext<C>,
     store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
@@ -784,162 +694,49 @@ impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// create_payment
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Constructs a signed x402 v2 [`PaymentPayload`] for the Exact Stellar scheme.
+/// Builds and signs a testnet payment.
 ///
-/// Implements the step flow below, wire-compatible with the @x402/stellar
-/// reference implementation.
+/// `client` is the primary endpoint and `cross_check` holds the oracle. Build
+/// both from the operator's profile, never from the payment requirements: a
+/// server that names the endpoint would control every answer that the wallet
+/// checks.
 ///
-/// Every request of the payment goes to `client`, and every request of the
-/// cross-check witness goes to the oracle client `cross_check` holds. A caller
-/// builds both for this payment from the operator's profile, never from the
-/// payment-required body; the crate builds no client. The first request on
-/// `client` is the endpoint identity check, so a client whose endpoint serves
-/// another network, or whose identity cannot be established before
-/// `identity_deadline`, sends nothing else.
+/// `identity_deadline` can only shorten the 30 seconds for the requests before the
+/// signature. Do not derive it from `maxTimeoutSeconds`, which the server
+/// chooses, or from a submit timeout, which sets a deadline after signing.
 ///
-/// A mainnet network passphrase or a mainnet-pattern `client.url()` is refused
-/// with [`X402Error::MainnetSigningForbidden`] before any signing call and any
-/// request. An endpoint that reports the mainnet passphrase is refused by the
-/// identity check, before any simulation.
+/// `before_transmit` runs once, after the signature and before the signed entry
+/// is sent. When it returns an error, nothing is sent and the error is returned
+/// unchanged. After it returned `Ok`, a failed payment may have been sent;
+/// [`PaymentTransmission::request`] tells. A caller that must record the payment
+/// does it in this hook.
 ///
-/// The signed authorization first leaves the wallet in the re-simulation of
-/// step 8. `before_transmit` runs once, immediately before that request, and
-/// only after the signature exists. An error from it returns at once: nothing
-/// is sent, and the error is returned unchanged. A caller that must record the
-/// authorization before it leaves the wallet does so inside `before_transmit`.
-///
-/// # Steps
-///
-/// 1. [`validate_requirements`] with `profile_passphrase` and `client.url()`.
-/// 2. [`StellarRpcClient::endpoint_identity`], [`check_payee_protocol`], and
-///    shared [`operational_check`] under one cumulative 30-second
-///    [`PreSendBudget`] intersected with `identity_deadline`.
-/// 3. Build a SAC `transfer` `InvokeHostFunction`.
-/// 4. Bounded `simulateTransaction` under the preparation budget. The answer
-///    carries no error and no restore preamble. Its `min_resource_fee` lies in
-///    `1..=10_000_000` stroops, and its transaction data decodes, lists no
-///    archived entries to restore, and embeds a resource fee in
-///    `0..=min_resource_fee`. It holds exactly one result, and that result
-///    holds exactly one authorization entry, with legacy `Address` credentials
-///    for the payer. The entry carries a zero `signature_expiration_ledger`, a
-///    `Void` signature, and a root invocation equal to the step 3 transfer with
-///    no nested calls. Compute `signature_expiration_ledger` as
-///    `L + ceil(min(t, 300) / 5)`, with `L` the answer's `latest_ledger` and
-///    `t` the requirement's `maxTimeoutSeconds`; an overflow refuses.
-/// 5. Obtain the cross-check witness through `cross_check` under the
-///    preparation budget: when it requires a witness, the oracle simulates the
-///    step 4 envelope and its answer is compared with the first answer. Then
-///    run shared [`operational_check`] on `client` under the same preparation
-///    budget. The status is
-///    `healthy`, latest close is within 60 seconds of the host clock, `L` is
-///    above zero, `L` is at most one ledger ahead of the readiness ledger `H`,
-///    and `H` lies before the expiration ledger.
-///    [`create_payment_with_pre_sign`] and
-///    [`create_payment_with_pre_sign_and_timeout`] then run their optional
-///    payer check.
-/// 6. Set `signature_expiration_ledger` on the payer's credentials and sign
-///    the built `transfer` invocation via
-///    `stellar_agent_sep43::sign_soroban_auth_entry` (the single auth-signing
-///    call site).
-/// 7. Start the post-sign phase bounded by the earlier of `phase_start +
-///    submit_timeout` (defaulting to 60 seconds for [`create_payment`] and
-///    [`create_payment_with_pre_sign`], explicit on
-///    [`create_payment_with_pre_sign_and_timeout`]) and the observation-time
-///    send-by bound; call `before_transmit` with the
-///    [`AuthorizationToTransmit`]; return its error unchanged.
-/// 8. Bounded re-simulation with the signed auth entry (MANDATORY). Without
-///    this, submit traps with "trying to access contract data key outside of
-///    the footprint". The answer passes the step 4 checks on errors,
-///    restoration, fees, and transaction data. Its first result decodes, and
-///    its authorization entries are empty or equal to the signed entries. Its
-///    `latest_ledger` `R` is at most one ledger behind `H` and lies before the
-///    expiration ledger.
-/// 9. Build the final `TransactionEnvelope` with the re-simulation's
-///    transaction data and a fee of 100 stroops plus its `min_resource_fee`,
-///    serialize it to base64 XDR, and recheck the send-by bound before
-///    returning the payload.
-/// 10. Wrap in a [`PaymentPayload`] and return it with the cross-check
-///     outcome as a [`CreatedPayment`].
-///
-/// The step 4 check accepts the answer of an honest recording simulation for a
-/// G-account payer distinct from the placeholder source. That answer holds one
-/// legacy `Address` entry that records the original `transfer` arguments, a
-/// muxed recipient included. The step 8 check accepts the empty or unchanged
-/// entries of an honest enforcing simulation.
-///
-/// The ledger checks of steps 5 and 8 compare answers of `client`'s endpoint
-/// with each other. They tolerate one ledger of skew between load-balanced
-/// backends and bound the signed window at 60 ledger advances plus that skew.
-/// Step 5 also compares the first answer's ledger with the oracle's for height
-/// agreement (not primary wall-clock freshness, which comes from the shared
-/// operational readiness close-time check). This ordinary entry compares
-/// ledgers only when the payment requires a witness.
-///
-/// Preparation reads (identity, readiness, unsigned simulation, witness, and
-/// later readiness) share one absolute deadline (`min(start + 30s,
-/// identity_deadline)`), so a slow witness or simulation cannot outlast the
-/// preparation phase and refuses before anything is signed.
-///
-/// The wallet has no restore path. An answer that asks for a restoration, by a
-/// restore preamble or by archived entries in its transaction data, refuses.
-/// A restoration made elsewhere unblocks the payment.
-///
-/// A failure after `before_transmit` returned `Ok` follows the signed
-/// authorization's send, so the caller cannot withdraw that authorization.
-///
-/// # Arguments
-///
-/// - `requirements`: payment requirements from the 402 header.
-/// - `signer`: signer implementation providing the payer's key.
-/// - `client`: the Stellar RPC client for this payment, built from the
-///   operator's profile and never from the payment-required body.
-/// - `cross_check`: the prepared [`SorobanCrossCheck`] for this payment's
-///   value; it holds the oracle client when a witness is required.
-/// - `profile_passphrase`: the network passphrase from the operator's profile,
-///   checked against `requirements.network` and against the endpoint.
-/// - `identity_deadline`: the caller's absolute cap for the preparation phase,
-///   intersected with the fixed 30-second [`PreSendBudget`]. A caller derives
-///   it from its readiness budget, never from `maxTimeoutSeconds` or a short
-///   submit timeout.
-/// - `before_transmit`: the transmit gate of step 7. A gate that refuses
-///   returns [`X402Error::TransmitGateRefused`] or any other variant.
+/// The wallet does not restore archived ledger entries. When a simulation asks
+/// for it, the payment is refused until someone else has restored them.
 ///
 /// # Errors
 ///
-/// - Every error of [`validate_requirements`].
-/// - [`X402Error::EndpointIdentity`]: the endpoint identity check refused. The
-///   wire code is the check's own `network.*` code.
-/// - [`X402Error::Readiness`]: the shared operational readiness check or host
-///   clock failed (`network.endpoint_not_ready` or `wallet.clock_error`).
-/// - [`X402Error::Deadline`]: the preparation budget, post-sign timeout, or
-///   fixed send-by bound elapsed (`network.protected_authorization_refused`).
-/// - [`X402Error::Margin`]: the signature expiration does not leave the
-///   required ledger headroom (`network.protected_authorization_refused`).
-/// - [`X402Error::CrossCheck`]: the cross-check witness refused before
-///   anything was signed: `simulation.divergence`,
-///   `network.witness_unavailable`, or `network.rpc_credential_refused`.
-/// - [`X402Error::RpcSimulateFailed`]: a simulation request or answer failed
-///   a check of step 4, 5, or 8 other than the authorization checks, or an
-///   answer held no result or more than one. A failed request's detail
-///   carries the scrubbed network error after a phase prefix.
-/// - [`X402Error::UnexpectedAuthEntries`]: the first simulation's
-///   authorization is not the single unsigned payer entry for the built
-///   `transfer` that step 4 requires, or the re-simulation returned
-///   authorization entries other than the signed entries. Its `detail` names
-///   the failed check and carries no value from the answer.
-/// - [`X402Error::AuthEntrySignFailed`]: the signer's public key could not be
-///   read, or the auth-entry signing failed.
-/// - [`X402Error::TransactionBuildFailed`]: XDR envelope build failure, or
-///   re-simulation transaction data that does not decode.
-/// - Whatever `before_transmit` returns, unchanged, when the gate refuses.
-///
-/// # Panics
-///
-/// Never panics.
+/// - the errors of [`validate_requirements`]
+/// - [`X402Error::EndpointIdentity`],
+///   [`X402Error::MuxedContractProtocolUnsupported`] or
+///   [`X402Error::Readiness`] when the endpoint fails a check, the last one
+///   also when the host clock cannot be read
+/// - [`X402Error::RpcSimulateFailed`] when a transaction to simulate does not
+///   encode, or a simulation fails or its fees, resources, results or ledger
+///   break a check
+/// - [`X402Error::UnexpectedAuthEntries`] when a simulation returns other
+///   authorization entries than expected
+/// - [`X402Error::CrossCheck`] when the oracle does not confirm the simulation
+/// - [`X402Error::Margin`] or [`X402Error::Deadline`] when too little time is
+///   left
+/// - [`X402Error::AuthEntrySignFailed`] when the signer gives no public key or
+///   signing fails; a mainnet refusal of the signer is
+///   [`X402Error::MainnetSigningForbidden`] and an authorization refusal
+///   [`X402Error::ProtectedAuthorizationRefused`]
+/// - [`X402Error::TransactionBuildFailed`] when another part of the payment does
+///   not encode, or the transaction data of the second simulation does not
+///   decode
+/// - the error of `before_transmit`
 pub async fn create_payment(
     requirements: &PaymentRequirements,
     signer: &(dyn Signer + Send + Sync),
@@ -962,18 +759,16 @@ pub async fn create_payment(
     .await
 }
 
-/// This callback runs before signing a payment without a stored authorization.
-/// An error returns at once, unchanged, and nothing is signed.
+/// Runs before the signature of a testnet payment. Its error is returned
+/// unchanged, and nothing is signed.
 pub type BeforePayerSign<'h> = Box<dyn FnOnce() -> Result<(), X402Error> + Send + 'h>;
 
-/// Constructs a payment and runs the caller check after preparation, before signing.
-///
-/// Delegates to [`create_payment_with_pre_sign_and_timeout`] with a default
-/// 60-second post-sign timeout.
+/// Does what [`create_payment`] does and runs `before_payer_sign` before the
+/// signature.
 ///
 /// # Errors
 ///
-/// Returns every error of [`create_payment`] or the caller check.
+/// Returns the errors of [`create_payment`] and of `before_payer_sign`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the callback accompanies the payment inputs"
@@ -1003,18 +798,15 @@ pub async fn create_payment_with_pre_sign(
     .await
 }
 
-/// Constructs a non-mainnet payment with an explicit post-sign `submit_timeout`,
-/// optional prior observed ledger (such as a pre-SEP-10 readiness check), and
-/// optional pre-sign caller check.
+/// Does what [`create_payment_with_pre_sign`] does with the caller's timeout for
+/// the requests after the signature.
 ///
-/// Preparation reads intersect `identity_deadline` with a shared 30-second
-/// [`PreSendBudget`]. After signing, the signed re-simulation and payload
-/// return are bounded by the earlier of `phase_start + submit_timeout` and the
-/// observation-time send-by bound.
+/// `prior_observed_ledger` is a ledger that the caller has already seen. The
+/// remaining ledgers count from at least this one.
 ///
 /// # Errors
 ///
-/// Returns every error of [`create_payment`] or the caller check.
+/// Returns the errors of [`create_payment`] and of `before_payer_sign`.
 #[allow(
     clippy::too_many_arguments,
     reason = "payment entry with explicit post-sign submit timeout and optional prior observed ledger"
@@ -1085,6 +877,14 @@ trait PaymentMode {
         prep_deadline: Instant,
     ) -> Result<EndpointIdentity, X402Error>;
 
+    /// Asks the oracle when the payment requires it, and returns its ledger.
+    ///
+    /// When a simulation is required, its authorization entries must be those of
+    /// the primary apart from the nonce and the expiration, and its resource fee
+    /// must be within the ceiling. An authorized payment that needs no simulation
+    /// still has the oracle's ledger checked. In both cases that ledger may trail
+    /// the primary's simulation by at most two ledgers and must be before the
+    /// expiration.
     async fn obtain_witness(
         &mut self,
         inputs: SorobanWitnessInputs<'_>,
@@ -1314,7 +1114,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for CheckedMode<'a, 'h, C> {
                     expected_root: root_invocation,
                     payer: payer_strkey,
                 },
-                // The mint refuses a consumer that is not an x402 tool.
+                // The resolver refuses a consumer that is not an x402 tool.
                 x402_consumer_tool(self.consumer).unwrap_or_default(),
             ),
         )
@@ -1348,10 +1148,9 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for CheckedMode<'a, 'h, C> {
             root_invocation: &inputs.preimage.invocation,
             network_id: inputs.preimage.network_id.0,
         };
-        // Check preparation budget before entering the mutating resolver;
-        // await it directly without cancellation, immediately guard the minted
-        // authorization, then recheck the same deadline and invalidate
-        // unconsumed on expiry before running `before_sign` or signing.
+        // The resolver writes to the store. It is awaited without a timeout, because
+        // a cancelled call could leave an authorization that nobody closes. The
+        // deadline is checked again after it.
         if Instant::now() >= inputs.prep_deadline {
             return Err(X402Error::Deadline);
         }
@@ -1389,12 +1188,10 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for CheckedMode<'a, 'h, C> {
         let pre_sign_now_ms =
             stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
         check_send_by_not_elapsed(final_send_by_ms, inputs.observed_at_ms, pre_sign_now_ms)?;
-        // The attempt is committed before the signature exists; a refusal
-        // invalidates the open intent through the guard above.
+        // The attempt is recorded before the signature exists, so that a crash after
+        // the signature leaves a record.
         let operation = before_sign(authorization_id, final_send_by_ms)?;
-        // Recheck the original preparation deadline and fixed wall-clock
-        // send-by after the persistence callback returns, immediately before
-        // signing.
+        // The hook can have taken long.
         if Instant::now() >= inputs.prep_deadline {
             return Err(X402Error::Deadline);
         }
@@ -1475,8 +1272,8 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for CheckedMode<'a, 'h, C> {
             signed.open_intent.store,
         )?;
         signed.open_intent.point = FailurePoint::IntentUsed;
-        // The exposure commits after the consumption and before the request
-        // below, the first that carries the signed entries.
+        // The intent is used up before the exposure is recorded, and both come before
+        // the first request with the signed entry.
         (signed.expose)(transmit)?;
         Ok((receipt, signed.open_intent))
     }
@@ -1533,20 +1330,11 @@ async fn create_payment_inner<M: PaymentMode>(
     before_transmit: impl FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error>,
     mut mode: M,
 ) -> Result<M::Output, X402Error> {
-    // ── Step 1: Validated inputs ──────────────────────────────────────────────
-    // Callers validate `requirements` against `profile_passphrase`, so this is
-    // the network the payment is built for.
     let network_passphrase = profile_passphrase;
 
-    // The library preparation phase shares one cumulative 30-second pre-send
-    // budget intersected with the caller's `identity_deadline`.
     let prep_budget = PreSendBudget::new(Some(identity_deadline));
     let prep_deadline = prep_budget.deadline();
 
-    // ── Step 2: Endpoint identity, payee protocol, and entry readiness ───────
-    // The endpoint answers every later request of this payment, so it must be
-    // shown to serve the profile's network and pass shared operational
-    // readiness before any simulation runs.
     let identity = mode
         .check_endpoint(client, network_passphrase, prep_deadline)
         .await?;
@@ -1569,8 +1357,6 @@ async fn create_payment_inner<M: PaymentMode>(
         .map_err(X402Error::Readiness)?
         .latest_ledger;
 
-    // ── Step 3: Build SAC transfer InvokeHostFunction ─────────────────────────
-    // SEP-41: transfer(from: Address, to: Address, amount: i128)
     let payer_key = signer
         .public_key()
         .await
@@ -1593,14 +1379,9 @@ async fn create_payment_inner<M: PaymentMode>(
         }),
     };
 
-    // ── Step 4: First simulateTransaction ─────────────────────────────────────
-    // The simulate response populates the auth-entry nonce; the wallet does
-    // not generate one.
-
-    // The transaction source is a placeholder at sequence 0; the facilitator
-    // rebuilds with its own account as the source before settling. Using a
-    // source distinct from the payer is what surfaces the payer's `transfer`
-    // authorization as a signable `Address` auth entry.
+    // The source is a placeholder, because the facilitator puts in its own account
+    // before it settles. A source other than the payer also makes the simulation
+    // return the payer's authorization as an entry that can be signed.
     let mut source_account = placeholder_source_account()?;
 
     let mut tx_builder = TransactionBuilder::new(&mut source_account, network_passphrase, None);
@@ -1625,22 +1406,17 @@ async fn create_payment_inner<M: PaymentMode>(
 
     check_simulation_answer(&sim_response, &FIRST_SIMULATION, muxed_contract)?;
 
-    // Extract the auth entry containing the simulated nonce.
     let results =
         decode_simulation_results(&sim_response).map_err(|e| X402Error::RpcSimulateFailed {
             detail: format!("simulate results decode failed: {e}"),
         })?;
     let first_result = require_one_result(results, &FIRST_SIMULATION)?;
 
-    // The answer decides what the payer would sign, so it is checked before
-    // anything is signed: exactly the payer's unsigned entry, for exactly the
-    // transfer built above, with no nested calls.
     let payer_sc_address = crate::sac_transfer::g_strkey_to_account_address(&payer_strkey)?;
     let (mut payer_credentials, simulated_invocation) =
         select_payer_auth_entry(first_result.auth, &payer_sc_address)?;
     check_payer_auth_entry(&payer_credentials, &simulated_invocation, &invoke_args)?;
 
-    // The x402 Exact Stellar formula, with the window clamped to 60 ledgers.
     let simulation_ledger = sim_response.latest_ledger;
     let signature_expiration_ledger =
         compute_signature_expiration_ledger(simulation_ledger, requirements.max_timeout_seconds)
@@ -1655,9 +1431,6 @@ async fn create_payment_inner<M: PaymentMode>(
         sub_invocations: VecM::default(),
     };
 
-    // ── Step 5: Cross-check witness and ledger consistency ────────────────────
-    // The oracle simulates the envelope the primary simulated, before anything
-    // is signed. A refusal returns here; the payer's key is never used.
     let inputs = SorobanWitnessInputs {
         envelope: &sim_envelope,
         primary: &sim_response,
@@ -1668,15 +1441,11 @@ async fn create_payment_inner<M: PaymentMode>(
         .obtain_witness(inputs, &root_invocation, &payer_strkey, prep_deadline)
         .await?;
 
-    // Shared operational readiness runs on the same client under the cumulative
-    // preparation deadline.
     let readiness_report = operational_check(client, prep_deadline)
         .await
         .map_err(X402Error::Readiness)?;
     let health_ledger = readiness_report.latest_ledger;
 
-    // Pre-mint headroom and observation-time send-by bound. The post-sign
-    // check counts from the same ledgers.
     let mut ledgers = PaymentLedgers {
         pre_entry_health: prior_observed_ledger,
         entry_health: entry_health_ledger,
@@ -1698,18 +1467,8 @@ async fn create_payment_inner<M: PaymentMode>(
         return Err(X402Error::Deadline);
     }
 
-    // ── Step 6: Set expiration, build the signing preimage, sign, and embed ───
-    // The simulated credentials carry signature_expiration_ledger = 0. Overwrite
-    // it with the computed value, construct the
-    // HashIdPreimage::SorobanAuthorization the signer authorizes over, sign it
-    // via the single auth-signing call site, then embed the resulting
-    // classic-account signature into the entry. The signed invocation is the
-    // transfer built in step 3; the step 4 check holds the simulated invocation
-    // equal to it.
     payer_credentials.signature_expiration_ledger = signature_expiration_ledger;
 
-    // `sign_soroban_auth_entry` validates that `network_id` matches the active
-    // network and signs SHA-256 of this preimage.
     let network_id = Hash(Sha256::digest(network_passphrase.as_bytes()).into());
     let preimage = HashIdPreimageSorobanAuthorization {
         network_id: network_id.clone(),
@@ -1747,9 +1506,8 @@ async fn create_payment_inner<M: PaymentMode>(
         root_invocation: root_invocation.clone(),
     }];
 
-    // ── Step 7: Re-simulation envelope, then the transmit gate ───────────────
-    // The envelope is built first, so every step that can still fail without
-    // sending anything runs before the gate.
+    // The next envelope is built before the gate, so that a failed build does not
+    // follow the caller's record of the payment.
 
     let invoke_args_for_resim = invoke_args.clone();
     let auth_vecm: VecM<SorobanAuthorizationEntry> =
@@ -1775,8 +1533,6 @@ async fn create_payment_inner<M: PaymentMode>(
         }),
     };
 
-    // Re-simulate with the same placeholder source; the facilitator re-sources
-    // before settling.
     let mut source_account2 = placeholder_source_account()?;
 
     let mut resim_builder = TransactionBuilder::new(&mut source_account2, network_passphrase, None);
@@ -1790,8 +1546,6 @@ async fn create_payment_inner<M: PaymentMode>(
             detail: format!("re-simulate: to_envelope failed: {e:?}"),
         })?;
 
-    // Signed-phase monotonic deadline: earlier of `phase_start + submit_timeout`
-    // and the remaining duration until the fixed `final_send_by_ms`.
     let signed_phase_start = Instant::now();
     let signed_now_ms = stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
     let signed_phase_deadline = compute_signed_phase_deadline(
@@ -1802,9 +1556,6 @@ async fn create_payment_inner<M: PaymentMode>(
         signed_now_ms,
     )?;
 
-    // Protected/mainnet post-sign headroom check: one bounded
-    // `getLatestLedger` immediately before `before_transmit`, intent
-    // consumption, and exposure. Refusal takes the unexposed invalidation path.
     if M::PROTECTED {
         check_post_sign_headroom(client, signed_phase_deadline, &mut ledgers).await?;
     }
@@ -1816,10 +1567,8 @@ async fn create_payment_inner<M: PaymentMode>(
         return Err(X402Error::Deadline);
     }
 
-    // The request below is the first one carrying the signed authorization.
-    // The gate records the authorization before any signed transmission.
-    // The authorized path consumes the intent before the request. Either refusal keeps
-    // the signature local.
+    // The simulation below is the first request with the signed entry. The caller
+    // must have recorded the payment before it.
     let (operation, authorization_id) = M::transmit_metadata(&mut signed_state);
     let transmission = std::sync::Arc::new(PaymentTransmission::default());
     let transmit = AuthorizationToTransmit {
@@ -1838,8 +1587,6 @@ async fn create_payment_inner<M: PaymentMode>(
     };
     before_transmit(&transmit)?;
 
-    // Recheck fixed wall-clock send-by and signed-phase deadline after
-    // `before_transmit`, still before intent consumption and exposure.
     let post_gate_now_ms = stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
     check_send_by_not_elapsed(final_send_by_ms, observed_at_ms, post_gate_now_ms)?;
     if Instant::now() >= signed_phase_deadline {
@@ -1849,13 +1596,11 @@ async fn create_payment_inner<M: PaymentMode>(
     let consumed_state =
         M::consume_and_expose(signed_state, &root_invocation, network_id.0, &transmit)?;
 
-    // ── Step 8: Re-simulate with signed auth (MANDATORY) ─────────────────────
-    // Without re-simulation, submit traps with:
-    //   "trying to access contract data key outside of the footprint"
-    // because the signed auth entry changes the storage read-set.
-    // Check the unchanged wall-clock send-by bound immediately before the first
-    // transmission and before each busy retry; `simulate_transaction_envelope_within`
-    // enforces `signed_phase_deadline` around the retry loop.
+    // From here on the wallet makes no separate ledger read. It checks the clock
+    // and the ledger of the second simulation.
+    //
+    // The send-by time is checked again before every retry. The phase deadline
+    // alone does not notice a changed host clock.
     let resim_response = client
         .simulate_transaction_envelope_within(&resim_envelope, signed_phase_deadline, || {
             let attempt_now_ms =
@@ -1872,13 +1617,8 @@ async fn create_payment_inner<M: PaymentMode>(
             detail: format!("{}{e}", RESIMULATION.request_failed),
         })?;
 
-    // A malformed footprint fails closed: a footprint-less envelope cannot
-    // settle, so the error is surfaced rather than producing an unsubmittable
-    // payload.
     let resources = check_simulation_answer(&resim_response, &RESIMULATION, muxed_contract)?;
 
-    // The answer returns no authorization other than the signed entries. The
-    // final envelope below carries the wallet's own signed entries.
     check_resimulation_auth(&resim_response, &signed_entries)?;
 
     let resimulation_ledger = resim_response.latest_ledger;
@@ -1896,7 +1636,6 @@ async fn create_payment_inner<M: PaymentMode>(
         "x402 payment ledgers checked"
     );
 
-    // ── Step 9: Build final envelope and serialize ────────────────────────────
     let auth_vecm_final: VecM<SorobanAuthorizationEntry> = signed_entries
         .clone()
         .try_into()
@@ -1912,8 +1651,6 @@ async fn create_payment_inner<M: PaymentMode>(
         }),
     };
 
-    // Build the final envelope with the same placeholder source; the facilitator
-    // re-sources before settling.
     let mut source_account3 = placeholder_source_account()?;
 
     let mut final_builder = TransactionBuilder::new(&mut source_account3, network_passphrase, None);
@@ -1921,7 +1658,6 @@ async fn create_payment_inner<M: PaymentMode>(
     final_builder.add_operation(final_op);
     let mut final_tx = final_builder.build_for_simulation();
 
-    // Transaction::soroban_data becomes TransactionExt::V1 on to_envelope().
     final_tx.soroban_data = Some(resources.transaction_data);
 
     let envelope = final_tx
@@ -1942,16 +1678,13 @@ async fn create_payment_inner<M: PaymentMode>(
         .get_or_init(|| stellar_agent_network::envelope_hash_hex(&transaction_xdr));
     let minted_state = M::mint_release(consumed_state, &transaction_xdr, &signed_entries)?;
 
-    // Recheck the fixed wall-clock send-by bound before returning the signed
-    // payload. On refusal, the mode state's `open_intent` (retargeted to the minted child)
-    // invalidates the unconsumed child while retaining the already-exposed
-    // intent obligation. No ledger read runs here.
+    // After a refusal here, the guard tries to close the release authorization. The
+    // intent stays used, because the signed entry was already sent.
     let release_now_ms = stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
     check_send_by_not_elapsed(final_send_by_ms, observed_at_ms, release_now_ms)?;
     if Instant::now() >= signed_phase_deadline {
         return Err(X402Error::Deadline);
     }
-    // ── Step 10: Wrap in PaymentPayload ───────────────────────────────────────
     let payment = CreatedPayment {
         payload: PaymentPayload {
             x402_version: 2,
@@ -1967,11 +1700,8 @@ async fn create_payment_inner<M: PaymentMode>(
     Ok(M::into_output(minted_state, payment, final_send_by_ms))
 }
 
-/// Reads the latest ledger once under `deadline` for headroom checks.
-///
-/// Selects [`X402Error::Deadline`] whenever `Instant::now() >= deadline`
-/// (before polling or after completion), and maps in-budget endpoint failures
-/// to [`X402Error::Readiness`].
+/// Reads the latest ledger. A read that ends at or after `deadline` gives
+/// [`X402Error::Deadline`], also when it failed for another reason.
 async fn read_headroom_ledger(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -1996,37 +1726,22 @@ async fn read_headroom_ledger(
     }
 }
 
-/// Every ledger height observed for one payment: any caller pre-entry
-/// readiness report (such as the MCP authenticated tool's gate before SEP-10),
-/// the payment's entry and later readiness reports, the first simulation, any
-/// oracle ledger from the cross-check, and any fresh primary `getLatestLedger`
-/// read during headroom checks.
+/// The ledgers observed during one payment. `entry_health` comes from the
+/// readiness check before the first simulation, and `health` from the one after.
 #[derive(Debug, Clone, Copy)]
 struct PaymentLedgers {
-    /// Readiness ledger observed by the caller before [`create_payment_inner`].
     pre_entry_health: Option<u32>,
-    /// The latest ledger of the entry readiness report of
-    /// [`create_payment_inner`], before the simulation.
     entry_health: u32,
-    /// The latest ledger of the later readiness report of
-    /// [`create_payment_inner`], after the simulation.
     health: u32,
-    /// The first simulation's latest ledger.
     simulation: u32,
-    /// The oracle's ledger from the cross-check witness or below-threshold
-    /// oracle ledger bound, when an oracle was queried.
     oracle: Option<u32>,
-    /// The highest fresh primary `getLatestLedger` read observed during
-    /// headroom checks.
     fresh: Option<u32>,
-    /// The signature expiration ledger computed from `simulation`.
     expiration: u32,
 }
 
 impl PaymentLedgers {
-    /// The highest ledger observed for the payment across every source:
-    /// caller pre-entry readiness, entry readiness, later readiness, first
-    /// simulation, oracle, and fresh primary headroom reads.
+    /// The highest ledger from any source. An endpoint that answers with an older
+    /// ledger can therefore not make the remaining time look longer.
     fn observed(self) -> u32 {
         self.entry_health
             .max(self.health)
@@ -2036,21 +1751,13 @@ impl PaymentLedgers {
             .max(self.fresh.unwrap_or(0))
     }
 
-    /// Records a fresh primary ledger read and returns the updated highest
-    /// observed ledger.
     fn observe_fresh(&mut self, ledger: u32) -> u32 {
         self.fresh = Some(self.fresh.map_or(ledger, |prev| prev.max(ledger)));
         self.observed()
     }
 }
 
-/// The ledger a protected headroom check compares with the expiration
-/// ledger: the highest of one bounded `getLatestLedger` read and every ledger
-/// already recorded in [`PaymentLedgers`]. The fresh read is recorded into
-/// `ledgers` so later checks never regress below it.
-///
-/// # Errors
-/// The errors of [`read_headroom_ledger`].
+/// Reads the latest ledger and returns the highest one observed so far.
 async fn protected_headroom_ledger(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -2060,16 +1767,10 @@ async fn protected_headroom_ledger(
     Ok(ledgers.observe_fresh(fresh))
 }
 
-/// The pre-mint headroom check and the observation-time send-by bound.
+/// Checks that enough ledgers remain, and fixes the send-by time.
 ///
-/// A protected payment compares the expiration ledger with
-/// [`protected_headroom_ledger`]; a standard testnet payment with
-/// [`PaymentLedgers::observed`]. Returns the ledger send-by bound and the
-/// observation time, both in Unix milliseconds.
-///
-/// # Errors
-/// [`X402Error::Margin`] or [`X402Error::Deadline`] when the headroom or the
-/// send-by bound is too short, and the read and clock errors.
+/// Returns the send-by time and the observation time, both in Unix
+/// milliseconds. Only an authorized payment reads the latest ledger here.
 async fn pre_mint_send_by(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -2092,13 +1793,8 @@ async fn pre_mint_send_by(
     Ok((ledger_send_by_ms, observed_at_ms))
 }
 
-/// The protected post-sign headroom check: at least
-/// [`PROTECTED_HEADROOM_LEDGERS`] ledgers separate the expiration ledger of
-/// `ledgers`, the ledgers the pre-mint check used, from
-/// [`protected_headroom_ledger`].
-///
-/// # Errors
-/// [`X402Error::Margin`] for too little headroom, and the read errors.
+/// Checks after the signature that enough ledgers remain. Signing can take long,
+/// and the entry has not been sent yet.
 async fn check_post_sign_headroom(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -2108,11 +1804,12 @@ async fn check_post_sign_headroom(
     check_headroom_ledgers(ledgers.expiration, ledger, true).map(|_| ())
 }
 
-/// Checks ledger headroom between `expiration_ledger` and `latest_ledger`
-/// using checked subtraction (refusing reversed heights without wrapping).
+/// Returns the ledgers that remain before `expiration_ledger`.
 ///
-/// Protected/mainnet payments require at least six ledgers; standard testnet
-/// requires at least one.
+/// # Errors
+///
+/// Returns [`X402Error::Margin`] when fewer than six remain for an authorized
+/// payment, or fewer than one for any other.
 fn check_headroom_ledgers(
     expiration_ledger: u32,
     latest_ledger: u32,
@@ -2132,12 +1829,10 @@ fn check_headroom_ledgers(
     Ok(remaining)
 }
 
-/// Computes the observation-time wall-clock send-by bound in Unix milliseconds:
-/// `observed_at_ms + remaining_ledgers * 5_000 - margin_ms`,
-/// with `margin_ms = 30_000` for protected/mainnet and `0` for standard testnet.
+/// Computes the send-by time in Unix milliseconds from the remaining ledgers, at
+/// five seconds each, less the margin of an authorized payment.
 ///
-/// Uses checked arithmetic throughout so reversed ledgers or overflow refuse
-/// rather than saturating into a longer lifetime.
+/// An overflow is refused: a saturated value would be a longer lifetime.
 fn compute_send_by_ms(
     expiration_ledger: u32,
     latest_ledger: u32,
@@ -2161,7 +1856,8 @@ fn compute_send_by_ms(
         .ok_or(X402Error::Deadline)
 }
 
-/// Enforces `now_ms >= observed_at_ms` and `send_by_ms > now_ms`.
+/// Refuses when the send-by time has come. A clock that moved back behind the
+/// observation is refused too, because it would extend the lifetime.
 fn check_send_by_not_elapsed(
     send_by_ms: u64,
     observed_at_ms: u64,
@@ -2173,9 +1869,8 @@ fn check_send_by_not_elapsed(
     Ok(())
 }
 
-/// Converts the fixed wall-clock remaining duration once into an absolute
-/// monotonic deadline for the post-sign phase, intersected with
-/// `phase_start + submit_timeout`. Refuses unrepresentable instants.
+/// Converts the send-by time to a monotonic deadline and limits it by
+/// `submit_timeout`.
 fn compute_signed_phase_deadline(
     phase_start: Instant,
     submit_timeout: Duration,
@@ -2194,8 +1889,6 @@ fn compute_signed_phase_deadline(
     Ok(wall_deadline.min(timeout_deadline))
 }
 
-/// The cross-check witness of a payment through the prepared cross-check its
-/// caller passed.
 async fn prepared_witness(
     cross_check: &SorobanCrossCheck,
     inputs: SorobanWitnessInputs<'_>,
@@ -2206,40 +1899,22 @@ async fn prepared_witness(
         .map_err(X402Error::CrossCheck)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Simulation answer checks
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The fixed refusal details of one simulation phase.
+/// The refusal texts of one simulation. The fields named `*_error`,
+/// `request_failed` and `fee_ceiling_prefix` are prefixes.
 struct SimulationPhase {
-    /// Prefix of the detail of a request that failed; the scrubbed network
-    /// error follows it.
     request_failed: &'static str,
-    /// Prefix of the detail of an answer that carries an error.
     answer_error: &'static str,
-    /// Prefix for a failed transfer to a muxed contract payee.
     muxed_contract_error: &'static str,
-    /// The answer carries a restore preamble.
     restore_preamble: &'static str,
-    /// The answer carries no minimum resource fee or no transaction data.
     no_fee_or_data: &'static str,
-    /// The refusal of transaction data that does not decode.
     undecodable_data: fn(stellar_rpc_client::Error) -> X402Error,
-    /// Prefix of the detail when the minimum resource fee exceeds
-    /// [`MAX_RESOURCE_FEE_STROOPS`].
     fee_ceiling_prefix: &'static str,
-    /// The transaction data lists archived entries to restore.
     archived_entries: &'static str,
-    /// The transaction data embeds a resource fee outside
-    /// `0..=min_resource_fee`.
     embedded_fee: &'static str,
-    /// The answer carries no result.
     no_result: &'static str,
-    /// The answer carries more than one result.
     several_results: &'static str,
 }
 
-/// The unsigned first simulation.
 const FIRST_SIMULATION: SimulationPhase = SimulationPhase {
     request_failed: "first simulation request failed: ",
     answer_error: "simulate returned error: ",
@@ -2259,7 +1934,6 @@ const FIRST_SIMULATION: SimulationPhase = SimulationPhase {
     several_results: "simulation returned more than one result",
 };
 
-/// The signed re-simulation.
 const RESIMULATION: SimulationPhase = SimulationPhase {
     request_failed: "re-simulation request failed: ",
     answer_error: "re-simulate returned error: ",
@@ -2279,18 +1953,12 @@ const RESIMULATION: SimulationPhase = SimulationPhase {
     several_results: "the re-simulation returned more than one result",
 };
 
-/// Checks the parts of a simulation answer that precede its authorization, and
-/// returns its fees and its transaction data.
+/// Checks everything in a simulation answer except its results and its ledger,
+/// and returns the fee and the transaction data.
 ///
-/// In order: the answer carries no error and no restore preamble, it passes
-/// [`check_simulated_resources`], and its transaction data lists no archived
-/// entries to restore.
-///
-/// # Errors
-///
-/// The phase's refusal of transaction data that does not decode, and
-/// [`X402Error::RpcSimulateFailed`] with the phase's detail for every other
-/// failed check. Only the error check carries the answer's own text.
+/// The ceiling limits the fee that an endpoint can put into the envelope. Only
+/// the refusal of an answer with an error carries text of the endpoint, already
+/// scrubbed.
 fn check_simulation_answer(
     response: &SimulateTransactionResponse,
     phase: &SimulationPhase,
@@ -2317,7 +1985,6 @@ fn check_simulation_answer(
             .map_err(|error| match error {
                 SimulatedResourcesError::MissingFeeOrData => refuse(phase.no_fee_or_data),
                 SimulatedResourcesError::UndecodableData(error) => (phase.undecodable_data)(*error),
-                // The base fee is a constant below the ceiling.
                 SimulatedResourcesError::ResourceFeeAboveCeiling(ceiling)
                 | SimulatedResourcesError::BaseFeeAboveCeiling(ceiling) => refuse(&format!(
                     "{}{} stroops",
@@ -2334,19 +2001,12 @@ fn check_simulation_answer(
     Ok(resources)
 }
 
-/// Checks the first simulation's ledger `simulation` against the later health
-/// ledger `health`, the highest observed ledger `observed`, and the signature
-/// expiration ledger `expiration`.
+/// Checks the ledger of the first simulation against the readiness check and the
+/// expiration.
 ///
-/// `simulation` is above zero and at most one ledger ahead of `health`, which
-/// tolerates one ledger of skew between load-balanced backends. `observed`
-/// lies before `expiration`, so the authorization is not expired when it is
-/// signed.
-///
-/// # Errors
-///
-/// [`X402Error::RpcSimulateFailed`] with a fixed detail naming the failed
-/// predicate.
+/// The simulation may be one ledger ahead of the readiness check, because two
+/// servers can answer behind one address. A larger lead would push the
+/// expiration further into the future than the wallet intends.
 fn check_simulation_ledger(
     simulation: u32,
     health: u32,
@@ -2372,17 +2032,8 @@ fn check_simulation_ledger(
     Ok(())
 }
 
-/// Checks the re-simulation's ledger `resimulation` against the health ledger
-/// `health` and the signature expiration ledger `expiration`.
-///
-/// `resimulation` is at most one ledger behind `health`, which tolerates one
-/// ledger of skew between load-balanced backends, and lies before
-/// `expiration`.
-///
-/// # Errors
-///
-/// [`X402Error::RpcSimulateFailed`] with a fixed detail naming the failed
-/// predicate.
+/// Checks the ledger of the second simulation. It may be one ledger behind the
+/// readiness check, and it must lie before the expiration.
 fn check_resimulation_ledger(
     health: u32,
     resimulation: u32,
@@ -2404,22 +2055,6 @@ fn check_resimulation_ledger(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds a [`BaselibAccount`] for the placeholder transaction source at
-/// sequence 0.
-///
-/// See [`PLACEHOLDER_SOURCE`]: the payer authorizes via the signed auth entry,
-/// and the facilitator rebuilds the transaction with its own source before
-/// settling, so this placeholder is never used on-chain.
-///
-/// # Errors
-///
-/// - [`X402Error::TransactionBuildFailed`]: the placeholder account cannot be
-///   constructed. The placeholder strkey is a compile-time constant, so this
-///   is unreachable in practice.
 fn placeholder_source_account() -> Result<BaselibAccount, X402Error> {
     BaselibAccount::new(SPONSORED_PLACEHOLDER_SOURCE, "0").map_err(|e| {
         X402Error::TransactionBuildFailed {
@@ -2428,25 +2063,16 @@ fn placeholder_source_account() -> Result<BaselibAccount, X402Error> {
     })
 }
 
-/// Returns the signature window in ledgers for a requirement's
-/// `maxTimeoutSeconds`: `ceil(min(seconds, 300) / 5)`.
-///
-/// The requirement names a maximum validity, so clamping it to
-/// [`MAX_SIGNED_VALIDITY_SECONDS`] signs a shorter validity that still meets
-/// it. A validated requirement carries at least one second, so the window lies
-/// in `1..=60`.
+/// Returns the validity of the signature in ledgers, from 1 to 60 for validated
+/// requirements.
 fn expiration_window_ledgers(max_timeout_seconds: u32) -> u32 {
     max_timeout_seconds
         .min(MAX_SIGNED_VALIDITY_SECONDS)
         .div_ceil(ESTIMATED_LEDGER_CLOSE_SECONDS)
 }
 
-/// Computes the auth-entry `signature_expiration_ledger` as
-/// `latest_ledger + expiration_window_ledgers(max_timeout_seconds)`, the x402
-/// Exact Stellar scheme expiration formula with a clamped window.
-///
-/// Returns `None` when the sum overflows `u32`: no valid expiration ledger
-/// exists for that `latest_ledger`.
+/// Computes the expiration ledger as x402 defines it: the latest ledger plus the
+/// validity. Returns `None` on overflow, and the caller must then refuse.
 fn compute_signature_expiration_ledger(
     latest_ledger: u32,
     max_timeout_seconds: u32,
@@ -2454,17 +2080,10 @@ fn compute_signature_expiration_ledger(
     latest_ledger.checked_add(expiration_window_ledgers(max_timeout_seconds))
 }
 
-/// Builds the classic-account signature `ScVal` for the
-/// `SorobanAddressCredentials.signature` field.
+/// Builds the signature value of a classic account.
 ///
-/// The Soroban host expects a `Vec` of signature maps (one per signer); each map
-/// is `{ "public_key": Bytes(32), "signature": Bytes(64) }`. A G-key payer is a
-/// single signer, so the outer vector holds exactly one map.
-///
-/// # Errors
-///
-/// - [`X402Error::TransactionBuildFailed`]: if an XDR container exceeds its
-///   length limit, which cannot occur for these fixed-size inputs.
+/// The network expects a vector with one map per signer. The keys must stay in
+/// this order, because it rejects a map with unsorted keys.
 fn g_key_sig_to_scval(pubkey: &[u8; 32], sig: &[u8; 64]) -> Result<ScVal, X402Error> {
     let pubkey_sym = ScVal::Symbol(ScSymbol(
         StringM::try_from("public_key".to_owned()).map_err(|e| {
@@ -2517,26 +2136,12 @@ fn g_key_sig_to_scval(pubkey: &[u8; 32], sig: &[u8; 64]) -> Result<ScVal, X402Er
     Ok(ScVal::Vec(Some(outer_vec)))
 }
 
-/// Takes the payer's authorization entry from the first simulation's answer.
+/// Takes the payer's entry from the first simulation.
 ///
-/// A SAC `transfer` from a G-account payer distinct from the transaction
-/// source needs exactly the payer's signature. The answer must therefore hold
-/// exactly one entry, with legacy `Address` credentials whose address is the
-/// payer.
-/// The count covers every credential arm: an empty answer, a second payer
-/// entry, a `SourceAccount` entry, and an entry for another account beside the
-/// payer's all refuse. `AddressV2` and `AddressWithDelegates` credentials
-/// refuse because this flow signs only the legacy preimage.
-///
-/// Returns the payer's credentials and the entry's root invocation, which
-/// [`check_payer_auth_entry`] then checks against the built transfer.
-///
-/// # Errors
-///
-/// - [`X402Error::UnexpectedAuthEntries`]: the answer does not hold exactly
-///   one entry, the entry's credentials are not legacy `Address` credentials,
-///   or they are for an account other than the payer. The detail names the
-///   failed check and carries no value from the answer.
+/// The transfer needs the payer's authorization and nothing else, so any other
+/// entry is refused, also beside the payer's. The newer `AddressV2` and
+/// delegated credentials are refused because this flow signs only the preimage
+/// of the older form.
 fn select_payer_auth_entry(
     entries: Vec<SorobanAuthorizationEntry>,
     payer_sc_address: &ScAddress,
@@ -2575,19 +2180,11 @@ fn select_payer_auth_entry(
     Ok((credentials, entry.root_invocation))
 }
 
-/// Checks the payer's simulated authorization against the transfer the
-/// wallet built, before anything is signed.
+/// Checks that the payer's entry is unsigned and authorizes exactly the transfer
+/// `built`.
 ///
-/// A recording simulation returns the entry unsigned: a zero
-/// `signature_expiration_ledger` and a `Void` signature. Its root invocation
-/// must equal `built`, contract, function name, and every argument included,
-/// and it must carry no nested calls. The payer then signs exactly the
-/// transfer that the transmit gate, the policy, and the audit row describe.
-///
-/// # Errors
-///
-/// - [`X402Error::UnexpectedAuthEntries`]: any of these checks fails. The
-///   detail names the failed check and carries no value from the answer.
+/// The approval, the spending limits and the audit log describe that transfer. A
+/// nested call would be something that none of them shows.
 fn check_payer_auth_entry(
     credentials: &SorobanAddressCredentials,
     invocation: &SorobanAuthorizedInvocation,
@@ -2614,15 +2211,8 @@ fn check_payer_auth_entry(
     Ok(())
 }
 
-/// Compares a simulated root function with the built SEP-41
-/// `transfer(from, to, amount)` and names the first part that differs, for a
-/// refusal detail.
-///
-/// `built` is the three-argument transfer that [`build_sac_transfer_invoke`]
-/// builds. Returns `None` exactly when `simulated` equals
-/// `ContractFn(built)`: the contract, the function name, and the three
-/// arguments in order. An argument list of any other length gets the count
-/// detail.
+/// Names the first part in which the simulated call differs from the transfer
+/// `built`, or returns `None` when the calls are equal.
 fn root_function_difference(
     simulated: &SorobanAuthorizedFunction,
     built: &InvokeContractArgs,
@@ -2658,12 +2248,8 @@ fn root_function_difference(
     None
 }
 
-/// Returns the one result of a simulation answer. The transfer is one host
-/// function call, so an honest answer holds exactly one.
-///
-/// # Errors
-///
-/// [`X402Error::RpcSimulateFailed`] when there is no result or more than one.
+/// Requires exactly one result. The transfer is one host function call, so an
+/// honest answer holds no other number.
 fn require_one_result(
     results: Vec<stellar_rpc_client::SimulateHostFunctionResult>,
     phase: &SimulationPhase,
@@ -2680,21 +2266,10 @@ fn require_one_result(
         })
 }
 
-/// Checks the authorization entries of the answer to the signed
-/// re-simulation.
+/// Checks that the second simulation returned the signed entry or none.
 ///
-/// The answer must carry exactly one result, and it must decode. Its
-/// authorization entries are either empty or equal to `signed`, entry for
-/// entry; an enforcing simulation returns the supplied entries unchanged. A
-/// missing, additional or undecodable result is a failed simulation, never an
-/// empty authorization.
-///
-/// # Errors
-///
-/// - [`X402Error::RpcSimulateFailed`]: the answer carries no result or more
-///   than one, or its results do not decode.
-/// - [`X402Error::UnexpectedAuthEntries`]: the result's authorization entries
-///   are neither empty nor equal to `signed`.
+/// A missing, additional or undecodable result is a failed simulation. It must
+/// not pass as an answer without entries.
 fn check_resimulation_auth(
     response: &stellar_rpc_client::SimulateTransactionResponse,
     signed: &[SorobanAuthorizationEntry],
@@ -2712,7 +2287,6 @@ fn check_resimulation_auth(
     Ok(())
 }
 
-/// Builds [`X402Error::UnexpectedAuthEntries`] with a wallet-written detail.
 fn unexpected_auth_entries(detail: &str) -> X402Error {
     X402Error::UnexpectedAuthEntries {
         detail: detail.to_owned(),

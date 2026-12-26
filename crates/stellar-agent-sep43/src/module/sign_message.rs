@@ -1,16 +1,4 @@
-//! SEP-43 `signMessage` method dispatch.
-//!
-//! Signs an arbitrary UTF-8 string message and returns the base64-encoded
-//! signature with the signer's address.
-//!
-//! Reference: SEP-43 v1.2.1 `signMessage`. Wallets-Kit canonical response shape:
-//! `{ signedMessage: string; signerAddress?: string }`.
-//!
-//! # Signing
-//!
-//! The message is treated as UTF-8 bytes and signed with the SEP-53 scheme
-//! (`SHA256("Stellar Signed Message:\n" ‖ message)`); the 64-byte ed25519
-//! signature is returned base64-encoded (matching reference SEP-43 wallets).
+//! The SEP-43 `signMessage` method.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
@@ -19,43 +7,23 @@ use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_bytes};
 
-/// Dispatches the SEP-43 `signMessage` method.
+/// Signs the UTF-8 bytes of `message` by SEP-53 for `profile`.
 ///
-/// Signs the UTF-8 `message` with the SEP-53 scheme and returns
-/// `{ "signedMessage": "<base64>", "signerAddress": "G..." }`.
-///
-/// # Argument validation
-///
-/// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`]. A testnet profile with
-///   mainnet-equivalent protections is refused there too →
-///   [`Sep43Error::ProtectedSigningForbidden`].
-/// - If `network_passphrase` is `Some`, it must equal
-///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
-///   The passphrase is a validation gate only: it is not mixed into the signed
-///   bytes. Message signing remains network-independent per SEP-43 v1.2.1.
-/// - If `address` is `Some`, it must be a valid strkey AND must equal the
-///   signing key's G-strkey; mismatch → [`Sep43Error::InvalidAddress`].
-/// - An empty or oversized `message` → [`Sep43Error::InvalidMessage`].
+/// Returns `{ "signedMessage": "<base64 signature>", "signerAddress": "G..." }`.
+/// `network_passphrase` is only compared with that of the profile. The signed bytes
+/// carry no network.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet.
-/// - [`Sep43Error::ProtectedSigningForbidden`]: the profile selects
-///   mainnet-equivalent protections on testnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`]: provided passphrase does not
-///   match the profile's.
-/// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
-///   or does not match the signing key.
-/// - [`Sep43Error::InvalidMessage`]: `message` is empty or exceeds the
-///   SEP-53 maximum length.
-/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
-/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep43Error::MainnetSigningForbidden`] and
+///   [`Sep43Error::ProtectedSigningForbidden`]: the profile is for mainnet or has
+///   mainnet-equivalent protections. Both are checked before the signer is called.
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: `network_passphrase` differs from
+///   that of the profile.
+/// - [`Sep43Error::InvalidAddress`]: `address` is malformed or does not name the
+///   signing key.
+/// - [`Sep43Error::InvalidMessage`]: `message` is empty or too long.
+/// - A failure of the signer, as [`crate::signing::wallet_error_to_sep43`] maps it.
 pub async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
@@ -66,12 +34,8 @@ pub async fn dispatch(
     refuse_mainnet(&profile.network_passphrase)?;
     refuse_protected(profile)?;
 
-    // Network-passphrase guard. The passphrase is not mixed into the signed
-    // bytes; this is a caller-intent validation gate only.
     check_network_passphrase(network_passphrase, &profile.network_passphrase)?;
 
-    // The optional address must name the key that will actually sign; the key
-    // is fetched only when an address is supplied.
     if address.is_some() {
         resolve_and_check_signer(signer, address).await?;
     }

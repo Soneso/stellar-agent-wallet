@@ -1,110 +1,36 @@
-//! Opt-in, file-backed keyring store for headless deployments.
+//! A keyring store in an encrypted file, for hosts without a usable platform
+//! keyring.
 //!
-//! # Why
+//! Windows Credential Manager needs an interactive logon, which a service, an
+//! SSH session or a scheduled task does not have. An operator selects this store
+//! there with [`BACKEND_ENV_VAR`]. It replaces the platform store for the
+//! process, behind the same `keyring_core` entries.
 //!
-//! Windows Credential Manager requires an interactive logon session; a
-//! Windows service, an SSH/WinRM session, or a "run whether user is logged
-//! on or not" scheduled task cannot use it — `stellar-agent`'s keyring reads
-//! and writes fail closed with `auth.keyring_interactive_session_required`.
-//! This crate provides an alternative store an operator can opt into for
-//! exactly those deployment shapes.
+//! # What protects the secrets
 //!
-//! # Activation — opt-in, fail-closed default
+//! | Value | Who can read the secrets |
+//! |-------|--------------------------|
+//! | `headless-env` | whoever can read [`ENV_KEY_VAR`] and the file |
+//! | `headless-dpapi`, Windows only | a process of the same Windows user that can reach the user's DPAPI master key |
 //!
-//! The platform keyring (macOS Keychain / Linux Secret Service / Windows
-//! Credential Manager) remains the default in every case. This store
-//! activates ONLY when the environment variable
-//! `STELLAR_AGENT_KEYRING_BACKEND` is set on the process, to one of:
+//! Each value is sealed for its service and account, so a changed value, or one
+//! moved to another entry, does not open. The exception is a DPAPI value from
+//! before this binding, until a read seals it again; see [`crypto`].
 //!
-//! - `headless-env` — [`crypto::ProtectionMode::EnvKey`] (every platform).
-//! - `headless-dpapi` — [`crypto::ProtectionMode::Dpapi`] (Windows only).
+//! The store cannot detect that someone restored an older copy of the file.
+//! Together with a truncated audit log, that copy would look consistent.
+//! `require_platform_keyring` in `stellar-agent-network` therefore refuses this
+//! store for a protected profile.
 //!
-//! `stellar_agent_network::keyring::init_platform_keyring_store` (called at
-//! every existing keyring-consuming call site, unchanged) checks this env
-//! var FIRST and, when set, calls [`init_headless_store`] instead of
-//! registering the platform store — no call-site changes anywhere in the CLI
-//! or MCP server were needed to wire this in. There is no profile-file
-//! `[keyring] backend = ...` surface in this iteration: the mechanical cost
-//! of threading a `Profile` reference through every one of the ~25
-//! `init_platform_keyring_store()` call sites (most of which do not have a
-//! loaded profile in scope at that point) was judged not worth it against an
-//! env var that already fully serves the deployment shape this feature
-//! targets (an operator provisioning a headless host sets one process-wide
-//! environment variable, not per-profile TOML edits across every profile on
-//! that host).
+//! # Failures
 //!
-//! Selecting `headless-dpapi` on a non-Windows target, or `headless-env`
-//! without `STELLAR_AGENT_HEADLESS_KEYRING_KEY` set to a valid 32-byte
-//! URL-safe-base64 key, fails [`init_headless_store`] immediately — this
-//! store NEVER silently falls back to the platform keyring or to an
-//! unprotected store.
+//! [`requested_backend`] refuses a backend name that is not valid Unicode.
+//! [`init_headless_store`] refuses a backend that is unknown or not available on
+//! this system, and a missing or malformed key for `headless-env`. The caller must
+//! refuse the operation then, so that no secret goes to the platform keyring
+//! instead.
 //!
-//! # Protection modes and trust model
-//!
-//! - **`headless-env`** — every entry is sealed with XChaCha20-Poly1305
-//!   (crate `chacha20poly1305` 0.11.0) under a 32-byte key read from
-//!   `STELLAR_AGENT_HEADLESS_KEYRING_KEY` (URL-safe base64, no padding — the
-//!   same 32-byte-secret encoding convention this codebase uses everywhere
-//!   else, e.g. `stellar_agent_network::keyring::rotate_keyring_secret_32`).
-//!   **The environment variable is the root of trust**: anyone who can read
-//!   it (or who can read the process environment of a process that has it
-//!   set) can decrypt every entry in the store. Intended for Linux services
-//!   and CI where a secret manager or orchestrator already injects
-//!   environment variables under access control the operator trusts.
-//! - **`headless-dpapi`** (Windows only) — every entry is sealed with
-//!   `CryptProtectData` / `CryptUnprotectData`, CurrentUser scope, via
-//!   `stellar_agent_windows_identity::dpapi_protect_with_entropy` /
-//!   `dpapi_unprotect_with_entropy`, with the entry coordinate as entropy
-//!   (`CRYPTPROTECT_UI_FORBIDDEN`, so a headless session can never block on a
-//!   UI prompt). An entry sealed without entropy opens once through
-//!   `dpapi_unprotect` and is rewritten bound to its coordinate. Processes
-//!   running as the same Windows user can decrypt when the session can access
-//!   that user's DPAPI master key.
-//!   Key-authenticated SSH sessions can lack access; an interactive desktop
-//!   logon may help. `headless-env` needs its configured encryption key and has
-//!   no DPAPI dependency.
-//!
-//! Protect failures map to `PlatformFailure`. The wallet reports
-//! `auth.keyring_platform_error`, naming `CryptProtectData` and its numeric
-//! Windows code when available. Unprotect failures remain detail-free and map
-//! to `BadDataFormat`, exposing no decryption reason or code.
-//!
-//! Both modes fail closed on a corrupted or tampered entry — see
-//! [`crypto`]'s module docs.
-//!
-//! # Storage
-//!
-//! One JSON file for the whole host/user at
-//! `<state>/stellar-agent/headless-keyring/store.keyring`
-//! (on Unix `0600` in a directory with `0700`, unless that directory is a link,
-//! which keeps its mode; parent-directory-inherited ACL on Windows), written atomically (temp-file + `sync_data` + rename +
-//! parent-directory fsync — the `PersistedWindowStore` /
-//! `stellar_agent_core::audit_log` sidecar-write precedent). One file (not one
-//! per profile) mirrors the platform keyring's own single-shared-store shape;
-//! see [`init_headless_store`]'s docs for why this is safe. See [`store`]'s
-//! module docs for the wire format and the lock that serialises writers across
-//! processes.
-//!
-//! # Coordinate compatibility
-//!
-//! [`store::HeadlessStore`] implements `keyring_core::api::CredentialStoreApi`
-//! and slots in behind the exact SAME `KeyringEntryRef` (service, account)
-//! coordinates every existing enroll/rotate/sign call site already uses —
-//! `keyring_core::Entry::new(service, account)` is unchanged at every call
-//! site; only which concrete store answers it differs. Every existing
-//! keyring-consuming code path (owner-key enrollment, signer enrollment,
-//! HMAC-key rotation, signing) therefore works unchanged once this store is
-//! registered as the process default.
-//!
-//! # Audit
-//!
-//! Enrollments/rotations through this store emit the SAME
-//! `KeyringKeyWritten` audit row every existing profile command already
-//! emits — that emission is keyed off the `keyring_core::Entry::set_password`
-//! call succeeding, which is backend-agnostic. This store additionally emits
-//! a `headless_keyring.write` tracing log line naming the active protection
-//! mode (`backend = "headless-env" | "headless-dpapi"`), so the backend kind
-//! is visible in logs without a hash-chained audit-schema change.
+//! A well-formed but wrong key shows only when an entry fails to open.
 
 pub mod crypto;
 pub mod store;
@@ -118,48 +44,45 @@ use zeroize::Zeroizing;
 use crypto::ProtectionMode;
 use store::HeadlessStore;
 
-/// Name of the environment variable that opts a process into the headless
-/// keyring store. Values: `"headless-env"` or `"headless-dpapi"`. Unset (the
-/// default): the platform keyring is used, unchanged.
+/// The environment variable that selects this store, with the value
+/// `headless-env` or `headless-dpapi`. When it is unset, the platform keyring is
+/// used.
 pub const BACKEND_ENV_VAR: &str = "STELLAR_AGENT_KEYRING_BACKEND";
 
-/// Name of the environment variable holding the `headless-env` protection
-/// mode's 32-byte AEAD key (URL-safe base64, no padding). Required when
-/// [`BACKEND_ENV_VAR`] is `"headless-env"`; ignored otherwise.
+/// The environment variable with the 32-byte key of `headless-env`, in URL-safe
+/// base64 without padding.
 pub const ENV_KEY_VAR: &str = "STELLAR_AGENT_HEADLESS_KEYRING_KEY";
 
-/// Errors from [`init_headless_store`].
+/// Why [`init_headless_store`] registered no store.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HeadlessKeyringInitError {
-    /// `STELLAR_AGENT_KEYRING_BACKEND` was set to a value other than
-    /// `"headless-env"` or `"headless-dpapi"`, or to one that is not valid
-    /// Unicode.
+    /// The backend is neither `headless-env` nor `headless-dpapi`, or its name is not
+    /// valid Unicode. The value is not repeated.
     #[error("STELLAR_AGENT_KEYRING_BACKEND must be \"headless-env\" or \"headless-dpapi\"")]
     UnknownBackend,
-    /// `headless-dpapi` was selected on a non-Windows target.
+    /// `headless-dpapi` was selected on another system than Windows.
     #[error("headless-dpapi is only available on Windows")]
     DpapiUnsupportedPlatform,
-    /// `headless-env` was selected but `STELLAR_AGENT_HEADLESS_KEYRING_KEY`
-    /// was missing, not valid Unicode, not valid base64, or not exactly 32
-    /// bytes.
+    /// The key is missing or malformed. The text names the cause, never the value.
     #[error("{ENV_KEY_VAR}: {0}")]
     InvalidEnvKey(&'static str),
-    /// The OS-conventional state directory could not be determined.
+    /// The user's data directory could not be determined.
     #[error(
         "could not determine the OS-conventional state directory for the headless keyring store"
     )]
     StateDirUnavailable,
 }
 
-/// Returns the value of [`BACKEND_ENV_VAR`] if set, or `None` (the platform
-/// keyring applies, unchanged). The value is not checked against the known
-/// backends; [`init_headless_store`] does that.
+/// Returns the value of [`BACKEND_ENV_VAR`], or `None` when it is unset and the
+/// platform keyring applies.
+///
+/// The name is not checked here; [`init_headless_store`] does that.
 ///
 /// # Errors
 ///
-/// Returns [`HeadlessKeyringInitError::UnknownBackend`] if the value is not
-/// valid Unicode, since no backend has such a name.
+/// [`HeadlessKeyringInitError::UnknownBackend`] when the value is not valid
+/// Unicode. The caller must refuse then and not use the platform keyring.
 pub fn requested_backend() -> Result<Option<String>, HeadlessKeyringInitError> {
     match std::env::var(BACKEND_ENV_VAR) {
         Ok(backend) => Ok(Some(backend)),
@@ -168,12 +91,11 @@ pub fn requested_backend() -> Result<Option<String>, HeadlessKeyringInitError> {
     }
 }
 
-/// Returns the backend label of the process-default keyring store when it is a
-/// [`HeadlessStore`], or `None` for any other store or none.
+/// Returns `headless-env` or `headless-dpapi` when the process's keyring store is
+/// a [`HeadlessStore`], and `None` otherwise.
 ///
-/// The label is `"headless-env"` or `"headless-dpapi"`. This reads the store
-/// that is registered, not the environment, so it answers for a store that
-/// [`init_headless_store`] registered even after [`BACKEND_ENV_VAR`] changed.
+/// It reads the registered store, so a later change of [`BACKEND_ENV_VAR`] has no
+/// effect on it.
 #[must_use]
 pub fn registered_backend() -> Option<&'static str> {
     let store = keyring_core::get_default_store()?;
@@ -183,32 +105,26 @@ pub fn registered_backend() -> Option<&'static str> {
         .map(HeadlessStore::backend_label)
 }
 
-/// Registers the headless keyring store as the process default, per
-/// [`BACKEND_ENV_VAR`]'s value.
+/// Registers this store as the process's keyring store.
 ///
-/// The root key environment variable retains its value for the process lifetime.
-/// The local copy zeroizes on drop.
+/// All profiles of the user share one file, as they share one platform keyring.
+/// Only the pair of service and account keeps their entries apart, so two profiles
+/// must not configure the same pair.
 ///
-/// One store, one file, for the whole process, mirroring the platform
-/// keyring's own shape (one Keychain / one Secret Service collection / one
-/// Credential Manager vault shared by every profile on the host). This is
-/// safe because the `(service, account)` coordinate space is profile-scoped
-/// by convention throughout this codebase (e.g.
-/// `stellar-agent-owner-<profile>`, `stellar-agent-signer-<profile>`), the
-/// same disambiguation the platform keyring relies on.
+/// The caller must refuse the operation on an error and not register the
+/// platform store instead. After an error the registered store is unchanged.
 ///
-/// Called by `stellar_agent_network::keyring::init_platform_keyring_store`
-/// when [`requested_backend`] returns a value, in place of registering the
-/// platform store. Never falls back to the platform store or to an
-/// unprotected store on any failure: the caller MUST propagate `Err` and
-/// refuse the operation (fail-closed).
+/// The new store replaces the process's current one. An entry built before keeps
+/// its old store and key, so initialize before building entries.
+///
+/// The key's local copies are wiped, but the environment variable stays set for
+/// the life of the process.
 ///
 /// # Errors
 ///
-/// Returns [`HeadlessKeyringInitError`] if `backend` is not a recognised
-/// value, `headless-dpapi` is selected on a non-Windows target,
-/// `headless-env`'s key env var is missing/invalid, or the state directory
-/// cannot be determined.
+/// [`HeadlessKeyringInitError`] when `backend` is unknown or not available on
+/// this system, the key is missing or malformed, or the data directory cannot be
+/// determined. The file is not opened here, so damage to it is not reported.
 pub fn init_headless_store(backend: &str) -> Result<(), HeadlessKeyringInitError> {
     let mode = match backend {
         "headless-env" => {
@@ -245,23 +161,10 @@ pub fn init_headless_store(backend: &str) -> Result<(), HeadlessKeyringInitError
     Ok(())
 }
 
-/// Returns the OS-conventional headless-keyring file path:
-/// `<canonical_data_root>/headless-keyring/store.keyring`.
+/// The store file, `<data root>/headless-keyring/store.keyring`.
 ///
-/// One file for the whole host/user. See [`init_headless_store`]'s docs for
-/// why this is safe (the coordinate space inside the file is already
-/// profile-scoped, mirroring the platform keyring's own single-shared-store
-/// shape).
-///
-/// Isolated builds require an absolute, marked `STELLAR_AGENT_HOME` directory.
-/// They join `headless-keyring` beneath it and never invoke the platform resolver.
-/// Production builds ignore this override.
-///
-/// # Canonical-root replication, not reuse
-///
-/// This store avoids a production dependency on core and its signing and runtime dependencies.
-/// Its production resolver duplicates core's provider call.
-/// A source test pins that call without resolving either real directory.
+/// A test build requires `STELLAR_AGENT_HOME` to name a marked sandbox, so a
+/// test cannot reach the real store.
 fn headless_keyring_path() -> Result<PathBuf, HeadlessKeyringInitError> {
     #[cfg(any(test, feature = "test-helpers"))]
     let root = std::env::var_os("STELLAR_AGENT_HOME")
@@ -301,20 +204,16 @@ fn marked_sandbox(path: &std::path::Path) -> bool {
         && regular(&path.join(".stellar-agent-test-sandbox"), false)
 }
 
-/// Replicates
-/// `stellar_agent_core::profile::schema::canonical_data_root`'s derivation.
-/// See `headless_keyring_path`'s rustdoc for why this crate cannot import
-/// that function directly.
+/// The data root of `stellar_agent_core::profile::schema::canonical_data_root`.
+///
+/// The derivation is repeated so that this crate does not depend on core. Both
+/// must stay equal, and a unit test compares the call.
 #[cfg(not(any(test, feature = "test-helpers")))]
 fn canonical_data_root() -> Result<PathBuf, HeadlessKeyringInitError> {
     directories::ProjectDirs::from("", "Soneso", "stellar-agent")
         .map(|dirs| dirs.data_local_dir().to_path_buf())
         .ok_or(HeadlessKeyringInitError::StateDirUnavailable)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,18 +1,4 @@
-//! SAC `transfer` invocation builder for Soroban SEP-41 tokens.
-//!
-//! Builds the [`InvokeContractArgs`] for a `transfer(from, to, amount)` call
-//! against any SEP-41 token contract (e.g. a USDC Stellar Asset Contract).
-//!
-//! # Encoding
-//!
-//! Amounts are encoded as `ScVal::I128` via the canonical `From<i128>`
-//! conversion provided by `stellar-xdr`.
-//!
-//! # SEP-41 interface
-//!
-//! The `transfer(from: Address, to: Address, amount: i128)` method is defined
-//! by the SEP-41 token standard.  The invocation shape matches the
-//! @x402/stellar reference implementation.
+//! Builds the token transfer that a payment authorizes.
 
 use stellar_strkey::Strkey;
 #[cfg(test)]
@@ -25,20 +11,11 @@ const ASSET_ADDRESS_FORM: &str = "sac_contract must be a C-strkey";
 const RECIPIENT_ADDRESS_FORM: &str = "pay_to must be a G-, C-, M-, or W-strkey";
 const PAYER_ADDRESS_FORM: &str = "payer must be a G-strkey";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ScVal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses a C-strkey (contract address) into its [`ContractId`].
-///
-/// Muxed (M and W) and classic account (G) strkeys are rejected here; the
-/// recipient converter [`strkey_to_recipient_sc_address`] is the one that
-/// accepts G-, C-, M-, and W-strkeys.
+/// Parses a C-strkey. `detail` is the text of the refusal.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidAssetAddress`] with `detail` if the strkey is
-///   malformed or not a C-strkey.
+/// Returns [`X402Error::InvalidAssetAddress`] for every other input.
 pub(crate) fn parse_c_strkey(strkey: &str, detail: &str) -> Result<ContractId, X402Error> {
     match Strkey::from_string(strkey) {
         Ok(Strkey::Contract(c)) => Ok(ContractId(stellar_xdr::Hash(c.0))),
@@ -48,16 +25,14 @@ pub(crate) fn parse_c_strkey(strkey: &str, detail: &str) -> Result<ContractId, X
     }
 }
 
-/// Converts a recipient strkey (G-, C-, M-, or W-strkey) to [`ScAddress`].
+/// Converts a G-, C-, M- or W-strkey to the address that receives the payment.
 ///
-/// The x402 `pay_to` recipient may be a classic account (G), a contract (C),
-/// a muxed account (M), or a muxed contract (W). Muxed recipients retain
-/// their ids in the on-chain address. W requires protocol 30 or later.
+/// An M or W address keeps its mux id. The network accepts W only from protocol
+/// 30 on; [`crate::exact::check_payee_protocol`] checks that.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidRecipientAddress`] if the strkey is malformed or is not
-///   a G-, C-, M-, or W-strkey.
+/// Returns [`X402Error::InvalidRecipientAddress`] for every other input.
 pub(crate) fn strkey_to_recipient_sc_address(strkey: &str) -> Result<ScAddress, X402Error> {
     use stellar_xdr::{AccountId, ContractId, Hash, MuxedEd25519Account, PublicKey, Uint256};
 
@@ -83,15 +58,11 @@ pub(crate) fn strkey_to_recipient_sc_address(strkey: &str) -> Result<ScAddress, 
     }
 }
 
-/// Converts the payer's G-strkey to its `ScAddress::Account` representation.
-///
-/// The payer of a SAC `transfer` must be a classic account; C-, M-, and W-strkeys
-/// are rejected.
+/// Converts the payer's G-strkey to an address.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidPayerAddress`] if the strkey is malformed or not a
-///   G-strkey.
+/// Returns [`X402Error::InvalidPayerAddress`] for every other input.
 pub(crate) fn g_strkey_to_account_address(g_strkey: &str) -> Result<ScAddress, X402Error> {
     use stellar_xdr::{AccountId, PublicKey, Uint256};
     match Strkey::from_string(g_strkey) {
@@ -104,43 +75,18 @@ pub(crate) fn g_strkey_to_account_address(g_strkey: &str) -> Result<ScAddress, X
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SAC transfer builder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds an [`InvokeContractArgs`] for a SEP-41 SAC `transfer` invocation.
+/// Builds the SEP-41 call `transfer(from, to, amount)` of a token contract.
 ///
-/// Constructs the `transfer(from: Address, to: Address, amount: i128)` call
-/// shape for any SEP-41 token contract.
-///
-/// # Arguments
-///
-/// - `sac_contract`: C-strkey of the SAC contract address.
-/// - `from`: G-strkey of the sender (the payer; signs the auth entry).
-/// - `to`: G-, C-, M-, or W-strkey of the recipient (`payTo`).
-/// - `amount`: atomic token units (e.g. 7-decimal USDC: 1 USDC = 10_000_000).
+/// `sac_contract` is a C-strkey, `from` the payer's G-strkey and `to` a G-, C-,
+/// M- or W-strkey. `amount` counts the smallest units of the token and is not
+/// checked here; [`crate::exact::validate_requirements`] refuses zero and
+/// negative amounts.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidAssetAddress`] if `sac_contract` fails to parse.
-/// - [`X402Error::InvalidPayerAddress`] if `from` is not a valid G-strkey.
-/// - [`X402Error::InvalidRecipientAddress`] if `to` is not a valid G-, C-, M-, or
-///   W-strkey.
-/// - [`X402Error::TransactionBuildFailed`] if the arg-list `VecM` construction
-///   fails (only if arg count exceeds `VecM` capacity, which cannot occur here).
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_x402::sac_transfer::build_sac_transfer_invoke;
-///
-/// // Build a SAC transfer using structurally valid strkeys.
-/// // G-strkey below is derived from an all-zero 32-byte ed25519 public key.
-/// let sac  = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
-/// let from = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-/// let to   = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-/// let _ = build_sac_transfer_invoke(sac, from, to, 10_000_000_i128).unwrap();
-/// ```
+/// - [`X402Error::InvalidAssetAddress`], [`X402Error::InvalidPayerAddress`] or
+///   [`X402Error::InvalidRecipientAddress`] for an address of another form
+/// - [`X402Error::TransactionBuildFailed`] when the call does not encode
 pub fn build_sac_transfer_invoke(
     sac_contract: &str,
     from: &str,
@@ -153,7 +99,7 @@ pub fn build_sac_transfer_invoke(
     };
     let from_sc = g_strkey_to_account_address(from)?;
     let to_sc = strkey_to_recipient_sc_address(to)?;
-    // A G-strkey asset is refused after the payer and recipient checks.
+    // A G-strkey as the asset is reported only after the payer and the recipient.
     let contract = contract.ok_or_else(|| X402Error::InvalidAssetAddress {
         detail: ASSET_ADDRESS_FORM.to_owned(),
     })?;

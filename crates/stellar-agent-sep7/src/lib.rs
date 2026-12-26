@@ -1,39 +1,18 @@
-//! SEP-7 `web+stellar:` inbound URI parsing and anti-phishing signature verification.
+//! SEP-7 `web+stellar:` URIs: parsing, origin signature check, and preview.
 //!
-//! # What this crate does
+//! The crate reads a URI from an untrusted dApp and describes it. It signs no
+//! transaction, submits none, and sends nothing to a `callback`. The caller
+//! obtains the operator's approval before it acts on a request.
 //!
-//! Receives `web+stellar:tx/pay?<params>` URIs from untrusted dApps, parses
-//! them into a structured preview, and optionally verifies the dApp signature.
+//! [`parse_uri`] works offline. [`parse_and_verify_uri`] also checks the origin
+//! signature. [`preview::build_preview`] turns either result into JSON.
 //!
-//! # Primary consumers
+//! # Replay
 //!
-//! - `stellar-agent-mcp` — exposes the `stellar_sep7_parse_uri` MCP tool.
-//!
-//! # What this crate does NOT do
-//!
-//! - NEVER signs a URI.
-//! - NEVER auto-POSTs to a `callback` endpoint.
-//! - NEVER submits a transaction automatically.
-//! - NEVER uses a cached `stellar.toml` for signature verification (freshness
-//!   per `sep-0007.md`).
-//!
-//! # Module layout
-//!
-//! | Module | Responsibility |
-//! |--------|----------------|
-//! | [`error`] | [`Sep7Error`] typed error enum |
-//! | [`parse`] | URI → [`Sep7Request`] strict validation |
-//! | [`verify`] | Origin-domain signature verification (fresh stellar.toml fetch) |
-//! | [`preview`] | Structured JSON preview assembly |
-//!
-//! # Replay posture
-//!
-//! SEP-7 signatures have no nonce or timestamp; they protect integrity and
-//! authenticate the origin but do NOT prevent replay.  The parse tool is
-//! stateless and cannot deduplicate identical URIs.  The operator or MCP host
-//! layer must enforce idempotency if replay protection is needed.  See the
-//! adversarial corpus in `tests/sep7_adversarial.rs` for the replay test.
-//!
+//! The signature covers the URI up to the `signature` parameter, and SEP-7 asks
+//! for no nonce and no expiry in it. A signed URI therefore verifies each time it
+//! is presented while the domain keeps its key. The crate keeps no state. A
+//! caller that needs each request to run once must detect repeats.
 pub mod error;
 pub mod parse;
 pub mod preview;
@@ -43,68 +22,44 @@ pub use error::Sep7Error;
 pub use parse::{Sep7Request, parse_sep7_uri};
 pub use verify::SignatureStatus;
 
-// Re-export the post-fetch verify seam under test-helpers so integration
-// tests can inject a stellar.toml body without re-implementing the
-// signature-decode order or key-extraction logic.
+// Lets an integration test supply the stellar.toml body.
 #[cfg(any(test, feature = "test-helpers"))]
 pub use verify::verify_against_toml_body;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Top-level parse API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses a `web+stellar:` URI into a structured preview without performing
-/// origin_domain signature verification.
+/// Parses a `web+stellar:` URI without network access.
 ///
-/// Use [`parse_and_verify_uri`] to include signature verification.
-///
-/// Returns the parsed [`Sep7Request`] and the [`SignatureStatus`] determined
-/// purely from parameter presence/absence (no network I/O).
+/// A signature is not checked: the status is [`SignatureStatus::NotChecked`]
+/// when the URI has both `origin_domain` and `signature`. Use
+/// [`parse_and_verify_uri`] to check it.
 ///
 /// # Errors
 ///
-/// Returns [`Sep7Error`] on any parse or validation failure.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_agent_sep7::parse_uri;
-///
-/// let result = parse_uri(
-///     "web+stellar:pay?destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO"
-/// );
-/// assert!(result.is_ok());
-/// ```
+/// Returns the errors of [`parse_sep7_uri`].
 pub fn parse_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error> {
     let request = parse_sep7_uri(uri)?;
 
-    // Determine status purely from parameter presence/absence.
     let (origin_domain, signature_raw) = request.origin_and_signature();
     let status = determine_static_status(origin_domain, signature_raw);
 
     Ok((request, status))
 }
 
-/// Parses a `web+stellar:` URI and performs live signature verification when
-/// `origin_domain` and `signature` are both present.
+/// Parses a `web+stellar:` URI and checks the signature of its `origin_domain`.
 ///
-/// Unlike [`parse_uri`], this function may perform a fresh HTTPS fetch of
-/// `stellar.toml` for `origin_domain`.  Per `sep-0007.md`, wallets SHOULD NOT
-/// cache `stellar.toml` for this verification.
+/// When both `origin_domain` and `signature` are present, the function fetches
+/// `stellar.toml` from that domain and bypasses the counterparty cache, so a
+/// key that the domain replaced no longer verifies. Otherwise it uses no network.
+///
+/// `Ok` does not mean that the signature is valid. The caller must read the
+/// returned [`SignatureStatus`].
 ///
 /// # Errors
 ///
-/// Returns [`Sep7Error`] on parse failures, fetch failures, or
-/// signing-key-not-in-toml.  A failed ed25519 verification is NOT an error;
-/// it returns `Ok(..SignatureStatus::Failed..)`.
-///
-/// # Panics
-///
-/// Never panics.
+/// - The errors of [`parse_sep7_uri`].
+/// - [`Sep7Error::TomlFetchFailed`] if `stellar.toml` cannot be fetched or parsed.
+/// - [`Sep7Error::SigningKeyNotInToml`] if it has no `URI_REQUEST_SIGNING_KEY`.
+/// - [`Sep7Error::SignatureVerificationFailed`] if the key or the signature
+///   cannot be decoded.
 pub async fn parse_and_verify_uri(uri: &str) -> Result<(Sep7Request, SignatureStatus), Sep7Error> {
     let request = parse_sep7_uri(uri)?;
 
@@ -115,10 +70,6 @@ pub async fn parse_and_verify_uri(uri: &str) -> Result<(Sep7Request, SignatureSt
     Ok((request, status))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn determine_static_status(
     origin_domain: Option<&str>,
     signature_raw: Option<&str>,
@@ -126,10 +77,7 @@ fn determine_static_status(
     match (origin_domain, signature_raw) {
         (None, _) => SignatureStatus::Absent,
         (Some(_), None) => SignatureStatus::MissingRequired,
-        // Both origin_domain and signature are present, but the caller chose
-        // parse_only (verify_origin=false).  Return NotChecked so the preview
-        // clearly signals "signature present but not verified", which is not
-        // the same as Absent (no signature supplied at all).
+        // Not `Absent`: the preview must show that a signature exists and is unchecked.
         (Some(_), Some(_)) => SignatureStatus::NotChecked,
     }
 }

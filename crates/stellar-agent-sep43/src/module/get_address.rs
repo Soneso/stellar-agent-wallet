@@ -1,29 +1,14 @@
-//! SEP-43 `getAddress` method dispatch.
-//!
-//! Returns the active wallet address from `profile.mcp_signer_default.account`.
-//!
-//! Reference: SEP-43 v1.2.1 `getAddress`. Wallets-Kit canonical response shape:
-//! `{ address: string }`.
+//! The SEP-43 `getAddress` method.
 
 use stellar_agent_core::profile::schema::Profile;
 
 use crate::{address::resolve_active_address, error::Sep43Error};
 
-/// Dispatches the SEP-43 `getAddress` method.
-///
-/// Returns `{ "address": "G..." }` per SEP-43 v1.2.1 `getAddress`.
-///
-/// Uses `profile.mcp_signer_default.account` as the active G, C, or M address.
+/// Returns `{ "address": "..." }` with the address of the profile's default signer.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MissingAddress`]: `mcp_signer_default.account` is empty.
-/// - [`Sep43Error::InvalidAddress`]: `mcp_signer_default.account` is not a
-///   valid G/C/M strkey.
-///
-/// # Panics
-///
-/// Never panics.
+/// The errors of [`resolve_active_address`].
 pub fn dispatch(profile: &Profile) -> Result<serde_json::Value, Sep43Error> {
     let (address, _kind) = resolve_active_address(profile)?;
     Ok(serde_json::json!({ "address": address }))

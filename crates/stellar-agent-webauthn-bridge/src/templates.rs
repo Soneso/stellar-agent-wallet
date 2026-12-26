@@ -1,54 +1,18 @@
-//! Pure-string HTML page templates for the WebAuthn browser-handoff bridge.
+//! The two ceremony pages.
 //!
-//! Generates the `GET /register/<nonce>` and `GET /approve/<nonce>` response
-//! bodies.  The JS logic lives in two files loaded in order: (1) the
-//! vendored `@simplewebauthn/browser` UMD bundle at `/static/webauthn.js`
-//! (exposes the global `SimpleWebAuthnBrowser`), and (2) the wallet-authored
-//! DOM/fetch glue at `/static/glue.js` (reads the server-rendered data island
-//! and invokes the ceremony).  This module only provides the HTML skeleton
-//! and the server-rendered data island.
+//! Values reach a page's script only through [`json_data_island`], in a
+//! `<script type="application/json">` element that no browser executes. The markup
+//! contains only fixed text and what [`PageIdentity`] has escaped.
 //!
-//! # Security
+//! Each page starts in the state `busy`, and `/static/glue.js` sets `ok` or
+//! `error`.
 //!
-//! Dynamic values are embedded as a `<script type="application/json">` data
-//! island (not inline JS).  The script type `application/json` tells browsers
-//! NOT to execute the content, so the values cannot escalate to XSS.
-//!
-//! The island is serialised with `serde_json`, so every field value is
-//! correctly JSON-string-escaped (quotes, backslashes, control characters)
-//! regardless of its contents.  The `<`, `>`, and `&` characters are then
-//! escaped to their `\uXXXX` JSON forms so the serialised text can never
-//! contain a literal `</script>` sequence that would break out of the data
-//! island, while remaining valid JSON that the browser's `JSON.parse` accepts.
-//!
-//! The `Content-Security-Policy` header (injected by `SecurityHeadersLayer`)
-//! prevents any inline script execution; `script-src 'self'` allows only the
-//! same-origin `/static/webauthn.js` bundle.
-//!
-//! # Presentation
-//!
-//! Both pages are the shared centred-card layout from
-//! [`stellar_agent_loopback_http::brand`]: the stylesheet and the brand mark
-//! are emitted inline, which the CSP permits (`style-src` allows
-//! `'unsafe-inline'`; inline SVG is markup, not a resource). No page here
-//! fetches an external font, image, or stylesheet.
-//!
-//! The card's trust line states that the page is served on this machine's
-//! loopback interface. That is a property of the listener, not copy: the bind
-//! guard in [`crate::start_serve`] refuses any address for which
-//! `SocketAddr::ip().is_loopback()` is false, which admits `::1` as well as
-//! `127.0.0.1`, hence the interface rather than one literal address.
-//!
-//! The card's face and status pill both reflect a single ceremony state
-//! (`busy` / `ok` / `error`). The server renders `busy`; `/static/glue.js`
-//! moves it as the ceremony resolves, writing only `textContent` and
-//! `dataset.state`.
+//! [`TRUST_LINE_LOOPBACK`] is true here because
+//! [`crate::start_bridge_with_pubkey_lookup`] binds only loopback addresses.
 
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_LOOPBACK};
 use stellar_agent_loopback_http::escape::json_data_island;
 
-/// The registration page's style for the confirmation code it shows once the
-/// bridge accepted the browser's response.
 const REGISTER_STYLE: &str = r#"
 .confirmation-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -60,38 +24,14 @@ const REGISTER_STYLE: &str = r#"
 }
 "#;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Page renderers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Render the passkey-registration HTML page.
+/// Renders the registration page.
 ///
-/// The page embeds a `<script type="application/json" id="webauthn-options">`
-/// data island containing the server-rendered registration parameters. The
-/// `webauthn.js` bundle reads this island and initiates the browser WebAuthn
-/// ceremony.
+/// - `user_handle_b64` and `challenge_b64url` are unpadded base64url.
+/// - `rp_id` is a domain such as `localhost`; browsers refuse an IP address.
 ///
-/// # Parameters
-///
-/// - `nonce`: the approval-store nonce (URL path component, already validated).
-/// - `csrf_hex`: the 64-character hex-encoded CSRF token for the POST back.
-/// - `rp_id`: the WebAuthn RP-ID (e.g. `"localhost"` or `"127.0.0.1"`).
-/// - `user_handle_b64`: the 32-byte user handle, base64url-encoded, for the
-///   WebAuthn registration ceremony `user.id` field.
-/// - `challenge_b64url`: the entry's 32-byte registration challenge, unpadded
-///   base64url-encoded, which the page passes to
-///   `navigator.credentials.create()` and the bridge verifies the response
-///   against.
-///
-/// The page shows the confirmation code of the credential its ceremony
-/// created once the bridge accepted the response, and asks the operator to
-/// type it at the terminal that started the registration.
-///
-/// # Security
-///
-/// The parameters are serialised into the data island via [`json_data_island`],
-/// which JSON-escapes every value and neutralises any `</script>` sequence. The
-/// data island uses `type="application/json"` so browsers do not execute it.
+/// After the bridge accepts the response, the page shows a confirmation code of
+/// the passkey it created. The operator types it at the terminal, which refuses a
+/// code that does not match the recorded passkey.
 #[must_use]
 pub(crate) fn render_register_page(
     nonce: &str,
@@ -148,34 +88,15 @@ pub(crate) fn render_register_page(
     )
 }
 
-/// Render the passkey-approval HTML page.
+/// Renders the approval page.
 ///
-/// The page embeds a `<script type="application/json" id="webauthn-options">`
-/// data island containing the server-rendered authentication parameters. The
-/// `webauthn.js` bundle reads this island and initiates the browser WebAuthn
-/// ceremony.
-///
-/// # Parameters
-///
-/// - `nonce`: the approval-store nonce.
-/// - `csrf_hex`: the 64-character hex-encoded CSRF token for the POST back.
-/// - `auth_digest_hex`: hex-encoded 32-byte auth digest (becomes the WebAuthn
-///   challenge: `base64url(auth_digest)` in the ceremony).
-/// - `credential_id_b64`: base64url-encoded credential ID for `allowCredentials`.
-/// - `rp_id`: the WebAuthn RP-ID.
-///
-/// # `rp_id` source
-///
-/// The `rp_id` parameter is populated by the `approve_get` handler from the
-/// `SignWithPasskey` approval entry, which itself was written by
-/// `CredentialsManager::sign_with_passkey_rule` from the credential's
-/// registry-persisted `rp_id`.
-///
-/// # Security
-///
-/// The parameters are serialised into the data island via [`json_data_island`],
-/// which JSON-escapes every value and neutralises any `</script>` sequence. The
-/// data island uses `type="application/json"` so browsers do not execute it.
+/// - `auth_digest_hex` is the 32-byte digest to approve. It is the WebAuthn
+///   challenge, which the client data contains. The passkey signs the authenticator
+///   data followed by the SHA-256 hash of the client data.
+/// - `credential_id_b64` is unpadded base64url; the browser offers only this
+///   passkey.
+/// - `rp_id` is the domain the passkey was registered for. Another value would
+///   not find the passkey.
 #[must_use]
 pub(crate) fn render_approve_page(
     nonce: &str,
@@ -226,10 +147,6 @@ pub(crate) fn render_approve_page(
 </html>"#
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

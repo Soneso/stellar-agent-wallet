@@ -1,160 +1,96 @@
-//! Typed error enum for the x402 counterparty-identity gate.
-//!
-//! # What this module does
-//!
-//! Defines [`IdentityError`], the single typed error returned by
-//! [`crate::gate::resolve_and_verify_counterparty`].  Every variant carries
-//! a machine-readable Display that is **non-leaky**: fetch URLs are
-//! authority-only, JWT material is never surfaced, and ephemeral
-//! seeds are never mentioned.
-//!
-//! # URL redaction discipline
-//!
-//! - Fetch URLs: authority (`host[:port]`) only (no path, no query, no
-//!   fragment).  Prevents operator URLs and resource paths from leaking into
-//!   operator logs.
-//! - JWT: never included in any error variant.  The JWT is the product of a
-//!   successful gate run; on failure there is no JWT to leak.
-//! - Ephemeral seed: the `auth_with_ephemeral_key` function owns the seed
-//!   and destroys it via `ZeroizeOnDrop`; this module never touches it.
+//! The errors of the counterparty check.
 
 use thiserror::Error;
 
-/// Typed error for the counterparty-identity pre-payment gate.
+/// Why the counterparty was not verified.
 ///
-/// Returned by [`crate::gate::resolve_and_verify_counterparty`] and
-/// `crate::gate::resolve_and_verify_counterparty_at` (test seam, available with
-/// `test-helpers`).
-///
-/// All variants implement non-leaky `Display`: fetch URLs are authority-only;
-/// JWT material is never included; ephemeral key seeds are never surfaced.
+/// The text is safe to log. It names an endpoint only by host and
+/// optional port, and holds no token and no key.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum IdentityError {
-    /// The operator-supplied `home_domain` is syntactically invalid.
-    ///
-    /// This is a caller-input error (the domain fails LDH / length / ASCII
-    /// validation before any network I/O).  It is distinct from
-    /// [`HomeDomainUnresolvable`](Self::HomeDomainUnresolvable) which represents
-    /// a reachability failure after a valid domain was accepted.
-    ///
-    /// Display: the sanitized detail string from the underlying validator.
+    /// The home domain is not valid. Nothing was requested.
     #[error("x402-identity: home domain is invalid: {detail}")]
     HomeDomainInvalid {
-        /// Sanitized validation failure detail, safe to log.
+        /// What is wrong with the domain.
         detail: String,
     },
 
-    /// The operator-supplied `home_domain` could not be resolved or the HTTPS
-    /// connection to `https://<home_domain>/.well-known/stellar.toml` failed.
-    ///
-    /// Display: authority-only URL hint (no path/query/fragment).
+    /// The `stellar.toml` could not be fetched: the connection or the answer was
+    /// refused. An answer that is too large or not UTF-8 text also counts here.
     #[error(
         "x402-identity: home domain unreachable: stellar.toml fetch failed \
          (authority: {authority})"
     )]
     HomeDomainUnresolvable {
-        /// Redacted URL authority (`host[:port]`), safe to log.
+        /// Host and optional port of the request.
         authority: String,
     },
 
-    /// `stellar.toml` was fetched but could not be parsed as valid TOML or
-    /// failed the structural validation (e.g. oversized body, invalid UTF-8,
-    /// non-string field type).
-    ///
-    /// The `reason` field carries the parser's error through
-    /// `stellar_agent_network::quote_server_text`; a TOML syntax error is
-    /// reported by line and column, never by its line.
+    /// The `stellar.toml` was fetched but does not parse, or a field has a value
+    /// that breaks a rule.
     #[error("x402-identity: stellar.toml parse failed (authority: {authority}): {reason}")]
     TomlFetchFailed {
-        /// Redacted URL authority (`host[:port]`), safe to log.
+        /// Host and optional port of the request.
         authority: String,
-        /// The parser's error through `quote_server_text`, or a fixed text.
+        /// The parser's error, escaped and bounded, or a fixed text.
         reason: String,
     },
 
-    /// The parsed `stellar.toml` has no `WEB_AUTH_ENDPOINT` field.
-    ///
-    /// SEP-10 requires `WEB_AUTH_ENDPOINT` for the web-auth challenge/response
-    /// round-trip.  Absence aborts before any payment is built.
+    /// The `stellar.toml` names no `WEB_AUTH_ENDPOINT`.
     #[error(
         "x402-identity: stellar.toml for '{home_domain}' is missing \
          WEB_AUTH_ENDPOINT — cannot perform SEP-10 counterparty verification"
     )]
     WebAuthEndpointMissing {
-        /// The operator-supplied home domain.
+        /// The home domain that the caller passed.
         home_domain: String,
     },
 
-    /// The parsed `stellar.toml` has no `SIGNING_KEY` field.
-    ///
-    /// SEP-10 challenge validation requires the server `SIGNING_KEY` to verify
-    /// that the challenge was signed by the home domain's key.  Absence
-    /// aborts before any payment is built.
+    /// The `stellar.toml` names no `SIGNING_KEY`, so a challenge could not be
+    /// verified.
     #[error(
         "x402-identity: stellar.toml for '{home_domain}' is missing SIGNING_KEY \
          — cannot verify SEP-10 server identity"
     )]
     SigningKeyMissing {
-        /// The operator-supplied home domain.
+        /// The home domain that the caller passed.
         home_domain: String,
     },
 
-    /// The `WEB_AUTH_ENDPOINT` host is not the same registrable domain as
-    /// `home_domain` or a subdomain of it.
-    ///
-    /// Prevents a malicious `stellar.toml` from redirecting the SEP-10
-    /// challenge request to an arbitrary host.  The same-domain bind
-    /// requires the endpoint host to be `home_domain` or a subdomain of it.
-    ///
-    /// Display: host values only (never full URLs).
+    /// The `WEB_AUTH_ENDPOINT` is not on the home domain or a subdomain of it.
     #[error(
         "x402-identity: WEB_AUTH_ENDPOINT host '{endpoint_host}' is not the \
          home domain '{home_domain}' or a subdomain (SSRF bind rejected)"
     )]
     WebAuthEndpointHostMismatch {
-        /// The `WEB_AUTH_ENDPOINT` URL host extracted from the TOML value.
+        /// The host of the endpoint, or a placeholder when it cannot be read.
         endpoint_host: String,
-        /// The operator-supplied home domain.
+        /// The home domain that the caller passed.
         home_domain: String,
     },
 
-    /// The SEP-10 ephemeral-key challenge/response cycle failed.
-    ///
-    /// This variant maps all [`stellar_agent_sep10::Sep10Error`] sub-variants:
-    /// HTTP errors on the challenge GET, challenge validation failures (wrong
-    /// server key, expired window, bad nonce, etc.), and JWT parse failures.
-    ///
-    /// The `reason` field carries the SEP-10 failure through
-    /// `stellar_agent_network::quote_server_text`; a failed exchange also
-    /// names the web-auth endpoint's host and port. A refused challenge or
-    /// token reports the method and the HTTP status; an answer that does not
-    /// parse reports a fixed text. It never holds a response body, a path or
-    /// query, or the JWT.
+    /// The SEP-10 sign-in failed.
     #[error("x402-identity: SEP-10 counterparty authentication failed: {reason}")]
     Sep10AuthFailed {
-        /// Whether the exchange reached the signed challenge POST.
+        /// Whether the wallet tried to send the signed challenge. The server may
+        /// then have it, also when the request failed.
         posted: bool,
-        /// The [`stellar_agent_sep10::Sep10Error`] through `quote_server_text`
-        /// or a fixed text, and the web-auth endpoint's host and port.
+        /// The failure, escaped and bounded, with the host and optional port of the
+        /// endpoint. It holds no response body and no token.
         reason: String,
     },
 
-    /// A mainnet passphrase reached an entry that never signs on mainnet, or
-    /// the authorized gate reported `FeatureDisabled`.
-    ///
-    /// The unauthorized entries refuse before any request.
+    /// Mainnet is refused: by the entry function for testnet, or because the build
+    /// lacks the feature `mainnet-write`.
     #[error("x402-identity: mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
-        /// The mainnet signing refusal detail.
+        /// The fixed refusal text.
         detail: String,
     },
 
-    /// The authorization of the counterparty's SEP-10 authentication
-    /// was refused before the signed challenge was submitted.
-    ///
-    /// The refused precondition is logged where it was refused and is not
-    /// part of the error.
+    /// The authorization for the sign-in was refused, and no signed challenge was
+    /// sent. The log names the reason.
     #[error(
         "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
@@ -163,21 +99,8 @@ pub enum IdentityError {
 }
 
 impl IdentityError {
-    /// Returns a stable machine-readable code for this error variant.
-    ///
-    /// Safe to emit in structured log events and error envelopes.  The code
-    /// never contains URL paths, JWT fragments, or key material.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_x402_identity::IdentityError;
-    ///
-    /// let err = IdentityError::WebAuthEndpointMissing {
-    ///     home_domain: "example.com".to_owned(),
-    /// };
-    /// assert_eq!(err.wire_code(), "identity.web_auth_endpoint_missing");
-    /// ```
+    /// Returns the stable code of the error, such as
+    /// `identity.sep10_auth_failed`.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -194,21 +117,8 @@ impl IdentityError {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// URL authority-only redactor
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts the authority component (`host[:port]`) from a URL string.
-///
-/// Used by the gate to produce redaction-compliant log tokens: the authority
-/// identifies the remote endpoint without exposing path, query, or fragment.
-///
-/// Returns `"<redacted>"` when the URL cannot be parsed (fail-safe; prevents
-/// the raw URL from appearing in logs via the fallback path).
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the host and optional port of a URL, or `<redacted>` when it does not
+/// parse, so that a log never holds a path or a query.
 #[must_use]
 pub(crate) fn authority_hint(url: &str) -> String {
     url::Url::parse(url)
@@ -222,10 +132,6 @@ pub(crate) fn authority_hint(url: &str) -> String {
         })
         .unwrap_or_else(|| "<redacted>".to_owned())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

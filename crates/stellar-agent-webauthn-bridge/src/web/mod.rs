@@ -1,71 +1,21 @@
-//! Bridge web assets (vendored bundle + wallet-authored glue).
+//! The scripts the ceremony pages load.
 //!
-//! This module ships two static assets baked into the bridge binary via
-//! `include_bytes!`:
+//! The library is vendored, so no page loads code from another host. A unit test
+//! compares its SHA-256 with a pinned value, so a changed file fails the tests.
+//! `vendor/simplewebauthn-browser-13.3.0.sha256.txt` holds the same values for
+//! a check against the npm package.
 //!
-//! 1. `SIMPLEWEBAUTHN_BUNDLE`: the vendored `@simplewebauthn/browser` v13.3.0
-//!    UMD bundle (minified).  Served at `GET /static/webauthn.js`.
-//! 2. `WALLET_GLUE_JS`: the wallet-authored DOM/fetch glue that reads the
-//!    server-rendered data island, invokes `SimpleWebAuthnBrowser.start*`,
-//!    and POSTs the credential / assertion back to the bridge.  Served at
-//!    `GET /static/glue.js`.
-//!
-//! The unminified concatenated source form of the same package,
-//! `vendor/simplewebauthn-browser-13.3.0.src.js`, is vendored alongside for
-//! byte-diffable human audit. It is neither served nor in the binary; the
-//! SHA-verification test reads it as `SIMPLEWEBAUTHN_BUNDLE_SRC`.
-//!
-//! # Third-party license
-//!
-//! `@simplewebauthn/browser` is MIT-licensed (Copyright (c) 2020 Matthew
-//! Miller). Its `LICENSE.md` is vendored at
-//! `vendor/simplewebauthn-browser-13.3.0.LICENSE`, and a test reads it as
-//! `SIMPLEWEBAUTHN_BUNDLE_LICENSE` to assert the copyright and permission
-//! notice. The compiled binary does not carry the license text.
-//!
-//! # SHA-256 pinning
-//!
-//! The exact SHA-256 of each vendored byte buffer is pinned both:
-//!
-//! - In `vendor/simplewebauthn-browser-13.3.0.sha256.txt` (text file shipped
-//!   alongside the bytes, suitable for re-fetching the npm tarball and
-//!   re-computing the hash out-of-band).
-//! - As the test constants `SIMPLEWEBAUTHN_BUNDLE_SHA256_HEX` /
-//!   `SIMPLEWEBAUTHN_BUNDLE_SRC_SHA256_HEX`.
-//!
-//! The unit test [`tests::vendored_bundle_sha256_matches_pin`] computes the
-//! SHA-256 of the `include_bytes!`-embedded bytes at `cargo test` time and
-//! asserts byte-equality with the pinned hex.  If anyone updates the vendor
-//! bytes without touching the pin (or vice-versa), `cargo test` fails before
-//! the bytes can reach a release binary.
-//!
-//! The fingerprint inside the bundle (`/* [@simplewebauthn/browser@13.3.0] */`)
-//! is ALSO checked at the same test boundary, defending against a corrupted
-//! bundle that happens to collide with the wrong SHA pin.
-//!
-//! The served responses carry `Cache-Control: no-store` via the router-
-//! applied [`crate::SecurityHeadersLayer`] (not via these constants or the
-//! `routes` handlers); that header lands on every response unconditionally,
-//! so a stale-cache bundle can never outlive a re-vendoring step.
+//! `vendor/simplewebauthn-browser-13.3.0.src.js` is the readable form for
+//! audits and is not served. The MIT license is in
+//! `vendor/simplewebauthn-browser-13.3.0.LICENSE`; the binary does not carry it.
 
-/// Vendored `@simplewebauthn/browser` v13.3.0 minified UMD bundle (9 269 bytes).
-///
-/// The UMD wrapper exposes the global `SimpleWebAuthnBrowser` object with
-/// the two methods the bridge glue uses: `startRegistration` and
-/// `startAuthentication`.
+/// `@simplewebauthn/browser` 13.3.0, minified. It defines the global
+/// `SimpleWebAuthnBrowser`.
 pub(crate) const SIMPLEWEBAUTHN_BUNDLE: &[u8] =
     include_bytes!("vendor/simplewebauthn-browser-13.3.0.min.js");
 
-/// Wallet-authored browser glue (loaded after [`SIMPLEWEBAUTHN_BUNDLE`]).
-///
-/// Reads the server-rendered `<script type="application/json"
-/// id="webauthn-options">` data island, runs the registration or
-/// authentication ceremony via the vendored bundle, POSTs the result to
-/// `/register/<nonce>/credential` or `/approve/<nonce>/assertion` with the
-/// `X-Stellar-Approval-CSRF` header.
-///
-/// Source-of-truth: `src/web/glue.js`.  Reviewed under standard repo
-/// discipline; not a third-party dependency.
+/// The wallet's own page script. It needs [`SIMPLEWEBAUTHN_BUNDLE`] loaded
+/// before it.
 pub(crate) const WALLET_GLUE_JS: &[u8] = include_bytes!("glue.js");
 
 #[cfg(test)]

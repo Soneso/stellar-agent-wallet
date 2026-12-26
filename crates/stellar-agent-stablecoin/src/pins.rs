@@ -1,105 +1,43 @@
-//! Stablecoin issuer-account pin table.
+//! Issuer pins for stablecoins, and the denylist of known lookalikes.
 //!
-//! Pins assert IDENTITY (which G-account is the canonical issuer of a given
-//! stablecoin on a given network). They do NOT assert mutable on-chain flags
-//! such as `auth_clawback_enabled`; flags are fetched live at trustline-creation
-//! time (see `flags::clawback_gate`).
-//!
-//! # Canonical sources (captured 2026-06-11)
-//!
-//! - **USDC mainnet**: Circle docs
-//!   <https://developers.circle.com/stablecoins/usdc-contract-addresses> +
-//!   on-chain `home_domain = circle.com` (verified live 2026-06-11).
-//! - **USDC testnet**: same Circle docs page.
-//! - **EURC mainnet**: Circle docs
-//!   <https://developers.circle.com/stablecoins/eurc-contract-addresses> +
-//!   on-chain `home_domain = circle.com` (verified live 2026-06-11).
-//! - **EURC testnet**: same EURC docs page.
-//! - **EURAU**: not pinnable. The only live on-chain `EURAU` issuers have
-//!   `home_domain = world.lumenvaultx.org` and `home_domain = xlmassets.org`, and
-//!   neither is AllUnity (DWS/Galaxy/Flow Traders). Pinning either would be the
-//!   exact failure the pin exists to prevent. See `KNOWN_LOOKALIKES` for the
-//!   explicit denylist entries.
-//!
-//! # Live-flag-fetch invariant
-//!
-//! `auth_clawback_enabled` is NOT a pin attribute.  Live chain data shows
-//! `auth_clawback_enabled = false` for both USDC and EURC mainnet issuers as of
-//! 2026-06-11.  Clawback disclosure MUST come from a live flag fetch at trustline
-//! time, never a hardcoded pin attribute.
+//! A pin states which account is the canonical issuer of a code on a network. It
+//! says nothing about the issuer's flags. Those can change, so the caller reads
+//! them live for [`crate::flags::clawback_gate`].
 
 use stellar_agent_core::profile::caip2::Caip2;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// USDC pins
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Canonical USDC issuer on Stellar mainnet.
+/// USDC issuer on mainnet, from Circle's list of
+/// [USDC addresses](https://developers.circle.com/stablecoins/usdc-contract-addresses).
 ///
-/// Source: Circle docs <https://developers.circle.com/stablecoins/usdc-contract-addresses>
-/// + on-chain `home_domain = circle.com` (verified 2026-06-11).
-///
-/// Live flags (2026-06-11): `auth_revocable = true`, `auth_clawback_enabled = false`.
-/// Flags are NOT pin attributes; they are fetched live at trustline time.
+/// The on-chain `home_domain` of the account was `circle.com` on 2026-06-11.
 pub const USDC_MAINNET_ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-/// Canonical USDC issuer on Stellar testnet.
-///
-/// Source: Circle docs <https://developers.circle.com/stablecoins/usdc-contract-addresses>.
+/// USDC issuer on testnet, from the same list as [`USDC_MAINNET_ISSUER`].
 pub const USDC_TESTNET_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// EURC pins
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Canonical EURC issuer on Stellar mainnet.
+/// EURC issuer on mainnet, from Circle's list of
+/// [EURC addresses](https://developers.circle.com/stablecoins/eurc-contract-addresses).
 ///
-/// Source: Circle docs <https://developers.circle.com/stablecoins/eurc-contract-addresses>
-/// + on-chain `home_domain = circle.com` (verified 2026-06-11).
-///
-/// Live flags (2026-06-11): `auth_revocable = true`, `auth_clawback_enabled = false`.
-/// Flags are NOT pin attributes; they are fetched live at trustline time.
+/// The on-chain `home_domain` of the account was `circle.com` on 2026-06-11.
 const EURC_MAINNET_ISSUER: &str = "GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP2";
 
-/// Canonical EURC issuer on Stellar testnet.
-///
-/// Source: Circle docs <https://developers.circle.com/stablecoins/eurc-contract-addresses>.
+/// EURC issuer on testnet, from the same list as [`EURC_MAINNET_ISSUER`].
 const EURC_TESTNET_ISSUER: &str = "GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Known-lookalike denylist (counterparty-impersonation)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A `(code, issuer)` pair for the known-lookalike denylist.
-///
-/// Entries are refused with a named `counterparty-lookalike` warning by
-/// [`crate::resolve::resolve_denomination`] on the explicit `code+issuer` path
-/// only.  A bare code that is not in the pin table (e.g. `EURAU`) is refused as
-/// [`crate::resolve::ResolveError::UnpinnedBareCode`] before the denylist is
-/// consulted; the denylist check is reached only when an explicit issuer is
-/// supplied.
-///
-/// The denylist is seeded from live on-chain data (2026-06-11).  New entries
-/// MUST cite the canonical source (on-chain `home_domain`) in comments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LookalikeEntry {
-    /// Asset code.
     pub(super) code: &'static str,
-    /// Issuer G-strkey.
     pub(super) issuer: &'static str,
-    /// On-chain `home_domain` of the lookalike issuer, for disclosure.
     pub(super) home_domain: &'static str,
 }
 
-/// Known lookalike entries.
+/// Pairs of code and issuer that imitate a stablecoin. A line to one never opens.
 ///
-/// Seeded with the two live EURAU lookalikes (neither is AllUnity):
-/// - `GCMHT…HNFT`: on-chain `home_domain = world.lumenvaultx.org`
-/// - `GCPW5…CBSC`: on-chain `home_domain = xlmassets.org`
+/// An entry does not cover other codes of its issuer.
 ///
-/// Both are refused for every trustline change except a removal.  EURAU is not
-/// pinnable (its live on-chain assets are lookalikes), so bare-code EURAU is
-/// also refused as an unpinned bare code by the resolver.
+/// Both EURAU issuers were live on 2026-06-11, and neither belongs to AllUnity, the
+/// company behind EURAU. A pin on either would vouch for a lookalike, so EURAU has
+/// no pin. A new entry records the `home_domain` that the issuer shows on chain.
 pub(super) const KNOWN_LOOKALIKES: &[LookalikeEntry] = &[
     LookalikeEntry {
         code: "EURAU",
@@ -113,14 +51,12 @@ pub(super) const KNOWN_LOOKALIKES: &[LookalikeEntry] = &[
     },
 ];
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Resolver helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the canonical issuer G-strkey for `(code, network)`, if pinned.
+/// Returns the pinned issuer of `code` on `network`.
 ///
-/// Returns `None` when there is no pin for the given code on the given network
-/// (e.g. `EURAU` on any network, or any code that is not USDC/EURC).
+/// The match is exact and every pinned code is in uppercase. Pass the code in
+/// uppercase to ignore its case, or as written to ask about that asset alone.
+/// `None` means that the wallet vouches for no issuer of the code, so the caller
+/// refuses a bare code.
 #[must_use]
 pub(super) fn pinned_issuer(code: &str, network: Caip2) -> Option<&'static str> {
     match (code, network) {
@@ -128,17 +64,13 @@ pub(super) fn pinned_issuer(code: &str, network: Caip2) -> Option<&'static str> 
         ("USDC", Caip2::Testnet) => Some(USDC_TESTNET_ISSUER),
         ("EURC", Caip2::Mainnet) => Some(EURC_MAINNET_ISSUER),
         ("EURC", Caip2::Testnet) => Some(EURC_TESTNET_ISSUER),
-        // EURAU is not pinnable: its live on-chain assets are lookalikes.
         _ => None,
     }
 }
 
-/// Returns `true` when `(code, issuer)` is in the known-lookalike denylist.
+/// Tells whether `issuer` is a denylisted issuer of `code`.
 ///
-/// Comparison is case-sensitive for the issuer (G-strkeys are canonically
-/// uppercase and length-validated).  The code comparison uses the same case
-/// as the caller supplies; callers in [`crate::resolve`] normalize to uppercase
-/// before calling this function.
+/// `code` must be in uppercase. A code in another case matches no entry.
 #[must_use]
 pub(super) fn is_known_lookalike(code: &str, issuer: &str) -> bool {
     KNOWN_LOOKALIKES

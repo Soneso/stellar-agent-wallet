@@ -1,19 +1,7 @@
-//! x402 v2 wire types with camelCase serde and standard-base64 codecs.
+//! The x402 v2 messages, compatible with `@x402/stellar`.
 //!
-//! All types in this module are wire-compatible with `@x402/stellar`.
-//!
-//! # Encoding
-//!
-//! `encode_payment_signature` / `decode_payment_required` /
-//! `decode_payment_response` use **standard base64** (RFC 4648 standard
-//! alphabet, NOT url-safe) of `JSON.stringify(obj)`.
-//!
-//! # Field names
-//!
-//! All structs use `#[serde(rename_all = "camelCase")]`.  Field types and
-//! names are verified against the @x402/stellar reference implementation:
-//! `PaymentRequirements`, `PaymentPayload`, `SettleResponse`,
-//! `ExactStellarPayloadV2`, and `ResourceInfo`.
+//! The headers carry JSON in standard base64 (RFC 4648), not in the URL-safe
+//! alphabet.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -21,15 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::X402Error;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Metadata about the resource protected by an x402 paywall.
+/// Describes the resource that a payment pays for.
 ///
-/// Part of the x402 v2 wire type set (matching the `@x402/stellar` package) so a
-/// host integration can deserialize a full payment payload; the payer-only flow
-/// here never populates it (`PaymentPayload.resource` stays `None`).
+/// Payments built by this crate leave it out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceInfo {
@@ -41,10 +23,10 @@ pub struct ResourceInfo {
     /// MIME type of the resource content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
-    /// Service name offering the resource.
+    /// Name of the service that offers the resource.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
-    /// Categorisation tags.
+    /// Category tags.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     /// URL of a service icon.
@@ -52,114 +34,96 @@ pub struct ResourceInfo {
     pub icon_url: Option<String>,
 }
 
-/// The `accepts[]` element from a 402 `PAYMENT-REQUIRED` header.
+/// What a server asks for: one element of `accepts[]` in its 402 answer.
 ///
-/// Carries all parameters the payer needs to construct a valid payment.
-/// `extra` is modelled as an **open map** (`serde_json::Value`) because the
-/// upstream type is `Record<string, unknown>`; closed-struct modelling would
-/// drop unrecognised fields on round-trip.
-///
-/// # Validation
-///
-/// `extra["areFeesSponsored"] == true` is a hard precondition for the `exact`
-/// scheme and is validated by [`crate::exact::create_payment`] before any
-/// network round-trip.
+/// The values are untrusted. [`crate::exact::validate_requirements`] checks
+/// them before a payment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequirements {
-    /// Payment scheme identifier.  Must be `"exact"` for this crate.
+    /// Payment scheme; only `"exact"` is supported.
     pub scheme: String,
-    /// x402 Stellar CAIP-2 network identifier.  Valid values:
-    /// `"stellar:pubnet"` or `"stellar:testnet"`.
+    /// x402 network name: `"stellar:pubnet"` or `"stellar:testnet"`.
     pub network: String,
-    /// SAC contract address (C-strkey) of the token to transfer.
+    /// C-strkey of the token contract.
     pub asset: String,
-    /// Payment amount in atomic token units (e.g. for USDC: 1 USDC = 10_000_000).
+    /// Amount in the smallest units of the token, as a decimal string.
     pub amount: String,
-    /// Recipient address (G-, C-, M-, or W-strkey; muxed recipients are accepted).
+    /// G-, C-, M- or W-strkey of the recipient.
     pub pay_to: String,
-    /// Maximum ledger window in seconds for payment validity.
+    /// Longest validity of the payment, in seconds.
     pub max_timeout_seconds: u32,
-    /// Scheme-specific extension map.  MUST include `areFeesSponsored: true`
-    /// for the `exact` scheme.
+    /// Data of the scheme. `exact` needs `areFeesSponsored: true`. Unknown
+    /// members are kept, because the payload returns the requirements to the
+    /// server unchanged.
     #[serde(default)]
     pub extra: serde_json::Value,
 }
 
-/// The x402 `PAYMENT-SIGNATURE` body sent by the payer to the facilitator.
+/// The signed payment that the payer sends in the `PAYMENT-SIGNATURE` header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentPayload {
-    /// x402 protocol version.  Always `2` for x402 v2.
+    /// Protocol version; this crate writes `2`.
     pub x402_version: u32,
-    /// Optional resource metadata from the original 402 response.
+    /// The resource of the 402 answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<ResourceInfo>,
-    /// The payment requirements this payload satisfies.
+    /// The requirements that the payment meets.
     pub accepted: PaymentRequirements,
-    /// Scheme-specific payload carrying the signed transaction.
+    /// The signed transaction.
     pub payload: ExactStellarPayloadV2,
-    /// Reserved for future protocol extensions.
+    /// Protocol extensions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<serde_json::Value>,
 }
 
-/// Stellar-specific inner payload inside a [`PaymentPayload`].
-///
-/// Contains a base64-encoded Stellar `TransactionEnvelope` XDR with a signed
-/// `SorobanAuthorizationEntry` for the SAC `transfer` invocation.
+/// The Stellar part of a [`PaymentPayload`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactStellarPayloadV2 {
-    /// Base64-encoded Stellar `TransactionEnvelope` XDR.
+    /// `TransactionEnvelope` XDR in base64. The payer's authorization entry in it
+    /// is signed; the envelope is not, because the facilitator replaces its source.
     pub transaction: String,
 }
 
-/// Settlement receipt returned by the facilitator in the `PAYMENT-RESPONSE`
-/// header.
+/// The settlement result that a server returns in the `PAYMENT-RESPONSE` header.
+///
+/// It is the server's own statement and proves no settlement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettleResponse {
     /// Whether settlement succeeded.
     pub success: bool,
-    /// Typed reason code for failure.
+    /// Reason code of a failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
     /// Human-readable failure message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    /// Payer strkey (G-, C-, or M-strkey) when known.
+    /// Address of the payer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
-    /// Transaction hash (hex) or empty string when not yet settled.
+    /// Transaction hash in hex, or an empty string without a transaction.
     pub transaction: String,
-    /// x402 CAIP-2 network string (e.g. `"stellar:pubnet"`).
+    /// x402 network name.
     pub network: String,
-    /// Actual amount settled in atomic token units.
+    /// Settled amount in the smallest units of the token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<String>,
-    /// Reserved for future protocol extensions.
+    /// Protocol extensions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<serde_json::Value>,
-    /// Scheme-specific extra data.
+    /// Data of the scheme.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Value>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Codec helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes a [`PaymentPayload`] as a standard base64 string for the
-/// `PAYMENT-SIGNATURE` HTTP header.
-///
-/// Encoding: `base64(JSON.stringify(paymentPayload))` using the RFC 4648
-/// standard alphabet (NOT url-safe).
+/// Encodes a payment as the value of the `PAYMENT-SIGNATURE` header.
 ///
 /// # Errors
 ///
-/// - [`X402Error::TransactionBuildFailed`] if JSON serialisation fails
-///   (unreachable for well-formed types, but handled for correctness).
+/// Returns [`X402Error::TransactionBuildFailed`] when the JSON encoding fails.
 pub fn encode_payment_signature(payload: &PaymentPayload) -> Result<String, X402Error> {
     let json_bytes =
         serde_json::to_vec(payload).map_err(|e| X402Error::TransactionBuildFailed {
@@ -168,15 +132,15 @@ pub fn encode_payment_signature(payload: &PaymentPayload) -> Result<String, X402
     Ok(BASE64_STANDARD.encode(&json_bytes))
 }
 
-/// Decodes a `PAYMENT-REQUIRED` header value into a [`PaymentRequirements`].
+/// Decodes one base64-encoded element of `accepts[]`.
 ///
-/// Decoding: `JSON.parse(base64_decode(header))` using the RFC 4648 standard
-/// alphabet.
+/// The whole `PAYMENT-REQUIRED` answer of an x402 v2 server is refused: the
+/// caller selects the element first.
 ///
 /// # Errors
 ///
-/// - [`X402Error::InvalidPaymentRequired`] if base64 decoding or JSON
-///   deserialisation fails.
+/// Returns [`X402Error::InvalidPaymentRequired`] when the base64 or the JSON
+/// does not decode. The text never quotes the input.
 pub fn decode_payment_required(header: &str) -> Result<PaymentRequirements, X402Error> {
     let bytes =
         BASE64_STANDARD
@@ -189,15 +153,12 @@ pub fn decode_payment_required(header: &str) -> Result<PaymentRequirements, X402
     })
 }
 
-/// Decodes a `PAYMENT-RESPONSE` header value into a [`SettleResponse`].
-///
-/// Decoding: `JSON.parse(base64_decode(header))` using the RFC 4648 standard
-/// alphabet.
+/// Decodes the value of a `PAYMENT-RESPONSE` header.
 ///
 /// # Errors
 ///
-/// - [`X402Error::ReceiptParseFailed`] if base64 decoding or JSON
-///   deserialisation fails.
+/// Returns [`X402Error::ReceiptParseFailed`] when the base64 or the JSON does
+/// not decode. The text never quotes the input.
 pub fn decode_payment_response(header: &str) -> Result<SettleResponse, X402Error> {
     let bytes =
         BASE64_STANDARD
@@ -210,28 +171,8 @@ pub fn decode_payment_response(header: &str) -> Result<SettleResponse, X402Error
     })
 }
 
-/// Describes a JSON decode failure by its class and position, without any
-/// value from the input.
-///
-/// The text is `{what} (line {l}, column {c})`. `what` follows the error's
-/// [`serde_json::error::Category`]: `is not valid JSON`, `ends before the
-/// value is complete`, `has a missing field or a field of the wrong type or
-/// value`, or `could not be read`. The `Display` of the error is not used,
-/// because it quotes the offending value, which is the server's text. A caller
-/// puts the subject in front, as in `the PAYMENT-REQUIRED payload is not valid
-/// JSON (line 1, column 5)`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_x402::wire::describe_json_error;
-///
-/// let error = serde_json::from_str::<u8>("\"MARKER\"").unwrap_err();
-/// assert_eq!(
-///     describe_json_error(&error),
-///     "has a missing field or a field of the wrong type or value (line 1, column 8)"
-/// );
-/// ```
+/// Describes a JSON error without the value that caused it; see
+/// [`stellar_agent_core::redact::describe_json_error`].
 #[must_use]
 pub fn describe_json_error(error: &serde_json::Error) -> String {
     stellar_agent_core::redact::describe_json_error(error)

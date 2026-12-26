@@ -1,75 +1,32 @@
-//! Claimable-balance-ID normalization.
+//! The three text forms of a claimable-balance id.
 //!
-//! A claimable balance is identified on the Stellar network by a
-//! `ClaimableBalanceID` XDR union (currently a single variant,
-//! `ClaimableBalanceIdTypeV0`, wrapping a 32-byte hash). Agents and users
-//! encounter this id in three interchangeable textual forms:
-//!
-//! - The `B...` strkey (`stellar_strkey::ClaimableBalance::V0`), the form
-//!   shown by wallets and block explorers.
-//! - The canonical 72-hex-character id: an 8-hex-character big-endian
-//!   `00000000` type-V0 discriminant followed by the 64-hex-character hash.
-//!   This is the form `CreateClaimableBalance` transaction results and
-//!   Horizon return.
-//! - The bare 64-hex-character hash with no discriminant prefix. This form
-//!   is accepted as a documented convenience for callers who already
-//!   stripped the discriminant; it is assumed to be a V0 id since V0 is the
-//!   only id type the protocol defines.
-//!
-//! [`BalanceId::parse`] accepts all three and normalizes to the underlying
-//! 32-byte hash. [`BalanceId::to_hex64`] produces the bare-hex form that
-//! `stellar-baselib`'s `Operation::claim_claimable_balance` requires.
+//! - The `B...` strkey that wallets and block explorers show.
+//! - 72 hex characters: the XDR of `ClaimableBalanceID`, which is the type
+//!   discriminant `00000000` and the hash. Horizon returns this form.
+//! - 64 hex characters: the hash alone, read as a V0 id because the protocol
+//!   defines no other type.
 
 use crate::error::ClaimError;
 
-/// The 8-hex-character big-endian encoding of the `ClaimableBalanceIdTypeV0`
-/// discriminant (`0`), as it appears at the start of the canonical 72-hex
-/// balance-id rendering.
+/// The `ClaimableBalanceIdTypeV0` discriminant (`0`) as big-endian hex.
 const V0_DISCRIMINANT_HEX: &str = "00000000";
 
-/// A normalized claimable-balance identifier.
-///
-/// Holds the 32-byte hash. Construct via [`BalanceId::parse`]; render via
-/// [`BalanceId::to_hex72`] or [`BalanceId::to_hex64`].
+/// The 32-byte hash of a V0 claimable-balance id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BalanceId {
     hash: [u8; 32],
 }
 
 impl BalanceId {
-    /// Parses a claimable-balance id from any of the three accepted textual
-    /// forms (see module docs).
+    /// Parses any of the three text forms of the module documentation.
     ///
-    /// Input is trimmed of leading/trailing whitespace before classification.
+    /// Whitespace around the input is ignored, and hex may be upper case.
     ///
     /// # Errors
     ///
-    /// Returns [`ClaimError::InvalidBalanceId`] when:
-    /// - the input is not a valid `B...` claimable-balance strkey, and
-    /// - the input is not exactly 72 hex characters with a `00000000` V0
-    ///   discriminant prefix, and
-    /// - the input is not exactly 64 hex characters.
-    ///
-    /// A 72-character hex input whose first 8 characters decode to a
-    /// discriminant other than `00000000` is rejected outright. It is not
-    /// silently reinterpreted as a bare-hash or truncated to the trailing 64
-    /// characters, since that would accept an id of an id-type the protocol
-    /// does not (yet) define as if it were V0.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::id::BalanceId;
-    ///
-    /// let hex64 = "0".repeat(64);
-    /// let id = BalanceId::parse(&hex64).unwrap();
-    /// assert_eq!(id.hash(), [0u8; 32]);
-    ///
-    /// let hex72 = format!("00000000{hex64}");
-    /// assert_eq!(BalanceId::parse(&hex72).unwrap(), id);
-    ///
-    /// assert!(BalanceId::parse("not-a-balance-id").is_err());
-    /// ```
+    /// Returns [`ClaimError::InvalidBalanceId`] when the input has none of the
+    /// three forms. A 72-character id of another type is refused, because its
+    /// last 64 characters would name a different, V0 balance.
     pub fn parse(input: &str) -> Result<Self, ClaimError> {
         let trimmed = input.trim();
 
@@ -79,9 +36,7 @@ impl BalanceId {
             return Ok(Self { hash });
         }
 
-        // Every accepted form is ASCII (hex or base32). Rejecting non-ASCII
-        // up front makes the byte-length dispatch below equal to the character
-        // count and keeps `split_at` on a char boundary for any input.
+        // `split_at` below panics inside a multi-byte character.
         if !trimmed.is_ascii() {
             return Err(ClaimError::InvalidBalanceId {
                 detail: "balance id must contain only ASCII hex or strkey characters".to_owned(),
@@ -123,43 +78,18 @@ impl BalanceId {
         }
     }
 
-    /// Constructs a `BalanceId` directly from an already-decoded 32-byte
-    /// hash.
-    ///
-    /// Crate-internal: used by [`crate::preview::ClaimPreview::build`] to
-    /// reuse this type's display renderings for an id that arrived already
-    /// decoded (from a fetched `ClaimableBalanceEntry`) rather than as text.
     #[must_use]
     pub(crate) fn from_hash(hash: [u8; 32]) -> Self {
         Self { hash }
     }
 
-    /// Returns the underlying 32-byte hash.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::id::BalanceId;
-    ///
-    /// let id = BalanceId::parse(&"ab".repeat(32)).unwrap();
-    /// assert_eq!(id.hash(), [0xab_u8; 32]);
-    /// ```
+    /// Returns the 32-byte hash.
     #[must_use]
     pub fn hash(&self) -> [u8; 32] {
         self.hash
     }
 
-    /// Renders the canonical 72-hex-character form (`00000000` V0
-    /// discriminant + 64-hex hash).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::id::BalanceId;
-    ///
-    /// let id = BalanceId::parse(&"00".repeat(32)).unwrap();
-    /// assert_eq!(id.to_hex72(), format!("00000000{}", "00".repeat(32)));
-    /// ```
+    /// Renders the 72-character hex form.
     #[must_use]
     pub fn to_hex72(&self) -> String {
         format!(
@@ -168,26 +98,13 @@ impl BalanceId {
         )
     }
 
-    /// Renders the bare 64-hex-character hash with no discriminant prefix.
-    ///
-    /// This is the form `stellar-baselib`'s `Operation::claim_claimable_balance`
-    /// requires; [`stellar_agent_network::builder::ClassicOpBuilder::claim_claimable_balance`]
-    /// takes exactly this string.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::id::BalanceId;
-    ///
-    /// let id = BalanceId::parse(&"ff".repeat(32)).unwrap();
-    /// assert_eq!(id.to_hex64(), "ff".repeat(32));
-    /// ```
+    /// Renders the 64-character hex form, the input of
+    /// [`stellar_agent_network::builder::ClassicOpBuilder::claim_claimable_balance`].
     #[must_use]
     pub fn to_hex64(&self) -> String {
         stellar_agent_core::hex::encode(&self.hash)
     }
 
-    /// Renders the `B...` claimable-balance strkey form.
     #[must_use]
     #[expect(clippy::wrong_self_convention, reason = "renderers borrow the ID")]
     pub(super) fn to_strkey(&self) -> String {

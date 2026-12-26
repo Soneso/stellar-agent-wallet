@@ -1,38 +1,25 @@
-//! Error types for the `stellar-agent-sep7` crate.
-//!
-//! # What this module does
-//!
-//! Provides [`Sep7Error`], the single typed error enum for all SEP-7
-//! URI parsing, validation, and signature verification failures.  Every
-//! variant carries enough context for the operator to diagnose the problem
-//! without leaking sensitive material.
-//!
-//! # Display safety
-//!
-//! The `TomlFetchFailed` variant discards the fetched URL entirely and shows
-//! only the authority hint `<origin_domain>/.well-known/stellar.toml`: the
-//! validated domain plus the fixed path, with no scheme, query, or fragment.
+//! The error type of the crate.
 
 use thiserror::Error;
 
-/// All errors produced by the `stellar-agent-sep7` crate.
+/// Failure to parse a SEP-7 URI or to check its origin signature.
 ///
-/// This enum is `#[non_exhaustive]` so future variants do not break callers
-/// that match on it.
+/// No message repeats text of the refused URI, except the `origin_domain` in
+/// [`Sep7Error::TomlFetchFailed`]. A parameter name in a message is a literal of
+/// the parser.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Sep7Error {
-    /// The URI is not a valid `web+stellar:` URI or cannot be parsed.
+    /// The text is not a `web+stellar:` URI, or its percent-encoding is invalid.
     #[error("malformed SEP-7 URI: {detail}")]
     MalformedUri {
-        /// Human-readable description of the structural problem.
+        /// The structural problem.
         detail: String,
     },
 
     /// The operation after `web+stellar:` is not `tx` or `pay`.
     ///
-    /// The token is part of the refused URI, so the error names only the
-    /// accepted operations.
+    /// The error does not repeat the operation, because it is text of the refused URI.
     #[error("unknown SEP-7 operation; expected 'tx' or 'pay'")]
     UnknownOperation,
 
@@ -41,79 +28,69 @@ pub enum Sep7Error {
     /// `xdr` is required for `tx`; `destination` is required for `pay`.
     #[error("SEP-7 missing required parameter: {param}")]
     MissingRequiredParam {
-        /// Name of the absent parameter.
+        /// Name of the parameter.
         param: &'static str,
     },
 
-    /// A parameter was present but its value is invalid.
+    /// A parameter has an invalid value or appears twice, or `signature` is not
+    /// last or not spelled literally.
     #[error("SEP-7 invalid parameter value for '{param}': {detail}")]
     InvalidParamValue {
-        /// Name of the invalid parameter.
+        /// Name of the parameter, or `query` for a name that appears twice.
         param: &'static str,
-        /// Description of the validation failure (must not contain the raw value).
+        /// The violated rule. It must not contain the refused value.
         detail: String,
     },
 
-    /// The `msg` parameter exceeds 300 characters before URL-encoding.
-    ///
-    /// Per `sep-0007.md`.
+    /// The decoded `msg` is longer than [`MSG_MAX_CHARS`](crate::parse::MSG_MAX_CHARS).
     #[error(
         "SEP-7 'msg' too long: {len} characters; maximum is {max}",
         max = crate::parse::MSG_MAX_CHARS
     )]
     MsgTooLong {
-        /// Actual decoded length in characters.
+        /// Decoded length in Unicode scalar values.
         len: usize,
     },
 
-    /// The `chain` field depth exceeds the 7-level maximum.
-    ///
-    /// Per `sep-0007.md`.
+    /// The `chain` parameters nest deeper than
+    /// [`MAX_CHAIN_DEPTH`](crate::parse::MAX_CHAIN_DEPTH).
     #[error(
         "SEP-7 'chain' nesting depth {depth} exceeds the maximum of {max} levels",
         max = crate::parse::MAX_CHAIN_DEPTH
     )]
     TooManyChainLevels {
-        /// Actual nesting depth encountered.
+        /// First level beyond the maximum, where the parser stops.
         depth: u8,
     },
 
-    /// The `origin_domain` is present but syntactically invalid as an FQDN.
-    ///
-    /// IPs, double-dots, leading underscores, and non-LDH characters are
-    /// all rejected.
+    /// The `origin_domain` is not a lowercase domain name with at least two labels.
     #[error("SEP-7 origin_domain is not a valid FQDN: {detail}")]
     InvalidOriginDomain {
-        /// Description of the validation failure.
+        /// The accepted form.
         detail: String,
     },
 
-    /// The fresh stellar.toml fetch for `origin_domain` failed.
+    /// The `stellar.toml` of the `origin_domain` could not be fetched or parsed.
     ///
-    /// The fetch URL is not included in the Display output; only a fixed
-    /// authority-only placeholder is shown to avoid leaking redirect targets
-    /// or query strings.
+    /// The cause goes to the log only.
     #[error("SEP-7 stellar.toml fetch failed for origin_domain: {authority_hint}")]
     TomlFetchFailed {
-        /// Authority-only hint (`<domain>/.well-known/stellar.toml`) for
-        /// operator diagnostics.  Never includes the full fetched URL.
+        /// The domain and the fixed path, `<domain>/.well-known/stellar.toml`.
         authority_hint: String,
     },
 
-    /// The stellar.toml was fetched successfully but `URI_REQUEST_SIGNING_KEY`
-    /// is absent.
-    ///
-    /// Per `sep-0007.md`, the key must exist in the toml for verification to succeed.
+    /// The fetched `stellar.toml` has no `URI_REQUEST_SIGNING_KEY`.
     #[error("SEP-7 origin_domain stellar.toml does not contain URI_REQUEST_SIGNING_KEY")]
     SigningKeyNotInToml,
 
-    /// Ed25519 signature verification failed.
+    /// The signature could not be checked: the signing key or the signature does
+    /// not decode, or a parameter follows `signature`.
     ///
-    /// This covers both structural signature failures (wrong length, not
-    /// base64) and cryptographic mismatches (wrong key, tampered payload).
+    /// A signature that decodes and does not match is no error. It yields
+    /// [`SignatureStatus::Failed`](crate::SignatureStatus::Failed).
     #[error("SEP-7 signature verification failed: {detail}")]
     SignatureVerificationFailed {
-        /// Non-leaking description of the failure mode.
+        /// The reason, without the signature or the key.
         detail: String,
     },
 }

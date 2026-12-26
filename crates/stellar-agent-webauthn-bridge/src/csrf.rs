@@ -1,62 +1,25 @@
-//! CSRF token type for the WebAuthn browser-handoff bridge.
+//! The token that shows that a request's sender has read the entry's page.
 //!
-//! Provides [`CsrfToken`], a 32-byte random nonce that
-//! `stellar_agent_core::approval::generate_csrf_token` mints from `OsRng`,
-//! bound to a single approval-store entry.  The token is hex-encoded (64 lowercase ASCII
-//! characters) only at URL-emission time; raw bytes are never printed or
-//! logged.
-//!
-//! # Security invariants
-//!
-//! - Equality MUST be tested via [`CsrfToken::ct_eq`], which uses
-//!   [`subtle::ConstantTimeEq`].  Direct `==` / `.eq()` comparisons are
-//!   prohibited to avoid timing-leak comparisons.
-//! - The `Debug` implementation is redacted: it shows `CsrfToken { _len: 32 }`
-//!   only and never exposes raw bytes or the hex string.
+//! The wallet mints one per approval entry. The bridge puts it in the page, and
+//! the page's script returns it in the `X-Stellar-Approval-CSRF` header.
 
 use subtle::ConstantTimeEq as _;
 
-/// Byte length of a CSRF token, the 32 bytes
-/// `stellar_agent_core::approval::generate_csrf_token` mints.
 pub(crate) const CSRF_TOKEN_BYTES: usize = 32;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CsrfToken
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A 32-byte CSRF token minted by
-/// `stellar_agent_core::approval::generate_csrf_token`, bound to an
-/// approval-store entry.
+/// An entry's CSRF token.
 ///
-/// # Security invariants
-///
-/// Comparison MUST use [`CsrfToken::ct_eq`]; `==` is not implemented.  Raw
-/// bytes are never exposed via `Debug` or `Display`.  Hex encoding is only
-/// for URL emission.
+/// It has no `==`, because an early exit at the first different byte would leak
+/// the token through timing. `Debug` never shows the bytes.
 pub(super) struct CsrfToken([u8; CSRF_TOKEN_BYTES]);
 
 impl CsrfToken {
-    /// Constructs a `CsrfToken` from a 32-byte array.
-    ///
-    /// No validation is needed: any 32-byte value is valid CSRF-token
-    /// contents. The bridge reconstitutes the bytes the approval store holds,
-    /// which `stellar_agent_core::approval::generate_csrf_token` minted.
     #[must_use]
     pub(super) fn from_bytes(bytes: [u8; CSRF_TOKEN_BYTES]) -> Self {
         Self(bytes)
     }
 
-    /// Parse a hex-encoded token.
-    ///
-    /// Used at the bridge POST handler call site to decode the
-    /// `X-Stellar-Approval-CSRF` header value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CsrfTokenParseError::WrongLength`] when `s` is not exactly 64
-    /// bytes long, counted as the UTF-8 bytes of the input string.  Returns
-    /// [`CsrfTokenParseError::NonHexChar`] when `s` contains a character
-    /// outside `[0-9a-fA-F]`.
+    /// Parses 64 hex characters of either case.
     pub(super) fn from_hex(s: &str) -> Result<Self, CsrfTokenParseError> {
         use stellar_agent_core::hex::{HexDecodeError, decode_hex32};
 
@@ -69,11 +32,6 @@ impl CsrfToken {
         })
     }
 
-    /// Constant-time equality comparison via [`subtle::ConstantTimeEq`].
-    ///
-    /// Returns a [`subtle::Choice`] which can be converted to `bool` via
-    /// `.into()` at the call site.  Direct `==` comparison of token bytes is
-    /// deliberately not provided.
     #[must_use]
     pub(super) fn ct_eq(&self, other: &Self) -> subtle::Choice {
         self.0.ct_eq(&other.0)
@@ -81,10 +39,6 @@ impl CsrfToken {
 }
 
 impl std::fmt::Debug for CsrfToken {
-    /// Redacted `Debug` implementation: never emits token bytes.
-    ///
-    /// Shows `CsrfToken { _len: 32 }` only; never emits raw bytes or the hex
-    /// representation of the token contents.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CsrfToken")
             .field("_len", &self.0.len())
@@ -92,36 +46,21 @@ impl std::fmt::Debug for CsrfToken {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CsrfTokenParseError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error type returned by [`CsrfToken::from_hex`].
-///
-/// `#[non_exhaustive]`: future parser tightening (e.g. rejecting uppercase hex
-/// digits explicitly) may add new variants, and existing match-arm callers must
-/// continue to compile.
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub(super) enum CsrfTokenParseError {
-    /// The input string is not exactly 64 bytes long, counted as UTF-8 bytes.
     #[error("csrf token must be exactly 64 hex characters, got {actual} bytes")]
     WrongLength {
-        /// Actual input length in bytes.
+        /// Length in UTF-8 bytes.
         actual: usize,
     },
 
-    /// The input string contains a non-hex character.
     #[error("csrf token contains non-hex character at byte offset {offset}")]
     NonHexChar {
-        /// Byte offset of the first non-hex character.
+        /// Position in bytes.
         offset: usize,
     },
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

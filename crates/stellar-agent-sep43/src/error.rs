@@ -1,323 +1,151 @@
-//! Typed error enum for SEP-43 v1.2.1 `ModuleInterface` dispatch.
-//!
-//! All error variants are fail-closed: they represent failures that MUST cause
-//! the SEP-43 method to return a spec-compliant error response. None of the
-//! variants echo secret material.
-//!
-//! Error codes per SEP-43 v1.2.1:
-//! - `-1` internal wallet error
-//! - `-2` external service error
-//! - `-3` client-invalid request
-//! - `-4` user rejected
+//! The error type of the SEP-43 methods, with the codes that SEP-43 defines.
 
 use serde_json::json;
 use stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE;
 
-/// The fixed text of a passphrase refusal.
 const NETWORK_PASSPHRASE_MISMATCH: &str =
     "network_passphrase must match the configured profile network";
 
-/// Errors produced by SEP-43 v1.2.1 `ModuleInterface` method dispatch.
+/// Why a SEP-43 method failed.
 ///
-/// The enum is `#[non_exhaustive]`; downstream crates must match with a
-/// wildcard arm. All variants carry a stable [`Sep43Error::wire_code`] string
-/// for structured audit-log emission and a [`Sep43Error::to_sep43_response`]
-/// serialiser for the spec-compliant JSON error shape.
-///
-/// # Variant groups
-///
-/// Per SEP-43 v1.2.1:
-///
-/// - **Code -1 (internal wallet error):** `WalletUnlockFailed`,
-///   `SignerUnavailable`, `XdrSerializationFailed`, `KeyringError`
-/// - **Code -2 (external service error):** `HorizonError`, `RpcError`
-/// - **Code -3 (client-invalid request):** `InvalidXdr`, `InvalidAddress`,
-///   `InvalidNetworkPassphrase`, `MissingAddress`, `MalformedAuthEntry`,
-///   `InvalidMessage`, `MainnetSigningForbidden`, `ProtectedSigningForbidden`,
-///   `ProtectedAuthorizationRefused`
-/// - **Code -4 (user rejected):** `UserRejected`
-///
-/// # Wire format
-///
-/// `to_sep43_response()` returns `{ "code": N, "message": "...", "ext"?: ... }`
-/// per SEP-43 v1.2.1. The `code` integer is the SEP-43
-/// integer error code (not a string). The `message` field is a human-readable
-/// description that MUST NOT echo secret material.
+/// `detail` and `reason` are part of the `Display` text as they are, and that text can
+/// reach logs and clients. The code that fills them must keep private keys, seeds,
+/// signatures and keyring entries out.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep43Error {
-    // ── Code -1: internal wallet error ───────────────────────────────────────
-    /// The wallet keyring or signing key could not be unlocked.
-    ///
-    /// Returned when keyring access for the signing key fails (platform
-    /// keyring unavailable, wrong credentials, keyring locked).
-    /// Part of the canonical SEP-43 error taxonomy; constructed by the MCP
-    /// consumer layer.
-    ///
-    /// Maps to SEP-43 error code `-1`.
+    /// The signing key could not be loaded, for example from a locked keyring.
     #[error("wallet unlock failed: {detail}")]
     WalletUnlockFailed {
-        /// Non-secret description of the unlock failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// Why the key could not be loaded.
         detail: String,
     },
 
-    /// The signer is not available or cannot be reached.
-    ///
-    /// Returned when the configured signer (software key, hardware key,
-    /// or keyring entry) cannot be located or is in an unusable state.
-    ///
-    /// Maps to SEP-43 error code `-1`.
+    /// The signer cannot sign now, or it failed with an error that has no variant
+    /// of its own.
     #[error("signer unavailable: {detail}")]
     SignerUnavailable {
-        /// Non-secret description of why the signer is unavailable.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// Why the signer cannot be used.
         detail: String,
     },
 
-    /// XDR serialisation failed in an internal encoding path.
-    ///
-    /// Part of the canonical SEP-43 error taxonomy; constructed by the MCP
-    /// consumer layer when an internal XDR encoding step fails (not due to
-    /// client input).
-    ///
-    /// Maps to SEP-43 error code `-1`.
+    /// The wallet could not encode XDR that it built itself.
     #[error("XDR serialisation failed: {detail}")]
     XdrSerializationFailed {
-        /// Non-secret description of the encoding failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// The error text of the encoder.
         detail: String,
     },
 
-    /// The platform keyring raised an unexpected error.
-    ///
-    /// Returned when `keyring-core` returns a non-absent error during key
-    /// lookup or storage operations that are not "key not found".
-    /// Part of the canonical SEP-43 error taxonomy. Reserved for completeness;
-    /// not currently constructed by any consumer.
-    ///
-    /// Maps to SEP-43 error code `-1`.
+    /// The platform keyring returned an unexpected error.
     #[error("keyring error: {detail}")]
     KeyringError {
-        /// Non-secret description of the keyring failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// The error text of the keyring.
         detail: String,
     },
 
-    // ── Code -2: external service error ──────────────────────────────────────
-    /// A Horizon REST API call failed.
-    ///
-    /// Returned when a Horizon endpoint returns a non-success HTTP status or a
-    /// transport error occurs.
-    /// Part of the canonical SEP-43 error taxonomy. Reserved for completeness;
-    /// not currently constructed by any consumer.
-    ///
-    /// Maps to SEP-43 error code `-2`.
+    /// A request to Horizon failed.
     #[error("horizon error: {detail}")]
     HorizonError {
-        /// Non-secret HTTP/transport error description.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// The HTTP or transport error.
         detail: String,
     },
 
-    /// A Stellar RPC call failed.
-    ///
-    /// Returned when the Soroban RPC endpoint returns an error or is unreachable.
-    /// Part of the canonical SEP-43 error taxonomy; constructed by the MCP
-    /// consumer layer.
-    ///
-    /// Maps to SEP-43 error code `-2`.
+    /// A request to Stellar RPC failed.
     #[error("rpc error: {detail}")]
     RpcError {
-        /// Non-secret RPC error description.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// The RPC error.
         detail: String,
     },
 
-    // ── Code -3: client-invalid request ──────────────────────────────────────
-    /// The XDR supplied by the client is not valid base64 or not a
-    /// well-formed XDR type for the requested operation.
+    /// The supplied XDR does not decode, or it has a form that is refused.
     ///
-    /// Returned when `from_xdr_base64` fails on client-supplied XDR input.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// Examples of such forms are a legacy `TxV0` envelope, an envelope without a
+    /// free place for a signature, and a preimage that is not canonically encoded. A
+    /// protocol error of the network layer gives this variant too.
     #[error("invalid XDR: {detail}")]
     InvalidXdr {
-        /// Non-secret description of the decode failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// What is wrong with the XDR.
         detail: String,
     },
 
-    /// The address supplied by the client is not a valid strkey.
+    /// An address is malformed, has a kind that cannot sign, or is not the one of
+    /// the signing key.
     ///
-    /// Returned when a `G...`, `C...`, or `M...` strkey in the client request
-    /// fails strkey parsing or does not match the expected address type.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// A type 10 preimage that is bound to another address is refused with it too.
     #[error("invalid address: {detail} (expected type: {expected_type})")]
     InvalidAddress {
-        /// Non-secret description of the address mismatch or parse failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// What is wrong with the address.
         detail: String,
-        /// Expected strkey type descriptor (e.g. `"G-strkey"`, `"C-strkey"`).
+        /// The address form that is accepted.
         expected_type: &'static str,
     },
 
-    /// The `networkPassphrase` option does not match the active profile's
-    /// configured network passphrase.
+    /// The request names another network than that of the active profile.
     ///
-    /// SEP-43 `signTransaction` and `signAuthEntry` accept an optional
-    /// `networkPassphrase`. When provided and it differs from the profile's
-    /// passphrase, the request is rejected per the fail-closed network guard.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// It covers the `networkPassphrase` option and the `network_id` of a preimage.
     #[error("invalid network passphrase: {detail}")]
     InvalidNetworkPassphrase {
-        /// Non-secret description of the passphrase mismatch.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// Which of the two does not match.
         detail: String,
     },
 
-    /// The active profile has no enrolled signing account.
-    ///
-    /// Returned when address resolution finds an empty
-    /// `mcp_signer_default.account`, so there is no active address to return or
-    /// sign with.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// The profile names no signing account.
     #[error("missing address: the active profile has no enrolled signing account")]
     MissingAddress,
 
-    /// The decoded `HashIdPreimage` is not a Soroban authorization preimage.
+    /// The `HashIdPreimage` is not an authorization preimage (envelope type 9 or 10).
     ///
-    /// Returned when the input decodes as a `HashIdPreimage` that is neither
-    /// `SorobanAuthorization` (envelope type 9) nor
-    /// `SorobanAuthorizationWithAddress` (envelope type 10), for example
-    /// `OpId` or `ContractId`.  A full `SorobanAuthorizationEntry` or any other
-    /// non-`HashIdPreimage` XDR structure returns [`Self::InvalidXdr`] instead
-    /// of this variant.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// XDR that is no `HashIdPreimage` gives [`Self::InvalidXdr`].
     #[error("malformed auth entry: {detail}")]
     MalformedAuthEntry {
-        /// Non-secret description of the structural problem.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// What is wrong with the preimage.
         detail: String,
     },
 
-    /// The message supplied to `signMessage` is empty or exceeds the maximum
-    /// length for this implementation.
-    ///
-    /// Returned when the raw message bytes fail length checks.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// The message for `signMessage` is empty, or longer than
+    /// [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
     #[error("invalid message: {detail}")]
     InvalidMessage {
-        /// Non-secret description of the message validation failure.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// Which length check failed.
         detail: String,
     },
 
-    /// A signing request targeted a mainnet profile.
+    /// Signing was requested for mainnet and refused before any key access.
     ///
-    /// Sign-only SEP-43 methods (`signTransaction`, `signAuthEntry`,
-    /// `signMessage`) return a signature the caller can broadcast externally; the submit-layer mainnet
-    /// gate never fires because the wallet does not submit. Signing is therefore
-    /// refused structurally on a mainnet profile before any key access, so no
-    /// valid mainnet signature is ever produced. The `detail` carries the
-    /// canonical `network.mainnet_write_forbidden` wire code so this refusal
-    /// correlates with the CLI and submit-layer guards.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// A SEP-43 method hands the signature to the caller, who can broadcast it. The
+    /// mainnet gate at submission would not see it, so signing itself is refused.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
-        /// Non-secret description of the refusal.
-        ///
-        /// Callers MUST NOT place secret material (private keys, seed bytes,
-        /// signature bytes, raw keyring entries) in this field. The value is
-        /// surfaced verbatim at Display sites including audit-log emission.
+        /// The refusal, with the wire code `network.mainnet_write_forbidden`.
         detail: String,
     },
 
-    /// A signing request targeted a testnet profile with mainnet-equivalent
-    /// protections.
+    /// Signing was requested on a testnet profile with mainnet-equivalent
+    /// protections and refused before any key access.
     ///
-    /// The `signTransaction`, `signAuthEntry` and `signMessage` entries refuse it
-    /// before any key access. The message contains `profile.protected_writes_unavailable`,
-    /// the canonical code shared with unsupported wallet writes.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// The message has the code `profile.protected_writes_unavailable`, which other
+    /// unsupported wallet writes share.
     #[error(
         "signing is refused on a profile with mainnet-equivalent protections ({})",
         PROTECTED_WRITES_UNAVAILABLE_CODE
     )]
     ProtectedSigningForbidden,
 
-    /// An authorized signing request does not match the authorization it was
-    /// presented under.
+    /// The request does not match its checked authorization, or the signature does
+    /// not verify.
     ///
-    /// Returned by the authorized signing sibling when a check of the checked
-    /// Testnet or Mainnet authorization fails, the preimage network does not
-    /// match the authorization's checked chain, or the signer's signature does
-    /// not verify. A type 10 preimage bound to another address returns
-    /// [`Self::InvalidAddress`] instead. The message names no precondition; the
-    /// signing path logs it. The wire code is `sep43.protected_authorization_refused`.
-    /// The message contains `network.protected_authorization_refused`, the canonical
-    /// code shared with the network signing and submit gates.
-    ///
-    /// Maps to SEP-43 error code `-3`.
+    /// The message does not name the failed check; the signing path logs it. It has
+    /// the code `network.protected_authorization_refused` of the network gates.
     #[error("signing authorization refused (network.protected_authorization_refused)")]
     ProtectedAuthorizationRefused,
 
-    // ── Code -4: user rejected ────────────────────────────────────────────────
-    /// The user explicitly rejected the signing request.
+    /// The user declined on the hardware device.
     ///
-    /// Returned when a hardware signer (Ledger) signals user refusal, or when
-    /// an explicit rejection signal is received.  In downstream consumer layers,
-    /// also returned when an approval-spine check determines the operator
-    /// declined the operation.
-    ///
-    /// Per SEP-43 v1.2.1, code `-4` is the canonical user-rejection signal.
-    /// The `reason` field MUST NOT contain private key material or secret
-    /// transaction content.
-    ///
-    /// Maps to SEP-43 error code `-4`.
+    /// SEP-43 tells the client not to retry it. No other failure of the signer may
+    /// use this variant.
     #[error("user rejected: {reason}")]
     UserRejected {
-        /// Non-secret human-readable reason for the rejection.
+        /// Where the user declined.
         reason: String,
     },
 }
@@ -343,44 +171,12 @@ impl Sep43Error {
         }
     }
 
-    /// Returns the canonical wire error code string for this variant.
+    /// Returns the stable code of this error for audit records and responses.
     ///
-    /// The returned `&'static str` is the typed code emitted in audit-log
-    /// records and structured error responses. Callers should use this method
-    /// rather than matching variants directly for forward-compatibility.
+    /// Use it instead of matching the variants, because the enum can grow.
     ///
-    /// # Wire-code namespace
-    ///
-    /// All codes are in the `sep43.` namespace for unambiguous audit-log
-    /// filtering alongside `sep45.*`, `sep10.*`, `nonce.*`, and `keyring.*`
-    /// codes.
-    ///
-    /// # Exhaustiveness
-    ///
-    /// The match names every variant with no wildcard arm, so a new variant
-    /// does not compile until it is given its own code.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep43::Sep43Error;
-    ///
-    /// assert_eq!(
-    ///     Sep43Error::MissingAddress.wire_code(),
-    ///     "sep43.missing_address"
-    /// );
-    /// assert_eq!(
-    ///     Sep43Error::UserRejected {
-    ///         reason: "declined on device".to_owned(),
-    ///     }
-    ///     .wire_code(),
-    ///     "sep43.user_rejected"
-    /// );
-    /// ```
+    /// The match has no wildcard arm, so a new variant does not compile without a
+    /// code.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -403,41 +199,19 @@ impl Sep43Error {
         }
     }
 
-    /// Returns the SEP-43 integer error code for this variant.
+    /// Returns the SEP-43 code of this error.
     ///
-    /// Maps variant groups to the spec-defined integer codes per SEP-43 v1.2.1:
-    ///
-    /// - `-1`: internal wallet error
-    /// - `-2`: external service error
-    /// - `-3`: client-invalid request
-    /// - `-4`: user rejected
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep43::Sep43Error;
-    ///
-    /// assert_eq!(Sep43Error::MissingAddress.sep43_code(), -3_i32);
-    /// assert_eq!(
-    ///     Sep43Error::UserRejected { reason: "declined".to_owned() }.sep43_code(),
-    ///     -4_i32
-    /// );
-    /// ```
+    /// SEP-43 defines `-1` as an internal wallet error, `-2` as an error of an
+    /// external service, `-3` as an invalid request and `-4` as a rejection by the
+    /// user. A refusal of mainnet or protected signing counts as an invalid request.
     #[must_use]
     pub fn sep43_code(&self) -> i32 {
         match self {
-            // Code -1: internal wallet error
             Self::WalletUnlockFailed { .. }
             | Self::SignerUnavailable { .. }
             | Self::XdrSerializationFailed { .. }
             | Self::KeyringError { .. } => -1,
-            // Code -2: external service error
             Self::HorizonError { .. } | Self::RpcError { .. } => -2,
-            // Code -3: client-invalid request
             Self::InvalidXdr { .. }
             | Self::InvalidAddress { .. }
             | Self::InvalidNetworkPassphrase { .. }
@@ -447,34 +221,11 @@ impl Sep43Error {
             | Self::MainnetSigningForbidden { .. }
             | Self::ProtectedSigningForbidden
             | Self::ProtectedAuthorizationRefused => -3,
-            // Code -4: user rejected
             Self::UserRejected { .. } => -4,
         }
     }
 
-    /// Serialises this error into the SEP-43 spec-compliant JSON error shape.
-    ///
-    /// Returns `{ "code": N, "message": "..." }` per SEP-43 v1.2.1. The
-    /// `message` field contains the `Display` representation of this variant and
-    /// MUST NOT contain secret material.
-    ///
-    /// SEP-43 also permits an optional `ext` field; this implementation does not
-    /// emit one.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep43::Sep43Error;
-    ///
-    /// let err = Sep43Error::InvalidXdr { detail: "bad base64".to_owned() };
-    /// let resp = err.to_sep43_response();
-    /// assert_eq!(resp["code"], -3_i32);
-    /// assert!(resp["message"].as_str().unwrap().contains("bad base64"));
-    /// ```
+    /// Returns the SEP-43 error object `{ "code": N, "message": "..." }`.
     #[must_use]
     pub fn to_sep43_response(&self) -> serde_json::Value {
         json!({

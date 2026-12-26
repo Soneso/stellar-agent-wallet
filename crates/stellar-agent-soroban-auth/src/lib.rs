@@ -1,25 +1,21 @@
-//! Soroban authorization-entry preimages and signature payloads (CAP-71).
+//! Soroban authorization preimages and their signature payloads (CAP-71).
 //!
-//! An address-credentialled `SorobanAuthorizationEntry` is signed over
-//! `SHA-256(HashIdPreimage.to_xdr())`. The preimage case depends on the entry's
-//! credential arm:
+//! The Soroban signature payload of an authorization entry with address credentials is
+//! `SHA-256(HashIdPreimage.to_xdr())`. The key of a `G...` account signs it directly. A
+//! contract account can require a signature over a digest derived from it, as an
+//! OpenZeppelin smart account does. The credential arm selects the preimage:
 //!
 //! | Credential arm | Version | Preimage case | Envelope type |
 //! |---|---|---|---|
 //! | `SorobanCredentials::Address` | [`AuthCredentialsVersion::V1`] | `HashIdPreimage::SorobanAuthorization` | 9 |
 //! | `SorobanCredentials::AddressV2` | [`AuthCredentialsVersion::V2`] | `HashIdPreimage::SorobanAuthorizationWithAddress` | 10 |
 //!
-//! Both arms carry the same `SorobanAddressCredentials` payload. The type 10
-//! preimage adds the credential's `address`, so a type 10 signature is bound to
-//! the address it authorizes and cannot be replayed for another address that
-//! shares the key (CAP-71). [`credentials_version`] and
-//! [`credentials_version_mut`] return `None` for the two other arms:
-//! `SorobanCredentials::SourceAccount`, which carries no signature, and
-//! `SorobanCredentials::AddressWithDelegates`, the CAP-71-01 delegate tree.
+//! The type 10 preimage adds the credential's `address`. Its signature cannot be
+//! replayed for another address that shares the key; a type 9 signature can.
 //!
-//! The crate depends on `stellar-xdr`, `sha2` and `thiserror` only, so every
-//! signing crate in the workspace can build its preimage here without taking a
-//! network, keyring or RPC dependency.
+//! Production code builds these preimages here. The test
+//! `preimage_construction_sites` lists the exceptions. The crate has no network,
+//! keyring or RPC dependency, so each signing crate can use it.
 
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
@@ -28,42 +24,35 @@ use stellar_xdr::{
     SorobanAuthorizedInvocation, SorobanCredentials, WriteXdr,
 };
 
-/// The signature-payload version of an address-credentialled authorization
-/// entry.
-///
-/// The version selects the `HashIdPreimage` case the entry is signed over; the
-/// credential payload (`SorobanAddressCredentials`) is identical for both.
+/// The preimage case an authorization entry with address credentials is signed over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthCredentialsVersion {
-    /// `SorobanCredentials::Address`, signed over the envelope type 9
-    /// `HashIdPreimage::SorobanAuthorization` preimage.
+    /// `SorobanCredentials::Address`: envelope type 9, which carries no address.
     V1,
-    /// `SorobanCredentials::AddressV2`, signed over the envelope type 10
-    /// `HashIdPreimage::SorobanAuthorizationWithAddress` preimage, which binds
-    /// the credential's address.
+    /// `SorobanCredentials::AddressV2`: envelope type 10, which binds the
+    /// credential's address.
     V2,
 }
 
-/// Error returned when a preimage cannot be turned into a signature payload.
+/// A preimage could not be turned into a signature payload.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthPreimageError {
     /// XDR encoding of the preimage failed.
     #[error("failed to encode the authorization preimage: {detail}")]
     Encode {
-        /// The encoder's error text. It describes the XDR structure only and
-        /// carries no key material.
+        /// The encoder's error text. It carries no key material.
         detail: String,
     },
 }
 
-/// Returns the version and the address credentials of an address-credentialled
-/// `SorobanCredentials` value.
+/// Returns the preimage version and the address credentials of `credentials`.
 ///
-/// `Address` is [`AuthCredentialsVersion::V1`] and `AddressV2` is
-/// [`AuthCredentialsVersion::V2`]. `SourceAccount` and `AddressWithDelegates`
-/// return `None`: the first carries no signature, and the second is a CAP-71-01
-/// delegate tree.
+/// Returns `None` for `SourceAccount`, which carries no signature, and for
+/// `AddressWithDelegates`, a tree of delegated signatures that this crate does
+/// not build a preimage for. `None` therefore does not mean that the entry needs
+/// no signature. A caller that needs an address signature refuses
+/// `AddressWithDelegates` or passes it to a verifier that knows delegates.
 #[must_use]
 pub fn credentials_version(
     credentials: &SorobanCredentials,
@@ -75,8 +64,7 @@ pub fn credentials_version(
     }
 }
 
-/// Returns what [`credentials_version`] returns, with the address credentials
-/// mutable.
+/// [`credentials_version`] with the address credentials mutable.
 ///
 /// A signer writes the expiration ledger and the signature through it, so the
 /// entry keeps its credential arm.
@@ -91,22 +79,13 @@ pub fn credentials_version_mut(
     }
 }
 
-/// Builds the `HashIdPreimage` an address-credentialled entry of `version` is
-/// signed over.
+/// Builds the preimage that an entry of `version` is signed over.
 ///
-/// - [`AuthCredentialsVersion::V1`] builds
-///   `HashIdPreimage::SorobanAuthorization { network_id, nonce,
-///   signature_expiration_ledger, invocation }` (envelope type 9). `address`
-///   is not part of this preimage.
-/// - [`AuthCredentialsVersion::V2`] builds
-///   `HashIdPreimage::SorobanAuthorizationWithAddress { network_id, nonce,
-///   signature_expiration_ledger, address, invocation }` (envelope type 10), as
-///   CAP-71 specifies for `SOROBAN_CREDENTIALS_ADDRESS_V2`.
-///
-/// `network_id` is `SHA-256(network passphrase)`; `nonce`,
-/// `signature_expiration_ledger` and `address` are the entry's
-/// `SorobanAddressCredentials` fields and `invocation` is its
-/// `root_invocation`.
+/// `network_id` is `SHA-256` of the network passphrase. `nonce`,
+/// `signature_expiration_ledger` and `address` come from the entry's address
+/// credentials, and `invocation` is its `root_invocation`. With
+/// [`AuthCredentialsVersion::V1`], `address` is ignored and the signature does not
+/// bind it.
 #[must_use]
 pub fn build_auth_preimage(
     version: AuthCredentialsVersion,
@@ -137,10 +116,10 @@ pub fn build_auth_preimage(
     }
 }
 
-/// Returns the 32-byte signature payload `SHA-256(preimage.to_xdr())`.
+/// Returns the 32 bytes to sign: `SHA-256` of the XDR of `preimage`.
 ///
-/// The preimage is an in-memory value built by the caller, so it is encoded
-/// without limits.
+/// Encoding has no depth limit. A caller that received the preimage decodes it
+/// under a depth bound first.
 ///
 /// # Errors
 ///
@@ -154,14 +133,13 @@ pub fn auth_signature_payload(preimage: &HashIdPreimage) -> Result<[u8; 32], Aut
     Ok(Sha256::digest(&bytes).into())
 }
 
-/// Returns the parts of a Soroban authorization preimage a verifier checks:
-/// its version, its `network_id` and, for [`AuthCredentialsVersion::V2`], the
-/// address it is bound to.
+/// Returns the version, the `network_id` and the bound address of an
+/// authorization preimage.
 ///
-/// `SorobanAuthorization` is `(V1, network_id, None)` and
-/// `SorobanAuthorizationWithAddress` is `(V2, network_id, Some(address))`.
-/// Every other `HashIdPreimage` case returns `None`. A verifier compares the
-/// `network_id` with `SHA-256(network passphrase)` of the network it signs for.
+/// The address is `None` for [`AuthCredentialsVersion::V1`]. A verifier compares
+/// the `network_id` with `SHA-256` of its network passphrase, and a bound address
+/// with the credential address that it expects. Returns `None` for a `HashIdPreimage`
+/// that is no authorization preimage; a verifier refuses it.
 #[must_use]
 pub fn preimage_parts(
     preimage: &HashIdPreimage,
@@ -181,12 +159,10 @@ pub fn preimage_parts(
     }
 }
 
-/// Returns the invocation a Soroban authorization preimage commits to: the
-/// `root_invocation` of the entry it was built from.
+/// Returns the invocation an authorization preimage commits to.
 ///
-/// Both authorization cases carry it; every other `HashIdPreimage` case
-/// returns `None`. A verifier that binds an approval to the invocation reads
-/// it here together with [`preimage_parts`].
+/// It is the `root_invocation` of the entry. A verifier compares it with what was
+/// approved. Returns `None` for a preimage of another kind.
 #[must_use]
 pub fn preimage_invocation(preimage: &HashIdPreimage) -> Option<&SorobanAuthorizedInvocation> {
     match preimage {
@@ -198,13 +174,11 @@ pub fn preimage_invocation(preimage: &HashIdPreimage) -> Option<&SorobanAuthoriz
     }
 }
 
-/// Returns the entry fields a Soroban authorization preimage commits to: the
-/// `nonce` and the `signature_expiration_ledger` of the entry it was built
-/// from.
+/// Returns the `nonce` and the `signature_expiration_ledger` an authorization
+/// preimage commits to.
 ///
-/// Both authorization cases carry them; every other `HashIdPreimage` case
-/// returns `None`. A verifier that binds an approval to one entry reads them
-/// here together with [`preimage_invocation`].
+/// A verifier compares them to bind an approval to one entry. Returns `None` for a
+/// preimage of another kind.
 #[must_use]
 pub fn preimage_entry(preimage: &HashIdPreimage) -> Option<(i64, u32)> {
     match preimage {

@@ -1,31 +1,8 @@
-//! Host-header allowlist middleware (DNS-rebinding defense).
+//! The `Host` check of a loopback listener, against DNS rebinding.
 //!
-//! Every inbound HTTP request must carry a `Host` header whose value is
-//! exactly `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>`, where
-//! `<port>` is the listener's actual bound port. Requests with any other
-//! `Host` value (including a missing header) are rejected with
-//! `421 Misdirected Request` and a JSON error body
-//! `{"error":"host_header_rejected"}`, before any route handler runs.
-//!
-//! # Why this defense matters
-//!
-//! A malicious site `attacker.example` can repoint its DNS A-record to
-//! `127.0.0.1` while a tab is open (DNS rebinding). The browser then permits
-//! fetches to `http://wallet-rebound.attacker.example:<port>/...`, the kernel
-//! routes the packets to the listener (loopback satisfied), and the browser
-//! considers the destination same-origin. Checking the `Host:` header rejects
-//! such requests before any route handler runs.
-//!
-//! # IPv6 loopback
-//!
-//! `[::1]:<port>` is accepted as a loopback-equivalent `Host` header.
-//!
-//! # RFC 9110 §7.2 case-insensitivity
-//!
-//! Host-name comparison is ASCII-case-insensitive per RFC 9110 §7.2; the
-//! numeric port is compared verbatim.
-//!
-//! Key types: [`HostHeaderAllowlistLayer`], [`HostHeaderAllowlistService`].
+//! A site can point its own name at `127.0.0.1` while its page is open. The
+//! browser then sends the page's requests to the wallet and treats the
+//! answers as same-origin. Such a request still names the site in `Host`.
 
 use std::{
     future::Future,
@@ -42,33 +19,21 @@ use tower::{Layer, Service};
 
 use crate::signed_origin::rejection;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Layer
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Layer` that enforces the `Host`-header allowlist.
+/// Tower `Layer` that admits a request only when `Host` is
+/// `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`.
 ///
-/// Constructed with the listener's actual bound [`SocketAddr`]; the service
-/// accepts only `Host: 127.0.0.1:<port>`, `Host: localhost:<port>`, and
-/// `Host: [::1]:<port>`.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::net::SocketAddr;
-/// use stellar_agent_loopback_http::host_header::HostHeaderAllowlistLayer;
-///
-/// let bound: SocketAddr = "127.0.0.1:8443".parse().unwrap();
-/// let _layer = HostHeaderAllowlistLayer::new(bound);
-/// ```
+/// Letter case does not matter. Any other value, and a missing header, gets
+/// `421 Misdirected Request` with `{"error":"host_header_rejected"}`, and the
+/// inner service does not run.
 #[derive(Clone, Debug)]
 pub struct HostHeaderAllowlistLayer {
     bound_addr: SocketAddr,
 }
 
 impl HostHeaderAllowlistLayer {
-    /// Create a new layer that allows only the three canonical `Host` forms
-    /// (`127.0.0.1`, `localhost`, and `[::1]`) for `bound_addr`.
+    /// Creates the layer for the port of `bound_addr`; the address is not read.
+    ///
+    /// Pass the bound address, not a requested port `0`.
     #[must_use]
     pub fn new(bound_addr: SocketAddr) -> Self {
         Self { bound_addr }
@@ -86,14 +51,7 @@ impl<S> Layer<S> for HostHeaderAllowlistLayer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Service
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Service` that enforces the `Host`-header allowlist.
-///
-/// Rejects any request whose `Host` header is not `127.0.0.1:<port>`,
-/// `localhost:<port>`, or `[::1]:<port>` with `421 Misdirected Request`.
+/// Tower `Service` of [`HostHeaderAllowlistLayer`].
 #[derive(Clone, Debug)]
 pub struct HostHeaderAllowlistService<S> {
     inner: S,
@@ -116,10 +74,8 @@ where
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let port = self.bound_addr.port();
         if !host_is_allowed(req.headers(), port) {
-            // A loopback-named Host at the WRONG port is the classic SSH
-            // tunnel misconfiguration (forwarding a different local port than
-            // the one the server is bound to). Hint at that specific cause on
-            // the server's own log; the wire body stays generic either way.
+            // Usually an SSH tunnel that forwards another local port. The log names that
+            // cause; the response does not.
             if let Some(host_str) = req
                 .headers()
                 .get(axum::http::header::HOST)
@@ -140,21 +96,6 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Allow-list logic
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `true` iff the `Host` header value matches `127.0.0.1:<port>`,
-/// `localhost:<port>`, or `[::1]:<port>`.
-///
-/// The comparison is ASCII-case-insensitive on the host-name component per
-/// RFC 9110 §7.2 ("the host subcomponent is case-insensitive") so that
-/// `LocalHost:<port>` and `LOCALHOST:<port>` are accepted just as
-/// `localhost:<port>` is. The numeric port suffix is compared verbatim
-/// (RFC 9110 requires exact match for the port digits).
-///
-/// Rejects: missing header, userinfo (`user@host:port`), any other host name
-/// (e.g. the DNS-rebound `rebound.attacker.example:<port>`), wrong port.
 fn host_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     let Some(host_value) = headers.get(axum::http::header::HOST) else {
         return false;
@@ -170,12 +111,8 @@ fn host_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
         || host_str.eq_ignore_ascii_case(&ipv6_form)
 }
 
-/// Returns `true` iff `host_str`'s name component (everything before the last
-/// `:`) is one of the three loopback names this allowlist accepts, regardless
-/// of whether the port suffix matches the bound port.
-///
-/// Used only to decide whether a rejection warrants the wrong-port tunnel
-/// hint; it never affects the accept/reject decision itself.
+/// Whether `host_str` names a loopback host, with any port. It selects the log
+/// hint and never admits a request.
 fn host_name_is_loopback(host_str: &str) -> bool {
     let Some((name, _port)) = host_str.rsplit_once(':') else {
         return false;
@@ -184,10 +121,6 @@ fn host_name_is_loopback(host_str: &str) -> bool {
         || name.eq_ignore_ascii_case("localhost")
         || name.eq_ignore_ascii_case("[::1]")
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

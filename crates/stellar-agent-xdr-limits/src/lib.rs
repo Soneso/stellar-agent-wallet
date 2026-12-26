@@ -1,42 +1,29 @@
-//! Recursion-depth and length bounds for decoding XDR from untrusted sources.
+//! Depth and length bounds for decoding XDR from untrusted sources.
 //!
-//! All sites in the Stellar agent wallet that decode XDR originating from an
-//! untrusted caller or network peer use [`untrusted_decode_limits`] rather than
-//! `Limits::none()`. This crate is a separate leaf so lean SEP crates can apply
-//! the policy without depending on the heavy `stellar-agent-core` substrate.
+//! Decode XDR from a caller, a contract or an endpoint with
+//! [`untrusted_decode_limits`], never with `Limits::none()`. A site with its own
+//! size cap may set `len` to that cap, but keeps the depth bound.
 //!
-//! # Why both bounds matter
-//!
-//! - **Depth** (`depth` field): XDR decode is recursive per nesting level
-//!   (e.g. `SorobanAuthorizedInvocation.sub_invocations`,
-//!   `TransactionEnvelope`). An unbounded decode of a crafted depth-bomb exhausts
-//!   the stack and aborts the process. [`XDR_DECODE_MAX_DEPTH`] matches the limit
-//!   `soroban-env-host` applies to its own XDR (de)serialization
-//!   (`DEFAULT_XDR_RW_LIMITS.depth`).
-//!
-//! - **Length** (`len` field): A forged XDR length field can drive an oversized
-//!   allocation. Capping `len` to the input buffer size prevents that class of
-//!   attack because a legitimate payload can never require more bytes than its
-//!   own encoding already contains.
+//! The crate is a leaf, so a SEP crate shares the bounds without a dependency on
+//! `stellar-agent-core`.
 use stellar_xdr::Limits;
 
-/// Maximum recursion depth permitted when decoding XDR from an untrusted source.
+/// Maximum recursion depth for decoding XDR from an untrusted source.
 ///
-/// Bounding recursion depth is the guard against a maliciously deeply nested
-/// structure (for example a `SorobanAuthorizedInvocation.sub_invocations` chain
-/// or nested `TransactionEnvelope`) exhausting the stack and aborting the
-/// process. The value matches the recursion limit `soroban-env-host` applies to
-/// XDR (de)serialization (`DEFAULT_XDR_RW_LIMITS.depth`).
+/// The decoder recurses at each nesting level. Without a bound, a crafted
+/// `SorobanAuthorizedInvocation::sub_invocations` chain exhausts the stack and
+/// aborts the process. The value is `DEFAULT_XDR_RW_LIMITS.depth` of
+/// `soroban-env-host`.
 pub const XDR_DECODE_MAX_DEPTH: u32 = 500;
 
-/// `Limits` for decoding XDR received from an untrusted source.
+/// Limits for decoding untrusted XDR whose encoded input is `input_len` bytes long.
 ///
-/// Caps recursion depth at [`XDR_DECODE_MAX_DEPTH`] and the number of bytes read
-/// to `input_len` (the size of the encoded input buffer). Deserialization length
-/// must be bounded to the input size rather than left unbounded, so a forged
-/// length field cannot drive an oversized allocation. For base64 input pass the
-/// base64 string length: the decoded byte length is strictly smaller, so this
-/// never rejects valid input.
+/// The decoder charges a byte string against `len` before it allocates, so all byte
+/// strings together allocate at most `input_len` bytes. It grows a vector as elements
+/// decode, so a forged element count alone does not reserve the whole vector.
+///
+/// For base64, pass the length of the text. It is never shorter than the decoded
+/// bytes, so the bound refuses no valid input.
 #[must_use]
 pub fn untrusted_decode_limits(input_len: usize) -> Limits {
     Limits {

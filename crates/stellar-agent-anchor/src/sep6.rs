@@ -1,24 +1,7 @@
-//! SEP-6 discovery-only client: `GET {transfer_server}/info`.
+//! SEP-6: reads what an anchor offers, from its `/info` endpoint.
 //!
-//! # What this module does
-//!
-//! Provides [`get_sep6_info`] which calls ONLY the non-interactive
-//! `GET /info` discovery endpoint of a SEP-6 transfer server.
-//!
-//! # POSITIVE CAPABILITY BOUND: this module calls ONLY `/info`
-//!
-//! This module NEVER calls `/deposit`, `/withdraw`, `/deposit-exchange`,
-//! `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
-//! It NEVER transmits any KYC field (`email_address`, `first_name`,
-//! `country_code`, `customer_id`, `dest`, `dest_extra`, etc.).
-//!
-//! The bound is STRUCTURAL: there is no code path in this module that
-//! constructs a request to any endpoint other than `/info`.  Adding any
-//! other anchor path to this file requires a security review.
-//!
-//! # Spec reference
-//!
-//! SEP-6 §5.1: `GET /info` request and response shape.
+//! No other endpoint is called and no personal data is sent. A further path in
+//! this file needs a security review.
 
 use serde::Deserialize;
 use stellar_agent_core::redact::describe_json_error;
@@ -28,60 +11,49 @@ use crate::client::{AnchorClient, endpoint_url};
 use crate::error::AnchorError;
 use crate::ssrf::assert_same_domain_or_https_fqdn;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Typed response structs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-asset capability block in the SEP-6 `/info` response.
+/// What the anchor offers for one asset.
 ///
-/// Per SEP-6 §5.1.
-/// Unknown fields are tolerated: `#[serde(deny_unknown_fields)]` is deliberately
-/// NOT set, because the `/info` response carries many fields we do not consume
-/// (`funding_methods`, `types`, deprecated `fields`, etc.) that should be
-/// ignored rather than causing a decode error.
+/// The answer can hold more fields, such as `funding_methods`. They are ignored,
+/// so an extension of SEP-6 does not break the decoding.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssetInfo {
-    /// Whether the anchor supports this operation for this asset.
+    /// Whether the anchor offers the operation. False if the answer omits it.
     #[serde(default)]
     pub enabled: bool,
 
-    /// Whether clients must authenticate before using this endpoint.
-    ///
-    /// `false` if not specified per SEP-6 §5.1.
+    /// Whether the operation needs a login. False if the answer omits it.
     #[serde(default)]
     pub authentication_required: bool,
 
-    /// Optional fixed (flat) fee in units of the Stellar asset.
+    /// Fixed fee in units of the asset.
     #[serde(default)]
     pub fee_fixed: Option<f64>,
 
-    /// Optional percentage fee in percentage points of the Stellar asset.
+    /// Fee in percent of the amount.
     #[serde(default)]
     pub fee_percent: Option<f64>,
 
-    /// Optional minimum amount for this operation.
+    /// Smallest amount in units of the asset.
     #[serde(default)]
     pub min_amount: Option<f64>,
 
-    /// Optional maximum amount for this operation.
+    /// Largest amount in units of the asset.
     #[serde(default)]
     pub max_amount: Option<f64>,
 }
 
-/// SEP-6 feature flags from the `/info` response.
-///
-/// Per SEP-6 §5.1.
+/// Optional features of the anchor. A flag that the answer omits has its default
+/// from SEP-6.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Features {
-    /// Whether the anchor supports creating new Stellar accounts on deposit.
+    /// Whether a deposit can create the Stellar account. True if omitted.
     pub account_creation: bool,
 
-    /// Whether the anchor supports claimable balances.
+    /// Whether a deposit can arrive as a claimable balance. False if omitted.
     pub claimable_balances: bool,
 }
 
-/// The values the standard gives to a flag the anchor leaves out.
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -91,112 +63,66 @@ impl Default for Features {
     }
 }
 
-/// Decoded SEP-6 `/info` response.
+/// The `/info` answer, as the anchor states it.
 ///
-/// Per SEP-6 §5.1.
-/// Only fields relevant to the discovery-only surface are decoded; additional
-/// fields (e.g. fee endpoint details, deprecated `transaction`/`transactions`)
-/// are silently ignored.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_anchor::Sep6Info;
-///
-/// let info: Sep6Info = serde_json::from_str(r#"{
-///     "deposit": {
-///         "USDC": { "enabled": true, "authentication_required": true }
-///     },
-///     "withdraw": {},
-///     "features": { "account_creation": true, "claimable_balances": false }
-/// }"#).unwrap();
-///
-/// assert!(info.deposit.contains_key("USDC"));
-/// assert!(info.features.account_creation);
-/// ```
+/// An operation that the answer omits has an empty map, so an empty map can also
+/// mean that the anchor said nothing.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Sep6Info {
-    /// Deposit capabilities per asset code.
+    /// Deposits, by asset code.
     #[serde(default)]
     pub deposit: std::collections::HashMap<String, AssetInfo>,
 
-    /// Withdrawal capabilities per asset code.
+    /// Withdrawals, by asset code.
     #[serde(default)]
     pub withdraw: std::collections::HashMap<String, AssetInfo>,
 
-    /// Deposit-exchange capabilities per asset code.
+    /// Deposits with a conversion, by asset code.
     #[serde(rename = "deposit-exchange", default)]
     pub deposit_exchange: std::collections::HashMap<String, AssetInfo>,
 
-    /// Withdraw-exchange capabilities per asset code.
+    /// Withdrawals with a conversion, by asset code.
     #[serde(rename = "withdraw-exchange", default)]
     pub withdraw_exchange: std::collections::HashMap<String, AssetInfo>,
 
-    /// Anchor feature flags.
+    /// Optional features.
     #[serde(default)]
     pub features: Features,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public surface
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches and decodes the SEP-6 `/info` capability response.
+/// Reads the capabilities of an anchor. Needs no login.
 ///
-/// Resolves the transfer-server base URL either from the supplied
-/// `anchor_domain` (stellar.toml lookup → `TRANSFER_SERVER`) or from a
-/// directly supplied `transfer_server` URL.  The same-domain SSRF bind is
-/// applied when `anchor_domain` is supplied.
+/// `transfer_server` is the `TRANSFER_SERVER` of the anchor's `stellar.toml`,
+/// which the caller fetches. The caller passes the domain of that file as
+/// `anchor_domain`, which binds the URL to it. `None` is for a URL from the
+/// operator: then any public HTTPS host is accepted.
 ///
-/// # POSITIVE CAPABILITY BOUND
-///
-/// This function calls ONLY `GET {transfer_server}/info`.  No `/deposit`,
-/// `/withdraw`, `/customer`, or any other path is ever called.  The bound
-/// is structural (see module docs).
-///
-/// # Arguments
-///
-/// - `transfer_server`: the validated `TRANSFER_SERVER` URL (HTTPS, on the
-///   anchor domain or a subdomain).  Caller obtains this from
-///   `MinimalSep1::transfer_server` after the same-domain SSRF bind.
-/// - `anchor_domain`: the operator-typed anchor domain used for same-domain
-///   SSRF validation.  Supply `None` when the caller has already validated a
-///   direct-input URL.
-/// - `asset_code`: optional asset code filter (passed as `?asset_code=`
-///   query parameter).  `None` returns all assets.
-/// - `lang`: optional `lang` query parameter (SEP-6 §5.1).
+/// `asset_code` and `lang` become query parameters unless they are empty. The
+/// anchor decides whether it filters by them.
 ///
 /// # Errors
 ///
-/// - [`AnchorError::InvalidAnchorDomain`]: `anchor_domain` is supplied but
-///   is not a valid public FQDN (empty, single-label, IP address, or invalid
-///   LDH syntax).  This check happens before any URL comparison so that an
-///   invalid anchor domain cannot produce a degenerate suffix match.
-/// - [`AnchorError::TransferServerHostMismatch`]: `transfer_server` host does
-///   not equal `anchor_domain` or a subdomain of it (same-domain SSRF bind).
-/// - [`AnchorError::InvalidDirectUrl`]: direct `transfer_server` URL (no
-///   `anchor_domain`) is non-HTTPS, is an IP address, or is a single-label
-///   hostname; or the URL contains a username or password, with or without
-///   an `anchor_domain`.
-/// - [`AnchorError::AnchorFetchFailed`]: transport failure.
-/// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
-/// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or JSON
-///   decode failed.
+/// - [`AnchorError::InvalidDirectUrl`] if the URL is malformed, is not HTTPS,
+///   or contains a username or password; or if its host is no public domain
+///   name and `anchor_domain` is `None`.
+/// - [`AnchorError::InvalidAnchorDomain`] if `anchor_domain` is not a public
+///   domain name.
+/// - [`AnchorError::TransferServerHostMismatch`] if the URL is outside
+///   `anchor_domain`.
+/// - [`AnchorError::AnchorFetchFailed`] if the host has no address or a private
+///   one, if no HTTP client can be built, or if the request or the body read
+///   fails.
+/// - [`AnchorError::HttpStatusError`] for a status outside 200-299.
+/// - [`AnchorError::AnchorResponseDecodeFailed`] if the body is over 64 KiB, is
+///   not UTF-8, or is not the expected JSON.
 pub async fn get_sep6_info(
     transfer_server: &str,
     anchor_domain: Option<&str>,
     asset_code: Option<&str>,
     lang: Option<&str>,
 ) -> Result<Sep6Info, AnchorError> {
-    // Same-domain SSRF bind: if anchor_domain is provided, assert the
-    // transfer-server host is the anchor domain or a subdomain of it.
-    // Otherwise require HTTPS and a public FQDN.
-    // SEP-6 §5 states TRANSFER_SERVER must be declared in stellar.toml.
     assert_same_domain_or_https_fqdn(transfer_server, anchor_domain)?;
 
-    // Build the /info URL with optional query params.
-    // POSITIVE BOUND: the ONLY path constructed here is `/info`.
-    // Adding any other path literal to this file requires a security review.
     let info_url = build_info_url(transfer_server, asset_code, lang)?;
     let hint = redact_url_authority(&info_url);
 
@@ -211,12 +137,6 @@ pub async fn get_sep6_info(
     decode_info(&body, &hint)
 }
 
-/// Decodes the body of the `/info` answer.
-///
-/// # Errors
-///
-/// Returns [`AnchorError::AnchorResponseDecodeFailed`] with the kind and the
-/// position of the failure, without text of the anchor.
 fn decode_info(body: &str, authority_hint: &str) -> Result<Sep6Info, AnchorError> {
     serde_json::from_str(body).map_err(|e| AnchorError::AnchorResponseDecodeFailed {
         authority_hint: authority_hint.to_owned(),
@@ -224,9 +144,6 @@ fn decode_info(body: &str, authority_hint: &str) -> Result<Sep6Info, AnchorError
     })
 }
 
-/// Builds the `/info` URL with optional query parameters.
-///
-/// POSITIVE BOUND: constructs only the `/info` path on `transfer_server`.
 fn build_info_url(
     transfer_server: &str,
     asset_code: Option<&str>,
@@ -253,10 +170,6 @@ fn build_info_url(
 
     Ok(url.to_string())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

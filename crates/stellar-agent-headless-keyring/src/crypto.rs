@@ -1,38 +1,15 @@
-//! Protection-mode seal/open primitives.
+//! Encryption of the stored values.
 //!
-//! Two independent protection modes, selected once at store construction and
-//! held for the store's lifetime, never mixed within one file:
+//! Both modes authenticate a value and bind it to its service and account.
+//! XChaCha20-Poly1305 takes the two as associated data, and DPAPI takes them as
+//! entropy.
 //!
-//! - [`ProtectionMode::EnvKey`]: XChaCha20-Poly1305 AEAD with a 32-byte key
-//!   supplied by the operator via environment variable. The env var is the
-//!   root of trust: anyone who can read it can decrypt every entry. Works on
-//!   every platform; the intended target is Linux services and CI.
-//! - [`ProtectionMode::Dpapi`] (Windows only): `CryptProtectData` /
-//!   `CryptUnprotectData`, CurrentUser scope, via
-//!   `stellar_agent_windows_identity::dpapi_protect_with_entropy` /
-//!   `dpapi_unprotect_with_entropy`. Processes running as the same Windows user
-//!   can decrypt when the session can access that user's DPAPI master key.
-//!   Key-authenticated SSH sessions can lack access; an interactive desktop
-//!   logon may help. `headless-env` has no DPAPI dependency and needs its
-//!   configured key.
+//! DPAPI can also open a value that was sealed without entropy. Such a value is
+//! not bound and opens under any entry. An ordinary read therefore attempts to
+//! seal it again; an inspection leaves it.
 //!
-//! Both modes bind each value to its `service`/`account` coordinate: the
-//! XChaCha20-Poly1305 tag covers it as associated data, and DPAPI takes it as
-//! optional entropy. A value moved to another coordinate fails to open. A
-//! DPAPI value sealed with no entropy opens through the call without entropy
-//! and is reported unbound, so the store rewrites it bound.
-//!
-//! DPAPI protect failures carry only a typed numeric Windows code when
-//! available. The store maps seal errors to `PlatformFailure`, and the wallet
-//! reports `auth.keyring_platform_error` naming `CryptProtectData`. Unprotect
-//! failures remain [`CryptoError::SealFailed`] and map to `BadDataFormat`,
-//! without a decryption reason or code.
-//!
-//! Both modes are tamper-evident: `open` returns [`CryptoError::SealFailed`]
-//! for a corrupted or tampered ciphertext rather than silently returning
-//! altered plaintext. XChaCha20-Poly1305 carries its own Poly1305 tag; DPAPI
-//! blobs are self-authenticating (`CryptUnprotectData` fails on a modified
-//! blob).
+//! A failed decryption never says why, because the reason would describe data that
+//! may be an attacker's.
 
 use std::sync::Arc;
 
@@ -41,54 +18,48 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
-/// XChaCha20-Poly1305 nonce length in bytes.
 pub(crate) const NONCE_LEN: usize = 24;
 
-/// XChaCha20-Poly1305 key length in bytes (RFC 8439 §2.3, a 256-bit key).
 pub(crate) const KEY_LEN: usize = 32;
 
-/// Errors from the seal/open primitives.
+/// Why a value could not be sealed or opened.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CryptoError {
-    /// AEAD encryption or decryption failed, or DPAPI unprotect failed.
-    /// Every DPAPI unprotect failure uses this variant, without a reason or
-    /// code, since those details must not describe rejected data.
+    /// Encryption failed, or the value did not open: it is damaged, was sealed under
+    /// another mode or key, or belongs to another entry. For DPAPI the user's master
+    /// key can also be out of reach.
     #[error("seal/open operation failed (corrupt or tampered data, or a key mismatch)")]
     SealFailed,
-    /// DPAPI protect failed with a Windows code from `CryptProtectData`.
-    /// Display suggests remedies for sessions that cannot access the master key.
+    /// `CryptProtectData` failed. The user's DPAPI master key can be out of reach,
+    /// for example in an SSH session with key authentication.
     #[error(
         "DPAPI CryptProtectData failed (error {code}) while writing headless-dpapi; if this session cannot access the user's DPAPI master key, try an interactive desktop logon, or configure STELLAR_AGENT_KEYRING_BACKEND=headless-env and STELLAR_AGENT_HEADLESS_KEYRING_KEY"
     )]
     DpapiProtectFailed {
-        /// Numeric Windows error returned by CryptProtectData.
+        /// The Windows error code.
         code: u32,
     },
-    /// DPAPI protect failed without a Windows error code.
+    /// DPAPI could not seal the value and gave no Windows error code.
     #[error("headless-dpapi could not protect the value")]
     DpapiProtectInternalFailure,
-    /// [`ProtectionMode::Dpapi`] was selected on a non-Windows target.
+    /// [`ProtectionMode::Dpapi`] is used on another system than Windows.
     #[error("DPAPI protection mode is only available on Windows")]
     DpapiUnsupportedPlatform,
-    /// The `env-key` protection mode's environment variable was missing,
-    /// not valid base64, or did not decode to exactly 32 bytes.
+    /// The key is missing or malformed. No function returns it;
+    /// [`crate::HeadlessKeyringInitError::InvalidEnvKey`] reports this case.
     #[error("headless keyring env-key: {0}")]
     InvalidEnvKey(&'static str),
 }
 
-/// Selected protection mode, held for a [`crate::store::HeadlessStore`]'s
-/// lifetime.
+/// How a [`crate::store::HeadlessStore`] protects its values.
 #[derive(Clone)]
 pub enum ProtectionMode {
-    /// XChaCha20-Poly1305 with a 32-byte key from an operator-supplied
-    /// environment variable. Shared (`Arc`) rather than duplicated per
-    /// credential instance; still `Zeroizing` so the key is wiped when the
-    /// last reference drops.
+    /// XChaCha20-Poly1305 with the operator's key, which is wiped when the last
+    /// clone is dropped.
     EnvKey(Arc<Zeroizing<[u8; KEY_LEN]>>),
-    /// DPAPI CurrentUser scope. Windows-only; selecting this on any other
-    /// target fails every seal/open call with
-    /// [`CryptoError::DpapiUnsupportedPlatform`].
+    /// DPAPI for the current Windows user. On another system no value can be sealed
+    /// or opened.
     Dpapi,
 }
 
@@ -102,8 +73,6 @@ impl std::fmt::Debug for ProtectionMode {
 }
 
 impl ProtectionMode {
-    /// The backend-kind label recorded in the wire file and emitted on the
-    /// tracing log line, never the key material.
     #[must_use]
     pub(crate) fn label(&self) -> &'static str {
         match self {
@@ -113,34 +82,29 @@ impl ProtectionMode {
     }
 }
 
-/// A sealed (encrypted + authenticated) entry value.
 pub(crate) struct Sealed {
-    /// Present for [`ProtectionMode::EnvKey`] (the AEAD nonce); `None` for
-    /// [`ProtectionMode::Dpapi`] (DPAPI manages its own IV internally).
+    /// `None` for DPAPI, which keeps its own.
     pub(super) nonce: Option<[u8; NONCE_LEN]>,
     pub(super) ciphertext: Vec<u8>,
 }
 
-/// Whether an opened value is bound to the coordinate it was opened under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryBinding {
-    /// The value opened only under its own coordinate.
     Bound,
-    /// A DPAPI value sealed with no entropy: it opens under any coordinate.
+    /// A DPAPI value sealed without entropy, which opens under any entry.
     Unbound,
 }
 
-/// A value [`open`] recovered, and whether it is bound to its coordinate.
 pub(crate) struct Opened {
     pub(super) plaintext: Zeroizing<Vec<u8>>,
     pub(super) binding: EntryBinding,
 }
 
-/// Seals `plaintext` under `mode`, bound to `aad`, the `service`/`account`
-/// coordinate. [`ProtectionMode::EnvKey`] binds it into the
-/// XChaCha20-Poly1305 tag as associated data, and [`ProtectionMode::Dpapi`]
-/// passes it as DPAPI's optional entropy, so a ciphertext relocated to a
-/// different entry fails to open.
+/// Seals `plaintext` for the entry that `aad` names.
+///
+/// # Panics
+///
+/// Panics when the operating system's random generator fails.
 pub(crate) fn seal(
     mode: &ProtectionMode,
     aad: &[u8],
@@ -148,10 +112,10 @@ pub(crate) fn seal(
 ) -> Result<Sealed, CryptoError> {
     match mode {
         ProtectionMode::EnvKey(key) => {
-            // Borrow the key straight from its zeroizing buffer: an owned
-            // [u8; 32] copy would be dropped un-wiped on every call.
+            // Borrowed, because a copy of the key would not be wiped.
             let cipher = XChaCha20Poly1305::new((&***key).into());
             let mut nonce_bytes = [0u8; NONCE_LEN];
+            // 24 random bytes do not repeat in practice, so no counter is stored.
             OsRng.fill_bytes(&mut nonce_bytes);
             let nonce = XNonce::from(nonce_bytes);
             let ciphertext = cipher
@@ -172,18 +136,10 @@ pub(crate) fn seal(
     }
 }
 
-/// Opens a value sealed by [`seal`]. See [`seal`]'s docs for the `aad`
-/// binding.
+/// Opens a sealed value.
 ///
-/// A DPAPI value that does not open under `aad` is tried once with no
-/// entropy, the form a value sealed with no coordinate binding has; one that
-/// opens that way is returned as [`EntryBinding::Unbound`].
-///
-/// # Errors
-///
-/// Returns [`CryptoError::SealFailed`] for a corrupted/tampered ciphertext, a
-/// key mismatch, a value bound to another coordinate, or a missing nonce on
-/// the `env-key` path.
+/// An [`EntryBinding::Unbound`] value can be moved to another entry until the caller
+/// seals it again.
 pub(crate) fn open(
     mode: &ProtectionMode,
     aad: &[u8],
@@ -192,8 +148,6 @@ pub(crate) fn open(
     match mode {
         ProtectionMode::EnvKey(key) => {
             let nonce_bytes = sealed.nonce.ok_or(CryptoError::SealFailed)?;
-            // Borrow the key straight from its zeroizing buffer: an owned
-            // [u8; 32] copy would be dropped un-wiped on every call.
             let cipher = XChaCha20Poly1305::new((&***key).into());
             let nonce = XNonce::from(nonce_bytes);
             let plaintext = cipher
@@ -306,6 +260,7 @@ fn dpapi_open(aad: &[u8], ciphertext: &[u8]) -> Result<Opened, CryptoError> {
                 binding: EntryBinding::Bound,
             });
         }
+        // A value sealed without entropy opens only this way.
         stellar_agent_windows_identity::dpapi_unprotect(ciphertext)
             .map(|plaintext| Opened {
                 plaintext: Zeroizing::new(plaintext),
@@ -320,16 +275,12 @@ fn dpapi_open(aad: &[u8], ciphertext: &[u8]) -> Result<Opened, CryptoError> {
     }
 }
 
-/// Parses the `env-key` protection mode's 32-byte key from `raw` (expected:
-/// URL-safe base64, no padding, the same encoding convention every other
-/// 32-byte secret in this codebase uses, e.g.
-/// `stellar_agent_network::keyring::rotate_keyring_secret_32`).
+/// Parses the key of `headless-env`: 32 bytes in URL-safe base64 without padding.
+/// Whitespace around it is ignored.
 ///
 /// # Errors
 ///
-/// Returns the refusal detail if `raw` is not valid URL-safe base64 without
-/// padding, naming the cause (see [`undecodable_key_detail`]), or does not
-/// decode to exactly 32 bytes.
+/// A text that names the cause and never repeats the value.
 pub(crate) fn parse_env_key(raw: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, &'static str> {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -348,13 +299,8 @@ pub(crate) fn parse_env_key(raw: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, &'sta
     Ok(key)
 }
 
-/// Names why `value` is not URL-safe base64 without padding.
-///
-/// Two encodings a key generator often produces instead are named with their
-/// fix, padding first. A padded value is refused with the unpadded length: the
-/// 32-byte key is 43 characters. A standard-alphabet value is refused for its
-/// `+` or `/`, which URL-safe base64 writes as `-` and `_`. The detail never
-/// repeats the value.
+/// Names the cause for a value that does not decode. Key generators often add
+/// padding or use the standard alphabet, so these two get their own text.
 fn undecodable_key_detail(value: &str) -> &'static str {
     if value.ends_with('=') {
         "value has base64 padding; use URL-safe base64 without padding, 43 characters"
@@ -364,10 +310,6 @@ fn undecodable_key_detail(value: &str) -> &'static str {
         "value is not valid URL-safe base64"
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

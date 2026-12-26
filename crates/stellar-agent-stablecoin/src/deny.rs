@@ -1,47 +1,10 @@
-//! USDT hard-refusal rule.
-//!
-//! Any trustline whose asset code equals `USDT` (exact canonical-uppercase +
-//! case-variants such as `usdt`, `Usdt`) is refused with the named warning
-//! [`USDT_REFUSAL_WARNING`], regardless of supplied issuer.  Only the removal
-//! of a held line named as `CODE:ISSUER` passes.
-//!
-//! # Scope (narrow by design)
-//!
-//! Only exact `USDT` variants are in scope.  Adjacent codes (`USDT0`, `TETHER`,
-//! `USD T`) are deliberately NOT in the hard-deny set: `USDT0` is a real
-//! distinct asset and substring heuristics produce false positives.  Those codes
-//! fail-closed via the denomination resolver's default refusal (unpinned bare
-//! code / lookalike denylist) with the denomination-reason error.
-//!
-//! There is no agent-suppliable override to open a USDT line.
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Warning constant
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Warning displayed when USDT is refused.
 pub(super) const USDT_REFUSAL_WARNING: &str = "USDT-on-Stellar-lookalike-risk";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Rule function
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `true` when `code` triggers the USDT hard-refusal rule.
+/// Tells whether `code` is `USDT` in any case.
 ///
-/// Matches exact `USDT` and its case variants (e.g. `usdt`, `Usdt`).
-/// Does NOT match adjacent codes such as `USDT0` or `TETHER`.
-///
-/// # Rationale
-///
-/// USDT has no canonical issuer on Stellar; multiple assets with this code
-/// exist, each presenting counterparty-impersonation risk.  An agent or
-/// user receiving "USDT" as a bare code from an untrusted source cannot
-/// reliably determine which issuer is intended, creating a systematic lookalike
-/// risk.  Hard refusal is the safest posture.  Adjacent codes such as
-/// `USDT0` are distinct assets and are handled by the denomination resolver's
-/// normal unpinned-bare-code / denylist paths.
-///
-/// There is no agent-suppliable override to open a USDT line.
+/// USDT has no canonical issuer on Stellar, so the wallet can vouch for none. The
+/// resolver refuses to open such a line, and no agent input overrides that. Codes
+/// that only contain `USDT` do not match: `USDT0` is a distinct asset.
 #[must_use]
 pub(super) fn is_usdt(code: &str) -> bool {
     code.eq_ignore_ascii_case("USDT")
