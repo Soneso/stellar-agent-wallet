@@ -79,7 +79,9 @@ ahead, and expired or near-expiry challenges fail before signing. The wallet
 ignores unknown fields in the request of a challenge and keeps them unchanged
 in the credential. A challenge without `expires`, or expiring more than six
 minutes ahead, refuses with `mpp.challenge_invalid`. A challenge with under 30
-seconds left refuses with `mpp.challenge_expired`. Examples use synthetic
+seconds left refuses with `mpp.challenge_expired`. A `content_digest` is
+`sha-256=` and the padded standard base64 of the 32-byte SHA-256 digest; any
+other value refuses with `mpp.challenge_mismatch`. Examples use synthetic
 account values; obtain real testnet terms from the server challenge.
 
 ## CLI workflow
@@ -201,7 +203,11 @@ These are three separate facts:
    successful receipt correlated to the authorization. It is not ledger proof.
 3. **Settled or failed** means RPC reconciliation found a final transaction and
    verified its hash, envelope, exact transfer invocation, payer authorization,
-   signature, and ledger outcome.
+   signature, and ledger outcome. For a fee bump, pass the hash of the outer or
+   of the inner transaction. `failed` speaks about the transaction you named, not
+   about the charge. A failed transaction does not use up the nonce of the signed
+   entry. The server can settle the same charge with another transaction until
+   the signature expires.
 
 `authorized_withheld` and `indeterminate` are no-fallback states. The former
 means a credential was constructed but a final delivery gate failed; the latter
@@ -226,6 +232,13 @@ live, matching attestation at every commit attempt, even if its status is `ready
 A missing, expired, rejected or replaced approval returns `mpp.approval_invalid`.
 The same code covers a transport, authority, target or simulated fee that
 differs from the prepared charge.
+
+A commit reads the latest ledger before it claims the authorization. If that
+read fails, the commit returns `mpp.simulation_failed`, books no budget and
+leaves the authorization usable. Check the authorization status before you
+retry, because a failed simulation after the claim returns the same code and
+leaves the charge `indeterminate`. Over MCP the nonce of that commit is spent,
+so prepare the same challenge again.
 
 The verbs that record an audit row before they return (charge commit, record
 receipt, reconcile, prune) answer a problem with the audit log under its own

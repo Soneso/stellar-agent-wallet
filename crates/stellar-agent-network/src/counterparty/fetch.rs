@@ -8,14 +8,13 @@
 //! - Validates the home domain (canonical lowercase LDH, length ≤ 255)
 //!   **before** opening any network connection.
 //! - Uses HTTPS only; plain `http://` is never attempted.
-//! - Sets a 5-second HTTP request timeout.
+//! - Limits the DNS lookup to 10 seconds and the HTTP request to 5 seconds.
 //! - Enforces a 64 KiB body size cap.
 //! - Rejects redirects (`redirect::Policy::none()`).
 //! - Rejects non-200 status codes.
 //! - Rejects responses with a non-`text/*` content-type.
 //! - Resolves the host DNS name **before** connecting and rejects any resolved
-//!   address that falls within a private, loopback, link-local, unique-local,
-//!   unspecified, or IPv4-mapped-IPv6-of-private address space
+//!   address that [`is_private_or_reserved`] refuses
 //!   (SSRF egress hardening).  The connection is then pinned to the vetted
 //!   address set via `resolve_to_addrs` so that the connect phase uses exactly
 //!   the checked addresses (DNS-rebinding defence).
@@ -33,7 +32,7 @@
 //! [`MAX_BODY_BYTES`] bounds memory used to buffer the response body.
 //! A body exactly at the limit is accepted; a larger body is refused.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use reqwest::redirect;
 use stellar_agent_core::http_body::CappedBodyError;
@@ -56,154 +55,191 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Combined connect-plus-read timeout for the `stellar.toml` fetch.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Time limit for the DNS lookup before a request.
+///
+/// A server can delay the answer of its name server without end. The limit
+/// equals the connect timeout of the anchor and SEP-10 clients.
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SSRF egress filtering
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `true` for addresses blocked by the local egress policy.
+/// Returns `true` for an address that does not belong to a public host.
 ///
-/// IPv4 blocks private, link-local, unspecified, broadcast, documentation and multicast addresses.
-/// It also blocks CGNAT (100.64.0.0/10, RFC 6598), IETF protocol assignments
-/// (192.0.0.0/24, RFC 6890), and benchmarking (198.18.0.0/15, RFC 2544).
-/// IPv6 blocks unspecified, multicast, link-local and unique-local addresses.
-/// IPv4-mapped IPv6 and NAT64's well-known prefix (64:ff9b::/96, RFC 6052)
-/// apply the IPv4 rules to the embedded address.
-/// Direct and embedded loopback addresses are blocked except under `test` or `test-loopback`.
+/// The egress filter and the SEP-7 callback preview share this classification.
+///
+/// The ranges come from the IPv4 and IPv6 Special-Purpose Address Registries
+/// of IANA, unless a line names another source. Refused IPv4 ranges:
+///
+/// - 0.0.0.0/8, "this network" (RFC 791)
+/// - 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16, private use (RFC 1918)
+/// - 100.64.0.0/10, shared address space of carriers (RFC 6598)
+/// - 127.0.0.0/8, loopback (RFC 1122)
+/// - 169.254.0.0/16, link-local (RFC 3927)
+/// - 192.0.0.0/24, IETF protocol assignments (RFC 6890)
+/// - 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, documentation (RFC 5737)
+/// - 198.18.0.0/15, benchmarking (RFC 2544)
+/// - 224.0.0.0/4, multicast (IANA IPv4 Address Space Registry, RFC 5771)
+/// - 240.0.0.0/4, reserved, with the limited broadcast address (RFC 1112)
+///
+/// Three IPv6 ranges carry an IPv4 address and follow its rule:
+///
+/// - ::ffff:0:0/96, IPv4-mapped (RFC 4291)
+/// - 64:ff9b::/96, the well-known prefix of NAT64 (RFC 6052)
+/// - 2002::/16, 6to4 (RFC 3056)
+///
+/// Every other address outside 2000::/3, the global unicast space (IANA IPv6
+/// Address Space Registry, RFC 4291), is refused. Refused inside it:
+///
+/// - 2001::/23, IETF protocol assignments (RFC 2928)
+/// - 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637), documentation
 ///
 /// # Panics
 ///
 /// Never panics.
-fn is_private_or_reserved(addr: IpAddr) -> bool {
-    /// Non-loopback IPv4 blocked-range check, shared by the direct-V4 arm
-    /// and the embedded-V4 forms (IPv4-mapped IPv6, NAT64).
-    fn v4_blocked(v4: std::net::Ipv4Addr) -> bool {
+pub fn is_private_or_reserved(addr: IpAddr) -> bool {
+    /// The IPv4 rule, for an IPv4 address and for one inside an IPv6 address.
+    fn v4_blocked(v4: Ipv4Addr) -> bool {
         let octets = v4.octets();
-        v4.is_private()
+        v4.is_loopback()
+            || v4.is_private()
             || v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_broadcast()
             || v4.is_documentation()
             || v4.is_multicast()
-            // CGNAT shared address space 100.64.0.0/10 (RFC 6598): routinely
-            // internal / metadata-adjacent on cloud egress points.
+            // 0.0.0.0/8
+            || octets[0] == 0
+            // 100.64.0.0/10
             || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-            // IETF protocol assignments 192.0.0.0/24 (RFC 6890).
+            // 192.0.0.0/24
             || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-            // Benchmarking 198.18.0.0/15 (RFC 2544).
+            // 198.18.0.0/15
             || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-    }
-    /// Applies the loopback exception for `test` or `test-loopback` builds.
-    fn loopback_blocked(is_loopback: bool) -> Option<bool> {
-        if is_loopback {
-            #[cfg(not(any(test, feature = "test-loopback")))]
-            return Some(true);
-            #[cfg(any(test, feature = "test-loopback"))]
-            return Some(false);
-        }
-        None
+            // 240.0.0.0/4
+            || octets[0] >= 240
     }
     match addr {
-        IpAddr::V4(v4) => {
-            if let Some(verdict) = loopback_blocked(v4.is_loopback()) {
-                return verdict;
+        IpAddr::V4(v4) => v4_blocked(v4),
+        IpAddr::V6(v6) => match v6.segments() {
+            // The IPv4 address ends an address of ::ffff:0:0/96 and 64:ff9b::/96,
+            // and follows the prefix of 2002::/16.
+            [0, 0, 0, 0, 0, 0xffff, high, low]
+            | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+            | [0x2002, high, low, ..] => {
+                v4_blocked(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
             }
-            v4_blocked(v4)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(verdict) = loopback_blocked(v6.is_loopback()) {
-                return verdict;
+            [first, second, ..] => {
+                // 2000::/3
+                (first & 0xe000) != 0x2000
+                    // 2001::/23
+                    || (first == 0x2001 && (second & 0xfe00) == 0)
+                    // 2001:db8::/32
+                    || (first == 0x2001 && second == 0xdb8)
+                    // 3fff::/20
+                    || (first == 0x3fff && (second & 0xf000) == 0)
             }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            let segments = v6.segments();
-            // Link-local: fe80::/10.
-            if (segments[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // Unique-local: fc00::/7.
-            if (segments[0] & 0xfe00) == 0xfc00 {
-                return true;
-            }
-            // IPv4-mapped IPv6 (::ffff:x.x.x.x): check the embedded IPv4 addr.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                if let Some(verdict) = loopback_blocked(v4.is_loopback()) {
-                    return verdict;
-                }
-                return v4_blocked(v4);
-            }
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): the low 32 bits
-            // carry an IPv4 address subject to the same embedded-V4 policy.
-            if segments[0] == 0x64 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0] {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    (segments[6] & 0xff) as u8,
-                    (segments[7] >> 8) as u8,
-                    (segments[7] & 0xff) as u8,
-                );
-                if let Some(verdict) = loopback_blocked(v4.is_loopback()) {
-                    return verdict;
-                }
-                return v4_blocked(v4);
-            }
-            false
-        }
+        },
     }
 }
 
-/// Resolves `home_domain` and returns a vetted `Vec<SocketAddr>` using port 443.
+/// Returns `true` for an address the wallet refuses to connect to.
 ///
-/// Any address rejected by `is_private_or_reserved` refuses the entire result.
+/// Builds with `test` or `test-loopback` connect to loopback, where their mock servers listen.
+fn is_blocked_egress(addr: IpAddr) -> bool {
+    #[cfg(any(test, feature = "test-loopback"))]
+    if addr.to_canonical().is_loopback() {
+        return false;
+    }
+    is_private_or_reserved(addr)
+}
+
+/// Why [`build_checked_client`] makes no client for a host.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EgressLookupError {
+    /// The blocking lookup task did not finish.
+    #[error("DNS resolution task failed: {0}")]
+    Task(#[source] tokio::task::JoinError),
+    /// The system resolver reported an error.
+    #[error("DNS resolution failed (host not found or I/O error)")]
+    Lookup(#[source] std::io::Error),
+    /// The system resolver gave no answer within the time limit.
+    #[error("the DNS lookup took longer than {} seconds", LOOKUP_TIMEOUT.as_secs())]
+    Timeout,
+    /// The name exists and has no address.
+    #[error("DNS resolution returned no addresses")]
+    NoAddress,
+    /// At least one address of the name is private or reserved.
+    ///
+    /// The text omits the address, so an answer from inside the network does not reach the caller.
+    #[error("the host name resolves to a private or reserved address")]
+    PrivateAddress,
+    /// The addresses passed, and the HTTP library built no client.
+    #[error("failed to build the HTTP client: {0}")]
+    ClientBuild(#[source] reqwest::Error),
+}
+
+/// Looks up the addresses of a host name.
+pub type Lookup = fn(&str) -> std::io::Result<Vec<SocketAddr>>;
+
+/// Asks the system resolver and blocks until it answers or gives up.
+///
+/// The addresses carry port 0, which `reqwest` replaces with the port of the URL.
 ///
 /// # Errors
 ///
-/// Returns [`CounterpartyError::FetchFailed`] for DNS task or lookup failures
-/// (`transient: true`), empty results or blocked addresses (`transient: false`).
-/// The blocked-address detail omits the raw IP and domain.
-///
-/// # Panics
-///
-/// Never panics.
-async fn resolve_and_filter_egress(
-    home_domain: &str,
-) -> Result<Vec<SocketAddr>, CounterpartyError> {
-    // DNS resolution via spawn_blocking + std::net::ToSocketAddrs.
-    // Port 443 is used so the returned SocketAddr values are HTTPS-ready.
-    let lookup_target = format!("{}:443", home_domain);
-    let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
-        lookup_target
-            .to_socket_addrs()
-            .map(|iter| iter.collect::<Vec<_>>())
-    })
-    .await
-    .map_err(|e| CounterpartyError::FetchFailed {
-        transient: true,
-        detail: format!("DNS resolution task failed: {e}"),
-    })?
-    .map_err(|_| CounterpartyError::FetchFailed {
-        transient: true,
-        detail: "DNS resolution failed (host not found or I/O error)".to_owned(),
-    })?;
+/// Returns the error of the resolver when it knows no such host or cannot answer.
+pub fn system_lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    (host, 0).to_socket_addrs().map(Iterator::collect)
+}
 
+/// Builds the client for a request to `host` from the settings in `builder`.
+///
+/// Runs `lookup` for `host`, refuses the entire answer when one address is
+/// private or reserved, and pins the client to the checked addresses. A server
+/// chooses its own DNS answers; the pin keeps a second answer from replacing a
+/// checked address between the check and the connection.
+///
+/// The check covers `host` alone, so a client serves requests to this host
+/// only. The name of a proxy goes to the default resolver of `reqwest`, because
+/// the user chooses the proxy, which often has a private address. The lookup of
+/// `host` also runs when a proxy carries the request. A proxy looks up the name
+/// of the server itself, so the pin does not reach that connection.
+///
+/// The timeouts of `builder` start with the request, so the lookup has its own
+/// limit of 10 seconds. After the limit the lookup keeps its thread until
+/// `lookup` returns, because a blocking call cannot be cancelled.
+///
+/// # Errors
+///
+/// - [`EgressLookupError::Task`], [`EgressLookupError::Lookup`] and
+///   [`EgressLookupError::NoAddress`] when the lookup yields no address.
+/// - [`EgressLookupError::Timeout`] when the lookup exceeds its limit.
+/// - [`EgressLookupError::PrivateAddress`] when an address is private or reserved.
+/// - [`EgressLookupError::ClientBuild`] when `reqwest` cannot build the client.
+pub async fn build_checked_client(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    lookup: Lookup,
+) -> Result<reqwest::Client, EgressLookupError> {
+    let name = host.to_owned();
+    let answer = tokio::task::spawn_blocking(move || lookup(&name));
+    let addrs = tokio::time::timeout(LOOKUP_TIMEOUT, answer)
+        .await
+        .map_err(|_| EgressLookupError::Timeout)?
+        .map_err(EgressLookupError::Task)?
+        .map_err(EgressLookupError::Lookup)?;
     if addrs.is_empty() {
-        return Err(CounterpartyError::FetchFailed {
-            transient: false,
-            detail: "DNS resolution returned no addresses".to_owned(),
-        });
+        return Err(EgressLookupError::NoAddress);
     }
-
-    // Fail-closed: if ANY resolved address is private/reserved, reject all.
-    if addrs.iter().any(|sa| is_private_or_reserved(sa.ip())) {
-        return Err(CounterpartyError::FetchFailed {
-            transient: false,
-            detail: "stellar.toml fetch blocked: resolved address is in a private \
-                     or reserved range (SSRF egress guard)"
-                .to_owned(),
-        });
+    if addrs.iter().any(|addr| is_blocked_egress(addr.ip())) {
+        return Err(EgressLookupError::PrivateAddress);
     }
-
-    Ok(addrs)
+    builder
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(EgressLookupError::ClientBuild)
 }
 
 /// Returns true for a 5xx, 408 or 429 status, which permits the bounded
@@ -309,10 +345,8 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
 /// Before opening a connection, the function:
 ///
 /// 1. Resolves `home_domain` to its IP addresses via the OS resolver.
-/// 2. Rejects the request if **any** resolved address is private (RFC 1918),
-///    loopback, link-local (169.254/16, fe80::/10), unique-local (fc00::/7),
-///    unspecified, broadcast, or an IPv4-mapped-IPv6 equivalent of any blocked
-///    IPv4 range.  Fail-closed: one bad address blocks the entire resolution.
+/// 2. Rejects the request if [`is_private_or_reserved`] refuses **any** resolved
+///    address.  Fail-closed: one bad address blocks the entire resolution.
 /// 3. Pins the vetted addresses into the reqwest client via `resolve_to_addrs`,
 ///    so the actual TCP connect uses exactly the checked set (DNS rebinding
 ///    defence).
@@ -327,7 +361,7 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
 /// - [`CounterpartyError::HomeDomainInvalid`]: domain fails validation
 ///   (non-ASCII, control characters, too long, contains scheme/path).
 ///   Returned **before** any I/O.
-/// - [`CounterpartyError::FetchFailed`]: DNS resolution failure, any
+/// - [`CounterpartyError::FetchFailed`]: DNS resolution failure or timeout, any
 ///   resolved address is in a private/reserved range (SSRF egress block),
 ///   network error, timeout, non-200 HTTP status, redirect, non-`text/*`
 ///   content-type, an oversized body, or invalid body UTF-8. The detail does
@@ -353,25 +387,30 @@ pub async fn fetch_stellar_toml(home_domain: &str) -> Result<String, Counterpart
     // Validate domain BEFORE any network I/O.
     validate_home_domain(home_domain)?;
 
-    // Resolve DNS and reject any private/reserved addresses (SSRF egress guard).
-    let vetted_addrs = resolve_and_filter_egress(home_domain).await?;
-
-    // Build a per-request client pinned to the vetted addresses.
-    // This defeats DNS-rebinding: the connect phase uses exactly the addresses
-    // that were checked above.  `ClientBuilder::resolve_to_addrs` takes a slice
-    // of `SocketAddr`.
-    let pinned_http = reqwest::Client::builder()
+    let settings = reqwest::Client::builder()
         .https_only(true)
         .timeout(FETCH_TIMEOUT)
         .redirect(redirect::Policy::none())
         .no_gzip()
         .no_brotli()
-        .no_deflate()
-        .resolve_to_addrs(home_domain, &vetted_addrs)
-        .build()
-        .map_err(|e| CounterpartyError::FetchFailed {
-            transient: false,
-            detail: format!("failed to build pinned HTTPS client: {e}"),
+        .no_deflate();
+    let pinned_http = build_checked_client(settings, home_domain, system_lookup)
+        .await
+        .map_err(|error| CounterpartyError::FetchFailed {
+            transient: matches!(
+                error,
+                EgressLookupError::Task(_)
+                    | EgressLookupError::Lookup(_)
+                    | EgressLookupError::Timeout
+            ),
+            detail: match error {
+                EgressLookupError::PrivateAddress => {
+                    "stellar.toml fetch blocked: resolved address is in a private \
+                     or reserved range (SSRF egress guard)"
+                        .to_owned()
+                }
+                other => other.to_string(),
+            },
         })?;
 
     let url = format!("https://{}/.well-known/stellar.toml", home_domain);
@@ -686,12 +725,6 @@ mod tests {
     }
 
     // ── is_private_or_reserved unit tests ────────────────────────────────────
-    //
-    // In #[cfg(test)] / test-loopback build, loopback is NOT flagged so
-    // wiremock tests can still route to 127.0.0.1.  These tests run under
-    // #[cfg(test)] and therefore test the non-production (loopback-allowed)
-    // code path for loopback addresses.  Private, link-local, and unique-local
-    // are always blocked regardless of test mode.
 
     #[test]
     fn ssrf_private_ipv4_rfc1918_10_block_blocked() {
@@ -777,21 +810,86 @@ mod tests {
         );
     }
 
-    // In test mode, loopback is ALLOWED (test-loopback semantics).
+    /// The classification counts loopback as private in every build; the egress
+    /// filter alone exempts it for the mock servers of tests.
     #[test]
-    fn ssrf_loopback_ipv4_allowed_in_test_mode() {
+    fn ssrf_loopback_is_private_and_only_the_egress_filter_exempts_it() {
+        for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let addr = addr.parse().unwrap();
+            assert!(is_private_or_reserved(addr), "{addr} is loopback");
+            assert!(!is_blocked_egress(addr), "{addr} serves the tests");
+        }
+        assert!(is_blocked_egress("10.0.0.1".parse().unwrap()));
+    }
+
+    // ── build_checked_client ─────────────────────────────────────────────────
+
+    async fn refusal(lookup: Lookup) -> EgressLookupError {
+        build_checked_client(reqwest::Client::builder(), "anchor.example", lookup)
+            .await
+            .unwrap_err()
+    }
+
+    /// The system lookup leaves the port open, so that the port of the URL holds.
+    #[test]
+    fn system_lookup_returns_port_zero() {
+        let answer = system_lookup("127.0.0.1").unwrap();
+        assert_eq!(answer, [SocketAddr::from(([127, 0, 0, 1], 0))]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_one_private_address_is_refused() {
+        let error = refusal(|_| {
+            Ok(vec![
+                SocketAddr::from(([1, 1, 1, 1], 0)),
+                SocketAddr::from(([10, 0, 0, 7], 0)),
+            ])
+        })
+        .await;
         assert!(
-            !is_private_or_reserved("127.0.0.1".parse().unwrap()),
-            "127.0.0.1 must be allowed in test/test-loopback builds (wiremock)"
+            matches!(error, EgressLookupError::PrivateAddress),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the host name resolves to a private or reserved address"
         );
     }
 
-    #[test]
-    fn ssrf_loopback_ipv6_allowed_in_test_mode() {
-        assert!(
-            !is_private_or_reserved("::1".parse().unwrap()),
-            "::1 must be allowed in test/test-loopback builds (wiremock)"
+    /// A lookup that does not answer ends at the limit and not before it. The
+    /// test releases the blocked thread before it checks anything.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_without_an_answer_ends_at_the_time_limit() {
+        static RELEASE: std::sync::Barrier = std::sync::Barrier::new(2);
+        const STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
+        let lookup = tokio::spawn(refusal(|_| {
+            RELEASE.wait();
+            Ok(Vec::new())
+        }));
+        tokio::task::yield_now().await;
+        tokio::time::advance(LOOKUP_TIMEOUT - STEP).await;
+        tokio::task::yield_now().await;
+        let ended_early = lookup.is_finished();
+        tokio::time::advance(2 * STEP).await;
+        tokio::task::yield_now().await;
+        RELEASE.wait();
+        let error = lookup.await.unwrap();
+
+        assert!(!ended_early);
+        assert!(matches!(error, EgressLookupError::Timeout), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the DNS lookup took longer than 10 seconds"
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_told_from_a_failed_lookup() {
+        let empty = refusal(|_| Ok(Vec::new())).await;
+        assert!(matches!(empty, EgressLookupError::NoAddress), "{empty:?}");
+        let failed = refusal(|_| Err(std::io::ErrorKind::NotFound.into())).await;
+        assert!(matches!(failed, EgressLookupError::Lookup(_)), "{failed:?}");
     }
 
     /// CGNAT 100.64.0.0/10 (RFC 6598) is blocked across its boundaries; the
@@ -840,6 +938,75 @@ mod tests {
             !is_private_or_reserved("64:ff9b::1.1.1.1".parse().unwrap()),
             "NAT64-embedded public 1.1.1.1 must NOT be blocked"
         );
+    }
+
+    /// The first and the last address of a refused range, and its public neighbors.
+    #[test]
+    fn ssrf_reserved_ranges_end_at_their_public_neighbors() {
+        for refused in [
+            // 0.0.0.0/8
+            "0.0.0.0",
+            "0.255.255.255",
+            // 240.0.0.0/4, which follows multicast
+            "240.0.0.0",
+            "255.255.255.255",
+            // Below and above 2000::/3
+            "::",
+            "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "4000::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // An IPv4-compatible address, and both sides of 64:ff9b::/96
+            "::1.1.1.1",
+            "64:ff9a:ffff:ffff:ffff:ffff:101:101",
+            "64:ff9b::1:101:101",
+            // 2001::/23
+            "2001::",
+            "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // 2001:db8::/32
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            // 3fff::/20
+            "3fff::",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(
+                is_private_or_reserved(refused.parse().unwrap()),
+                "{refused}"
+            );
+        }
+        for public in [
+            "1.0.0.0",
+            "2000::",
+            "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:200::",
+            "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db9::",
+            "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff:1000::",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!is_private_or_reserved(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    /// A 6to4 address follows the rule for the IPv4 address behind its prefix.
+    #[test]
+    fn ssrf_6to4_embedded_v4_policy_applies() {
+        for (addr, refused) in [
+            ("2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            // 0.0.0.0, 10.0.0.1, 1.1.1.1 and 255.255.255.255
+            ("2002::", true),
+            ("2002:a00:1::1.1.1.1", true),
+            ("2002:101:101::10.0.0.1", false),
+            ("2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+            ("2003::", false),
+        ] {
+            assert_eq!(
+                is_private_or_reserved(addr.parse().unwrap()),
+                refused,
+                "{addr}"
+            );
+        }
     }
 
     #[test]

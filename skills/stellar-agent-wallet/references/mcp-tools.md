@@ -313,6 +313,7 @@ A verified opt-in permits the commit to continue to its witness.
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record and the current issued-asset trustline.
+An issuer that claims its own asset needs no trustline, and none is read.
 Both canonical and legacy commits check trustline existence, authorization and
 headroom before signing and before legacy nonce consumption.
 
@@ -926,6 +927,7 @@ membership (`claim.not_claimant`), predicate satisfaction
 (`ledger.insufficient_balance`: claiming credits the account, so only the fee
 is checked, never the claimed amount). The trustline must have room for the
 claim after subtracting its balance and buying liabilities from its limit.
+An issuer that claims its own asset needs no trustline.
 
 ### stellar_claim_commit arguments
 
@@ -948,6 +950,7 @@ A different balance or account returns `simulation.divergence`.
 `stellar_claim_commit` re-fetches the claimable-balance entry and re-runs the
 claimant, predicate and issued-asset trustline guards against fresh on-chain state.
 It includes the current trustline in the witness before signing.
+For an issuer that claims its own asset, both omit the trustline.
 A rebuilt legacy envelope that does not
 byte-match the presented `envelope_xdr` returns `simulation.divergence`.
 
@@ -1313,8 +1316,8 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns decoded capabilities including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
-| `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
+| `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching `stellar.toml` and verifying the ed25519 origin signature. The preview names the origin domain only when that signature is verified. Never auto-signs or auto-POSTs. | Read-only. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. The URL is HTTPS; the note names a host outside the anchor domain. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
 
 Arguments:
 
@@ -1553,7 +1556,7 @@ protected testnet. Toolsets cannot route MPP calls.
 | `stellar_mpp_charge_prepare` | `profile`, tagged `challenge` | Redacted exact-term preview, authorization ID, process nonce and expiry. Never signs. The challenge needs an `expires` at most six minutes ahead. |
 | `stellar_mpp_charge_commit` | `authorization_id`, `nonce`, `expires_at_unix_ms` | One sensitive HTTP/native-MCP credential. Accepts no replacement terms. |
 | `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Host-observation state only, not settlement proof. |
-| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase 64-hex `transaction_hash` | Verified `settled`/`failed` outcome and ledger. |
+| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase 64-hex `transaction_hash` | Verified `settled`/`failed` outcome and ledger. `failed` speaks about the named transaction, not about the charge: the server can still settle the charge with another transaction until the signature expires. |
 | `stellar_mpp_authorization_status` | `authorization_id` | Redacted lifecycle, accounting, receipt and ledger axes. |
 
 The `challenge` tag is `transport: "http"` with `www_authenticate`, optional

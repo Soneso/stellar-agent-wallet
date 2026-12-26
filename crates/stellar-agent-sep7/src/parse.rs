@@ -20,6 +20,8 @@
 //! - Validate `callback` scheme (`url:` prefix) and flag non-HTTPS schemes for
 //!   operator inspection; the wallet NEVER POSTs to a callback.
 
+use stellar_agent_core::observability::redact::is_untrusted_format_character;
+use stellar_agent_network::counterparty::validation::is_public_fqdn;
 use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope, WriteXdr};
 
 use crate::error::Sep7Error;
@@ -381,7 +383,7 @@ fn parse_tx_params(
     // origin_domain: optional; validate FQDN syntax if present.
     let origin_domain = params
         .remove("origin_domain")
-        .map(validate_origin_domain_syntax)
+        .map(validate_origin_domain)
         .transpose()?;
 
     // signature: optional; extract raw (URL-decoding already done above).
@@ -417,7 +419,9 @@ fn parse_pay_params(
     // Validate destination: G-strkey, M-strkey or federation address
     // (contains '*'). A payment destination is a MuxedAccount, so an M-strkey
     // keeps its mux ID.
-    if !destination.contains('*') {
+    if destination.contains('*') {
+        validate_federation_address(&destination)?;
+    } else {
         validate_payment_destination(&destination)?;
     }
 
@@ -470,7 +474,7 @@ fn parse_pay_params(
     // origin_domain: optional; FQDN.
     let origin_domain = params
         .remove("origin_domain")
-        .map(validate_origin_domain_syntax)
+        .map(validate_origin_domain)
         .transpose()?;
 
     // signature: optional.
@@ -692,6 +696,33 @@ fn validate_payment_destination(value: &str) -> Result<(), Sep7Error> {
         })
 }
 
+/// Validates a federation address `name*domain`.
+///
+/// `domain` is a public domain. `name` is not empty and holds no white space,
+/// no `*`, `,`, `<` or `>`, and no control or format character, which could
+/// make the preview show another recipient.
+fn validate_federation_address(value: &str) -> Result<(), Sep7Error> {
+    let is_valid = value.split_once('*').is_some_and(|(name, domain)| {
+        !name.is_empty()
+            && !name.contains(|c: char| {
+                c.is_whitespace()
+                    || is_untrusted_format_character(c)
+                    || matches!(c, ',' | '<' | '>')
+            })
+            && is_public_fqdn(domain)
+    });
+    if is_valid {
+        Ok(())
+    } else {
+        Err(Sep7Error::InvalidParamValue {
+            param: "destination",
+            detail: "a federation address must be name*domain, with a public domain and a name \
+                     without white space, control characters, ',', '<' or '>'"
+                .to_owned(),
+        })
+    }
+}
+
 /// Validates `asset_issuer` as a plain G-strkey.
 ///
 /// An asset issuer is an `AccountId`, so a valid M-strkey refuses with that
@@ -758,46 +789,14 @@ fn validate_msg(msg: String) -> Result<String, Sep7Error> {
     Ok(msg)
 }
 
-/// Validates the `origin_domain` field as a syntactically valid FQDN.
+/// Validates the `origin_domain` field with [`is_public_fqdn`].
 ///
-/// Requirements:
-/// - Rejects all-numeric dot-separated sequences (numeric-only labels),
-///   which includes every IPv4 address.
-/// - Rejects single-label hostnames (`localhost`, `consul`, `metadata`,
-///   `intranet`, etc.): a valid FQDN requires ≥2 non-empty labels (an
-///   interior dot). Single-label names would cause `verify_origin=true` to
-///   fetch `https://localhost/.well-known/stellar.toml`, an SSRF to internal
-///   infrastructure.
-/// - Rejects non-LDH characters, double-dots, leading underscores, etc. via
-///   `is_valid_ldh_home_domain`; this includes the `:` of every IPv6 address.
+/// `verify_origin=true` fetches from this domain, so a single-label name or an
+/// IP address would send the request to internal infrastructure.
 ///
 /// Per `sep-0007.md`, `origin_domain` must be a fully qualified domain name.
-fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
-    use stellar_agent_network::counterparty::validation::is_valid_ldh_home_domain;
-
-    // Reject purely numeric dot-separated strings (e.g. "192.168.1.1" or
-    // "10.0"); these are not FQDNs. `is_valid_ldh_home_domain` accepts
-    // numeric-only labels (valid LDH), so this check is explicit.
-    let all_labels_numeric = domain
-        .split('.')
-        .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()));
-    if all_labels_numeric {
-        return Err(Sep7Error::InvalidOriginDomain {
-            detail: ORIGIN_DOMAIN_FORM.to_owned(),
-        });
-    }
-
-    // SSRF guard: require ≥2 labels (an interior dot).
-    // Single-label names (e.g. "localhost", "consul", "metadata") are not FQDNs
-    // and would route `verify_origin` fetches to internal infrastructure.
-    let label_count = domain.split('.').filter(|l| !l.is_empty()).count();
-    if label_count < 2 {
-        return Err(Sep7Error::InvalidOriginDomain {
-            detail: ORIGIN_DOMAIN_FORM.to_owned(),
-        });
-    }
-
-    if !is_valid_ldh_home_domain(&domain) {
+fn validate_origin_domain(domain: String) -> Result<String, Sep7Error> {
+    if !is_public_fqdn(&domain) {
         return Err(Sep7Error::InvalidOriginDomain {
             detail: ORIGIN_DOMAIN_FORM.to_owned(),
         });
@@ -912,22 +911,24 @@ fn validate_asset_code(code: String) -> Result<String, Sep7Error> {
 
 /// Validates asset_code + asset_issuer coherence.
 ///
-/// If `asset_code` is present and is not `"XLM"`, `asset_issuer` must also
-/// be present.
+/// A code other than `XLM` needs an issuer. `XLM`, in any case, and an absent
+/// code both mean the native asset, which has no issuer.
 fn validate_asset_coherence(
     asset_code: Option<&str>,
     asset_issuer: Option<&str>,
 ) -> Result<(), Sep7Error> {
-    if let Some(code) = asset_code
-        && !code.eq_ignore_ascii_case("XLM")
-        && asset_issuer.is_none()
-    {
-        return Err(Sep7Error::InvalidParamValue {
-            param: "asset_issuer",
-            detail: "asset_issuer is required when asset_code is a non-XLM asset".to_owned(),
-        });
-    }
-    Ok(())
+    let is_native = asset_code.is_none_or(|code| code.eq_ignore_ascii_case("XLM"));
+    let detail = match (is_native, asset_issuer) {
+        (false, None) => "asset_issuer is required when asset_code is a non-XLM asset",
+        (true, Some(_)) => {
+            "asset_issuer needs an asset_code other than XLM; the native asset has no issuer"
+        }
+        (false, Some(_)) | (true, None) => return Ok(()),
+    };
+    Err(Sep7Error::InvalidParamValue {
+        param: "asset_issuer",
+        detail: detail.to_owned(),
+    })
 }
 
 /// Parses a `memo_type` string into [`MemoType`].
@@ -1885,7 +1886,7 @@ mod tests {
         );
     }
 
-    // validate_origin_domain_syntax: numeric-only labels
+    // validate_origin_domain: numeric-only labels
     #[test]
     fn origin_domain_numeric_only_labels_rejected() {
         // "10.0" is not a valid IPv4 address but has only numeric labels.
@@ -2180,18 +2181,66 @@ mod tests {
         );
     }
 
-    // federation address destination (contains '*') bypasses G-strkey check (line 376)
     #[test]
-    fn federation_address_destination_accepted() {
-        // A destination containing '*' is treated as a federation address and skips
-        // the G-strkey validation (the `if !destination.contains('*')` block is not entered).
-        let uri = "web+stellar:pay?destination=user*example.com";
-        let req = parse_sep7_uri(uri).unwrap();
-        match req {
-            Sep7Request::Pay(p) => {
-                assert_eq!(p.destination, "user*example.com");
-            }
-            Sep7Request::Tx(_) => panic!("expected Pay"),
+    fn federation_address_destination_is_checked() {
+        // Percent-encoded, as a link carries them.
+        for destination in [
+            "user*example.com",
+            "user%40mail.example*example.com",
+            "j%C3%B6rg*example.com",
+        ] {
+            let uri = format!("web+stellar:pay?destination={destination}");
+            assert!(parse_sep7_uri(&uri).is_ok(), "{destination}");
+        }
+        for destination in [
+            "*example.com",
+            "user*",
+            "user*other*example.com",
+            "user*localhost",
+            "user*10.0.0.7",
+            "user*Example.com",
+            "us%20er*example.com",
+            "us%C2%A0er*example.com",
+            "us%0Aer*example.com",
+            "us%E2%80%AEer*example.com",
+            "us%2Cer*example.com",
+            "us%3Cer*example.com",
+            "us%3Eer*example.com",
+        ] {
+            let uri = format!("web+stellar:pay?destination={destination}");
+            let err = parse_sep7_uri(&uri).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep7Error::InvalidParamValue {
+                        param: "destination",
+                        ..
+                    }
+                ),
+                "{destination}: {err:?}"
+            );
+        }
+    }
+
+    /// An issuer without a code, or with the code of the native asset,
+    /// contradicts itself.
+    #[test]
+    fn an_issuer_for_the_native_asset_is_refused() {
+        const ACCOUNT: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+        for asset in ["", "&asset_code=XLM", "&asset_code=xLm"] {
+            let native = format!("web+stellar:pay?destination={ACCOUNT}{asset}");
+            assert!(parse_sep7_uri(&native).is_ok(), "{asset:?}");
+            let err = parse_sep7_uri(&format!("{native}&asset_issuer={ACCOUNT}")).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep7Error::InvalidParamValue {
+                        param: "asset_issuer",
+                        ..
+                    }
+                ),
+                "{asset:?}: {err:?}"
+            );
         }
     }
 

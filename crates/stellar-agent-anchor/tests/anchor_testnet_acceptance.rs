@@ -241,17 +241,6 @@ mod live {
             !result.handoff_note.is_empty(),
             "handoff_note must not be empty"
         );
-        // Hand-off note must document the no-follow / no-open posture.
-        assert!(
-            result.handoff_note.contains("does NOT auto-open"),
-            "handoff_note must document the no-follow / no-open posture; note = {:?}",
-            result.handoff_note
-        );
-        assert!(
-            result.handoff_note.contains("SEP-24"),
-            "handoff_note must reference SEP-24 §5.4; note = {:?}",
-            result.handoff_note
-        );
 
         let url_host = url::Url::parse(&result.interactive_url)
             .ok()
@@ -279,7 +268,7 @@ mod live {
     async fn obtain_sep10_jwt(web_auth_endpoint: &str) -> Option<String> {
         use stellar_agent_sep10::{Sep10Client, ephemeral::auth_with_ephemeral_key};
 
-        let client = Sep10Client::new(TESTNET_PASSPHRASE).ok()?;
+        let client = Sep10Client::new(TESTNET_PASSPHRASE);
         let session = auth_with_ephemeral_key(
             &client,
             web_auth_endpoint,

@@ -2,15 +2,21 @@
 //!
 //! # What this module does
 //!
-//! Provides [`AnchorClient`], the crate's own `reqwest::Client` configured
+//! Provides [`AnchorClient`], which builds a `reqwest::Client` for each request
 //! with:
 //!
 //! - **HTTPS-only** (`.https_only(true)`): any `http://` URL is rejected at
 //!   request time.
 //! - **No redirects** (`redirect::Policy::none()`): anchor endpoints must
 //!   not redirect; a redirect would bypass the same-domain SSRF bind.
+//! - **No private addresses** ([`build_checked_client`]): a host name that
+//!   resolves to a private or reserved address is refused before the request,
+//!   and the client connects to exactly the checked addresses or to a proxy.
+//!   [`crate::ssrf`] refuses a host given as an IP address earlier.
 //! - **No decompression** (`.no_gzip().no_brotli().no_deflate()`): defense
 //!   against decompression-bomb attacks.
+//! - **Lookup limit: 10 s** ([`build_checked_client`]): limits the DNS lookup,
+//!   which runs before the other two timeouts start.
 //! - **Connect timeout: 10 s**: limits TCP+TLS handshake time.
 //! - **Request timeout: 30 s**: total round-trip budget; guards against
 //!   slowloris-style stalls.
@@ -27,7 +33,7 @@
 //! `.https_only(true)`.  It is available only under `test-helpers` or
 //! `#[cfg(test)]` and must never be called from production code.
 //!
-//! # Why a fresh client
+//! # Why a separate client
 //!
 //! `fetch_stellar_toml` is hardcoded to `/.well-known/stellar.toml` and
 //! rejects non-`text/*` content-types; it cannot serve JSON endpoints.
@@ -43,6 +49,7 @@ use std::time::Duration;
 
 use reqwest::redirect;
 use stellar_agent_core::http_body::CappedBodyError;
+use stellar_agent_network::counterparty::fetch::{Lookup, build_checked_client, system_lookup};
 use stellar_agent_network::http_body::read_capped_response;
 
 use crate::error::AnchorError;
@@ -62,7 +69,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total request timeout (defense against slowloris-style stalls).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A `reqwest::Client` pre-configured for anchor JSON endpoints.
+/// An HTTP client for anchor JSON endpoints.
 ///
 /// See module-level documentation for the full security configuration.
 /// Production code must construct instances via `new()`.
@@ -77,21 +84,25 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // only `new()` is `pub(crate)` in production; `new_without_https_enforcement`
 // is gated to cfg(any(test, feature = "test-helpers")).
 pub struct AnchorClient {
-    inner: reqwest::Client,
+    /// Returns the settings of the `reqwest::Client` that each request builds.
+    settings: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
+    /// Answers the lookup of the server's host name.
+    lookup: Lookup,
 }
 
 impl AnchorClient {
     /// Constructs a production [`AnchorClient`] with HTTPS-only enforcement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AnchorError::AnchorFetchFailed`] if the underlying
-    /// `reqwest::Client` cannot be constructed (extremely rare; indicates a
-    /// system-level TLS initialization failure).
-    pub(crate) fn new() -> Result<Self, AnchorError> {
-        let inner = reqwest::Client::builder()
+    pub(crate) fn new() -> Self {
+        Self {
             // SEC: HTTPS-only enforcement rejects any http:// URL at request time.
-            .https_only(true)
+            settings: Box::new(|| Self::common_settings().https_only(true)),
+            lookup: system_lookup,
+        }
+    }
+
+    /// The settings that the production and the test client share.
+    fn common_settings() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             // SEC: Reject all redirects.  A redirect from TRANSFER_SERVER* to an
             // unrelated host would bypass the same-domain SSRF bind.
             .redirect(redirect::Policy::none())
@@ -105,40 +116,44 @@ impl AnchorClient {
             .connect_timeout(CONNECT_TIMEOUT)
             // SEC: Request timeout sets the total round-trip budget.
             .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| AnchorError::AnchorFetchFailed {
-                authority_hint: "<reqwest-init>".to_owned(),
-                detail: format!("HTTP client construction failed: {e}"),
-            })?;
-        Ok(Self { inner })
     }
 
     /// Constructs an [`AnchorClient`] WITHOUT HTTPS enforcement.
     ///
     /// Test-only: omits `.https_only(true)` so a local HTTP test server can be
-    /// the target.  All other security settings (redirect blocking, no
-    /// decompression, timeouts, body cap) are identical to `new()`.
+    /// the target.  All other settings are those of `new()`.
     /// Production code MUST use `new()`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[must_use]
+    pub fn new_without_https_enforcement() -> Self {
+        Self {
+            settings: Box::new(Self::common_settings),
+            lookup: system_lookup,
+        }
+    }
+
+    /// Builds the `reqwest::Client` for one request to the host of `url`.
     ///
     /// # Errors
     ///
-    /// Returns [`AnchorError::AnchorFetchFailed`] if the `reqwest::Client`
-    /// cannot be constructed.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub fn new_without_https_enforcement() -> Result<Self, AnchorError> {
-        let inner = reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| AnchorError::AnchorFetchFailed {
-                authority_hint: "<test-reqwest-init>".to_owned(),
-                detail: format!("HTTP client construction failed: {e}"),
-            })?;
-        Ok(Self { inner })
+    /// Returns [`AnchorError::AnchorFetchFailed`] when `url` does not parse or
+    /// has no host, or with the reason of [`build_checked_client`].
+    async fn client_for(
+        &self,
+        url: &str,
+        authority_hint: &str,
+    ) -> Result<reqwest::Client, AnchorError> {
+        let not_sent = |reason: String| AnchorError::AnchorFetchFailed {
+            authority_hint: authority_hint.to_owned(),
+            detail: format!("request not sent: {reason}"),
+        };
+        let url = url::Url::parse(url).map_err(|error| not_sent(error.to_string()))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| not_sent("the address has no host".to_owned()))?;
+        build_checked_client((self.settings)(), host, self.lookup)
+            .await
+            .map_err(|error| not_sent(error.to_string()))
     }
 
     /// Fetches a URL and returns the response body as a `String`, enforcing
@@ -153,7 +168,8 @@ impl AnchorClient {
     ///
     /// # Errors
     ///
-    /// - [`AnchorError::AnchorFetchFailed`]: transport or non-200 error.
+    /// - [`AnchorError::AnchorFetchFailed`]: the host name is refused or does
+    ///   not resolve, or the transport fails.
     /// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
     /// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or is
     ///   not valid UTF-8.
@@ -162,15 +178,13 @@ impl AnchorClient {
         url: &str,
         authority_hint: &str,
     ) -> Result<String, AnchorError> {
-        let response =
-            self.inner
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| AnchorError::AnchorFetchFailed {
-                    authority_hint: authority_hint.to_owned(),
-                    detail: format!("request failed: {}", e.without_url()),
-                })?;
+        let response = self
+            .client_for(url, authority_hint)
+            .await?
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| transport_failure(e, authority_hint))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -205,16 +219,14 @@ impl AnchorClient {
         body: &JsonValue,
     ) -> Result<String, AnchorError> {
         let response = self
-            .inner
+            .client_for(url, authority_hint)
+            .await?
             .post(url)
             .header("Authorization", format!("Bearer {bearer_jwt}"))
             .json(body)
             .send()
             .await
-            .map_err(|e| AnchorError::AnchorFetchFailed {
-                authority_hint: authority_hint.to_owned(),
-                detail: format!("request failed: {}", e.without_url()),
-            })?;
+            .map_err(|e| transport_failure(e, authority_hint))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -226,6 +238,43 @@ impl AnchorClient {
 
         read_capped_body(response, authority_hint).await
     }
+}
+
+/// Maps a failed request to [`AnchorError::AnchorFetchFailed`] without the URL.
+fn transport_failure(error: reqwest::Error, authority_hint: &str) -> AnchorError {
+    AnchorError::AnchorFetchFailed {
+        authority_hint: authority_hint.to_owned(),
+        detail: format!("request failed: {}", error.without_url()),
+    }
+}
+
+/// Builds the address of an endpoint below `transfer_server`.
+///
+/// `path` follows the path of the transfer server, whose query stays and whose
+/// fragment and trailing slashes go.
+///
+/// # Errors
+///
+/// Returns [`AnchorError::InvalidDirectUrl`] when `transfer_server` is not a
+/// URL that can carry a path.
+pub(crate) fn endpoint_url(transfer_server: &str, path: &[&str]) -> Result<url::Url, AnchorError> {
+    let mut url = url::Url::parse(transfer_server).map_err(|_| AnchorError::InvalidDirectUrl {
+        detail: "transfer_server is not a valid base URL".to_owned(),
+    })?;
+    url.set_fragment(None);
+    let trailing_empty = url.path().bytes().rev().take_while(|&b| b == b'/').count();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|()| AnchorError::InvalidDirectUrl {
+                detail: "transfer_server is not a valid base URL".to_owned(),
+            })?;
+        for _ in 0..trailing_empty {
+            segments.pop_if_empty();
+        }
+        segments.extend(path);
+    }
+    Ok(url)
 }
 
 /// Reads the response body through
@@ -246,10 +295,7 @@ async fn read_capped_body(
                     MAX_BODY_BYTES
                 ),
             },
-            CappedBodyError::Read(e) => AnchorError::AnchorFetchFailed {
-                authority_hint: authority_hint.to_owned(),
-                detail: format!("body read failed: {e}"),
-            },
+            CappedBodyError::Read(e) => transport_failure(e, authority_hint),
         })?;
 
     String::from_utf8(body).map_err(|_| AnchorError::AnchorResponseDecodeFailed {
@@ -270,6 +316,11 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
+    use std::net::SocketAddr;
+
+    use stellar_agent_test_support::second_loopback_host;
+    use wiremock::MockServer;
+
     use super::*;
 
     /// `AnchorClient::new()` enforces HTTPS-only at request time.
@@ -287,7 +338,7 @@ mod tests {
     /// contain `"builder error"`, so the assertion fails when the guard is absent.
     #[tokio::test]
     async fn new_rejects_http_url_at_request_time() {
-        let client = AnchorClient::new().expect("production client must construct");
+        let client = AnchorClient::new();
 
         // Port 1 is always ECONNREFUSED.  With https_only(true) the scheme is
         // rejected before any TCP call, so the error is "builder error" regardless
@@ -303,5 +354,100 @@ mod tests {
              AnchorFetchFailed whose detail contains 'builder error' (https_only scheme \
              rejection before TCP); got: {result:?}"
         );
+    }
+
+    const HOST: &str = "anchor.example";
+
+    /// The error of a GET and of a POST to `url`.
+    async fn both_errors(client: &AnchorClient, url: &str) -> [AnchorError; 2] {
+        [
+            client.fetch_json_str(url, HOST).await.unwrap_err(),
+            client
+                .post_json_with_bearer(url, HOST, "test-jwt", &JsonValue::Null)
+                .await
+                .unwrap_err(),
+        ]
+    }
+
+    /// A host with a private address is refused before the request, directly
+    /// and through a proxy. A client that skips the lookup sends the request to
+    /// the mock server.
+    #[tokio::test]
+    async fn a_host_name_with_a_private_address_is_refused_before_the_request() {
+        let server = MockServer::start().await;
+        let address = *server.address();
+        let proxy = server.uri();
+        let routes: [Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>; 2] = [
+            Box::new(move || AnchorClient::common_settings().resolve(HOST, address)),
+            Box::new(move || {
+                AnchorClient::common_settings().proxy(reqwest::Proxy::all(&proxy).unwrap())
+            }),
+        ];
+        for settings in routes {
+            let client = AnchorClient {
+                settings,
+                lookup: |_| Ok(vec![SocketAddr::from(([10, 0, 0, 7], 0))]),
+            };
+            let url = format!("http://{HOST}:{}/info", address.port());
+            for error in both_errors(&client, &url).await {
+                assert!(
+                    matches!(
+                        &error,
+                        AnchorError::AnchorFetchFailed { detail, .. }
+                            if detail == "request not sent: the host name resolves to a private \
+                                          or reserved address"
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The builder holds a second answer for the name, with an address where
+    /// no server listens. The request reaches the server at the checked address.
+    #[tokio::test]
+    async fn a_request_connects_to_the_checked_address() {
+        let server = MockServer::start().await;
+        let client = AnchorClient {
+            settings: Box::new(|| {
+                AnchorClient::common_settings()
+                    .no_proxy()
+                    .resolve(HOST, SocketAddr::from(([127, 0, 0, 2], 0)))
+            }),
+            lookup: |_| Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
+        };
+        let url = format!("http://{HOST}:{}/info", server.address().port());
+        for error in both_errors(&client, &url).await {
+            assert!(
+                matches!(error, AnchorError::HttpStatusError { status: 404, .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// The filter checks the server's name and leaves the proxy's name alone.
+    #[tokio::test]
+    async fn a_request_reaches_a_proxy_on_a_loopback_name() {
+        let server = MockServer::start().await;
+        let proxy = second_loopback_host(&server.uri());
+        let client = AnchorClient {
+            settings: Box::new(move || {
+                AnchorClient::common_settings().proxy(reqwest::Proxy::all(&proxy).unwrap())
+            }),
+            lookup: |host| {
+                assert_eq!(host, HOST);
+                Ok(vec![SocketAddr::from(([1, 1, 1, 1], 0))])
+            },
+        };
+        for error in both_errors(&client, &format!("http://{HOST}/info")).await {
+            assert!(
+                matches!(error, AnchorError::HttpStatusError { status: 404, .. }),
+                "{error:?}"
+            );
+        }
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.url.host_str(), Some(HOST));
+        }
     }
 }

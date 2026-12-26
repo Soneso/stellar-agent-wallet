@@ -44,10 +44,10 @@ use stellar_agent_network::CheckedChain;
 #[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_network::checked::AuthorizationId;
 use stellar_agent_network::checked::MessageDomain;
+use stellar_agent_network::checked::message::MessageFacts;
 use stellar_agent_network::checked::message::{
     ChallengeFacts, MessageUseReceipt, check_challenge_against_receipt,
 };
-use stellar_agent_network::checked::message::{MessageFacts, check_client_account};
 use stellar_agent_network::checked::{
     CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
 };
@@ -140,13 +140,14 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 /// 4. Derive `account_id` = G-key strkey of the ephemeral pubkey.
 /// 5. Fetch + validate challenge for the ephemeral `account_id` (13-point
 ///    SEP-10 validation; server signature verified against
-///    `expected_server_signing_key`).
+///    `expected_server_signing_key`; account and absent memo compared with the
+///    request).
 /// 6. Sign `TransactionSignaturePayload` SHA-256 with ephemeral key; attach
 ///    `DecoratedSignature` (hint = last 4 bytes of ephemeral pubkey).
 /// 7. Re-encode signed envelope to base64.
 /// 8. POST to server; parse JWT session.
-/// 9. Assert `session.account_id()` matches the ephemeral G-key. This
-///    rejects a server that issues the JWT for a different account.
+/// 9. Assert `session.sub` is exactly the ephemeral G-key. This rejects a
+///    server that issues the JWT for a different account or adds a memo.
 /// 10. The ephemeral `SigningKey` drops here, and `ZeroizeOnDrop` zeroes the key.
 ///
 /// # Errors
@@ -173,7 +174,7 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 /// use stellar_agent_sep10::{Sep10Client, ephemeral::auth_with_ephemeral_key};
 ///
 /// # async fn example() -> Result<(), stellar_agent_sep10::Sep10Error> {
-/// let client = Sep10Client::new("Test SDF Network ; September 2015")?;
+/// let client = Sep10Client::new("Test SDF Network ; September 2015");
 /// let session = auth_with_ephemeral_key(
 ///     &client,
 ///     "https://testanchor.stellar.org/auth",
@@ -204,13 +205,12 @@ pub async fn auth_with_ephemeral_key(
             &derived_domain
         }
     };
-    let prepared = prepare_body(
+    let prepared = prepare_ephemeral_auth(
         client,
         web_auth_endpoint,
         home_domain,
         expected_server_signing_key,
         web_auth_domain,
-        ClientAccount::Unchecked,
     )
     .await?;
     complete_ephemeral_auth(client, prepared).await
@@ -283,26 +283,14 @@ impl PreparedEphemeralAuth {
     }
 }
 
-/// Whether the prepare step requires the challenge's client account to be
-/// the ephemeral account.
-#[derive(Clone, Copy)]
-enum ClientAccount {
-    /// The session `sub` check after the POST is the only identity check.
-    Unchecked,
-    /// The challenge must name the ephemeral account before anything is
-    /// authorized.
-    MustBeEphemeral,
-}
-
 /// Prepares the authentication of a fresh ephemeral key against the SEP-10
 /// server at `web_auth_endpoint`, without signing.
 ///
 /// Generates the one-shot key, fetches and validates the challenge for its
-/// account with `web_auth_domain` as the expected web auth domain, requires
-/// the challenge's client account to be the ephemeral account, and computes
-/// the content digest under the client's passphrase. The passphrase is the
-/// one the challenge answer had to name and under which the server signature
-/// was verified, so it is the validated network the prepared value seals.
+/// account with `web_auth_domain` as the expected web auth domain, and
+/// computes the content digest under the client's passphrase. The server
+/// signature was verified under this passphrase, so it is the validated
+/// network the prepared value seals.
 ///
 /// The caller must match the host of `web_auth_endpoint` to `web_auth_domain`
 /// using [`web_auth_domain_for_endpoint`]. The receipt binds the domain but
@@ -311,9 +299,8 @@ enum ClientAccount {
 ///
 /// # Errors
 ///
-/// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`].
-/// - [`Sep10Error::ProtectedAuthorizationRefused`] when the challenge's client
-///   account is not the ephemeral account; the key drops unused.
+/// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`], which refuses a
+///   challenge for another account or with a memo; the key drops unused.
 /// - [`Sep10Error::XdrDecodeError`] when the validated envelope cannot be
 ///   re-decoded.
 pub async fn prepare_ephemeral_auth(
@@ -323,29 +310,6 @@ pub async fn prepare_ephemeral_auth(
     expected_server_signing_key: &str,
     web_auth_domain: &str,
 ) -> Result<PreparedEphemeralAuth, Sep10Error> {
-    prepare_body(
-        client,
-        web_auth_endpoint,
-        home_domain,
-        expected_server_signing_key,
-        web_auth_domain,
-        ClientAccount::MustBeEphemeral,
-    )
-    .await
-}
-
-/// Generates the key, fetches and validates its challenge, optionally
-/// requires the challenge's client account to be the ephemeral account, and
-/// seals the content digest and the validated network.
-async fn prepare_body(
-    client: &Sep10Client,
-    web_auth_endpoint: &str,
-    home_domain: &str,
-    expected_server_signing_key: &str,
-    web_auth_domain: &str,
-    client_account: ClientAccount,
-) -> Result<PreparedEphemeralAuth, Sep10Error> {
-    const PATH: &str = "prepare_ephemeral_auth";
     let key = generate_ephemeral_key();
     // SEP-10 v3.4.1: the server uses the master key path for a non-existent
     // account, so the signature must be by the G-key's own key.
@@ -363,10 +327,6 @@ async fn prepare_body(
             web_auth_domain: Some(web_auth_domain),
         })
         .await?;
-    if let ClientAccount::MustBeEphemeral = client_account {
-        check_client_account(&challenge.client_account, &key.verifying_key().to_bytes())
-            .map_err(|error| authorization_error(&error.report(PATH)))?;
-    }
     let content_digest =
         challenge_payload_hash(&challenge.envelope_xdr, client.network_passphrase())?;
     Ok(PreparedEphemeralAuth {
@@ -502,8 +462,8 @@ fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) 
     })
 }
 
-/// Submits the signed challenge and requires the session's `sub` to be the
-/// account that signed it.
+/// Submits the signed challenge and requires the session's `sub` to be exactly
+/// the account that signed it.
 async fn submit_and_check_session(
     client: &Sep10Client,
     web_auth_endpoint: &str,
@@ -515,11 +475,9 @@ async fn submit_and_check_session(
             .submit_signed_challenge(web_auth_endpoint, signed_xdr)
             .await?;
 
-        // The JWT sub must be the same account that signed the challenge. A
-        // mismatch means the server issued a session for a different account,
-        // and the call fails closed.
-        let session_account = session.account_id();
-        if session_account != account_id {
+        // The whole sub is compared: the login requests no memo, so
+        // `ACCOUNT:MEMO` is a session for another user of the server.
+        if session.sub != account_id {
             // Redact: show only first-5/last-5 chars of each key to aid diagnosis
             // without echoing full key bytes in error detail.
             let redact = |s: &str| {
@@ -537,7 +495,7 @@ async fn submit_and_check_session(
             return Err(Sep10Error::SessionAccountMismatch {
                 detail: format!(
                     "JWT sub {} does not match ephemeral account {}",
-                    redact(session_account),
+                    redact(&session.sub),
                     redact(account_id),
                 ),
             });
@@ -797,10 +755,8 @@ mod tests {
 
     /// Shared challenge XDR builder for wiremock tests.
     ///
-    /// Returns a server-signed SEP-10 challenge XDR, the server G-key strkey,
-    /// and `now` as Unix seconds.
+    /// Returns a server-signed SEP-10 challenge XDR and `now` as Unix seconds.
     struct ChallengeFixture {
-        server_strkey: String,
         challenge_xdr: String,
         now: u64,
     }
@@ -823,11 +779,6 @@ mod tests {
 
         let server_sk = SigningKey::from_bytes(&[0x11u8; 32]);
         let server_vk = server_sk.verifying_key();
-        let server_strkey = format!(
-            "{}",
-            stellar_strkey::ed25519::PublicKey(server_vk.to_bytes())
-        );
-
         let fixture_client_vk = SigningKey::from_bytes(&[0x22u8; 32]).verifying_key();
 
         let now = std::time::SystemTime::now()
@@ -907,91 +858,31 @@ mod tests {
             signatures: sigs_vec,
         });
         ChallengeFixture {
-            server_strkey,
             challenge_xdr: envelope.to_xdr_base64(Limits::none()).unwrap(),
             now,
         }
     }
 
-    /// Verifies that `auth_with_ephemeral_key` rejects a JWT whose `sub` does
-    /// not match the ephemeral G-key that signed the challenge.
-    ///
-    /// The flow succeeds through GET + sign + POST; the account integrity check
-    /// fires when the server returns a JWT with a mismatched `sub`.
+    /// A JWT whose `sub` is not exactly the ephemeral account is refused after
+    /// the POST: another account, or the account with a memo nobody requested.
     #[tokio::test]
-    async fn auth_with_ephemeral_key_rejects_session_account_mismatch() {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        use crate::client::Sep10Client;
+    async fn auth_with_ephemeral_key_rejects_another_session_subject() {
         use crate::error::Sep10Error;
-
-        const HOME_DOMAIN: &str = "mock.example.com";
-        const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-
-        let fixture = build_challenge_fixture();
-        let now = fixture.now;
-        let jwt_exp = now + 900;
-
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/auth"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "transaction": fixture.challenge_xdr,
-                "network_passphrase": TESTNET_PASSPHRASE,
-            })))
-            .mount(&mock_server)
-            .await;
-
-        // Return a JWT whose sub is a G-key that will never match the ephemeral key.
-        let wrong_sub = "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR";
-        let jwt_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
-        let jwt_payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({
-                "sub": wrong_sub,
-                "iss": "https://mock.example.com",
-                "iat": now,
-                "exp": jwt_exp,
-            }))
-            .unwrap(),
-        );
-        let bad_jwt = format!("{jwt_header}.{jwt_payload}.");
-
-        Mock::given(method("POST"))
-            .and(path("/auth"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": bad_jwt })))
-            .mount(&mock_server)
-            .await;
-
-        let client = Sep10Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
-        let endpoint = format!("{}/auth", mock_server.uri());
-
-        let err = super::auth_with_ephemeral_key(
-            &client,
-            &endpoint,
-            HOME_DOMAIN,
-            &fixture.server_strkey,
-            Some(HOME_DOMAIN),
-        )
-        .await
-        .expect_err("must fail with SessionAccountMismatch");
-
-        assert!(
-            matches!(&err, Sep10Error::ChallengePosted(inner) if matches!(inner.as_ref(),Sep10Error::SessionAccountMismatch { .. })),
-            "expected SessionAccountMismatch, got {err:?}"
-        );
-        assert_eq!(err.wire_code(), "sep10.session_account_mismatch");
-
-        // Both GET and POST were received; the check fires after the POST.
-        assert_eq!(
-            mock_server.received_requests().await.unwrap().len(),
-            2,
-            "mock server must have received GET + POST before mismatch is detected"
-        );
+        for deviation in [
+            Deviation::SessionAccount("GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR"),
+            Deviation::SessionMemo(5),
+        ] {
+            let double = Sep10Double::start(TESTNET, Some(deviation), 1, 1).await;
+            let client = Sep10Client::new_for_unit_test(TESTNET);
+            let err = double.authenticate(&client).await.unwrap_err();
+            assert!(
+                matches!(&err, Sep10Error::ChallengePosted(inner)
+                    if matches!(**inner, Sep10Error::SessionAccountMismatch { .. })),
+                "{deviation:?}: {err:?}"
+            );
+            assert_eq!(err.wire_code(), "sep10.session_account_mismatch");
+            double.server.verify().await;
+        }
     }
 
     /// Exercises `sign_challenge_with_key` + `submit_signed_challenge` happy
@@ -1047,7 +938,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TESTNET_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
 
         // Sign the challenge directly (bypasses ephemeral key generation).
@@ -1116,8 +1007,14 @@ mod tests {
     }
 
     /// A server-signed challenge for `client_key` under `passphrase`, with
-    /// `extra_signatures` further decorated signatures beside the server's.
-    fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize) -> String {
+    /// `memo` and `extra_signatures` further decorated signatures beside the
+    /// server's.
+    fn challenge_xdr(
+        client_key: [u8; 32],
+        passphrase: &str,
+        memo: Option<u64>,
+        extra_signatures: usize,
+    ) -> String {
         use base64::Engine as _;
         use ed25519_dalek::Signer as _;
         use stellar_xdr::{
@@ -1165,7 +1062,7 @@ mod tests {
                 min_time: TimePoint(now - 60),
                 max_time: TimePoint(now + 900),
             }),
-            memo: Memo::None,
+            memo: memo.map_or(Memo::None, Memo::Id),
             operations,
             ext: TransactionExt::V0,
         };
@@ -1201,44 +1098,71 @@ mod tests {
         envelope: String,
     }
 
-    /// Answers a challenge GET with a challenge for the `account` query
-    /// parameter, or for `other_account` when set, under `passphrase`.
+    /// The one answer in which the double differs from an honest server.
+    #[derive(Debug, Clone, Copy)]
+    enum Deviation {
+        /// The challenge is for this account.
+        Account([u8; 32]),
+        /// The challenge carries this memo.
+        Memo(Option<u64>),
+        /// The challenge answer names no network.
+        NoNetwork,
+        /// The session is for this account.
+        SessionAccount(&'static str),
+        /// The session is for the account with this memo.
+        SessionMemo(u64),
+    }
+
+    /// Answers a challenge GET with a challenge for the `account` and `memo`
+    /// query parameters under `passphrase`, except for its `deviation`.
     struct ChallengeResponder {
         passphrase: &'static str,
-        other_account: Option<[u8; 32]>,
+        deviation: Option<Deviation>,
         served: std::sync::Arc<std::sync::Mutex<Served>>,
     }
 
     impl wiremock::Respond for ChallengeResponder {
         fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
-            let account = request
-                .url
-                .query_pairs()
-                .find(|(name, _)| name == "account")
-                .map(|(_, value)| value.into_owned())
-                .unwrap();
-            let requested = stellar_strkey::ed25519::PublicKey::from_string(&account)
-                .unwrap()
-                .0;
-            let envelope =
-                challenge_xdr(self.other_account.unwrap_or(requested), self.passphrase, 0);
+            let parameter = |wanted: &str| {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == wanted)
+                    .map(|(_, value)| value.into_owned())
+            };
+            let account = parameter("account").unwrap();
+            let key = match self.deviation {
+                Some(Deviation::Account(other)) => other,
+                _ => {
+                    stellar_strkey::ed25519::PublicKey::from_string(&account)
+                        .unwrap()
+                        .0
+                }
+            };
+            let memo = match self.deviation {
+                Some(Deviation::Memo(other)) => other,
+                _ => parameter("memo").map(|memo| memo.parse().unwrap()),
+            };
+            let envelope = challenge_xdr(key, self.passphrase, memo, 0);
             *self.served.lock().unwrap() = Served {
                 account,
                 envelope: envelope.clone(),
             };
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "transaction": envelope,
-                "network_passphrase": self.passphrase,
-            }))
+            let mut answer = serde_json::json!({ "transaction": envelope });
+            if !matches!(self.deviation, Some(Deviation::NoNetwork)) {
+                answer["network_passphrase"] = self.passphrase.into();
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(answer)
         }
     }
 
     /// Answers the POST of a signed challenge: verifies the client signature
     /// against the served account over the payload hash it computes itself,
     /// answers 400 when it does not verify, and otherwise a JWT whose `sub`
-    /// is the served account.
+    /// is the served account, except for its `deviation`.
     struct JwtResponder {
         passphrase: &'static str,
+        deviation: Option<Deviation>,
         served: std::sync::Arc<std::sync::Mutex<Served>>,
     }
 
@@ -1269,9 +1193,14 @@ mod tests {
             if !verified {
                 return wiremock::ResponseTemplate::new(400);
             }
+            let sub = match self.deviation {
+                Some(Deviation::SessionAccount(other)) => other.to_owned(),
+                Some(Deviation::SessionMemo(memo)) => format!("{}:{memo}", served.account),
+                _ => served.account.clone(),
+            };
             let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
                 serde_json::json!({
-                    "sub": served.account,
+                    "sub": sub,
                     "iss": "https://anchor.example.com",
                     "iat": 0,
                     "exp": 9_999_999_999_u64,
@@ -1291,7 +1220,7 @@ mod tests {
     impl Sep10Double {
         async fn start(
             passphrase: &'static str,
-            other_account: Option<[u8; 32]>,
+            deviation: Option<Deviation>,
             expected_gets: u64,
             expected_posts: u64,
         ) -> Self {
@@ -1303,7 +1232,7 @@ mod tests {
                 .and(path("/auth"))
                 .respond_with(ChallengeResponder {
                     passphrase,
-                    other_account,
+                    deviation,
                     served: served.clone(),
                 })
                 .expect(expected_gets)
@@ -1313,6 +1242,7 @@ mod tests {
                 .and(path("/auth"))
                 .respond_with(JwtResponder {
                     passphrase,
+                    deviation,
                     served: served.clone(),
                 })
                 .expect(expected_posts)
@@ -1338,6 +1268,38 @@ mod tests {
             )
             .await
         }
+
+        async fn authenticate(
+            &self,
+            client: &Sep10Client,
+        ) -> Result<super::Sep10Session, super::Sep10Error> {
+            super::auth_with_ephemeral_key(
+                client,
+                &self.endpoint(),
+                PREPARE_HOME_DOMAIN,
+                &strkey(server_key().verifying_key().to_bytes()),
+                Some(PREPARE_WEB_AUTH_DOMAIN),
+            )
+            .await
+        }
+
+        /// The error of a fetch for the account of key `[0x22; 32]` and `memo`,
+        /// or `None` when the challenge passes.
+        async fn fetch_error(&self, client: &Sep10Client, memo: Option<u64>) -> Option<String> {
+            client
+                .fetch_challenge(super::ChallengeRequest {
+                    web_auth_endpoint: &self.endpoint(),
+                    account_id: &strkey([0x22; 32]),
+                    home_domain: PREPARE_HOME_DOMAIN,
+                    server_signing_key: &strkey(server_key().verifying_key().to_bytes()),
+                    memo,
+                    client_domain: None,
+                    web_auth_domain: Some(PREPARE_WEB_AUTH_DOMAIN),
+                })
+                .await
+                .err()
+                .map(|error| error.to_string())
+        }
     }
 
     async fn testnet_completion(label: &str) -> (TestnetSorobanFixture, Sep10Client) {
@@ -1349,7 +1311,7 @@ mod tests {
             -7,
         )
         .await;
-        (fixture, Sep10Client::new_for_unit_test(TESTNET).unwrap())
+        (fixture, Sep10Client::new_for_unit_test(TESTNET))
     }
 
     #[tokio::test]
@@ -1396,7 +1358,7 @@ mod tests {
         }
 
         let (fixture, client) = testnet_completion("sep10-refusal").await;
-        let mainnet = Sep10Client::new_for_unit_test(MAINNET).unwrap();
+        let mainnet = Sep10Client::new_for_unit_test(MAINNET);
         for case in [
             OtherPreparation,
             PreparedOnMainnet,
@@ -1477,7 +1439,7 @@ mod tests {
     #[tokio::test]
     async fn the_existing_entry_refuses_mainnet_before_generating_a_key() {
         let double = Sep10Double::start(MAINNET, None, 0, 0).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(MAINNET).unwrap();
+        let client = crate::client::Sep10Client::new_for_unit_test(MAINNET);
         let generated = generated_keys();
         let err = super::auth_with_ephemeral_key(
             &client,
@@ -1504,8 +1466,8 @@ mod tests {
     #[cfg(feature = "test-helpers")]
     #[test]
     fn the_test_signing_wrapper_refuses_mainnet_before_signing() {
-        let client = crate::client::Sep10Client::new_for_unit_test(MAINNET).unwrap();
-        let envelope = challenge_xdr([0x22; 32], MAINNET, 0);
+        let client = crate::client::Sep10Client::new_for_unit_test(MAINNET);
+        let envelope = challenge_xdr([0x22; 32], MAINNET, None, 0);
         let signed = signatures();
         let err = super::sign_challenge_for_test(
             &envelope,
@@ -1533,7 +1495,7 @@ mod tests {
         let mut digests = Vec::new();
         for passphrase in [MAINNET, TESTNET] {
             let double = Sep10Double::start(passphrase, None, 1, 0).await;
-            let client = crate::client::Sep10Client::new_for_unit_test(passphrase).unwrap();
+            let client = crate::client::Sep10Client::new_for_unit_test(passphrase);
             let signed = signatures();
             let generated = generated_keys();
             let prepared = double.prepare(&client).await.unwrap();
@@ -1575,7 +1537,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         for passphrase in [MAINNET, TESTNET] {
             let double = Sep10Double::start(passphrase, None, 1, 0).await;
-            let client = crate::client::Sep10Client::new_for_unit_test(passphrase).unwrap();
+            let client = crate::client::Sep10Client::new_for_unit_test(passphrase);
             let prepared = double.prepare(&client).await.unwrap();
             let expected: [u8; 32] = Sha256::digest(passphrase.as_bytes()).into();
             assert_eq!(prepared.validated_network_id, expected, "{passphrase}");
@@ -1583,21 +1545,58 @@ mod tests {
         }
     }
 
-    /// A challenge for another account refuses at the prepare step, before
-    /// any signature and without a POST.
+    /// `fetch_challenge` takes a challenge for exactly the requested account
+    /// and memo, and an answer that names no network.
     #[tokio::test]
-    async fn prepare_refuses_a_challenge_for_another_account() {
-        let double = Sep10Double::start(MAINNET, Some([0x44; 32]), 1, 0).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(MAINNET).unwrap();
-        let signed = signatures();
-        let err = double.prepare(&client).await.unwrap_err();
-        assert!(
-            matches!(err, crate::error::Sep10Error::ProtectedAuthorizationRefused),
-            "{err:?}"
-        );
-        assert_eq!(err.wire_code(), "sep10.protected_authorization_refused");
-        assert_eq!(signatures(), signed);
-        double.server.verify().await;
+    async fn fetch_challenge_takes_only_the_requested_account_and_memo() {
+        const OTHER_ACCOUNT: &str =
+            "the challenge does not answer the request: it is for another account than requested";
+        const OTHER_MEMO: &str =
+            "the challenge does not answer the request: it is for another memo than requested";
+        let client = Sep10Client::new_for_unit_test(TESTNET);
+        for (deviation, memo, refusal) in [
+            (None, None, None),
+            (None, Some(7), None),
+            (Some(Deviation::NoNetwork), None, None),
+            (
+                Some(Deviation::Account([0x44; 32])),
+                None,
+                Some(OTHER_ACCOUNT),
+            ),
+            (Some(Deviation::Memo(Some(7))), None, Some(OTHER_MEMO)),
+            (Some(Deviation::Memo(Some(8))), Some(7), Some(OTHER_MEMO)),
+            (Some(Deviation::Memo(None)), Some(7), Some(OTHER_MEMO)),
+        ] {
+            let double = Sep10Double::start(TESTNET, deviation, 1, 0).await;
+            assert_eq!(
+                double.fetch_error(&client, memo).await.as_deref(),
+                refusal,
+                "{deviation:?} for memo {memo:?}"
+            );
+        }
+    }
+
+    /// Both logins refuse a challenge for another account or with a memo nobody
+    /// requested, before any signature and without a POST.
+    #[tokio::test]
+    async fn both_logins_refuse_a_challenge_for_another_identity() {
+        for deviation in [Deviation::Account([0x44; 32]), Deviation::Memo(Some(7))] {
+            let double = Sep10Double::start(TESTNET, Some(deviation), 2, 0).await;
+            let client = Sep10Client::new_for_unit_test(TESTNET);
+            let signed = signatures();
+            for err in [
+                double.prepare(&client).await.unwrap_err(),
+                double.authenticate(&client).await.unwrap_err(),
+            ] {
+                assert_eq!(
+                    err.wire_code(),
+                    "sep10.challenge_request_mismatch",
+                    "{deviation:?}: {err:?}"
+                );
+            }
+            assert_eq!(signatures(), signed);
+            double.server.verify().await;
+        }
     }
 
     /// The existing entry completes a testnet authentication through the
@@ -1606,27 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn the_existing_entry_authenticates_on_testnet() {
         let double = Sep10Double::start(TESTNET, None, 1, 1).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET).unwrap();
-        let session = super::auth_with_ephemeral_key(
-            &client,
-            &double.endpoint(),
-            PREPARE_HOME_DOMAIN,
-            &strkey(server_key().verifying_key().to_bytes()),
-            Some(PREPARE_WEB_AUTH_DOMAIN),
-        )
-        .await
-        .unwrap();
-        assert_eq!(session.account_id(), double.served.lock().unwrap().account);
-        double.server.verify().await;
-    }
-
-    /// The existing testnet entry does not compare the challenge's client
-    /// account: a challenge naming another account is signed and posted, and
-    /// the session `sub` check after the POST is its identity check.
-    #[tokio::test]
-    async fn the_existing_entry_leaves_the_client_account_to_the_session_check() {
-        let double = Sep10Double::start(TESTNET, Some([0x44; 32]), 1, 1).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET);
         let session = super::auth_with_ephemeral_key(
             &client,
             &double.endpoint(),
@@ -1645,7 +1624,7 @@ mod tests {
     #[tokio::test]
     async fn the_existing_entry_derives_the_web_auth_domain_from_the_endpoint() {
         let double = Sep10Double::start(TESTNET, None, 1, 0).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET);
         let err = super::auth_with_ephemeral_key(
             &client,
             &double.endpoint(),
@@ -1677,7 +1656,7 @@ mod tests {
     #[tokio::test]
     async fn the_prepared_value_prints_no_key_and_no_envelope() {
         let double = Sep10Double::start(TESTNET, None, 1, 0).await;
-        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep10Client::new_for_unit_test(TESTNET);
         let prepared = double.prepare(&client).await.unwrap();
         let debug = format!("{prepared:?}");
         let served = double.served.lock().unwrap();
@@ -1768,7 +1747,7 @@ mod tests {
     fn the_signed_hash_is_the_content_digest() {
         use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
         let key = SigningKey::from_bytes(&[0x22; 32]);
-        let envelope = challenge_xdr(key.verifying_key().to_bytes(), TESTNET, 0);
+        let envelope = challenge_xdr(key.verifying_key().to_bytes(), TESTNET, None, 0);
         let hash = super::challenge_payload_hash(&envelope, TESTNET).unwrap();
         assert_eq!(hash, independent_payload_hash(&envelope, TESTNET));
         assert_ne!(
@@ -1800,7 +1779,7 @@ mod tests {
     #[test]
     fn a_full_envelope_refuses_the_attachment_after_signing() {
         let key = SigningKey::from_bytes(&[0x22; 32]);
-        let envelope = challenge_xdr(key.verifying_key().to_bytes(), TESTNET, 19);
+        let envelope = challenge_xdr(key.verifying_key().to_bytes(), TESTNET, None, 19);
         let hash = super::challenge_payload_hash(&envelope, TESTNET).unwrap();
         let signed = signatures();
         let err = super::attach_ephemeral_signature(&envelope, &key, &hash).unwrap_err();

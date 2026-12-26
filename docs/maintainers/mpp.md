@@ -22,7 +22,7 @@ SEP-43 for authorization signing. x402 and MPP both build the transfer with
 argument encoding cannot diverge.
 
 The crate is publish tier 5. It is published after `stellar-agent-sep43`, before
-the tier 6 MCP library and the tier 7 CLI. Validate the complete DAG with:
+the tier 7 MCP library and the tier 8 CLI. Validate the complete DAG with:
 
 ```bash
 bash .github/scripts/publish-crates.sh --check
@@ -74,6 +74,13 @@ the remaining challenge lifetime. A change returns `mpp.state_unavailable`.
 Insufficient lifetime returns `mpp.challenge_expired`. A pending charge passes
 through `ready` to `authorizing` in one update.
 
+Before the claim, commit checks the remaining lifetime and then reads the latest
+ledger. An expired challenge sends no request. A failed read returns
+`mpp.simulation_failed`, claims nothing and books nothing. The signature counts
+its lifetime from the later of this ledger and the ledger of the preparation.
+The lifetime is at most `MAX_CHALLENGE_LIFETIME_SECS`, also when the clock was
+set back after the preparation.
+
 Commit records policy usage, opens the payer key, signs the authorization,
 re-simulates and checks the final envelope. It stores only the credential digest,
 appends the audit event, persists `authorized` and returns the credential once.
@@ -85,13 +92,26 @@ result values, and transaction data; the wallet decodes those fields with
 the encoded input size.
 
 Reconciliation reads `getTransaction` raw through the wallet's
-`StellarRpcClient::get_transaction_raw`. Status, ledger, and transaction hash
-are taken as received, and the wallet decodes the envelope itself with
+`StellarRpcClient::get_transaction_raw`. Status and ledger are taken as
+received, and the wallet decodes the envelope itself with
 `untrusted_decode_limits(encoded.len())`, bounding depth to 500 and length to
 the encoded input size. An envelope that does not decode is refused as
 `mpp.reconciliation_unavailable`. The result meta is never decoded, so an
-answer whose meta the wallet's XDR cannot decode still reconciles. Of the
-typed calls the wallet makes through `stellar-rpc-client 30.0.0`, only
+answer whose meta the wallet's XDR cannot decode still reconciles.
+
+The wallet computes the hash of the returned envelope and compares it with the
+requested hash. For a fee bump, the hash of the outer or of the inner
+transaction fits. The payment entry must carry the nonce of the prepared charge.
+The reference of a recorded receipt is compared under the state lock, so a
+receipt that arrives during the request counts. Each mismatch returns
+`mpp.reconciliation_unavailable` and records nothing. A missing ledger and
+ledger 0 do the same.
+
+The outcome `failed` speaks about the named transaction, not about the charge. A
+failed transaction does not use up the nonce of the signed entry. The server can
+settle the same charge with another transaction until the signature expires.
+
+Of the typed calls the wallet makes through `stellar-rpc-client 30.0.0`, only
 `sendTransaction` decodes XDR inside the client, for its error result, bounded
 in depth to 500 with no length bound. The test at
 `crates/stellar-agent-mpp/tests/rpc_decode_boundary.rs` holds the inventory of
@@ -196,7 +216,9 @@ Adoption requires an absent committed counter. Initialization writes zero only
 while both counters remain absent; a counter that appears refuses with the
 concurrent-update message, and a leftover intent refuses as an invalid anchor.
 
-The write reserves the generation in the intent, syncs a temporary snapshot,
+The write first runs the size and record checks of the next read. The limit of 8
+MiB includes the HMAC tag. A snapshot that fails a check changes nothing. The
+write then reserves the generation in the intent, syncs a temporary snapshot,
 rechecks lock identity, atomically replaces the snapshot, and syncs its directory.
 Commit verifies the authenticated publication, re-reads both counters, and
 requires the exact expected committed value and an intent equal to its target.
@@ -227,9 +249,8 @@ there.
   confirmed but cannot undo it.
 - Between the identity check before the atomic replacement and the rename, the
   stale writer's snapshot can overwrite a newer committed one. Reads then refuse
-  it as rolled back, and a reset carries it without reporting a stale carry,
-  because it sits only one generation below the committed counter. The newer
-  writer's replay records are lost.
+  it as rolled back, and a reset carries it and reports a stale carry, because it
+  sits below the committed counter. The newer writer's replay records are lost.
 - Between the identity check before a state-key rotation and the rotation, the
   stale writer can replace the key. This covers the discarding reset and the
   key mint on first open. The newer writer's snapshot survives as bytes but no
@@ -268,8 +289,8 @@ The state key stays unchanged, and older snapshots fall below the committed
 counter. Existing handles can read the carried history. Retrying a partial reset carries
 authenticated history again.
 
-The carried snapshot is the one on disk. No write leaves the file more than one
-generation below the committed counter, so a larger gap proves a rollback. The
+The carried snapshot is the one on disk. The committed counter moves only after
+its snapshot is in place, so any file below the counter has lost records. The
 reset still carries that file, reports `stale_carry`, and raises the watermark
 to the reset time plus the 360-second challenge lifetime cap. A record written
 after the carried snapshot belongs to a challenge prepared before the reset.

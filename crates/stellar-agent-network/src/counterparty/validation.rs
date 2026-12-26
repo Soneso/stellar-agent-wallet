@@ -3,8 +3,8 @@
 //! The canonical LDH validator lives in `stellar-agent-core` so the policy
 //! loader and network stack cannot drift while preserving the crate dependency
 //! direction (`network` depends on `core`, never the reverse). This module
-//! re-exports it alongside the shared public-FQDN and same-domain bind helpers
-//! used by protocol crates.
+//! re-exports it alongside the shared HTTPS-URL, public-FQDN and same-domain bind
+//! helpers used by protocol crates.
 
 pub use stellar_agent_core::counterparty::is_valid_ldh_home_domain;
 
@@ -12,6 +12,25 @@ pub use stellar_agent_core::counterparty::is_valid_ldh_home_domain;
 #[must_use]
 pub fn strip_trailing_dot(host: &str) -> &str {
     host.strip_suffix('.').unwrap_or(host)
+}
+
+/// Parses `raw` as an HTTPS URL without a user name or password.
+///
+/// `reqwest` and browsers send a user name or password to the host as credentials.
+///
+/// # Errors
+///
+/// Returns the reason as a predicate, such as "must use https://"; the caller
+/// puts its own subject before it. The reason never quotes `raw`.
+pub fn parse_https_url(raw: &str) -> Result<url::Url, &'static str> {
+    let url = url::Url::parse(raw).map_err(|_| "is not a valid URL")?;
+    if url.scheme() != "https" {
+        return Err("must use https://");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not contain a username or password");
+    }
+    Ok(url)
 }
 
 /// Returns `true` when `host` is a lowercase LDH public FQDN with at least two

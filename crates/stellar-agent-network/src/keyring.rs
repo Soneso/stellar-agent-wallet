@@ -112,6 +112,7 @@ use stellar_agent_core::{
     observability::redact_strkey_first5_last5,
     profile::schema::{KeyringEntryRef, Profile, check_rpc_credential_value},
 };
+use stellar_agent_headless_keyring::HeadlessKeyringInitError;
 use zeroize::Zeroizing;
 
 use crate::signing::source::{SecretStrkeySource, signer_from_s_strkey_sync};
@@ -120,39 +121,60 @@ use crate::signing::{
     WebAuthnAssertion, software::SoftwareSigningKey,
 };
 
+pub use stellar_agent_core::keyring_errors::KeyringOperation;
 #[allow(deprecated)]
 pub use stellar_agent_core::keyring_errors::classify_keyring_error;
-use stellar_agent_core::keyring_errors::keyring_store_label;
-pub use stellar_agent_core::keyring_errors::{KeyringOperation, classify_keyring_operation_error};
+use stellar_agent_core::keyring_errors::{self, keyring_store_label};
 
-/// Classifies an operation failure with safe platform diagnostics.
-///
-/// DPAPI protect errors contribute only their numeric code. Other errors use
-/// core's classifier; upstream Display and Debug never enter the detail.
+/// Classifies an operation failure as a [`WalletError`]; see
+/// [`classify_keyring_operation_error`].
 #[must_use]
 pub fn map_keyring_operation_error(
     e: &keyring_core::Error,
     operation: KeyringOperation,
     service: &str,
 ) -> WalletError {
-    use stellar_agent_headless_keyring::crypto::CryptoError;
+    WalletError::Auth(classify_keyring_operation_error(e, operation, service))
+}
+
+/// Classifies an operation failure with safe platform diagnostics.
+///
+/// A held lock of the headless store, a store directory the system denies, and
+/// a failed DPAPI protect keep the text of their typed error, which names what
+/// to do and holds no value beyond the numeric Windows code. Every other error
+/// uses core's classifier; upstream Display and Debug never enter the detail.
+#[must_use]
+pub fn classify_keyring_operation_error(
+    e: &keyring_core::Error,
+    operation: KeyringOperation,
+    service: &str,
+) -> AuthError {
+    use stellar_agent_headless_keyring::{
+        crypto::CryptoError,
+        store::{StoreBusy, StoreDirDenied},
+    };
     if let keyring_core::Error::PlatformFailure(inner) = e {
         let cause = match inner.downcast_ref::<CryptoError>() {
-            Some(CryptoError::DpapiProtectFailed { code }) => Some(format!(
-                "DPAPI CryptProtectData failed (error {code}) while writing headless-dpapi; if this session cannot access the user's DPAPI master key, try an interactive desktop logon, or configure STELLAR_AGENT_KEYRING_BACKEND=headless-env and STELLAR_AGENT_HEADLESS_KEYRING_KEY"
-            )),
-            Some(CryptoError::DpapiProtectInternalFailure) => {
-                Some("headless-dpapi could not protect the value".to_owned())
-            }
-            _ => None,
+            Some(
+                error @ (CryptoError::DpapiProtectFailed { .. }
+                | CryptoError::DpapiProtectInternalFailure),
+            ) => Some(error.to_string()),
+            _ => inner
+                .downcast_ref::<StoreBusy>()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    inner
+                        .downcast_ref::<StoreDirDenied>()
+                        .map(ToString::to_string)
+                }),
         };
         if let Some(cause) = cause {
-            return WalletError::Auth(AuthError::KeyringPlatformError {
+            return AuthError::KeyringPlatformError {
                 detail: format!("{} {}: {cause}", operation.label(), keyring_store_label()),
-            });
+            };
         }
     }
-    WalletError::Auth(classify_keyring_operation_error(e, operation, service))
+    keyring_errors::classify_keyring_operation_error(e, operation, service)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -210,16 +232,11 @@ pub fn init_platform_keyring_store() -> Result<(), WalletError> {
         if keyring_core::get_default_store().is_some() {
             return Ok(());
         }
-        if let Some(backend) = stellar_agent_headless_keyring::requested_backend()
+        if let Ok(Some(backend)) = stellar_agent_headless_keyring::requested_backend()
             && matches!(backend.as_str(), "headless-env" | "headless-dpapi")
         {
-            return stellar_agent_headless_keyring::init_headless_store(&backend).map_err(
-                |error| {
-                    WalletError::Auth(AuthError::KeyringConfigInvalid {
-                        detail: error.to_string(),
-                    })
-                },
-            );
+            return stellar_agent_headless_keyring::init_headless_store(&backend)
+                .map_err(|error| headless_config_refusal(&error));
         }
         Err(platform_store_init_failure(
             "STELLAR_AGENT_TEST_STORAGE_ISOLATED: STELLAR_AGENT_KEYRING_BACKEND requires an isolated store",
@@ -232,31 +249,36 @@ pub fn init_platform_keyring_store() -> Result<(), WalletError> {
 #[cfg(not(any(test, feature = "test-helpers")))]
 fn init_production_store() -> Result<(), WalletError> {
     dispatch_production_store(
-        stellar_agent_headless_keyring::requested_backend().as_deref(),
+        stellar_agent_headless_keyring::requested_backend(),
         stellar_agent_headless_keyring::init_headless_store,
         construct_native_store,
     )
 }
 
+/// Runs `native` only when `requested` names no backend. A named backend runs
+/// `headless`, and a value that cannot name one refuses.
 #[cfg(any(test, not(feature = "test-helpers")))]
 fn dispatch_production_store(
-    backend: Option<&str>,
-    headless: impl FnOnce(&str) -> Result<(), stellar_agent_headless_keyring::HeadlessKeyringInitError>,
+    requested: Result<Option<String>, HeadlessKeyringInitError>,
+    headless: impl FnOnce(&str) -> Result<(), HeadlessKeyringInitError>,
     native: impl FnOnce() -> Result<(), WalletError>,
 ) -> Result<(), WalletError> {
-    // A headless backend that cannot be set up is a configuration fault the
-    // operator fixes in the environment, so it reports the configuration
-    // code, with the variable or condition at fault, and no keyring entry.
-    if let Some(backend) = backend {
-        return headless(backend).map_err(|e| {
-            tracing::debug!(error = %e, "headless keyring store init failure");
-            WalletError::Auth(AuthError::KeyringConfigInvalid {
-                detail: e.to_string(),
-            })
-        });
+    match requested {
+        Ok(None) => return native(),
+        Ok(Some(backend)) => headless(&backend),
+        Err(error) => Err(error),
     }
+    .map_err(|error| headless_config_refusal(&error))
+}
 
-    native()
+/// The refusal of a headless backend that cannot be set up. The operator fixes
+/// it in the environment, so it reports the configuration code, with the
+/// variable or condition at fault, and no keyring entry.
+fn headless_config_refusal(error: &HeadlessKeyringInitError) -> WalletError {
+    tracing::debug!(error = %error, "headless keyring store init failure");
+    WalletError::Auth(AuthError::KeyringConfigInvalid {
+        detail: error.to_string(),
+    })
 }
 
 #[cfg(any(
@@ -386,16 +408,18 @@ impl KeyringBackend {
 /// answer headless, so a check made before the store is registered and one
 /// made after agree. With no headless store registered and the variable
 /// unset the answer is [`KeyringBackend::Platform`]; a set value naming no
-/// known backend is [`KeyringBackend::Unrecognized`].
+/// known backend, also one that is not valid Unicode, is
+/// [`KeyringBackend::Unrecognized`].
 #[must_use]
 pub fn active_keyring_backend() -> KeyringBackend {
     if let Some(label) = stellar_agent_headless_keyring::registered_backend() {
         return KeyringBackend::from_label(label);
     }
-    stellar_agent_headless_keyring::requested_backend()
-        .map_or(KeyringBackend::Platform, |requested| {
-            KeyringBackend::from_label(&requested)
-        })
+    match stellar_agent_headless_keyring::requested_backend() {
+        Ok(None) => KeyringBackend::Platform,
+        Ok(Some(requested)) => KeyringBackend::from_label(&requested),
+        Err(_) => KeyringBackend::Unrecognized,
+    }
 }
 
 /// Registers the platform keyring store, as [`init_platform_keyring_store`]
@@ -2396,28 +2420,18 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn isolated_init_refuses_and_requests_no_native_store() {
-        use stellar_agent_test_support::env_guard::ScopedEnvVar;
+        use stellar_agent_test_support::env_guard::{ScopedEnvVar, non_unicode_value};
         let _store = keyring_mock::DefaultStoreGuard::cleared();
         let _live = ScopedEnvVar::new(
             "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
             Some(std::ffi::OsStr::new("real-platform-keyring")),
         );
-        let mut selectors = vec![
+        for selector in [
             None,
             Some(std::ffi::OsString::new()),
             Some("unknown".into()),
-        ];
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            selectors.push(Some(std::ffi::OsString::from_vec(vec![0xff])));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStringExt;
-            selectors.push(Some(std::ffi::OsString::from_wide(&[0xd800])));
-        }
-        for selector in selectors {
+            Some(non_unicode_value()),
+        ] {
             let _env = ScopedEnvVar::new("STELLAR_AGENT_KEYRING_BACKEND", selector.as_deref());
             assert!(
                 init_platform_keyring_store()
@@ -2458,36 +2472,32 @@ mod tests {
     #[serial_test::serial]
     fn production_selector_dispatch_preserves_backend_contract() {
         use std::ffi::OsString;
-        use stellar_agent_headless_keyring::HeadlessKeyringInitError;
-        use stellar_agent_test_support::env_guard::ScopedEnvVar;
+        use stellar_agent_test_support::env_guard::{ScopedEnvVar, non_unicode_value};
 
         let _restore = keyring_mock::DefaultStoreGuard::cleared();
-        let mut selectors = vec![
-            None,
-            Some(OsString::new()),
-            Some(OsString::from("unknown")),
-            Some(OsString::from("headless-env")),
-            Some(OsString::from("headless-dpapi")),
-        ];
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            selectors.push(Some(OsString::from_vec(vec![0xff])));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStringExt;
-            selectors.push(Some(OsString::from_wide(&[0xd800])));
-        }
-        for selector in selectors {
+        for (selector, backend) in [
+            (None, KeyringBackend::Platform),
+            (Some(OsString::new()), KeyringBackend::Unrecognized),
+            (
+                Some(OsString::from("unknown")),
+                KeyringBackend::Unrecognized,
+            ),
+            (Some(non_unicode_value()), KeyringBackend::Unrecognized),
+            (
+                Some(OsString::from("headless-env")),
+                KeyringBackend::HeadlessEnv,
+            ),
+            (
+                Some(OsString::from("headless-dpapi")),
+                KeyringBackend::HeadlessDpapi,
+            ),
+        ] {
             let _selector = ScopedEnvVar::new("STELLAR_AGENT_KEYRING_BACKEND", selector.as_deref());
-            let requested = stellar_agent_headless_keyring::requested_backend();
-            let expected = selector.as_deref().and_then(std::ffi::OsStr::to_str);
-            assert_eq!(requested.as_deref(), expected);
+            assert_eq!(active_keyring_backend(), backend);
             let mut native_calls = 0;
             let mut headless_calls = Vec::new();
             let result = dispatch_production_store(
-                requested.as_deref(),
+                stellar_agent_headless_keyring::requested_backend(),
                 |label| {
                     headless_calls.push(label.to_owned());
                     match label {
@@ -2500,31 +2510,25 @@ mod tests {
                     Ok(())
                 },
             );
-            match expected {
-                None => {
-                    result.unwrap();
-                    assert_eq!(native_calls, 1);
-                    assert!(headless_calls.is_empty());
-                }
-                Some(label) => {
-                    assert_eq!(
-                        native_calls, 0,
-                        "Unicode selection never falls back to native"
-                    );
-                    assert_eq!(headless_calls, [label]);
-                    if matches!(label, "headless-env" | "headless-dpapi") {
-                        result.unwrap();
-                    } else {
-                        assert_eq!(result.unwrap_err().code(), "auth.keyring_config_invalid");
-                    }
-                }
+            assert_eq!(
+                native_calls,
+                u32::from(selector.is_none()),
+                "a set selector never falls back to native: {selector:?}"
+            );
+            // A value that is not Unicode is refused before any backend runs.
+            let label = selector.as_deref().and_then(std::ffi::OsStr::to_str);
+            assert_eq!(headless_calls, Vec::from_iter(label));
+            if backend == KeyringBackend::Unrecognized {
+                assert_eq!(result.unwrap_err().code(), "auth.keyring_config_invalid");
+            } else {
+                result.unwrap();
             }
             assert!(keyring_core::get_default_store().is_none());
         }
 
         let mut native_calls = 0;
         let error = dispatch_production_store(
-            Some("headless-env"),
+            Ok(Some("headless-env".to_owned())),
             |_| Err(HeadlessKeyringInitError::InvalidEnvKey("fixture refusal")),
             || {
                 native_calls += 1;
@@ -2602,6 +2606,57 @@ mod tests {
         assert_eq!(
             map_keyring_operation_error(&nested, KeyringOperation::Write, "service").message(),
             "keyring operation failed: write headless-dpapi: credential store operation failed"
+        );
+    }
+
+    /// A lock another process holds is reported as such and names the retry,
+    /// not as a store that cannot be read.
+    #[test]
+    #[serial_test::serial]
+    fn a_held_headless_store_lock_names_the_retry() {
+        use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+        let dir = tempfile::tempdir().unwrap();
+        let _restore = keyring_mock::DefaultStoreGuard::install(Arc::new(HeadlessStore::new(
+            dir.path().join("keyring.json"),
+            ProtectionMode::EnvKey(Arc::new(Zeroizing::new([0x33; 32]))),
+        )));
+        let lock = std::fs::File::create(dir.path().join("keyring.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let error = KeyringEntry::new("service-sentinel", "account")
+            .unwrap()
+            .set_password("value")
+            .unwrap_err();
+        let classified =
+            map_keyring_operation_error(&error, KeyringOperation::Write, "service-sentinel");
+        assert_eq!(classified.code(), "auth.keyring_platform_error");
+        assert_eq!(
+            classified.message(),
+            "keyring operation failed: write headless-env: another process holds the headless \
+             keyring store; try again when it has finished"
+        );
+    }
+
+    /// A store directory the system denies is reported with what to do, and
+    /// without the text of the I/O error.
+    #[test]
+    #[serial_test::serial]
+    fn a_denied_store_directory_names_the_owner_and_the_mode() {
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
+        let error = keyring_core::Error::PlatformFailure(Box::new(
+            stellar_agent_headless_keyring::store::StoreDirDenied(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "io-error-sentinel",
+            )),
+        ));
+        let classified =
+            map_keyring_operation_error(&error, KeyringOperation::Write, "service-sentinel");
+        assert_eq!(classified.code(), "auth.keyring_platform_error");
+        assert_eq!(
+            classified.message(),
+            "keyring operation failed: write no default store: the system denies this account \
+             access to the folder `headless-keyring` in the wallet's data directory; make the \
+             account the owner of the folder and its files, give the folder mode 0700, then try \
+             again"
         );
     }
 

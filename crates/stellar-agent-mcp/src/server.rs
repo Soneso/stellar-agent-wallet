@@ -4249,11 +4249,13 @@ reason = "operator review"
                     assert_eq!(missing["error"]["code"], "validation.business_id_required");
                     if authenticated {
                         // A failed sign-in authorizes, simulates and records no payment.
+                        // The challenge for another account (n = 0) is refused before the
+                        // mint; every later case uses one message authorization.
                         let intents = minted("soroban").len();
                         let control = &sep10.control;
                         *control.other_account.lock().unwrap() = Some([0x77; 32]);
                         for (n, code) in [
-                            "network.protected_authorization_refused",
+                            "identity.sep10_auth_failed",
                             "identity.sep10_auth_failed",
                             "identity.sep10_auth_failed",
                             "identity.sep10_auth_failed",
@@ -4280,12 +4282,15 @@ reason = "operator review"
                             let failed = value(&call_direct(&server, tool, failing).await);
                             assert_eq!(failed["error"]["code"], code, "{n}: {failed}");
                             if n == 0 {
-                                assert_eq!(
-                                    failed["error"]["message"],
-                                    "the authorization for this SEP-10 authentication was \
-                                     refused; no signed challenge was submitted"
+                                assert!(
+                                    failed["error"]["message"]
+                                        .as_str()
+                                        .unwrap()
+                                        .contains("it is for another account than requested"),
+                                    "{failed}"
                                 );
                                 assert_eq!(sep10.posts().await, 0);
+                                assert!(minted("message").is_empty());
                                 *control.other_account.lock().unwrap() = None;
                             }
                             assert!(!failed.to_string().contains("paymentSignature"));

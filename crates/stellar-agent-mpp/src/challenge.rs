@@ -752,8 +752,11 @@ fn validate_short_field(value: &str) -> Result<(), MppError> {
 }
 
 fn validate_long_field(value: &str) -> Result<(), MppError> {
-    if value.len() > MAX_LONG_FIELD_BYTES || value.bytes().any(|byte| byte.is_ascii_control()) {
+    if value.len() > MAX_LONG_FIELD_BYTES {
         return Err(input_too_large());
+    }
+    if value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(invalid_challenge());
     }
     Ok(())
 }
@@ -1008,6 +1011,9 @@ pub(crate) mod tests {
         cases.push((value, "mpp.input_too_large"));
         let mut value = request();
         value["externalId"] = Value::String("bad\nreference".to_owned());
+        cases.push((value, "mpp.challenge_invalid"));
+        let mut value = request();
+        value["externalId"] = Value::String("\n".repeat(MAX_LONG_FIELD_BYTES + 1));
         cases.push((value, "mpp.input_too_large"));
         for version in [
             Value::Null,
@@ -1188,7 +1194,8 @@ pub(crate) mod tests {
 
     #[test]
     fn enforces_digest_binding_for_http_and_mcp() {
-        let digest = "sha-256=YWJj";
+        let digest_of = |body: &[u8]| format!("sha-256={}", STANDARD.encode(Sha256::digest(body)));
+        let digest = &digest_of(b"body");
         let context = HttpRequestContext::new(
             "https://api.example.com",
             "POST",
@@ -1207,7 +1214,7 @@ pub(crate) mod tests {
         };
         assert!(select_and_validate(&http(digest), 1_700_000_000).is_ok());
         assert_eq!(
-            select_and_validate(&http("sha-256=eHl6"), 1_700_000_000)
+            select_and_validate(&http(&digest_of(b"another body")), 1_700_000_000)
                 .expect_err("mismatched digest")
                 .code(),
             "mpp.challenge_mismatch"

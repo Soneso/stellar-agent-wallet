@@ -1863,6 +1863,12 @@ pub(crate) mod tests {
         assert_eq!(absent.account_id, expected_absent.account_id);
         assert_eq!(absent.asset, expected_absent.asset);
         assert_eq!(absent.state, expected_absent.state);
+        assert!(
+            super::super::claim_trustline_observation(&address(9), &usdc_xdr(), None)
+                .unwrap()
+                .is_none(),
+            "the issuer holds no trustline"
+        );
         let mut wide_code = [0u8; 12];
         wide_code[..4].copy_from_slice(b"USDC");
         let wide = XdrAsset::CreditAlphanum12(AlphaNum12 {

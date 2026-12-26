@@ -274,7 +274,8 @@ The x402 payment tools report these mainnet refusals:
   (`wallet.clock_error`), and witness errors keep their codes. Other genuine
   payment-build failures use `x402.payment_build_failed`. Other identity
   failures keep their `identity.*` codes, such as `identity.sep10_auth_failed`
-  after a failed challenge submission.
+  after a failed challenge submission, or for a challenge that names another
+  account than the wallet requested.
 - `the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted`
   means the authenticated tool withheld the SEP-10 challenge.
 - `the mainnet authorization for this payment was refused; the payment payload was withheld`
@@ -398,6 +399,8 @@ Setup and policy cannot admit excluded signing surfaces.
 | `validation.protected_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
+| `sep10.challenge_request_mismatch` | The server's challenge names another account or memo than the wallet requested. Nothing is signed. The identity gate reports it as `identity.sep10_auth_failed`. Report it to the operator of the server. |
+| `sep10.network_passphrase_mismatch` | The server answers for another Stellar network. The identity gate reports it as `identity.sep10_auth_failed`. Check the profile's network and the `home_domain`. |
 | `sep10.protected_authorization_refused` | The authorized SEP-10 completion refuses before it submits a signed challenge. Report the refusal to the operator. |
 | `identity.protected_authorization_refused` | The identity gate reports `sep10.protected_authorization_refused` under this code. Report the refusal to the operator. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
@@ -576,7 +579,7 @@ transmission or exposure (invalidating the unconsumed authorization).
 | `claim.invalid_balance_id` | The balance id is not the 72-hex V0 form, the bare 64-hex hash, or a `B...` strkey. | Correct the id; it is checked before any request. |
 | `claim.balance_not_found` | No claimable balance exists for this id; it may be claimed or the id may be incorrect. | Verify the balance id and network. Do not retry an already claimed balance. |
 | `claim.not_claimant` | The source account is not a claimant on the balance. | Use a claimant account as the source. |
-| `claim.predicate_not_satisfied` | The claimant's predicate does not hold now; the message names the claimability window. | Retry inside the window. |
+| `claim.predicate_not_satisfied` | The claimant's predicate does not hold now; the message names the outer limits of the claimability window when they are known. | Retry inside the window. Do not retry when the message says that the conditions can never be met. |
 
 ## Submission codes (unresolved outcomes)
 
@@ -1182,6 +1185,12 @@ SEP-10/45 JWT, and returns the interactive URL, transaction id, and a hand-off
 note. The wallet never opens, scrapes, or follows the URL and transmits no KYC
 field.
 
+`anchor.sep24_invalid_interactive_url` means that the anchor returned an address
+that is not HTTPS or carries a user name or password. Do not open an address
+from another source instead; report the refusal to the anchor. When
+`handoff_note` names a host outside the anchor domain, the person confirms that
+host with the anchor before they enter data.
+
 Wire-contract note for anyone building the request the wallet relays: the
 interactive POST body must be sent as `application/json` (form-urlencoded is
 rejected by Anchor Platform with HTTP 500), and every value must be a JSON
@@ -1210,6 +1219,11 @@ MPP codes are closed and redacted. Input/selection failures include
 the approval again. A missing, expired, rejected or replaced approval returns
 `mpp.approval_invalid`. The same code covers a different transport, authority,
 target or simulated fee. Check the approval and prepared charge before proceeding.
+
+A commit that cannot read the latest ledger returns `mpp.simulation_failed`
+before it claims the authorization, so the authorization stays usable. A failed
+simulation after the claim returns the same code and leaves the charge
+`indeterminate`. Check the authorization status before you retry.
 
 `mpp.authorization_not_found` means no authorization matches the identifier
 you supplied, including on a profile that has never prepared a charge. It is a

@@ -506,7 +506,9 @@ described in [MCP tools](mcp-tools.md).
 
 Receipt observation does not prove settlement. Reconcile requires the lowercase
 transaction hash and verifies the exact envelope and payer authorization through
-RPC. Prune is audited, requires a bounded reason, retains indeterminate records,
+RPC. The outcome `failed` speaks about the named transaction, not about the
+charge. The server can still settle the charge with another transaction until the
+signature expires. Prune is audited, requires a bounded reason, retains indeterminate records,
 and removes only terminal markers older than 30 days.
 
 ---
@@ -590,6 +592,7 @@ stellar-agent trustline --from GABC...WXYZ --asset USDC --profile default
 Full and build modes prepare the preview and envelope, evaluate `stellar_claim`
 and check claimant membership, predicate, issued trustline, fee cap and spendable
 XLM in that order. Buying liabilities reduce the room left on the trustline.
+An issuer that claims its own asset needs no trustline.
 On standard testnet, a signed policy digest change between evaluation and
 recording blocks submission. Mainnet full mode requires feature-enabled authorization.
 Only standard testnet accepts `--build-only`, `--sign-only` and `--submit-only`.
@@ -618,9 +621,9 @@ decoded sign and submit stages check the cap and obtain an unvalued witness befo
 the signer and the send. Mainnet full claims check audit readiness before the
 witness and stage canonical consent after it succeeds. Other claim stages
 check audit readiness after witnessing. The full pipeline compares the
-source account, the complete claimable-balance record, and the trustline of an
-issued asset. Decoded stages compare the source account. The refusal codes
-and the `cross_check` field are those of `pay`.
+source account, the complete claimable-balance record, and, for an asset that
+the source does not issue, its trustline. Decoded stages compare the source
+account. The refusal codes and the `cross_check` field are those of `pay`.
 
 Canonical consent labels the balance ID, asset and amount as ledger-entry facts,
 and the claimant as the selected source in that entry.
@@ -2112,11 +2115,11 @@ Installs a toolset from a signed local `.tar.gz`. The publisher key must be in t
 | `--attestation-file <PATH>` | JSON `ToolsetAttestation` from the auditor tool; required for key-touching toolsets unless overridden |
 | `--auditor-trust-set <PATH>` | Auditor trust-set file (default `<toolsets_dir>/auditor-trust.txt`); distinct from the publisher set; an absent/empty set fails closed for key-touching toolsets |
 | `--override-attestation` | Bypass the attestation gate for a key-touching toolset (the only sanctioned bypass); installs with the key-touching capability inert; reports `"attestation":"overridden"` |
-| `--force` | Reinstall even if already installed |
-| `--allow-downgrade` | Allow installing an older version over a newer one (only with `--force`) |
+| `--force` | Reinstall even if already installed; also replaces a directory of the toolset's name that has no pin record |
+| `--allow-downgrade` | Allow installing an older version over a newer one, or over a pin record that is malformed or does not verify (only with `--force`) |
 | `--toolsets-dir <PATH>` | Override toolsets root |
 
-On success `data` carries `package`, `version`, and `attestation` (`"attested"` / `"overridden"` / `"not-required"`: the actual gate decision, not an inference from flags). Refusals (attestation-required, auditor-untrusted with no partial install, or any other install failure) carry `error.code` `toolsets.install_failed`, with the distinguishing detail in `error.message`; a keyring failure carries its keyring code. `--force` over a record that does not verify also needs `--allow-downgrade`, because the recorded version cannot be trusted for the downgrade check; uninstalling first is the plain path.
+On success `data` carries `package`, `version`, and `attestation` (`"attested"` / `"overridden"` / `"not-required"`: the actual gate decision, not an inference from flags). Refusals (attestation-required, auditor-untrusted with no partial install, or any other install failure) carry `error.code` `toolsets.install_failed`, with the distinguishing detail in `error.message`; a keyring failure carries its keyring code. `--force` over a record that is malformed or does not verify also needs `--allow-downgrade`, because the recorded version cannot be trusted for the downgrade check; uninstalling first is the plain path. A refused install leaves an installed version as it was. A file or a link of the toolset's name is never replaced: the refusal names its path, and the operator moves it away.
 
 ```bash
 stellar-agent toolsets install my-toolset@1.0.0 --file ./my-toolset-1.0.0.tar.gz \
@@ -2125,7 +2128,7 @@ stellar-agent toolsets install my-toolset@1.0.0 --file ./my-toolset-1.0.0.tar.gz
 
 ### `toolsets list [--toolsets-dir PATH]`
 
-Read-only. The canonical scriptable enumeration of installed toolsets and their capability-derived action lists (not parsed from `--help`). Reports `data.toolsets`. A toolset whose pin record does not verify under the installation's pin key is skipped with a warning; before the first install the list is empty.
+Read-only. The canonical scriptable enumeration of installed toolsets and their capability-derived action lists (not parsed from `--help`). Reports `data.toolsets`. A toolset whose pin record does not verify under the installation's pin key is skipped with a warning; before the first install the list is empty. A toolsets directory that cannot be examined answers `toolsets.list_failed`.
 
 ### `toolsets run <TOOLSET-NAME> <ACTION> [--toolsets-dir PATH]`
 

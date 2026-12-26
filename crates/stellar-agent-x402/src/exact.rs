@@ -922,9 +922,9 @@ impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
 ///   anything was signed: `simulation.divergence`,
 ///   `network.witness_unavailable`, or `network.rpc_credential_refused`.
 /// - [`X402Error::RpcSimulateFailed`]: a simulation request or answer failed
-///   a check of step 4, 5, or 8 other than the authorization checks, or the
-///   first answer held no result or more than one, or a signer public key
-///   could not be read. A failed request's detail carries the scrubbed network
+///   a check of step 4, 5, or 8 other than the authorization checks, or an
+///   answer held no result or more than one, or a signer public key could not
+///   be read. A failed request's detail carries the scrubbed network
 ///   error after a phase prefix.
 /// - [`X402Error::UnexpectedAuthEntries`]: the first simulation's
 ///   authorization is not the single unsigned payer entry for the built
@@ -1626,21 +1626,12 @@ async fn create_payment_inner<M: PaymentMode>(
 
     check_simulation_answer(&sim_response, &FIRST_SIMULATION, muxed_contract)?;
 
-    // Extract the auth entry containing the simulated nonce. The transfer is
-    // one host function call, so the answer holds exactly one result.
+    // Extract the auth entry containing the simulated nonce.
     let results =
         decode_simulation_results(&sim_response).map_err(|e| X402Error::RpcSimulateFailed {
             detail: format!("simulate results decode failed: {e}"),
         })?;
-    let [first_result] =
-        <[_; 1]>::try_from(results).map_err(|results: Vec<_>| X402Error::RpcSimulateFailed {
-            detail: if results.is_empty() {
-                "simulate returned no result entry"
-            } else {
-                "simulation returned more than one result"
-            }
-            .to_owned(),
-        })?;
+    let first_result = require_one_result(results, &FIRST_SIMULATION)?;
 
     // The answer decides what the payer would sign, so it is checked before
     // anything is signed: exactly the payer's unsigned entry, for exactly the
@@ -2243,6 +2234,10 @@ struct SimulationPhase {
     /// The transaction data embeds a resource fee outside
     /// `0..=min_resource_fee`.
     embedded_fee: &'static str,
+    /// The answer carries no result.
+    no_result: &'static str,
+    /// The answer carries more than one result.
+    several_results: &'static str,
 }
 
 /// The unsigned first simulation.
@@ -2261,6 +2256,8 @@ const FIRST_SIMULATION: SimulationPhase = SimulationPhase {
                        wallet does not restore them",
     embedded_fee: "the simulation's transaction data embeds a resource fee outside zero to its \
                    minimum resource fee",
+    no_result: "simulate returned no result entry",
+    several_results: "simulation returned more than one result",
 };
 
 /// The signed re-simulation.
@@ -2279,6 +2276,8 @@ const RESIMULATION: SimulationPhase = SimulationPhase {
                        this wallet does not restore them",
     embedded_fee: "the re-simulation's transaction data embeds a resource fee outside zero to \
                    its minimum resource fee",
+    no_result: "the re-simulation returned no result",
+    several_results: "the re-simulation returned more than one result",
 };
 
 /// Checks the parts of a simulation answer that precede its authorization, and
@@ -2660,20 +2659,43 @@ fn root_function_difference(
     None
 }
 
-/// Checks the authorization entries of the answer to the signed
-/// re-simulation.
-///
-/// The answer must carry a first result that decodes. Its authorization
-/// entries are either empty or equal to `signed`, entry for entry; an
-/// enforcing simulation returns the supplied entries unchanged. A missing or
-/// undecodable result is a failed simulation, never an empty authorization.
+/// Returns the one result of a simulation answer. The transfer is one host
+/// function call, so an honest answer holds exactly one.
 ///
 /// # Errors
 ///
-/// - [`X402Error::RpcSimulateFailed`]: the answer carries no result, or its
-///   results do not decode.
-/// - [`X402Error::UnexpectedAuthEntries`]: the first result's authorization
-///   entries are neither empty nor equal to `signed`.
+/// [`X402Error::RpcSimulateFailed`] when there is no result or more than one.
+fn require_one_result(
+    results: Vec<stellar_rpc_client::SimulateHostFunctionResult>,
+    phase: &SimulationPhase,
+) -> Result<stellar_rpc_client::SimulateHostFunctionResult, X402Error> {
+    <[_; 1]>::try_from(results)
+        .map(|[result]| result)
+        .map_err(|results| X402Error::RpcSimulateFailed {
+            detail: if results.is_empty() {
+                phase.no_result
+            } else {
+                phase.several_results
+            }
+            .to_owned(),
+        })
+}
+
+/// Checks the authorization entries of the answer to the signed
+/// re-simulation.
+///
+/// The answer must carry exactly one result, and it must decode. Its
+/// authorization entries are either empty or equal to `signed`, entry for
+/// entry; an enforcing simulation returns the supplied entries unchanged. A
+/// missing, additional or undecodable result is a failed simulation, never an
+/// empty authorization.
+///
+/// # Errors
+///
+/// - [`X402Error::RpcSimulateFailed`]: the answer carries no result or more
+///   than one, or its results do not decode.
+/// - [`X402Error::UnexpectedAuthEntries`]: the result's authorization entries
+///   are neither empty nor equal to `signed`.
 fn check_resimulation_auth(
     response: &stellar_rpc_client::SimulateTransactionResponse,
     signed: &[SorobanAuthorizationEntry],
@@ -2682,11 +2704,7 @@ fn check_resimulation_auth(
         decode_simulation_results(response).map_err(|_| X402Error::RpcSimulateFailed {
             detail: "the re-simulation results do not decode".to_owned(),
         })?;
-    let Some(result) = results.first() else {
-        return Err(X402Error::RpcSimulateFailed {
-            detail: "the re-simulation returned no result".to_owned(),
-        });
-    };
+    let result = require_one_result(results, &RESIMULATION)?;
     if !result.auth.is_empty() && result.auth.as_slice() != signed {
         return Err(unexpected_auth_entries(
             "the re-simulation returned authorization entries other than the signed entry",

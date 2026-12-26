@@ -303,8 +303,11 @@ pub(super) fn anchor_error_to_wire(
         ),
         AnchorError::Sep24UnexpectedResponseType { response_type } => (
             "anchor.sep24_unexpected_response_type",
-            format!("unexpected response type: {response_type:?}"),
+            format!("unexpected response type: {response_type}"),
         ),
+        AnchorError::Sep24InvalidInteractiveUrl { .. } => {
+            ("anchor.sep24_invalid_interactive_url", err.to_string())
+        }
         AnchorError::InvalidDirectUrl { detail } => ("anchor.invalid_direct_url", detail.clone()),
         // Non-exhaustive: catch-all for future variants.
         _ => ("anchor.error", format!("{err}")),
@@ -342,6 +345,44 @@ mod tests {
                 "enabled": true, "authentication_required": false, "fee_fixed": null,
                 "fee_percent": null, "min_amount": null, "max_amount": null
             } })
+        );
+    }
+
+    /// An anchor that names no features supports account creation, which is the
+    /// default of the standard.
+    #[test]
+    fn the_output_takes_the_default_of_an_absent_feature() {
+        let info: Sep6Info = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            build_sep6_output(&info)["features"],
+            json!({ "account_creation": true, "claimable_balances": false })
+        );
+    }
+
+    /// The refusals of an interactive answer carry their codes, and the type
+    /// the anchor chose appears quoted once.
+    #[test]
+    fn interactive_answer_refusals_map_to_their_codes() {
+        use stellar_agent_anchor::AnchorError;
+        assert_eq!(
+            anchor_error_to_wire(&AnchorError::Sep24InvalidInteractiveUrl {
+                detail: "must use https://".to_owned(),
+            }),
+            (
+                "anchor.sep24_invalid_interactive_url",
+                "the anchor returned an unusable address for the SEP-24 interactive page: \
+                 it must use https://"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            anchor_error_to_wire(&AnchorError::Sep24UnexpectedResponseType {
+                response_type: "\"other\"".to_owned(),
+            }),
+            (
+                "anchor.sep24_unexpected_response_type",
+                "unexpected response type: \"other\"".to_owned()
+            )
         );
     }
 

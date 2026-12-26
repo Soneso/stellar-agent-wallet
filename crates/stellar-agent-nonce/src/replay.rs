@@ -128,10 +128,10 @@ impl ReplayWindow {
     /// If `nonce` is already present, returns [`NonceError::Replayed`].
     /// Otherwise, inserts `nonce → expiry_unix_ms`.
     ///
-    /// In the production path this is called only by [`crate::NonceMint::verify`]
-    /// after successful HMAC verification.  It is also accessible to integration
-    /// tests that need to pre-populate the window must use the test-helper
-    /// wrapper.
+    /// Production code reaches this through [`crate::NonceMint::verify`] and
+    /// [`crate::NonceMint::record_verified_nonce`], after the HMAC
+    /// verification.  Integration tests that pre-populate the window use the
+    /// test-helper wrapper.
     ///
     /// # Errors
     ///
@@ -179,6 +179,10 @@ impl ReplayWindow {
     ///
     /// Call this periodically (e.g. before or after each verify) to bound
     /// memory usage.  It is safe to skip eviction if nonce throughput is low.
+    ///
+    /// The window accepts an evicted nonce again.  A caller therefore refuses
+    /// an expired nonce at `now_unix_ms` or later before it records one; see
+    /// [`crate::NonceMint::check_not_expired`].
     ///
     /// # Panics
     ///

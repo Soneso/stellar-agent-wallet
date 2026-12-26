@@ -1214,6 +1214,7 @@ const NESTED_CALLS_DETAIL: &str = "the simulated root invocation carries nested 
 const RESIMULATION_AUTH_DETAIL: &str =
     "the re-simulation returned authorization entries other than the signed entry";
 const RESIMULATION_NO_RESULT_DETAIL: &str = "the re-simulation returned no result";
+const RESIMULATION_SEVERAL_RESULTS_DETAIL: &str = "the re-simulation returned more than one result";
 const RESIMULATION_DECODE_DETAIL: &str = "the re-simulation results do not decode";
 
 // ── (a) The honest answer ────────────────────────────────────────────────────
@@ -1663,13 +1664,18 @@ async fn a_resimulation_with_an_extra_entry_is_refused() {
 }
 
 #[tokio::test]
-async fn a_resimulation_without_a_result_is_a_failed_simulation() {
-    let outcome = pay_with_resimulation(|_| answer_with_results(&serde_json::json!([]))).await;
-    assert_refused_after_resimulation(
-        &outcome,
-        "x402.rpc_simulate_failed",
-        RESIMULATION_NO_RESULT_DETAIL,
-    );
+async fn a_resimulation_without_exactly_one_result_is_a_failed_simulation() {
+    for (count, detail) in [
+        (0, RESIMULATION_NO_RESULT_DETAIL),
+        (2, RESIMULATION_SEVERAL_RESULTS_DETAIL),
+    ] {
+        let outcome = pay_with_resimulation(move |_| {
+            let result = serde_json::json!({ "auth": [], "xdr": void_xdr() });
+            answer_with_results(&vec![result; count].into())
+        })
+        .await;
+        assert_refused_after_resimulation(&outcome, "x402.rpc_simulate_failed", detail);
+    }
 }
 
 #[tokio::test]

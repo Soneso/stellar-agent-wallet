@@ -1,12 +1,12 @@
 //! `TOOLSET.md` parse pipeline.
 //!
-//! The public entry point is [`parse_toolset`].  It reads `TOOLSET.md` from the given
-//! toolset directory, splits the YAML frontmatter, drives the bounded iterative-event
-//! parse, validates all fields, and returns a typed [`Toolset`].
+//! [`parse_toolset_md`] takes the bytes of a `TOOLSET.md`, splits the YAML frontmatter,
+//! drives the bounded iterative-event parse, validates all fields, and returns a typed
+//! [`Toolset`].  [`parse_toolset`] reads the file from a toolset directory first.
 //!
 //! ## Parse pipeline
 //!
-//! 1. Read `TOOLSET.md` (256 KiB size cap before parse).
+//! 1. Refuse more than 256 KiB.
 //! 2. UTF-8 decode (non-UTF-8 → `NotUtf8`; never a panic).
 //! 3. Split the leading `---`-fenced frontmatter.
 //! 4. Drive the yaml-rust2 ITERATIVE event pull loop over the frontmatter string.
@@ -30,16 +30,22 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use stellar_agent_core::audit_log::verify::read_bounded;
+use stellar_agent_core::regular_file::{FinalLink, open_regular_file};
 use yaml_rust2::parser::{Event, Parser};
-use yaml_rust2::scanner::ScanError;
+use yaml_rust2::scanner::{ScanError, TScalarStyle};
 
 use crate::capability::{
     CAPABILITY_KEY, RESERVED_PREFIX, is_valid_token_char, parse_capability_value,
 };
 use crate::{CapabilitySet, ToolsetFormatError};
 
-/// Maximum `TOOLSET.md` file size in bytes before parse (256 KiB).
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// The file of a toolset directory that holds its manifest and instructions.
+pub const TOOLSET_MD_FILE_NAME: &str = "TOOLSET.md";
+
+/// Maximum `TOOLSET.md` file size in bytes (256 KiB), the limit of
+/// [`read_toolset_md`] and [`parse_toolset_md`].
+pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 /// Maximum YAML frontmatter nesting depth (both BLOCK and FLOW styles).
 ///
@@ -118,11 +124,41 @@ pub struct Toolset {
 /// Parse and validate a toolset directory.
 ///
 /// `dir` must be the path to a toolset DIRECTORY (not the `TOOLSET.md` file itself).
-/// The directory name is used for the `name == directory-name` check.
+/// Its `TOOLSET.md` is read with [`read_toolset_md`] and parsed with
+/// [`parse_toolset_md`] for the directory's name.
+///
+/// # Errors
+///
+/// Returns the first [`ToolsetFormatError`] of the read or the parse.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_toolsets::parse_toolset;
+/// use std::path::Path;
+///
+/// // The path must point to a directory whose name matches the toolset's `name`
+/// // field and which contains a valid `TOOLSET.md`.
+/// let dir = Path::new("tests/fixtures/valid-minimal/read-balance");
+/// match parse_toolset(dir) {
+///     Ok(toolset) => println!("parsed toolset: {}", toolset.name),
+///     Err(e) => eprintln!("parse error: {e}"),
+/// }
+/// ```
+pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    parse_toolset_md(&read_toolset_md(dir)?, dir_name)
+}
+
+/// Parse and validate the bytes of a `TOOLSET.md`.
+///
+/// `dir_name` is the name of the toolset directory the bytes belong to, for the
+/// `name == directory-name` check.  A caller that holds verified bytes parses
+/// them here, so a later change of the file on disk cannot reach the result.
 ///
 /// ## Parse pipeline
 ///
-/// 1. Read `TOOLSET.md` from `dir` (256 KiB size cap, UTF-8 only).
+/// 1. Refuse more than [`MAX_FILE_BYTES`] and bytes that are not UTF-8.
 /// 2. Split the leading `---` YAML frontmatter.
 /// 3. Parse the frontmatter with an ITERATIVE event pull loop (`Parser::next_token`,
 ///    no C-stack recursion; the parser's state machine uses an explicit heap
@@ -155,31 +191,25 @@ pub struct Toolset {
 /// # Examples
 ///
 /// ```
-/// use stellar_agent_toolsets::parse_toolset;
-/// use std::path::Path;
+/// use stellar_agent_toolsets::parse::parse_toolset_md;
 ///
-/// // The path must point to a directory whose name matches the toolset's `name`
-/// // field and which contains a valid `TOOLSET.md`.
-/// let dir = Path::new("tests/fixtures/valid-minimal/read-balance");
-/// match parse_toolset(dir) {
-///     Ok(toolset) => println!("parsed toolset: {}", toolset.name),
-///     Err(e) => eprintln!("parse error: {e}"),
-/// }
+/// let bytes = b"---\nname: read-balance\ndescription: Reads a balance.\n---\n\nBody.\n";
+/// let toolset = parse_toolset_md(bytes, "read-balance")?;
+/// assert!(toolset.capabilities.is_empty());
+/// # Ok::<(), stellar_agent_toolsets::ToolsetFormatError>(())
 /// ```
-pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
-    // Extract the directory name for the `name == dir-name` check.
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_owned();
-
-    // Step 1: size-cap then read.
-    let toolset_md_path = dir.join("TOOLSET.md");
-    let raw_bytes = read_size_capped(&toolset_md_path)?;
+pub fn parse_toolset_md(bytes: &[u8], dir_name: &str) -> Result<Toolset, ToolsetFormatError> {
+    // Step 1: size cap.
+    let size = bytes.len() as u64;
+    if size > MAX_FILE_BYTES {
+        return Err(ToolsetFormatError::ToolsetFileTooLarge {
+            size,
+            cap: MAX_FILE_BYTES,
+        });
+    }
 
     // Step 2: UTF-8 decode.
-    let content = std::str::from_utf8(&raw_bytes).map_err(|_| ToolsetFormatError::NotUtf8)?;
+    let content = std::str::from_utf8(bytes).map_err(|_| ToolsetFormatError::NotUtf8)?;
 
     // Step 3: split frontmatter from body.
     let (frontmatter_yaml, body) = split_frontmatter(content)?;
@@ -188,7 +218,7 @@ pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
     let fm = parse_frontmatter(frontmatter_yaml)?;
 
     // Step 6: field validation.
-    validate_name(&fm.name, &dir_name)?;
+    validate_name(&fm.name, dir_name)?;
     validate_description(&fm.description)?;
     if let Some(ref compat) = fm.compatibility {
         validate_compatibility(compat)?;
@@ -224,48 +254,30 @@ struct Frontmatter {
 
 // ── I/O helpers ───────────────────────────────────────────────────────────────
 
-/// Read a file after checking the size cap.
+/// Read the `TOOLSET.md` of the toolset directory `dir`.
 ///
-/// Returns `Err(ToolsetFileTooLarge)` if the file exceeds `MAX_FILE_BYTES`, or
-/// `Err(Io)` on any other I/O failure.
-fn read_size_capped(path: &Path) -> Result<Vec<u8>, ToolsetFormatError> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).map_err(|e| ToolsetFormatError::Io {
+/// The file must be a regular one, not a link, and hold at most
+/// [`MAX_FILE_BYTES`]. A FIFO at the path refuses without waiting.
+///
+/// # Errors
+///
+/// - [`ToolsetFormatError::ToolsetFileTooLarge`]: the file exceeds
+///   [`MAX_FILE_BYTES`].
+/// - [`ToolsetFormatError::Io`]: the file is missing, is no regular file, or
+///   cannot be read.
+pub fn read_toolset_md(dir: &Path) -> Result<Vec<u8>, ToolsetFormatError> {
+    let io_error = |e: std::io::Error| ToolsetFormatError::Io {
         detail: e.to_string(),
-    })?;
-
-    let metadata = file.metadata().map_err(|e| ToolsetFormatError::Io {
-        detail: e.to_string(),
-    })?;
-
-    let file_size = metadata.len();
-    if file_size > MAX_FILE_BYTES {
-        return Err(ToolsetFormatError::ToolsetFileTooLarge {
-            size: file_size,
+    };
+    let file = open_regular_file(&dir.join(TOOLSET_MD_FILE_NAME), FinalLink::Refuse)
+        .map_err(|e| io_error(e.into()))?;
+    match read_bounded(&file, MAX_FILE_BYTES).map_err(io_error)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(ToolsetFormatError::ToolsetFileTooLarge {
+            size: file.metadata().map_err(io_error)?.len(),
             cap: MAX_FILE_BYTES,
-        });
+        }),
     }
-
-    // Read at most MAX_FILE_BYTES + 1 bytes.  The +1 detects files that grew
-    // between the metadata call and the read (TOCTOU window narrowed by
-    // the read-limit, not eliminated; we still catch and refuse).
-    let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX) + 1;
-    let mut buf = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0).min(limit));
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| ToolsetFormatError::Io {
-            detail: e.to_string(),
-        })?;
-
-    if buf.len() > usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX) {
-        return Err(ToolsetFormatError::ToolsetFileTooLarge {
-            size: u64::try_from(buf.len()).unwrap_or(u64::MAX),
-            cap: MAX_FILE_BYTES,
-        });
-    }
-
-    Ok(buf)
 }
 
 // ── Frontmatter splitting ─────────────────────────────────────────────────────
@@ -364,7 +376,8 @@ fn find_closing_fence(s: &str) -> Option<usize> {
 /// - [`ToolsetFormatError::FrontmatterTooDeep`]: nesting depth > `MAX_DEPTH`.
 /// - [`ToolsetFormatError::YamlAnchorsForbidden`]: alias or anchored node event.
 /// - [`ToolsetFormatError::DuplicateKey`]: a key appears twice in any mapping.
-/// - [`ToolsetFormatError::MalformedFrontmatter`]: invalid YAML, a structured top-level key or multiple documents.
+/// - [`ToolsetFormatError::MalformedFrontmatter`]: invalid YAML, a structured top-level key, a
+///   `metadata` value that is no mapping, or multiple documents.
 /// - [`ToolsetFormatError::FieldMustBeText`]: a list or mapping in a text field.
 fn parse_frontmatter(yaml_str: &str) -> Result<Frontmatter, ToolsetFormatError> {
     let mut receiver = FrontmatterReceiver::new();
@@ -586,6 +599,22 @@ impl FrontmatterReceiver {
                         self.state = ReceiverState::TopLevelMapping {
                             current_key: Some(key),
                         };
+                    }
+
+                    // YAML's null, written or left out, declares no metadata. A
+                    // quoted or tagged text is a value of the wrong kind.
+                    (Some("metadata"), Event::Scalar(val, TScalarStyle::Plain, _, None))
+                        if matches!(val.as_str(), "" | "~" | "null") =>
+                    {
+                        self.state = ReceiverState::TopLevelMapping { current_key: None };
+                    }
+
+                    // Skipping any other value would install the toolset
+                    // without the capabilities its author declared.
+                    (Some("metadata"), Event::Scalar(_, _, _, _) | Event::SequenceStart(_, _)) => {
+                        self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                            detail: "metadata must be a mapping".to_owned(),
+                        });
                     }
 
                     (Some(key), Event::Scalar(val, _, _, _)) => {

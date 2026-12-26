@@ -40,7 +40,10 @@ use crate::{
     SelectedChallenge,
     credential::{CredentialOutput, build_credential},
     error::{MppError, MppErrorCode},
-    limits::{MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES, MIN_CHALLENGE_LIFETIME_SECS},
+    limits::{
+        MAX_CHALLENGE_LIFETIME_SECS, MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES,
+        MIN_CHALLENGE_LIFETIME_SECS,
+    },
 };
 
 /// RPC boundary used by the sponsored MPP flow.
@@ -55,6 +58,13 @@ pub trait SponsoredRpc: Send + Sync {
         &self,
         envelope: &TransactionEnvelope,
     ) -> Result<SimulateTransactionResponse, MppError>;
+
+    /// Reads the sequence of the latest ledger the endpoint knows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error [`Self::simulate`] returns for a failed request.
+    async fn latest_ledger(&self) -> Result<u32, MppError>;
 }
 
 /// Production [`SponsoredRpc`] backed by `stellar-rpc-client`.
@@ -85,6 +95,14 @@ impl SponsoredRpc for StellarSponsoredRpc {
         })
         .await
         .map_err(|_error| simulation_error())
+    }
+
+    async fn latest_ledger(&self) -> Result<u32, MppError> {
+        self.client
+            .get_latest_ledger()
+            .await
+            .map(|latest| latest.sequence)
+            .map_err(|_error| simulation_error())
     }
 }
 
@@ -310,9 +328,9 @@ pub async fn prepare_sponsored(
 ///
 /// # Errors
 ///
-/// Returns a stable MPP error on expiry, signer mismatch, signing failure,
-/// re-simulation failure or mutation, final envelope invariant failure, or
-/// credential construction failure.
+/// Returns a stable MPP error on expiry, a failed read of the latest ledger,
+/// signer mismatch, signing failure, re-simulation failure or mutation, final
+/// envelope invariant failure, or credential construction failure.
 pub async fn commit_sponsored(
     prepared: PreparedSponsoredCharge,
     now_unix: i64,
@@ -320,10 +338,57 @@ pub async fn commit_sponsored(
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
 ) -> Result<CredentialOutput, MppError> {
-    commit_sponsored_staged(prepared, now_unix, network_passphrase, signer, rpc)
-        .await
-        .map(|(credential, _)| credential)
-        .map_err(|(error, _stage)| error)
+    require_testnet(network_passphrase)?;
+    let (latest_ledger, remaining_secs) =
+        latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
+    commit_sponsored_staged(
+        prepared,
+        latest_ledger,
+        remaining_secs,
+        network_passphrase,
+        signer,
+        rpc,
+    )
+    .await
+    .map(|(credential, _)| credential)
+    .map_err(|(error, _stage)| error)
+}
+
+/// Reads the ledger from which the signature of `prepared` counts its
+/// lifetime, and returns it with the seconds that remain until the challenge
+/// expires. A challenge that is too close to its expiry refuses without a
+/// request.
+///
+/// The seconds are at most [`MAX_CHALLENGE_LIFETIME_SECS`]. A clock that was
+/// set back after the preparation shows more, and the signature would outlive
+/// every challenge the wallet accepts.
+///
+/// # Errors
+///
+/// Returns `mpp.challenge_expired` when less than
+/// [`MIN_CHALLENGE_LIFETIME_SECS`] remain, `mpp.state_unavailable` when the
+/// remaining time is out of range, and the error of
+/// [`SponsoredRpc::latest_ledger`].
+pub(crate) async fn latest_ledger_for_commit(
+    prepared: &PreparedSponsoredCharge,
+    now_unix: i64,
+    rpc: &(dyn SponsoredRpc + Send + Sync),
+) -> Result<(u32, i64), MppError> {
+    let remaining = prepared
+        .selected
+        .effective_expires_at()
+        .checked_sub(now_unix)
+        .ok_or_else(MppError::state_unavailable)?;
+    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
+        return Err(MppError::new(
+            MppErrorCode::ChallengeExpired,
+            "challenge is expired or too close to expiry",
+        ));
+    }
+    Ok((
+        rpc.latest_ledger().await?,
+        remaining.min(MAX_CHALLENGE_LIFETIME_SECS),
+    ))
 }
 
 /// Which side of the signed re-simulation send a [`commit_sponsored`] error
@@ -366,11 +431,17 @@ fn at(stage: CommitStage) -> impl FnOnce(MppError) -> (MppError, CommitStage) {
     move |error| (error, stage)
 }
 
-/// [`commit_sponsored`], returning each error with the [`CommitStage`] it
-/// arose in.
+/// [`commit_sponsored`] after its ledger read, returning each error with the
+/// [`CommitStage`] it arose in.
+///
+/// `latest_ledger` and `remaining_secs` come from
+/// [`latest_ledger_for_commit`]. The signature counts its lifetime from this
+/// ledger, or from the ledger of the preparation when that one is later,
+/// because an endpoint can lag behind its own earlier answer.
 pub(crate) async fn commit_sponsored_staged(
     mut prepared: PreparedSponsoredCharge,
-    now_unix: i64,
+    latest_ledger: u32,
+    remaining_secs: i64,
     network_passphrase: &str,
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
@@ -379,21 +450,6 @@ pub(crate) async fn commit_sponsored_staged(
 
     // ── Before the sign call ─────────────────────────────────────────────────
     require_testnet(network_passphrase).map_err(at(PreSigning))?;
-    let remaining = prepared
-        .selected
-        .effective_expires_at()
-        .checked_sub(now_unix)
-        .ok_or_else(|| (MppError::state_unavailable(), PreSigning))?;
-    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
-        return Err((
-            MppError::new(
-                MppErrorCode::ChallengeExpired,
-                "challenge is expired or too close to expiry",
-            ),
-            PreSigning,
-        ));
-    }
-
     let signer_key = signer
         .public_key()
         .await
@@ -402,7 +458,8 @@ pub(crate) async fn commit_sponsored_staged(
         return Err((MppError::signing_failed(), PreSigning));
     }
     let expiration_ledger =
-        compute_expiration_ledger(prepared.latest_ledger, remaining).map_err(at(PreSigning))?;
+        compute_expiration_ledger(prepared.latest_ledger.max(latest_ledger), remaining_secs)
+            .map_err(at(PreSigning))?;
     let nonce = match &mut prepared.auth_entry.credentials {
         SorobanCredentials::Address(credentials) => {
             credentials.signature_expiration_ledger = expiration_ledger;
@@ -826,10 +883,7 @@ pub(crate) mod tests {
     use stellar_xdr::{SorobanAddressCredentials, SorobanAuthorizedInvocation};
 
     use super::*;
-    use crate::{
-        ChallengeInput, HttpRequestContext, limits::MAX_CHALLENGE_LIFETIME_SECS,
-        select_and_validate,
-    };
+    use crate::{ChallengeInput, HttpRequestContext, select_and_validate};
 
     const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
     const RECIPIENT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -889,24 +943,41 @@ pub(crate) mod tests {
     }
     const TRANSACTION_DATA: &str = "AAAAAAAAAAIAAAAGAAAAAcwD/nT9D7Dc2LxRdab+2vEUF8B+XoN7mQW21oxPT8ALAAAAFAAAAAEAAAAHy8vNUZ8vyZ2ybPHW0XbSrRtP7gEWsJ6zDzcfY9P8z88AAAABAAAABgAAAAHMA/50/Q+w3Ni8UXWm/trxFBfAfl6De5kFttaMT0/ACwAAABAAAAABAAAAAgAAAA8AAAAHQ291bnRlcgAAAAASAAAAAAAAAAAg4dbAxsGAGICfBG3iT2cKGYQ6hK4sJWzZ6or1C5v6GAAAAAEAHfKyAAAFiAAAAIgAAAAAAAAAAw==";
 
+    /// The nonce a simulation assigns to the payment entry of a fixture.
+    pub(crate) const SIMULATED_NONCE: i64 = 7;
+
+    /// The latest ledger in every simulation answer of [`DeterministicRpc`].
+    pub(crate) const PREPARED_LEDGER: u32 = 1000;
+
     pub(crate) struct DeterministicRpc {
         calls: AtomicUsize,
+        nonce: i64,
         payer: ScAddress,
         /// The simulation, counted from 1, whose field takes the value.
         edited: Option<(usize, &'static str, String)>,
+        /// The latest ledger, or `None` for a read that fails.
+        pub(crate) latest_ledger: Option<u32>,
+        ledger_reads: AtomicUsize,
     }
 
     impl DeterministicRpc {
         fn new(payer: &str) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                nonce: SIMULATED_NONCE,
                 payer: payer_sc_address(payer).expect("payer"),
                 edited: None,
+                latest_ledger: Some(PREPARED_LEDGER),
+                ledger_reads: AtomicUsize::new(0),
             }
         }
 
         pub(crate) fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn ledger_read_count(&self) -> usize {
+            self.ledger_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -935,7 +1006,7 @@ pub(crate) mod tests {
                 let entry = SorobanAuthorizationEntry {
                     credentials: SorobanCredentials::Address(SorobanAddressCredentials {
                         address: self.payer.clone(),
-                        nonce: 7,
+                        nonce: self.nonce,
                         signature_expiration_ledger: 0,
                         signature: ScVal::Void,
                     }),
@@ -959,7 +1030,7 @@ pub(crate) mod tests {
                     "auth": auth,
                     "xdr": ScVal::Void.to_xdr_base64(Limits::none()).map_err(|_| simulation_error())?
                 }],
-                "latestLedger": 1000
+                "latestLedger": PREPARED_LEDGER
             });
             if let Some((edited, field, value)) = &self.edited
                 && *edited == simulation
@@ -967,6 +1038,11 @@ pub(crate) mod tests {
                 response[field] = value.as_str().into();
             }
             serde_json::from_value(response).map_err(|_| simulation_error())
+        }
+
+        async fn latest_ledger(&self) -> Result<u32, MppError> {
+            self.ledger_reads.fetch_add(1, Ordering::SeqCst);
+            self.latest_ledger.ok_or_else(simulation_error)
         }
     }
 
@@ -1074,9 +1150,23 @@ pub(crate) mod tests {
         SoftwareSigningKey,
         DeterministicRpc,
     ) {
+        prepared_fixture_with_nonce(selected, SIMULATED_NONCE).await
+    }
+
+    pub(crate) async fn prepared_fixture_with_nonce(
+        selected: SelectedChallenge,
+        nonce: i64,
+    ) -> (
+        PreparedSponsoredCharge,
+        SoftwareSigningKey,
+        DeterministicRpc,
+    ) {
         let signer = SoftwareSigningKey::new_from_bytes([1; 32]);
         let payer = signer.public_key().await.expect("public key").to_string();
-        let rpc = DeterministicRpc::new(&payer);
+        let rpc = DeterministicRpc {
+            nonce,
+            ..DeterministicRpc::new(&payer)
+        };
         let prepared = prepare_sponsored(selected, &payer, TESTNET_PASSPHRASE, &rpc)
             .await
             .expect("prepare fixture");
@@ -1130,6 +1220,83 @@ pub(crate) mod tests {
         .expect_err("mainnet must be refused");
         assert_eq!(error.code(), "mpp.network_forbidden");
         assert_eq!(rpc.calls.load(Ordering::SeqCst), 0);
+
+        let (prepared, signer, rpc) = prepared_fixture(1_700_000_000).await;
+        let error = commit_sponsored(
+            prepared,
+            1_700_000_001,
+            "Public Global Stellar Network ; September 2015",
+            &signer,
+            &rpc,
+        )
+        .await
+        .expect_err("a mainnet commit must be refused");
+        assert_eq!(error.code(), "mpp.network_forbidden");
+        assert_eq!(rpc.ledger_read_count(), 0);
+    }
+
+    /// The signature counts its lifetime from the later of the ledger read at
+    /// the commit and the ledger of the preparation.
+    #[tokio::test]
+    async fn the_signature_lifetime_counts_from_the_later_ledger() {
+        let now = 1_700_000_000;
+        for (read, base) in [
+            (PREPARED_LEDGER + 48, PREPARED_LEDGER + 48),
+            (PREPARED_LEDGER - 1, PREPARED_LEDGER),
+        ] {
+            let (prepared, signer, mut rpc) = prepared_fixture_expiring(now, now + 300).await;
+            rpc.latest_ledger = Some(read);
+            let CredentialOutput::Http { authorization } =
+                commit_sponsored(prepared, now + 240, TESTNET_PASSPHRASE, &signer, &rpc)
+                    .await
+                    .expect("commit")
+            else {
+                panic!("HTTP challenge must produce HTTP credential")
+            };
+            // 60 of the 300 seconds remain: 12 ledgers.
+            assert_eq!(signed_expiration(&authorization), base + 12);
+        }
+    }
+
+    /// With a clock one hour before the preparation, the signature lives as
+    /// long as the longest challenge and no longer.
+    #[tokio::test]
+    async fn a_clock_set_back_does_not_extend_the_signature_lifetime() {
+        let now = 1_700_000_000;
+        let (prepared, signer, rpc) = prepared_fixture(now).await;
+        let CredentialOutput::Http { authorization } =
+            commit_sponsored(prepared, now - 3_600, TESTNET_PASSPHRASE, &signer, &rpc)
+                .await
+                .expect("commit")
+        else {
+            panic!("HTTP challenge must produce HTTP credential")
+        };
+        assert_eq!(
+            signed_expiration(&authorization),
+            compute_expiration_ledger(PREPARED_LEDGER, MAX_CHALLENGE_LIFETIME_SECS)
+                .expect("ledger in range")
+        );
+    }
+
+    /// The signature expiration ledger of the entry in an HTTP credential.
+    pub(crate) fn signed_expiration(authorization: &str) -> u32 {
+        let credential = crate::credential::tests::decode_authorization(authorization);
+        let transaction = credential["payload"]["transaction"]
+            .as_str()
+            .expect("transaction credential");
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
+                .expect("payment envelope")
+        else {
+            panic!("v1 envelope")
+        };
+        let OperationBody::InvokeHostFunction(host) = &envelope.tx.operations[0].body else {
+            panic!("contract invocation")
+        };
+        let SorobanCredentials::Address(credentials) = &host.auth[0].credentials else {
+            panic!("address credentials")
+        };
+        credentials.signature_expiration_ledger
     }
 
     /// The decoded [`TRANSACTION_DATA`].
@@ -1198,10 +1365,16 @@ pub(crate) mod tests {
             let edited = |simulation| Some((simulation, field, value.to_owned()));
             let (prepared, signer, mut rpc) = prepared_fixture(now).await;
             rpc.edited = edited(2);
-            let (error, stage) =
-                commit_sponsored_staged(prepared, now + 1, TESTNET_PASSPHRASE, &signer, &rpc)
-                    .await
-                    .expect_err("the re-simulation must be refused");
+            let (error, stage) = commit_sponsored_staged(
+                prepared,
+                PREPARED_LEDGER,
+                MAX_CHALLENGE_LIFETIME_SECS,
+                TESTNET_PASSPHRASE,
+                &signer,
+                &rpc,
+            )
+            .await
+            .expect_err("the re-simulation must be refused");
             assert_eq!(error.code(), "mpp.simulation_failed", "{field} {value}");
             assert_eq!(stage, CommitStage::Resimulation, "{field} {value}");
 

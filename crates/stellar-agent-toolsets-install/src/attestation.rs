@@ -38,8 +38,8 @@
 //! loaded from a SEPARATE file via a SEPARATE argument, with no implicit
 //! publisher→auditor bridge.
 //!
-//! An absent or empty auditor trust set → `TrustSetEmpty` → for a key-touching
-//! toolset → `AttestationRequired` (fail-closed).
+//! An absent or empty auditor trust set refuses a key-touching toolset with
+//! `TrustSetEmpty` (fail-closed).
 //!
 //! ## Capability binding
 //!
@@ -59,8 +59,8 @@ use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 
 use stellar_agent_toolsets::CapabilitySet;
 
-use crate::ToolsetInstallError;
 use crate::signature::push_len_prefixed;
+use crate::{AUDITOR_TRUST_SET_FILE_NAME, ToolsetInstallError};
 
 // ── Hex serde helpers for fixed-size byte arrays ──────────────────────────────
 //
@@ -326,14 +326,12 @@ pub fn check_auditor_trusted(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: trust-set file cannot be opened or read.
+/// - [`ToolsetInstallError::Io`]: trust-set file is no regular file, or cannot be
+///   opened or read.
 /// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
 /// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or duplicate.
 pub fn load_auditor_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
-    // Delegates to the shared file-read helper in signature.rs; the "auditor"
-    // label names the file kind in every `TrustSetMalformed` detail (size cap,
-    // malformed line, duplicate key); it never selects a file.
-    crate::signature::load_trust_set_file(path, "auditor")
+    crate::signature::load_trust_set_file(path, "auditor", AUDITOR_TRUST_SET_FILE_NAME)
 }
 
 #[cfg(test)]

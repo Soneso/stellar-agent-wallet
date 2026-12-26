@@ -495,9 +495,9 @@ impl NonceMint {
     /// the platform).  On Linux with a D-Bus keyring the call can take tens to
     /// hundreds of milliseconds.  Callers running inside a Tokio async context
     /// MUST wrap this call in `tokio::task::spawn_blocking` to avoid blocking
-    /// the async executor.  The MCP simulate handlers call `mint` directly because
-    /// the simulate tools are not on the Tokio hot path; the internal
-    /// implementation stays synchronous because keyring backends are synchronous.
+    /// the async executor, as the MCP simulate handlers do through
+    /// `tools/common.rs::mint_nonce`.  The implementation stays synchronous
+    /// because keyring backends are synchronous.
     ///
     /// # Errors
     ///
@@ -704,18 +704,18 @@ impl NonceMint {
     ///
     /// 1. Calling this method (with keyring I/O) OUTSIDE the replay-window lock
     ///    and INSIDE `tokio::task::spawn_blocking` to avoid blocking the executor.
-    /// 2. On `Ok`, acquiring the replay window lock and calling
-    ///    [`ReplayWindow::evict_expired`] then
-    ///    [`NonceMint::record_verified_nonce`] to complete the TOCTOU-bounded
-    ///    replay check.
+    /// 2. On `Ok`, acquiring the replay window lock, reading the clock, and
+    ///    calling [`NonceMint::check_not_expired`], then
+    ///    [`ReplayWindow::evict_expired`] with the same reading, then
+    ///    [`NonceMint::record_verified_nonce`].
     ///
-    /// # TOCTOU note
+    /// # Between this call and the lock
     ///
-    /// There is a narrow window between this call and the subsequent `record`
-    /// where a concurrent request could complete with the same nonce.  That
-    /// concurrent request would also pass `verify_hmac_only` but fail `record`
-    /// with `Replayed`.  The overall nonce correctness guarantee is maintained
-    /// because a replayed nonce never produces two committed transactions.
+    /// Two requests with one nonce can both pass this method.  The first to
+    /// record the nonce wins, and the other fails with `Replayed`.  Time also
+    /// passes: another request can evict the consumed nonce once it expires.
+    /// The second expiry check under the lock refuses the nonce then, so it
+    /// never yields two committed transactions.
     /// The tag covers the salt, so a copy of a consumed nonce with any byte
     /// changed fails here with `HmacMismatch` and never reaches `record`.
     ///
@@ -771,16 +771,26 @@ impl NonceMint {
         Ok(())
     }
 
-    /// Checks expiry (`now < expiry`) and chain binding before key load.
+    /// Refuses a nonce whose lifetime has ended at `now_unix_ms`.
+    ///
+    /// # Errors
+    ///
+    /// [`NonceError::Expired`] if `now_unix_ms >= expiry_unix_ms`.
+    pub fn check_not_expired(expiry_unix_ms: u64, now_unix_ms: u64) -> Result<(), NonceError> {
+        if now_unix_ms >= expiry_unix_ms {
+            return Err(NonceError::Expired);
+        }
+        Ok(())
+    }
+
+    /// Checks expiry and chain binding before key load.
     fn check_expiry_and_chain(
         &self,
         expiry_unix_ms: u64,
         now_unix_ms: u64,
         chain_id: &str,
     ) -> Result<(), NonceError> {
-        if now_unix_ms >= expiry_unix_ms {
-            return Err(NonceError::Expired);
-        }
+        Self::check_not_expired(expiry_unix_ms, now_unix_ms)?;
 
         if chain_id != self.chain_id {
             return Err(NonceError::ChainMismatch {
@@ -828,8 +838,9 @@ impl NonceMint {
     ///
     /// For async callers that run keyring/HMAC work outside the replay-window
     /// lock. Callers must invoke this only after `verify_hmac_only` returns
-    /// `Ok(())` for the same `nonce`, envelope, expiry, tool, chain, and
-    /// timestamp tuple.
+    /// `Ok(())` for the same `nonce`, envelope, expiry, tool, and chain, and
+    /// after [`NonceMint::check_not_expired`] accepts the expiry under the
+    /// replay-window lock.
     ///
     /// # Errors
     ///

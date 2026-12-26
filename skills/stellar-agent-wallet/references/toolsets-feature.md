@@ -150,13 +150,17 @@ replaces those checks.
 `TOOLSET.md` is parsed as fully untrusted input, independent of any signature
 check:
 
+- `TOOLSET.md` must be a regular file; a link, a named pipe, or a device is refused
+  without waiting.
 - 256 KiB file-size cap before parse; non-UTF-8 is rejected, never a panic.
 - YAML anchors and aliases are refused at the event level before any tree is
   built (billion-laughs / alias-bomb defense).
 - Nesting depth is bounded at 8 for both block and flow styles via an iterative
   event pull loop.
 - Duplicate mapping keys are refused (viewer-vs-parser confusion defense).
-- A `metadata` value that is a list or mapping rather than a string is refused.
+- A `metadata` field that is a text or a list rather than a mapping is refused. A key
+  without a value, `~`, or `null` counts as absent.
+- A value inside `metadata` that is a list or mapping rather than a string is refused.
 - Any other `metadata` key beginning with the reserved prefix `stellar-agent-`
   (other than `stellar-agent-capabilities`) is refused.
 
@@ -178,14 +182,20 @@ Install pipeline:
    preimage is the locally recomputed digest, not a caller-supplied value, which
    closes the hash-substitution attack.
 5. Safe-extract the tar into a staging directory: per-entry type checks, lexical
-   containment, no-follow writes, ASCII-only entry names, entry-count and size
+   containment, no-follow writes, printable ASCII entry names, entry-count and size
    bounds. The extractor never calls `tar::Archive::unpack`.
-6. Parse and validate `TOOLSET.md` from the staging directory; roll back on
-   failure.
+6. Parse and validate the `TOOLSET.md` bytes of the verified package, not the file
+   in the staging directory; roll back on failure.
 7. Cross-check that the parsed `name` equals the package name.
 8. Run the attestation gate for key-touching toolsets.
-9. Atomically rename staging into place and write the pin record, authenticated
-   under the installation's pin key.
+9. Write the pin record, authenticated under the installation's pin key, into the
+   staged package.
+10. Move an installed version aside, move the staged package into place, and
+    remove the old version.
+
+A refusal in steps 1 to 9 leaves an installed version as it was, also with
+`--force`. When the new version cannot move into place, the old one moves back.
+When that fails too, the old version is kept and the error names its path.
 
 Install, forced reinstall, and uninstall hold the toolsets directory lock
 (`.toolsets.lock`) exclusively. The gated resolver holds the same lock shared.
@@ -208,7 +218,7 @@ lifetime. The restored state is one the operator installed.
 A toolset that declares either one requires a `ToolsetAttestation` signed by an auditor key in a **separate** auditor
 trust set (`auditor-trust.txt`), distinct from the publisher trust set
 (`trust.txt`). The gate fires after the `name == package` identity cross-check
-and before the atomic rename. It checks the attestation's `package`, `version`,
+and before the package moves into place. It checks the attestation's `package`, `version`,
 `shasum`, and `capabilities` against the verified package, confirms the auditor
 key is trusted, and `verify_strict`-checks the auditor signature over a
 domain-separated, length-prefixed preimage binding the capability tokens in
@@ -239,7 +249,7 @@ mandatory SHA-256 digest of the installed `TOOLSET.md`. The record is
 the installation's pin key. A record that does not verify (edited, written under
 another key, or carrying no authentication tag) grants nothing and
 refuses with `toolset.pin_unverifiable`; the operator uninstalls the toolset and
-installs it again.
+installs it again, or installs it with `--force --allow-downgrade`.
 
 The capability-source invariant: the install gate and the attestation preimage
 read capabilities from the parse of the signature-verified package. Every
@@ -452,8 +462,8 @@ Positional: `<PKG@VERSION>`: `<name>@<version>`, e.g. `balance-reporter@1.0.0`.
 | `--publisher <G-STRKEY>` | Publisher ed25519 public key as a Stellar G-strkey. | Required | none |
 | `--trust-set <PATH>` | Publisher trust-set file. | Optional | `<toolsets_dir>/trust.txt` |
 | `--toolsets-dir <PATH>` | Toolsets root override. | Optional | OS-conventional toolsets dir |
-| `--force` | Reinstall even if already installed. | Optional | `false` |
-| `--allow-downgrade` | Allow installing an older version (only effective with `--force`). | Optional | `false` |
+| `--force` | Reinstall even if already installed. Also replaces a directory of the toolset's name that has no pin record. A file or a link of that name is never replaced. | Optional | `false` |
+| `--allow-downgrade` | Allow installing an older version, or replacing a pin record that is malformed or does not verify (only effective with `--force`). | Optional | `false` |
 | `--attestation-file <PATH>` | JSON `ToolsetAttestation` file; required for key-touching toolsets unless overridden. | Optional | none |
 | `--auditor-trust-set <PATH>` | Auditor trust-set file (distinct from the publisher trust set). | Optional | `<toolsets_dir>/auditor-trust.txt` |
 | `--override-attestation` | Bypass the attestation gate for key-touching toolsets; the only sanctioned bypass. | Optional | `false` |

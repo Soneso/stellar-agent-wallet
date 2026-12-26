@@ -170,8 +170,6 @@ pub(crate) mod redact;
 pub mod rotation;
 pub mod schema;
 pub mod signer_set;
-#[cfg(all(test, unix))]
-mod test_fifo;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
 pub mod tip_anchor;

@@ -12,13 +12,13 @@
 //! do). Mutations are serialised ACROSS PROCESSES by an exclusive OS
 //! lock on a sidecar file (see `acquire_store_lock`), so a long-lived MCP
 //! server writing (e.g. an HMAC-key rotation) cannot silently discard a
-//! concurrent CLI enrollment's write, or vice versa. Reads take no lock: the
-//! atomic rename guarantees a reader sees a complete former or current
-//! file.
+//! concurrent CLI enrollment's write, or vice versa. A read takes no lock,
+//! except the one that rewrites an unbound DPAPI entry: the atomic rename
+//! guarantees a reader sees a complete former or current file.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -343,6 +343,25 @@ impl std::fmt::Debug for StoreLock {
     }
 }
 
+/// Another process held the store lock for the whole time a write waited for
+/// it. Carried in `keyring_core::Error::PlatformFailure`, so a caller can tell
+/// it from a damaged store by downcast.
+#[derive(Debug, thiserror::Error)]
+#[error("another process holds the headless keyring store; try again when it has finished")]
+pub struct StoreBusy;
+
+/// The system refused to open the store directory or to close it to other
+/// accounts: it belongs to another account, or its owner lacks the read
+/// permission. The I/O error, kept as the source, is the same for both.
+/// Carried like [`StoreBusy`].
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the system denies this account access to the folder `headless-keyring` in the wallet's data \
+     directory; make the account the owner of the folder and its files, give the folder mode 0700, \
+     then try again"
+)]
+pub struct StoreDirDenied(#[source] pub io::Error);
+
 /// Bound on lock-acquisition retries in `acquire_store_lock` (40 x 50ms =
 /// a nominal 2s), sized for the store's write pattern: enrollments and
 /// rotations are one-shot operator actions, so genuine contention is brief.
@@ -361,18 +380,17 @@ const STORE_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_mi
 ///
 /// The returned guard explicitly unlocks on drop; process death also releases
 /// the lock. A leftover `.lock` file is inert (the lock lives on the
-/// open handle, not on the file's existence). Reads take no lock: the atomic
-/// rename guarantees a reader sees a complete former or current file.
+/// open handle, not on the file's existence).
+///
+/// # Errors
+///
+/// `PlatformFailure` with [`StoreBusy`] when the lock stays held, with
+/// [`StoreDirDenied`] when the system denies access to an existing directory,
+/// or with the I/O error when the directory or the lock file cannot be created,
+/// opened, or narrowed to the owner for another reason.
 fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
-    let lock_path = sidecar_path(path, "lock");
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
+    ensure_store_dir(path)?;
+    let file = open_lock_file(&sidecar_path(path, "lock"))
         .map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
     for attempt in 0..STORE_LOCK_RETRY_ATTEMPTS {
         if attempt > 0 {
@@ -386,9 +404,7 @@ fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
             }
         }
     }
-    Err(corrupt_store_error(
-        "headless keyring store is locked by another process; retry once it finishes",
-    ))
+    Err(KcError::PlatformFailure(Box::new(StoreBusy)))
 }
 
 /// The sidecar `<name>.<suffix>` beside the store file at `path`, with
@@ -401,15 +417,130 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{name}.{suffix}"))
 }
 
-/// Unix mode of the store file: read and write for the owner only (POSIX
-/// `S_IRUSR | S_IWUSR`), since the file holds sealed secrets.
+/// Unix mode of the store file and its sidecars: read and write for the owner
+/// only (POSIX `S_IRUSR | S_IWUSR`). The store holds sealed secrets, and an
+/// account that can open the lock file can hold the lock.
 #[cfg(unix)]
 const STORE_FILE_MODE: u32 = 0o600;
+
+/// Unix mode of the directory of the store file: access for the owner only
+/// (POSIX `S_IRWXU`), so no other account reaches the store or its lock.
+#[cfg(unix)]
+const STORE_DIR_MODE: u32 = 0o700;
+
+/// The permission bits of a Unix mode, including set-user-ID, set-group-ID and
+/// sticky. `st_mode` holds the file type above them.
+#[cfg(unix)]
+const PERMISSION_BITS: u32 = 0o7777;
+
+/// Creates the directory of the store file at `path`. On Unix only the owner
+/// can enter it, and `narrow_store_dir` treats an existing one. Its parents
+/// get the default mode when they are missing and stay as they are otherwise.
+///
+/// # Errors
+///
+/// `PlatformFailure` with [`StoreDirDenied`] when the system denies access to
+/// an existing directory, or with the I/O error.
+fn ensure_store_dir(path: &Path) -> KcResult<()> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
+        }
+        match fs::DirBuilder::new().mode(STORE_DIR_MODE).create(dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                narrow_store_dir(dir).map_err(store_dir_error)
+            }
+            created => created.map_err(|e| KcError::PlatformFailure(Box::new(e))),
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir).map_err(|e| KcError::PlatformFailure(Box::new(e)))
+}
+
+/// Narrows the existing store directory `dir` to [`STORE_DIR_MODE`]. A link
+/// stays as it is: the user chose its target and may share it with other
+/// programs, which would lose their access.
+#[cfg(unix)]
+fn narrow_store_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        return Ok(());
+    }
+    // A link that replaces the directory after the check is refused.
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    narrow_mode(&dir, STORE_DIR_MODE)
+}
+
+/// The error of an existing store directory that cannot be opened or narrowed:
+/// [`StoreDirDenied`] for a refused permission, else the I/O error itself.
+#[cfg(unix)]
+fn store_dir_error(error: io::Error) -> KcError {
+    KcError::PlatformFailure(if error.kind() == io::ErrorKind::PermissionDenied {
+        Box::new(StoreDirDenied(error))
+    } else {
+        Box::new(error)
+    })
+}
+
+/// Opens the lock file at `path` for writing, creating it when it is missing.
+/// On Unix an existing one that is a link is refused, and a mode wider than
+/// [`STORE_FILE_MODE`] is narrowed.
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    match create_store_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        created => return created,
+    }
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    narrow_mode(&file, STORE_FILE_MODE)?;
+    Ok(file)
+}
+
+/// Creates the file at `path` for writing, with [`STORE_FILE_MODE`] on Unix.
+/// An existing file or link at `path` is an error.
+fn create_store_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(STORE_FILE_MODE);
+    }
+    options.open(path)
+}
+
+/// Removes every permission outside `allowed` from the open `file`. It works
+/// on the handle, so a path swapped for a link cannot redirect the change.
+#[cfg(unix)]
+fn narrow_mode(file: &fs::File, allowed: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let current = file.metadata()?.permissions().mode() & PERMISSION_BITS;
+    let narrowed = current & allowed;
+    if narrowed == current {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(narrowed))
+}
 
 fn read_wire_file(path: &Path) -> KcResult<WireFile> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WireFile::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WireFile::default()),
         Err(e) => {
             return Err(KcError::PlatformFailure(Box::new(e)));
         }
@@ -428,29 +559,18 @@ fn read_wire_file(path: &Path) -> KcResult<WireFile> {
 }
 
 fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
-    }
+    ensure_store_dir(path)?;
     let body =
         serde_json::to_vec_pretty(file).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
 
     let tmp = sidecar_path(path, "tmp");
     match fs::remove_file(&tmp) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(KcError::PlatformFailure(Box::new(e))),
     }
     {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(STORE_FILE_MODE);
-        }
-        let mut f = options
-            .open(&tmp)
-            .map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
+        let mut f = create_store_file(&tmp).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
         f.write_all(&body)
             .map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
         f.sync_data()
@@ -934,10 +1054,126 @@ mod tests {
         assert!(store.build("svc", "", None).is_err());
     }
 
+    /// The permission bits of the file or directory at `path`.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The first write creates the directory, the store, and its lock file
+    /// for the owner only.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_store_is_closed_to_other_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("headless-keyring");
+        let path = dir.join("store.keyring");
+        let lock = sidecar_path(&path, "lock");
+        // The first lock creates the directory and the lock file. A later pass
+        // would narrow wider ones, so their modes are read here.
+        drop(acquire_store_lock(&path).unwrap());
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&lock), 0o600);
+        env_key_store(path.clone())
+            .build("svc", "acct", None)
+            .unwrap()
+            .set_password("value")
+            .unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&lock), 0o600);
+    }
+
+    /// A write narrows an existing directory, store, and lock file, and leaves
+    /// the parent alone. A directory reached through a link keeps its mode; the
+    /// files in it are narrowed all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_closes_an_existing_store_to_other_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("headless-keyring");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        fs::create_dir(&dir).unwrap();
+        set_mode(root.path(), 0o755);
+        for (reached, dir_mode) in [(&dir, 0o700), (&link, 0o755)] {
+            let path = reached.join("store.keyring");
+            let lock = sidecar_path(&path, "lock");
+            let entry = env_key_store(path.clone())
+                .build("svc", "acct", None)
+                .unwrap();
+            entry.set_password("former").unwrap();
+            set_mode(&dir, 0o755);
+            set_mode(&path, 0o644);
+            set_mode(&lock, 0o644);
+            entry.set_password("current").unwrap();
+            assert_eq!(mode(&dir), dir_mode);
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&lock), 0o600);
+            assert_eq!(mode(root.path()), 0o755);
+            assert_eq!(entry.get_password().unwrap(), "current");
+        }
+    }
+
+    /// Only a refused permission says that access to the directory is denied,
+    /// and it keeps the I/O error; any other error stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_permission_says_that_the_directory_is_denied() {
+        use std::error::Error as _;
+        let cause = |code| match store_dir_error(io::Error::from_raw_os_error(code)) {
+            KcError::PlatformFailure(cause) => cause,
+            other => panic!("a directory error must be a platform failure: {other:?}"),
+        };
+        let os_code = |error: Option<&io::Error>| error.and_then(io::Error::raw_os_error);
+        let refused = cause(libc::EPERM);
+        let refused = refused.downcast_ref::<StoreDirDenied>().unwrap();
+        assert_eq!(
+            os_code(refused.source().and_then(|source| source.downcast_ref())),
+            Some(libc::EPERM)
+        );
+        assert_eq!(os_code(cause(libc::EIO).downcast_ref()), Some(libc::EIO));
+    }
+
+    /// A lock file that is a link refuses the write with the cause, and its
+    /// target keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_lock_file_refuses_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.keyring");
+        let target = dir.path().join("target");
+        fs::write(&target, b"").unwrap();
+        set_mode(&target, 0o644);
+        std::os::unix::fs::symlink(&target, sidecar_path(&path, "lock")).unwrap();
+        let error = env_key_store(path.clone())
+            .build("svc", "acct", None)
+            .unwrap()
+            .set_password("value")
+            .unwrap_err();
+        let KcError::PlatformFailure(cause) = error else {
+            panic!("a linked lock file must be a platform failure: {error:?}");
+        };
+        assert_eq!(
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ELOOP)
+        );
+        assert_eq!(mode(&target), 0o644);
+        assert!(!path.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_is_written_with_owner_only_permissions() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tmp dir");
         let path = dir.path().join("profile.keyring");
         let tmp = sidecar_path(&path, "tmp");
@@ -946,13 +1182,14 @@ mod tests {
             .expect("build");
 
         let planted = fs::File::create(&tmp).unwrap();
-        planted
-            .set_permissions(fs::Permissions::from_mode(0o666))
-            .unwrap();
+        set_mode(&tmp, 0o666);
         entry.set_password("value").expect("set");
         assert_eq!(planted.metadata().unwrap().len(), 0);
-        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "store file must be owner-read-write only");
+        assert_eq!(
+            mode(&path),
+            0o600,
+            "store file must be owner-read-write only"
+        );
 
         let target = dir.path().join("target");
         fs::write(&target, b"unchanged").unwrap();

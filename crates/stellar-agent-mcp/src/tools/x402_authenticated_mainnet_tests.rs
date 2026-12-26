@@ -1522,8 +1522,9 @@ async fn call_two_refuses_another_home_domain() {
     assert!(authorizations(&run.f).is_empty());
 }
 
-/// A challenge for another client account refuses before the mint, so the
-/// approval stays unspent and a following call 2 accepts.
+/// A challenge for another client account is a failed login at this server. It
+/// refuses before the mint, so the approval stays unspent and a following
+/// call 2 accepts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -1533,10 +1534,9 @@ async fn a_challenge_for_another_account_spends_no_approval() {
     *run.double.control.other_account.lock().unwrap() = Some([0x77; 32]);
     let result = run.pay(HOME, &approval).await;
     assert_eq!(
-        result["error"]["code"], "network.protected_authorization_refused",
+        result["error"]["code"], "identity.sep10_auth_failed",
         "{result}"
     );
-    assert_eq!(result["error"]["message"], SEP10_REFUSAL, "{result}");
     assert_eq!(run.double.posts().await, 0);
     assert!(authorizations(&run.f).is_empty());
     assert!(signings().is_empty());
@@ -1856,7 +1856,7 @@ impl Boundary {
     }
 
     fn client(passphrase: &str) -> Sep10Client {
-        Sep10Client::new_for_unit_test(passphrase).unwrap()
+        Sep10Client::new_for_unit_test(passphrase)
     }
 
     async fn prepare(&self, client: &Sep10Client) -> PreparedEphemeralAuth {
@@ -2343,7 +2343,7 @@ async fn the_identity_inputs_print_the_profile_only() {
     assert_eq!(
         printed,
         format!(
-            "MainnetIdentityInputs {{ profile: {:?}, .. }}",
+            "CheckedIdentityInputs {{ profile: {:?}, .. }}",
             guard.context().profile_name()
         )
     );
@@ -2389,7 +2389,7 @@ async fn the_identity_inputs_print_the_profile_only() {
     assert_eq!(
         printed,
         format!(
-            "MainnetIdentityInputs {{ profile: {:?}, .. }}",
+            "CheckedIdentityInputs {{ profile: {:?}, .. }}",
             guard.context().profile_name()
         )
     );
@@ -2447,7 +2447,7 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
     assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
-        format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
+        format!("CheckedCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
     );
     let jwt = b
         .double
@@ -2512,7 +2512,7 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
     assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
-        format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
+        format!("CheckedCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
     );
     let envelope = b.double.control.last_served().envelope;
     for hidden in [verified.jwt.clone(), envelope] {

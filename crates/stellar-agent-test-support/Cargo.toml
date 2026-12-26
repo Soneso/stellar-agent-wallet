@@ -41,7 +41,8 @@ keyring-core = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # The error code of an unsupported address family, which tells the loopback
-# forwarder that the host has no IPv6 loopback.
+# forwarder that the host has no IPv6 loopback, and the flag and error code of
+# a FIFO open that does not wait.
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]

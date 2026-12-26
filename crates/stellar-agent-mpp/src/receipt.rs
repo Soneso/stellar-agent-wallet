@@ -32,7 +32,16 @@ pub enum ReceiptInput {
 }
 
 /// Validated Stellar receipt and its correlation digest.
-#[derive(Clone, Deserialize, Serialize)]
+///
+/// Only [`parse_receipt`] builds one. It does not implement `Deserialize`,
+/// which would skip the checks and leave the digest empty:
+///
+/// ```compile_fail,E0277
+/// use stellar_agent_mpp::PaymentReceipt;
+/// fn need<T: serde::de::DeserializeOwned>() {}
+/// need::<PaymentReceipt>();
+/// ```
+#[derive(Clone, Serialize)]
 pub struct PaymentReceipt {
     method: String,
     reference: String,

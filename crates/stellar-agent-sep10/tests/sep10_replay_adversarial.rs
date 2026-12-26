@@ -70,7 +70,7 @@ mod live_replay {
     }
 
     fn make_client() -> Sep10Client {
-        Sep10Client::new(TESTNET_PASSPHRASE).expect("Sep10Client::new must succeed")
+        Sep10Client::new(TESTNET_PASSPHRASE)
     }
 
     /// Adversarial fixture (a) — challenge-XDR-reuse rejection.

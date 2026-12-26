@@ -193,8 +193,9 @@ pub type Preview<'a> = dyn for<'c> Fn(
     ) -> Result<ClaimGuard<'c>, Envelope<()>>
     + 'a;
 
-/// An issued claim retains the raw trustline for comparison. A trustline's
-/// guard is its clawback gate and retains nothing.
+/// An issued claim retains the raw trustline for comparison, unless the source
+/// issues the asset and needs none. A trustline's guard is its clawback gate and
+/// retains nothing.
 pub type ClaimGuard<'a> =
     Pin<Box<dyn Future<Output = Result<Option<stellar_xdr::TrustLineEntry>, Envelope<()>>> + 'a>>;
 
@@ -563,8 +564,8 @@ fn contract_fee_selection(
     }
 }
 
-/// The trustline the `payer` of `asset` needs; `None` for XLM and for the
-/// asset's issuer.
+/// The trustline that the `payer`, or the claimant, of `asset` needs; `None`
+/// for XLM and for the asset's issuer.
 #[must_use]
 pub fn payer_line<'a>(asset: &'a Asset, payer: &str) -> Option<&'a Asset> {
     match asset {

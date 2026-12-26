@@ -55,6 +55,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::redact::describe_json_error;
+use crate::regular_file::{self, FinalLink, RegularFileError};
 
 use super::outbox::effective_parent;
 use super::{
@@ -1730,7 +1731,7 @@ pub(super) fn read_small_regular_file(
     path: &Path,
     cap: u64,
 ) -> Result<Option<Vec<u8>>, VerifyError> {
-    read_bounded(open_regular_file(path)?, cap).map_err(VerifyError::Io)
+    regular_file::read_regular_file(path, FinalLink::Refuse, cap).map_err(VerifyError::from)
 }
 
 /// Reads `reader` to its end when it yields at most `cap` bytes, and returns
@@ -1745,71 +1746,11 @@ pub fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u
     Ok((bytes.len() as u64 <= cap).then_some(bytes))
 }
 
-/// Opens `path` for reading only when it is a regular file.
-///
-/// On Unix the open itself refuses a symlink (`O_NOFOLLOW`) and never waits
-/// (`O_NONBLOCK`), so a FIFO or device at the path cannot stall the caller. On
-/// Windows the open names the reparse point itself rather than its target
-/// (`FILE_FLAG_OPEN_REPARSE_POINT`), and a handle that carries the
-/// reparse-point attribute is refused. A `symlink_metadata` pre-check there
-/// refuses a non-regular file before the open, so a directory gets this
-/// refusal rather than the access error its open would return. On every
-/// platform the opened handle must then be a regular file. A refusal is
+/// Opens `path`, never through a link, with
+/// [`regular_file::open_regular_file`]. A refusal is
 /// [`VerifyError::NonRegularFileLogPath`].
 pub(super) fn open_regular_file(path: &Path) -> Result<File, VerifyError> {
-    let non_regular = || VerifyError::NonRegularFileLogPath;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
-                return Err(non_regular());
-            }
-            Err(e) => return Err(VerifyError::Io(e)),
-        }
-    };
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let reparse_point = |metadata: &fs::Metadata| {
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        };
-        let metadata = fs::symlink_metadata(path).map_err(VerifyError::Io)?;
-        if !metadata.file_type().is_file() || reparse_point(&metadata) {
-            return Err(non_regular());
-        }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(VerifyError::Io)?;
-        if reparse_point(&file.metadata().map_err(VerifyError::Io)?) {
-            return Err(non_regular());
-        }
-        file
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = {
-        if !fs::symlink_metadata(path)
-            .map_err(VerifyError::Io)?
-            .file_type()
-            .is_file()
-        {
-            return Err(non_regular());
-        }
-        File::open(path).map_err(VerifyError::Io)?
-    };
-    if !file.metadata().map_err(VerifyError::Io)?.is_file() {
-        return Err(non_regular());
-    }
-    Ok(file)
+    regular_file::open_regular_file(path, FinalLink::Refuse).map_err(VerifyError::from)
 }
 
 fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
@@ -2228,6 +2169,15 @@ pub enum VerifyError {
         /// `missing` or `mismatch`.
         reason: &'static str,
     },
+}
+
+impl From<RegularFileError> for VerifyError {
+    fn from(error: RegularFileError) -> Self {
+        match error {
+            RegularFileError::NotRegular => Self::NonRegularFileLogPath,
+            RegularFileError::Io(error) => Self::Io(error),
+        }
+    }
 }
 
 impl VerifyError {
@@ -5766,35 +5716,17 @@ mod tests {
         assert_refused_as_non_regular(&open_regular_file(&link));
     }
 
-    /// The refusal comes from the open, which never waits for a writer; a
-    /// blocking open would hang until the timeout releases it.
+    /// The refusal comes from the open, which never waits for a writer.
     #[cfg(unix)]
     #[test]
     fn open_regular_file_refuses_a_fifo_without_waiting() {
-        use crate::audit_log::test_fifo::{make_fifo, release_fifo};
-        use std::sync::mpsc::{RecvTimeoutError, channel};
         let dir = TempDir::new().unwrap();
         let fifo = dir.path().join("fifo");
-        make_fifo(&fifo);
-        let (done, opened) = channel();
-        let opener = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                let _ = done.send(open_regular_file(&fifo));
-            })
-        };
-        match opened.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(result) => assert_refused_as_non_regular(&result),
-            Err(RecvTimeoutError::Disconnected) => match opener.join() {
-                Err(panic) => std::panic::resume_unwind(panic),
-                Ok(()) => panic!("the open thread ended without reporting"),
-            },
-            Err(RecvTimeoutError::Timeout) => {
-                release_fifo(&fifo);
-                panic!("opening a FIFO waited for a writer");
-            }
-        }
-        opener.join().unwrap();
+        let opened = fifo.clone();
+        let result = stellar_agent_test_support::fifo::read_planted_fifo(&fifo, move || {
+            open_regular_file(&opened)
+        });
+        assert_refused_as_non_regular(&result);
     }
 
     #[cfg(windows)]

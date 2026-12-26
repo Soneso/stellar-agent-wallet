@@ -20,8 +20,8 @@
 //!
 //! ## Primary consumers
 //!
-//! - Toolset install/uninstall components — call [`parse_toolset`] before verifying
-//!   the publisher key.
+//! - Toolset install component — calls [`parse::parse_toolset_md`] on bytes of the
+//!   package whose publisher signature it has verified.
 //! - Capability enforcement and MCP/CLI registration — consume the
 //!   [`CapabilitySet`] and [`Toolset::allowed_tools`] produced here.
 //! - MCP dispatcher — calls [`validate_toolset_tool_args`] at both ungated and
@@ -36,7 +36,8 @@
 //!
 //! ## Sibling crates
 //!
-//! - `stellar-agent-core` — profile management, policy engine, audit log.
+//! - `stellar-agent-core` — profile management, policy engine, audit log, and
+//!   the regular-file read and character classes this crate uses.
 //! - `stellar-agent-network` — RPC transport, signing, keyring storage.
 //! - `stellar-agent-mcp` — MCP dispatcher that calls [`validate_toolset_tool_args`].
 

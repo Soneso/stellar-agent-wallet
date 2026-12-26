@@ -13,6 +13,8 @@
 //! - POST Content-Type assertion: mock requires `application/json`; a client
 //!   sending form-encoded would not match and the test would fail.
 //! - GET with valid 200 JSON body → decoded correctly.
+//! - Redirect of a GET, and of a POST with the bearer token → `HttpStatusError`
+//!   with no request to the target.
 //!
 //! Uses `AnchorClient::new_without_https_enforcement()` (test-helpers feature)
 //! which omits the HTTPS-only enforcement so that wiremock's HTTP server can be
@@ -86,6 +88,37 @@ fn parse_json_body_map(raw: &[u8]) -> serde_json::Map<String, serde_json::Value>
     }
 }
 
+/// A redirect to a second server ends the request with its status, so the
+/// second server receives neither the request nor the login token.
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let target = MockServer::start().await;
+    let server = MockServer::start().await;
+    // 307 repeats the method and the body at the target.
+    Mock::given(path("/redirect"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+        .mount(&server)
+        .await;
+    let client = AnchorClient::new_without_https_enforcement();
+    let url = format!("{}/redirect", server.uri());
+
+    let get = client.fetch_json_str(&url, "localhost").await;
+    let post = client
+        .post_json_with_bearer(&url, "localhost", "test-jwt", &serde_json::json!({}))
+        .await;
+
+    for (request, result) in [("GET", get), ("POST", post)] {
+        assert!(
+            matches!(
+                result,
+                Err(AnchorError::HttpStatusError { status: 307, .. })
+            ),
+            "{request}: {result:?}"
+        );
+    }
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET fetch_json_str paths
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,7 +133,7 @@ async fn fetch_json_str_200_returns_body() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let body = client
         .fetch_json_str(&url, "localhost")
@@ -119,7 +152,7 @@ async fn fetch_json_str_non_200_returns_http_status_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -141,7 +174,7 @@ async fn fetch_json_str_403_returns_http_status_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -163,7 +196,7 @@ async fn fetch_json_str_500_returns_http_status_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -187,7 +220,7 @@ async fn fetch_json_str_oversized_body_returns_decode_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -208,7 +241,7 @@ async fn fetch_json_str_body_at_cap_is_accepted() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -230,7 +263,7 @@ async fn fetch_json_str_non_utf8_body_returns_decode_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/info", server.uri());
     let result = client.fetch_json_str(&url, "localhost").await;
     assert!(
@@ -263,7 +296,7 @@ async fn post_json_with_bearer_200_returns_body() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/transactions/deposit/interactive", server.uri());
     let json_body = serde_json::json!({"asset_code": "USDC"});
     let body = client
@@ -296,7 +329,7 @@ async fn post_json_with_bearer_sends_json_content_type_and_body() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/transactions/deposit/interactive", server.uri());
     let json_body = serde_json::json!({"asset_code": "SRT", "amount": "10.0000000"});
     let body = client
@@ -350,7 +383,7 @@ async fn post_json_with_bearer_401_returns_http_status_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/transactions/deposit/interactive", server.uri());
     let json_body = serde_json::json!({"asset_code": "USDC"});
     let result = client
@@ -379,7 +412,7 @@ async fn fetch_json_str_mid_stream_close_returns_fetch_failed() {
     )
     .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{base_url}/info");
     let result = tokio::time::timeout(STREAM_GUARD, client.fetch_json_str(&url, "127.0.0.1"))
         .await
@@ -391,7 +424,7 @@ async fn fetch_json_str_mid_stream_close_returns_fetch_failed() {
             detail,
         }) => {
             assert_eq!(authority_hint, "127.0.0.1");
-            assert_eq!(detail, "body read failed: error decoding response body");
+            assert_eq!(detail, "request failed: error decoding response body");
         }
         other => panic!("mid-stream close must return AnchorFetchFailed; got: {other:?}"),
     }
@@ -407,7 +440,7 @@ async fn fetch_json_str_refuses_an_unended_body_over_the_cap() {
     response.resize(response.len() + 64 * 1024 + 1, b'x');
     let (base_url, server) = serve_raw_response(response, AfterResponse::HoldOpen).await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{base_url}/info");
     let result = tokio::time::timeout(STREAM_GUARD, client.fetch_json_str(&url, "anchor-hint"))
         .await
@@ -434,7 +467,7 @@ async fn fetch_json_str_refuses_an_unended_body_over_the_cap() {
 /// kernel returns ECONNREFUSED immediately — no timeout needed.
 #[tokio::test]
 async fn fetch_json_str_connection_refused_returns_fetch_failed() {
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     // Port 1 is a system port; connection is refused immediately on all platforms.
     let result = client
         .fetch_json_str("http://127.0.0.1:1/info", "127.0.0.1:1")
@@ -448,7 +481,7 @@ async fn fetch_json_str_connection_refused_returns_fetch_failed() {
 /// POST request to a refused connection → `AnchorFetchFailed`.
 #[tokio::test]
 async fn post_json_with_bearer_connection_refused_returns_fetch_failed() {
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let json_body = serde_json::json!({"asset_code": "USDC"});
     let result = client
         .post_json_with_bearer(
@@ -491,7 +524,7 @@ fn assert_fetch_failed_omits_url(err: &AnchorError) {
 
 #[tokio::test]
 async fn fetch_json_str_transport_error_omits_url() {
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let result = client
         .fetch_json_str("http://127.0.0.1:1/PATHMARK7?x=QUERYMARK7", "127.0.0.1:1")
         .await;
@@ -500,7 +533,7 @@ async fn fetch_json_str_transport_error_omits_url() {
 
 #[tokio::test]
 async fn post_json_with_bearer_transport_error_omits_url() {
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let json_body = serde_json::json!({"asset_code": "USDC"});
     let result = client
         .post_json_with_bearer(
@@ -524,7 +557,7 @@ async fn post_json_with_bearer_oversized_body_returns_decode_error() {
         .mount(&server)
         .await;
 
-    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let client = AnchorClient::new_without_https_enforcement();
     let url = format!("{}/transactions/deposit/interactive", server.uri());
     let json_body = serde_json::json!({"asset_code": "USDC"});
     let result = client

@@ -345,8 +345,11 @@ After merging, the loader resolves derived fields and validates:
   RPC, secondary, and oracle requests connect directly and ignore
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. Friendbot, SEP-10,
   SEP-45, anchor, and `stellar.toml` requests honor these variables. SOCKS
-  proxies are not supported. The `stellar.toml` fetch still resolves the home
-  domain locally before sending the request through the proxy.
+  proxies are not supported. The `stellar.toml`, SEP-10, and anchor requests
+  first resolve the server's name locally, also when a proxy sends the request.
+  A name that has a private or reserved address, or that the local resolver does
+  not know or does not answer within 10 seconds, refuses. The name of the proxy
+  itself may have a private address.
 
 - Provider records must match their role's URL and satisfy the profile's protection
   independence rules in [Provider attestations](#provider-attestations) and

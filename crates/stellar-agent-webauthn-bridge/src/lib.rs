@@ -31,14 +31,15 @@
 //! one implementation of the Host/Origin/security-header defences. The
 //! middleware layers, listed outermost first:
 //!
-//! 1. **`HostHeaderAllowlistLayer`** — DNS-rebinding defence; rejects any
-//!    `Host:` header that is not `127.0.0.1:<port>`, `localhost:<port>`, or
-//!    `[::1]:<port>`. Outermost so a rejected Host short-circuits before any
-//!    body buffering runs.
-//! 2. **`SecurityHeadersLayer`** — injects hardened response headers
+//! 1. **`SecurityHeadersLayer`** — injects hardened response headers
 //!    (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
 //!    `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
 //!    `Content-Security-Policy`) on every response regardless of status code.
+//!    Outermost so the refusals of the layers below carry them too.
+//! 2. **`HostHeaderAllowlistLayer`** — DNS-rebinding defence; rejects any
+//!    `Host:` header that is not `127.0.0.1:<port>`, `localhost:<port>`, or
+//!    `[::1]:<port>`. A rejected Host short-circuits before any body
+//!    buffering runs.
 //! 3. **`OriginHeaderAllowlistLayer`** — enforces `Origin:` header on
 //!    state-changing methods (POST/PUT/PATCH/DELETE); rejects requests
 //!    whose `Origin:` is not `http://127.0.0.1:<port>` or
@@ -467,9 +468,7 @@ pub async fn start_bridge_with_pubkey_lookup(
 /// wraps outermost):
 ///
 /// ```text
-/// HostHeaderAllowlistLayer (outermost)
-///   → SecurityHeadersLayer
-///   → OriginHeaderAllowlistLayer
+/// guard_layers (outermost): security headers → Host → Origin
 ///   → RequestBodyLimitLayer
 ///   → DefaultBodyLimit
 ///   → TraceLayer (innermost)
@@ -494,17 +493,6 @@ fn build_router(
         },
     );
 
-    // HostHeaderAllowlistLayer: DNS-rebinding defence.
-    let host_layer = HostHeaderAllowlistLayer::new(local_addr);
-
-    // SecurityHeadersLayer: hardened response headers on every response.
-    let security_headers_layer = SecurityHeadersLayer::new();
-
-    // OriginHeaderAllowlistLayer: cross-origin POST hardening.
-    let origin_layer = OriginHeaderAllowlistLayer::new(local_addr);
-
-    // axum layer ordering: last `.layer()` call wraps outermost.
-    // Inbound order: host → security_headers → origin → body-limits → trace → handler.
     let state = BridgeState {
         approval_store,
         pubkey_lookup,
@@ -512,14 +500,12 @@ fn build_router(
         expected_origin: Arc::from(format!("http://localhost:{}", local_addr.port())),
     };
 
-    routes::build_router()
+    let limited = routes::build_router()
         .with_state(state)
         .layer(trace_layer)
         .layer(DefaultBodyLimit::max(BRIDGE_BODY_LIMIT_BYTES))
-        .layer(RequestBodyLimitLayer::new(BRIDGE_BODY_LIMIT_BYTES))
-        .layer(origin_layer)
-        .layer(security_headers_layer)
-        .layer(host_layer)
+        .layer(RequestBodyLimitLayer::new(BRIDGE_BODY_LIMIT_BYTES));
+    stellar_agent_loopback_http::guard_layers(limited, local_addr)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

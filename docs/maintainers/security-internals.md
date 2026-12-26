@@ -883,7 +883,7 @@ x402 authorization signing is the exception to the row kind and to the timing. I
 
 The ordinary path, `exact::create_payment`, receives its clients from the host. Its `validate_requirements` refuses a mainnet passphrase or a mainnet-pattern endpoint before any request. `exact::create_payment_authorized` takes proofs for the checked chain and returns the payment with its release authorization. It builds its primary client from the checked context and uses the network library to obtain any required witness. Both paths share the checks below.
 
-Before signing, the payment flow requires the first simulation to return one unsigned legacy `Address` entry for the payer. Its root invocation must equal the built SAC `transfer` and carry no nested calls; any other answer returns `UnexpectedAuthEntries` before a signing primitive or the transmit gate runs. After the re-simulation, it requires a decodable first result whose authorization entries are empty or equal to the signed entries. A missing or undecodable result returns `RpcSimulateFailed`, other entries return `UnexpectedAuthEntries`, and no payload is returned.
+Before signing, the payment flow requires the first simulation to return one unsigned legacy `Address` entry for the payer. Its root invocation must equal the built SAC `transfer` and carry no nested calls; any other answer returns `UnexpectedAuthEntries` before a signing primitive or the transmit gate runs. After the re-simulation, it requires exactly one decodable result, whose authorization entries are empty or equal to the signed entries. A missing, additional or undecodable result returns `RpcSimulateFailed`, other entries return `UnexpectedAuthEntries`, and no payload is returned.
 
 The library uses one primary client for both simulations. Before the first simulation, it calls `getNetwork` to check the endpoint. The ordinary path checks the profile passphrase and refuses mainnet. The authorized path checks the chain and protocol required by the checked context. If the probe fails, the library returns `EndpointIdentity` with the underlying error code. Both simulations must carry no restore preamble, a `minResourceFee` between 1 and 10,000,000 stroops, and transaction data that lists no archived entries and embeds a resource fee no larger than that minimum. The signed window is `ceil(min(maxTimeoutSeconds, 300) / 5)` ledgers after the first simulation's ledger, and an overflow refuses. A `getHealth` read on the same client must report `healthy` at a ledger before expiration. The first simulation lies at most one ledger ahead of it, and the re-simulation at most one ledger behind it and before expiration. These are consistency checks against one endpoint.
 
@@ -892,7 +892,7 @@ On the ordinary path, the tool prepares the cross-check witness before the signe
 The checked Soroban library retains an oracle ledger observation below threshold and returns `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
-That ledger bounds the signed authorization's validity. After the signed simulation starts, each protected x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
+That ledger bounds the signed authorization's validity. After the signed simulation starts, each protected x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing, additional or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
 A failure to consume a pending approval after child consumption uses `terminal_approval`.
 The withheld row is best-effort. The wallet logs a write failure at `error`.
 
@@ -1352,7 +1352,8 @@ Windows Credential Manager requires an interactive logon session; a Windows serv
 ### Activation surface
 
 In production builds, `stellar_agent_network::keyring::init_platform_keyring_store` dispatches using `STELLAR_AGENT_KEYRING_BACKEND`.
-An unset or non-UTF-8 value selects the platform keyring; `headless-env` and `headless-dpapi` select headless storage.
+An unset variable selects the platform keyring; `headless-env` and `headless-dpapi` select headless storage.
+Any other value, also one that is not valid Unicode, refuses with `auth.keyring_config_invalid`.
 A failed headless initialization returns an error without platform fallback.
 Under `cfg(test)` or `test-helpers`, initialization keeps an existing store.
 Without one, it initializes only recognized headless backends and refuses other selections.
@@ -1393,7 +1394,7 @@ Standard protections pass this backend check, but `audit_readiness` refuses to i
 
 ### Storage
 
-One JSON file for the whole host/user (not one per profile: the `(service, account)` coordinate space inside the file is checked against sibling profiles, mirroring the platform keyring's own single-shared-store shape) at `<canonical_data_root>/headless-keyring/store.keyring`. Written atomically: temp-file + `sync_data` + rename + parent-directory fsync (`0600` on Unix), the same discipline `PersistedWindowStore` (policy window-state) and the audit-log sidecar writer use. A corrupted or unparseable file fails every subsequent read closed (`keyring_core::Error::BadStoreFormat`) rather than silently behaving as an empty store. Every write takes a cross-process sidecar lock, `<store>.lock`, then re-reads the file, applies its one change, and rewrites it atomically, so concurrent writers in different processes are serialized. Reads take no lock.
+One JSON file for the whole host/user (not one per profile: the `(service, account)` coordinate space inside the file is checked against sibling profiles, mirroring the platform keyring's own single-shared-store shape) at `<canonical_data_root>/headless-keyring/store.keyring`. On Unix the directory has mode `0700`, and the store and its lock file have `0600`. Each write narrows a wider directory or lock file, refuses a lock file that is a link, and fails when it cannot narrow. A directory that belongs to another account, or whose owner lacks the read permission, fails with a text that says that access is denied and asks to correct the owner and the mode. A directory that is a link keeps its mode, because the user chose its target and may share it with other programs; the files in it are still for the owner only. An account that can write in the linked directory can delete the store or block its writes, but it cannot read a secret from it. Written atomically: temp-file + `sync_data` + rename + parent-directory fsync, the same discipline `PersistedWindowStore` (policy window-state) and the audit-log sidecar writer use. A corrupted or unparseable file fails every subsequent read closed (`keyring_core::Error::BadStoreFormat`) rather than silently behaving as an empty store. Every write takes a cross-process sidecar lock, `<store>.lock`, then re-reads the file, applies its one change, and rewrites it atomically, so concurrent writers in different processes are serialized. A write that waits about two seconds for the lock fails. Callers that map the error with `map_keyring_operation_error` or `classify_keyring_operation_error` of `stellar_agent_network::keyring` report `auth.keyring_platform_error` with a text that names the other process and the retry. These are the enrollment of the signer and the owner key, the key rotations, the RPC credential, the pool seed, `profile delete`, and the read of the nonce key. The policy window and the counterparty cache put the same text in their own errors. `stellar-agent-core` does not depend on this crate, so its accesses to the policy pin, the owner key, and the attestation key say only that the credential store operation failed. The MPP state and the nonce of a mainnet enablement also report a general failure. The text about the denied directory reaches the same callers. Reads take no lock, except the one read that rewrites a DPAPI entry bound to its coordinate.
 
 ### Audit and logging
 
@@ -1434,6 +1435,8 @@ The domain constant versions the preimage layout, so a tag computed over any oth
 ### In-memory replay window and boot_nonce fail-closed
 
 `ReplayWindow` is a `HashMap`-backed single-use tracker with TTL eviction, held per `WalletServer` instance. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
+
+A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the expired nonces at that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
 
 ### Key residency and rotation
 
@@ -2007,8 +2010,8 @@ the witness. Recovery includes seed and receipt settlement writes.
 | CLI `trustline` | Source, issuer presence and flags | Unvalued |
 | CLI `pool init`, every send | Funder, absent channels | Unvalued |
 | MCP `stellar_trustline_commit` | Source, fresh issuer flags | Unvalued |
-| MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline | Unvalued |
-| MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline | Unvalued |
+| MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline unless the source is the issuer | Unvalued |
+| MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline unless the source is the issuer | Unvalued |
 
 Payment observations cover the source account and destination presence, home
 domain, and flags. They also cover the SEP-29 flag when read and the source
@@ -2018,7 +2021,9 @@ For a C address they cover the source account, the trustline the payer needs, an
 a simulation of the transfer.
 
 A full claim compares the source account and the complete claimable-balance
-record. For an issued asset, it also compares the source trustline.
+record. For an issued asset, it also compares the source trustline, unless the
+source issues the asset. An issuer has no trustline for its own asset, so
+neither endpoint is asked for one.
 
 The source debit leg is the send amount of a payment or strict-send path
 payment, and the send maximum of a strict-receive path payment. A muxed staged
@@ -3894,7 +3899,7 @@ logs one warn-level `x402_authenticated_payment: mainnet identity gate aborted b
 entry with `error_code`. On protected testnet, the text omits `mainnet`. A failed SEP-10 exchange also logs
 `x402-identity: SEP-10 auth failed` with the web-auth authority and home domain.
 Message authorization refusals log the `path` `resolve_message_sign`,
-`consume_message_sign`, `prepare_ephemeral_auth`, or
+`consume_message_sign`, or
 `complete_ephemeral_auth_authorized`. Their message-specific preconditions are
 `message_use_mismatch` and `message_client_account`. Message consumption also
 refuses an unequal claim-store path with `store_mismatch`. Profile, chain and
@@ -4069,7 +4074,7 @@ and renaming while the lock handle lives, so none of the windows exists there.
   then passes reads, and the replay records written after it are lost.
 - Between the check before the atomic replacement and the rename, a stale
   writer's snapshot can overwrite a newer committed one. Reads refuse it as
-  rolled back, a reset carries it without a stale flag, and the newer writer's
+  rolled back, a reset carries it with the stale flag, and the newer writer's
   replay records are lost.
 - Between the check before a state-key rotation, in a discarding reset or in
   the key mint on first open, and the rotation, a stale writer can replace the

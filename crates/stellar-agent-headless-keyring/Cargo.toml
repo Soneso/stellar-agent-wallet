@@ -28,6 +28,11 @@ tracing = { workspace = true }
 # is already in the workspace dependency tree (checked Cargo.lock).
 chacha20poly1305 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` and `O_DIRECTORY` for opening the lock file and the store
+# directory; the crate makes no direct libc call.
+libc = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 stellar-agent-windows-identity = { workspace = true }
 

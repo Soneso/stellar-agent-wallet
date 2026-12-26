@@ -33,6 +33,8 @@
 //! - [`env_guard::StellarAgentHomeGuard`] — RAII guard overriding
 //!   `STELLAR_AGENT_HOME` for tests that exercise the wallet's
 //!   home-directory resolution; callers serialise with `#[serial]`.
+//! - `fifo` plants a FIFO at a path the code under test reads and fails a
+//!   reader that waits for a writer.
 //! - [`profile_fixtures`] — profile-TOML bytes shared by both binaries'
 //!   process-level tests, so a parity assertion compares one file rather than
 //!   two hand-copied literals. Its
@@ -74,6 +76,8 @@ pub mod connection_counter;
 #[cfg(feature = "wiremock-helpers")]
 pub mod echo_id_responder;
 pub mod env_guard;
+#[cfg(all(unix, feature = "test-helpers"))]
+pub mod fifo;
 pub mod keyring_mock;
 pub mod log_capture;
 #[cfg(feature = "test-helpers")]

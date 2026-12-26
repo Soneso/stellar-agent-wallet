@@ -76,11 +76,21 @@ pub enum AnchorError {
     /// deposit/withdraw endpoints is `"interactive_customer_info_needed"`.
     #[error(
         "SEP-24 unexpected response type: expected \
-         'interactive_customer_info_needed', got {response_type:?}"
+         'interactive_customer_info_needed', got {response_type}"
     )]
     Sep24UnexpectedResponseType {
-        /// The `type` field value returned by the anchor.
+        /// The `type` of the anchor, quoted, escaped and bounded by
+        /// [`stellar_agent_network::redact::quote_server_text`].
         response_type: String,
+    },
+
+    /// The address of the SEP-24 interactive page is not one a person can
+    /// open safely: it does not parse, is not HTTPS, has no host, or carries a
+    /// user name or password.
+    #[error("the anchor returned an unusable address for the SEP-24 interactive page: it {detail}")]
+    Sep24InvalidInteractiveUrl {
+        /// The reason, without the address.
+        detail: String,
     },
 
     /// An anchor URL supplied directly (without an anchor domain) uses a

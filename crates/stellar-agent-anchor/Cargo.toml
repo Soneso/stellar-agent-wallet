@@ -43,10 +43,10 @@ stellar-agent-core = { workspace = true }
 # to start_sep24_interactive / get_sep6_info, keeping the dep-closure minimal.
 
 [dev-dependencies]
-stellar-agent-test-support = { path = "../stellar-agent-test-support" }
+stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 tokio               = { workspace = true, features = ["rt-multi-thread", "macros"] }
 stellar-agent-sep10 = { path = "../stellar-agent-sep10" }
-stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
+stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers", "test-loopback"] }
 serde_json          = { workspace = true }
 serde               = { workspace = true }
 reqwest             = { workspace = true }
@@ -54,8 +54,9 @@ url                 = { workspace = true }
 wiremock            = { workspace = true }
 
 [features]
-# Expose test-only helpers (test fixtures, etc.).
-test-helpers = []
+# Expose test-only helpers (test fixtures, etc.). The plain-HTTP client among
+# them reaches a mock server on loopback, which test-loopback permits.
+test-helpers = ["stellar-agent-network/test-loopback"]
 # Gate end-to-end testnet acceptance tests against testanchor.stellar.org.
 # These tests are NOT run under default `cargo test`; invoke with:
 #   cargo test -p stellar-agent-anchor --features testnet-acceptance

@@ -6,7 +6,7 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::hex::redact_hex_first8_last8;
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
-use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::{StellarRpcClient, submit::compute_local_tx_hash_hex};
 use stellar_xdr::{
     FeeBumpTransactionInnerTx, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
     HostFunction, Limits, Memo, MuxedAccount, OperationBody, Preconditions, PublicKey, ScVal,
@@ -35,8 +35,6 @@ pub struct TransactionObservation {
     pub status: TransactionStatus,
     /// Final ledger when available.
     pub ledger: Option<u32>,
-    /// Exact transaction hash returned by RPC.
-    pub transaction_hash: Option<String>,
     /// Direct or fee-bump envelope when final.
     pub envelope: Option<TransactionEnvelope>,
 }
@@ -53,9 +51,10 @@ pub trait ReconciliationRpc: Send + Sync {
 
 /// Production reconciliation RPC backed by the wallet's Stellar RPC client.
 ///
-/// Reads `getTransaction` raw: status, ledger and transaction hash are taken
-/// as received, and only the envelope is decoded, under the wallet's
-/// untrusted-decode limits. The result meta is never decoded.
+/// Reads `getTransaction` raw: status and ledger are taken as received, and
+/// only the envelope is decoded, under the wallet's untrusted-decode limits.
+/// The reported transaction hash is not read, because the hash of the envelope
+/// identifies the transaction. The result meta is never decoded.
 pub struct StellarReconciliationRpc {
     client: StellarRpcClient,
 }
@@ -94,7 +93,6 @@ impl ReconciliationRpc for StellarReconciliationRpc {
         Ok(TransactionObservation {
             status,
             ledger: record.ledger(),
-            transaction_hash: record.tx_hash().map(str::to_owned),
             envelope,
         })
     }
@@ -105,7 +103,11 @@ impl ReconciliationRpc for StellarReconciliationRpc {
 pub struct ReconciliationResult {
     /// Durable authorization identifier.
     pub authorization_id: String,
-    /// Verified outcome (`settled` or `failed`).
+    /// Verified outcome of the named transaction (`settled` or `failed`).
+    ///
+    /// `failed` does not speak about the charge. A failed transaction does not
+    /// use up the nonce of the signed entry, so the server can settle the charge
+    /// with another transaction until the signature expires.
     pub outcome: String,
     /// Final ledger sequence.
     pub ledger: u32,
@@ -116,11 +118,15 @@ pub struct ReconciliationResult {
 /// Verifies that a final direct or fee-bump transaction is the exact prepared
 /// sponsored charge, then records its independent ledger outcome.
 ///
+/// `transaction_hash` names the transaction whose envelope the endpoint
+/// returns. For a fee bump it is the hash of the outer or of the inner
+/// transaction.
+///
 /// # Errors
 ///
 /// Returns `mpp.reconciliation_unavailable` for malformed hashes, not-found or
-/// incomplete RPC observations, receipt-reference mismatch, or transaction
-/// semantic mismatch.
+/// incomplete RPC observations, ledger 0, an envelope with another hash,
+/// receipt-reference mismatch, or transaction semantic mismatch.
 pub async fn reconcile_transaction(
     state_store: &MppAuthorizationStore,
     authorization_id: &str,
@@ -130,14 +136,14 @@ pub async fn reconcile_transaction(
 ) -> Result<ReconciliationResult, MppError> {
     let hash = parse_hash(transaction_hash)?;
     let record = state_store.load(authorization_id)?;
-    validate_receipt_reference(&record, transaction_hash)?;
     let observation = rpc.transaction(&hash).await?;
-    if observation.transaction_hash.as_deref() != Some(transaction_hash) {
-        return Err(unavailable());
-    }
-    let ledger = observation.ledger.ok_or_else(unavailable)?;
+    // Ledger 0 exists on no network, so it counts as a missing ledger.
+    let ledger = observation
+        .ledger
+        .filter(|ledger| *ledger > 0)
+        .ok_or_else(unavailable)?;
     let envelope = observation.envelope.as_ref().ok_or_else(unavailable)?;
-    inspect_observed_envelope(&record, envelope)?;
+    inspect_observed_envelope(&record, envelope, transaction_hash)?;
     let (outcome, outcome_name) = match observation.status {
         TransactionStatus::Success => (
             LedgerOutcome::Settled {
@@ -155,7 +161,7 @@ pub async fn reconcile_transaction(
         ),
         TransactionStatus::NotFound => return Err(unavailable()),
     };
-    state_store.record_ledger_outcome(authorization_id, outcome, now_unix)?;
+    state_store.record_ledger_outcome(authorization_id, transaction_hash, outcome, now_unix)?;
     Ok(ReconciliationResult {
         authorization_id: authorization_id.to_owned(),
         outcome: outcome_name.to_owned(),
@@ -167,14 +173,28 @@ pub async fn reconcile_transaction(
 fn inspect_observed_envelope(
     record: &AuthorizationRecord,
     envelope: &TransactionEnvelope,
+    transaction_hash: &str,
 ) -> Result<(), MppError> {
-    let inner = match envelope {
-        TransactionEnvelope::Tx(inner) => inner,
-        TransactionEnvelope::TxFeeBump(fee_bump) => match &fee_bump.tx.inner_tx {
-            FeeBumpTransactionInnerTx::Tx(inner) => inner,
-        },
+    let has_requested_hash = |envelope: &TransactionEnvelope| {
+        compute_local_tx_hash_hex(envelope, TESTNET_PASSPHRASE)
+            .map(|hash| hash == transaction_hash)
+            .map_err(|_error| unavailable())
+    };
+    let (inner, requested) = match envelope {
+        TransactionEnvelope::Tx(inner) => (inner, has_requested_hash(envelope)?),
+        TransactionEnvelope::TxFeeBump(fee_bump) => {
+            let FeeBumpTransactionInnerTx::Tx(inner) = &fee_bump.tx.inner_tx;
+            (
+                inner,
+                has_requested_hash(envelope)?
+                    || has_requested_hash(&TransactionEnvelope::Tx(inner.clone()))?,
+            )
+        }
         TransactionEnvelope::TxV0(_) => return Err(unavailable()),
     };
+    if !requested {
+        return Err(unavailable());
+    }
     inspect_inner(record, inner)
 }
 
@@ -220,6 +240,7 @@ fn inspect_inner(
         return Err(unavailable());
     };
     if credentials.address != expected.address
+        || credentials.nonce != expected.nonce
         || credentials.signature_expiration_ledger == 0
         || matches!(credentials.signature, stellar_xdr::ScVal::Void)
         || auth.root_invocation != prepared.auth_entry.root_invocation
@@ -324,18 +345,6 @@ fn verify_address_signature(
         .map_err(|_error| unavailable())
 }
 
-fn validate_receipt_reference(
-    record: &AuthorizationRecord,
-    transaction_hash: &str,
-) -> Result<(), MppError> {
-    if let Some(receipt) = record.host_observation()
-        && receipt.reference_digest != Sha256::digest(transaction_hash.as_bytes()).as_slice()
-    {
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
 fn parse_hash(value: &str) -> Result<[u8; 32], MppError> {
     if !stellar_agent_core::hex::is_lower_hex(value, stellar_agent_core::hex::SHA256_HEX_LEN) {
         return Err(unavailable());
@@ -346,7 +355,8 @@ fn parse_hash(value: &str) -> Result<[u8; 32], MppError> {
         .map_err(|_bytes: Vec<u8>| unavailable())
 }
 
-const fn unavailable() -> MppError {
+/// The uniform refusal when an answer does not prove the charge.
+pub(crate) const fn unavailable() -> MppError {
     MppError::new(
         MppErrorCode::ReconciliationUnavailable,
         "ledger reconciliation could not verify the MPP transaction",
@@ -370,7 +380,7 @@ mod tests {
 
     use stellar_agent_network::signing::{SoftwareSigningKey, envelope_signing::attach_signature};
     use stellar_agent_test_support::signed_envelope::{
-        MPP_SERVER_SEED, MPP_TX_HASH as HASH, mpp_server_envelope,
+        MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH, mpp_server_envelope, transaction_hash_hex,
     };
     use stellar_xdr::{
         FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt, ReadXdr, ScBytes,
@@ -381,7 +391,8 @@ mod tests {
     use super::*;
     use crate::{
         ApprovalDisposition, AuthorizationStatus, CredentialOutput, persist_prepared_authorization,
-        service::commit_authorization, sponsored::tests::prepared_fixture,
+        service::commit_authorization,
+        sponsored::tests::{SIMULATED_NONCE, prepared_fixture_with_nonce, selected_challenge},
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -401,6 +412,28 @@ mod tests {
         }
     }
 
+    /// Records a receipt for [`MPP_TX_HASH`] while the wallet waits for the
+    /// answer.
+    struct ReceiptDuringRequest<'a> {
+        state: &'a MppAuthorizationStore,
+        id: &'a str,
+        answer: StaticRpc,
+    }
+
+    #[async_trait]
+    impl ReconciliationRpc for ReceiptDuringRequest<'_> {
+        async fn transaction(
+            &self,
+            transaction_hash: &[u8; 32],
+        ) -> Result<TransactionObservation, MppError> {
+            let receipt = crate::parse_receipt(&crate::ReceiptInput::Mcp {
+                receipt: serde_json::from_str(MPP_RECEIPT).expect("receipt JSON"),
+            })?;
+            self.state.record_receipt(self.id, &receipt, NOW + 2)?;
+            self.answer.transaction(transaction_hash).await
+        }
+    }
+
     #[async_trait]
     impl ReconciliationRpc for FailingRpc {
         async fn transaction(
@@ -414,9 +447,18 @@ mod tests {
     async fn authorized_fixture(
         profile: &str,
     ) -> (TempDir, MppAuthorizationStore, String, TransactionEnvelope) {
+        authorized_charge(profile, SIMULATED_NONCE).await
+    }
+
+    /// The fixture charge whose simulation assigns `nonce` to its entry.
+    async fn authorized_charge(
+        profile: &str,
+        nonce: i64,
+    ) -> (TempDir, MppAuthorizationStore, String, TransactionEnvelope) {
         let directory = TempDir::new().expect("tempdir");
         let state = crate::store::tests::test_store(directory.path().join("state"), [9; 32]);
-        let (prepared, signer, rpc) = prepared_fixture(NOW).await;
+        let (prepared, signer, rpc) =
+            prepared_fixture_with_nonce(selected_challenge(NOW), nonce).await;
         let preview = persist_prepared_authorization(
             profile,
             TESTNET_PASSPHRASE,
@@ -447,25 +489,38 @@ mod tests {
         let CredentialOutput::Http { authorization } = credential else {
             panic!("fixture must be HTTP")
         };
+        let envelope = server_signed(&mpp_server_envelope(&authorization)).await;
+        (directory, state, preview.authorization_id, envelope)
+    }
+
+    /// The unsigned `envelope_xdr` with the signature of the MPP server.
+    async fn server_signed(envelope_xdr: &str) -> TransactionEnvelope {
         let signed = attach_signature(
-            &mpp_server_envelope(&authorization),
+            envelope_xdr,
             &SoftwareSigningKey::new_from_bytes(MPP_SERVER_SEED),
             TESTNET_PASSPHRASE,
         )
         .await
         .expect("server signature");
-        let envelope =
-            TransactionEnvelope::from_xdr_base64(signed, Limits::none()).expect("transaction XDR");
-        (directory, state, preview.authorization_id, envelope)
+        TransactionEnvelope::from_xdr_base64(signed, Limits::none()).expect("transaction XDR")
     }
 
     fn observation(status: TransactionStatus, envelope: TransactionEnvelope) -> StaticRpc {
         StaticRpc(TransactionObservation {
             status,
             ledger: Some(1_234),
-            transaction_hash: Some(HASH.to_owned()),
             envelope: Some(envelope),
         })
+    }
+
+    fn hash_of(envelope: &TransactionEnvelope) -> String {
+        transaction_hash_hex(&encoded(envelope), TESTNET_PASSPHRASE)
+    }
+
+    fn encoded(envelope: &TransactionEnvelope) -> String {
+        envelope
+            .to_xdr_base64(Limits::none())
+            .expect("envelope XDR")
     }
 
     #[tokio::test]
@@ -473,11 +528,12 @@ mod tests {
     async fn direct_reconciliation_is_idempotent_across_timestamps() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("direct").await;
+        let hash = hash_of(&envelope);
         let rpc = observation(TransactionStatus::Success, envelope);
-        let first = reconcile_transaction(&state, &id, HASH, NOW + 2, &rpc)
+        let first = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
             .await
             .expect("first reconciliation");
-        let second = reconcile_transaction(&state, &id, HASH, NOW + 20, &rpc)
+        let second = reconcile_transaction(&state, &id, &hash, NOW + 20, &rpc)
             .await
             .expect("idempotent reconciliation");
         assert_eq!(first.outcome, "settled");
@@ -490,9 +546,10 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn fee_bump_inner_transaction_is_verified() {
+    async fn a_fee_bump_reconciles_by_its_inner_and_its_outer_hash() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("fee-bump").await;
+        let inner_hash = hash_of(&envelope);
         let TransactionEnvelope::Tx(inner) = envelope else {
             panic!("fixture must be v1")
         };
@@ -505,16 +562,83 @@ mod tests {
             },
             signatures: Vec::new().try_into().expect("empty signatures"),
         });
-        let result = reconcile_transaction(
-            &state,
-            &id,
-            HASH,
-            NOW + 2,
-            &observation(TransactionStatus::Success, outer),
-        )
-        .await
-        .expect("fee bump reconciliation");
-        assert_eq!(result.outcome, "settled");
+        let outer_hash = hash_of(&outer);
+        // The endpoint reports the outer hash for both requests.
+        let server =
+            serve_transaction(&[&inner_hash, &outer_hash], &outer_hash, &encoded(&outer)).await;
+        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+        for hash in [inner_hash, outer_hash] {
+            let result = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
+                .await
+                .expect("fee bump reconciliation");
+            assert_eq!(result.outcome, "settled");
+        }
+    }
+
+    /// Two charges with the same payer, terms and expiry differ only in the
+    /// nonce of their entry. The settlement of one does not settle the other.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_settlement_with_another_nonce_is_rejected() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, _envelope) = authorized_fixture("nonce").await;
+        let (_other_directory, other_state, other_id, other_envelope) =
+            authorized_charge("nonce", SIMULATED_NONCE + 1).await;
+        let hash = hash_of(&other_envelope);
+        let rpc = observation(TransactionStatus::Success, other_envelope);
+
+        let error = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
+            .await
+            .expect_err("the other charge settled");
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        assert_eq!(
+            state.load(&id).expect("state").status(),
+            AuthorizationStatus::Authorized
+        );
+        reconcile_transaction(&other_state, &other_id, &hash, NOW + 2, &rpc)
+            .await
+            .expect("the settlement proves its own charge");
+    }
+
+    /// The hash of the returned envelope decides, also when the endpoint
+    /// reports the requested hash beside it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_envelope_with_another_hash_than_requested_is_rejected() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, envelope) = authorized_fixture("other-hash").await;
+        let server = serve_transaction(&[MPP_TX_HASH], MPP_TX_HASH, &encoded(&envelope)).await;
+        let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
+
+        let error = reconcile_transaction(&state, &id, MPP_TX_HASH, NOW + 2, &rpc)
+            .await
+            .expect_err("the envelope is another transaction");
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        assert_eq!(
+            state.load(&id).expect("state").status(),
+            AuthorizationStatus::Authorized
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_receipt_for_another_transaction_during_the_request_is_a_mismatch() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, envelope) = authorized_fixture("late-receipt").await;
+        let hash = hash_of(&envelope);
+        let rpc = ReceiptDuringRequest {
+            state: &state,
+            id: &id,
+            answer: observation(TransactionStatus::Success, envelope),
+        };
+
+        let error = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
+            .await
+            .expect_err("the receipt names another transaction");
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        let record = state.load(&id).expect("state");
+        assert_eq!(record.status(), AuthorizationStatus::ReceiptObserved);
+        assert_eq!(record.ledger_outcome(), &LedgerOutcome::Unknown);
     }
 
     #[tokio::test]
@@ -522,10 +646,11 @@ mod tests {
     async fn final_failure_is_recorded_independently_of_a_receipt() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("failed").await;
+        let hash = hash_of(&envelope);
         let result = reconcile_transaction(
             &state,
             &id,
-            HASH,
+            &hash,
             NOW + 2,
             &observation(TransactionStatus::Failed, envelope),
         )
@@ -546,19 +671,19 @@ mod tests {
     async fn not_found_does_not_mutate_authorization_state() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("not-found").await;
+        let hash = hash_of(&envelope);
         let rpc = StaticRpc(TransactionObservation {
             status: TransactionStatus::NotFound,
             ledger: None,
-            transaction_hash: None,
             envelope: None,
         });
-        let error = reconcile_transaction(&state, &id, HASH, NOW + 2, &rpc)
+        let error = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
             .await
             .expect_err("not found is not final proof");
 
         assert_eq!(error.code(), "mpp.reconciliation_unavailable");
         let populated_not_found = observation(TransactionStatus::NotFound, envelope);
-        let error = reconcile_transaction(&state, &id, HASH, NOW + 2, &populated_not_found)
+        let error = reconcile_transaction(&state, &id, &hash, NOW + 2, &populated_not_found)
             .await
             .expect_err("not found status must be refused even when fields are populated");
         assert_eq!(error.code(), "mpp.reconciliation_unavailable");
@@ -569,10 +694,28 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn ledger_zero_does_not_mutate_authorization_state() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, envelope) = authorized_fixture("ledger-zero").await;
+        let stored = || serde_json::to_value(state.load(&id).expect("state")).expect("record JSON");
+        let before = stored();
+        let hash = hash_of(&envelope);
+        let mut rpc = observation(TransactionStatus::Success, envelope);
+        rpc.0.ledger = Some(0);
+
+        let error = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
+            .await
+            .expect_err("ledger 0 is not a final ledger");
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        assert_eq!(stored(), before);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn rpc_failure_does_not_mutate_authorization_state() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, _envelope) = authorized_fixture("rpc-failure").await;
-        let error = reconcile_transaction(&state, &id, HASH, NOW + 2, &FailingRpc)
+        let error = reconcile_transaction(&state, &id, MPP_TX_HASH, NOW + 2, &FailingRpc)
             .await
             .expect_err("RPC failure must stay retryable");
 
@@ -625,11 +768,16 @@ mod tests {
         )));
         host.auth = auth.try_into().expect("bounded auth");
         inner.tx.operations = operations.try_into().expect("bounded operations");
+        // The server signs the changed transaction, so that only the payer's
+        // signature is wrong.
+        inner.signatures = Vec::new().try_into().expect("empty signatures");
+        let envelope = server_signed(&encoded(&envelope)).await;
 
+        let hash = hash_of(&envelope);
         let error = reconcile_transaction(
             &state,
             &id,
-            HASH,
+            &hash,
             NOW + 2,
             &observation(TransactionStatus::Success, envelope),
         )
@@ -652,10 +800,11 @@ mod tests {
         };
         inner.tx.source_account = MuxedAccount::Ed25519(Uint256([4; 32]));
 
+        let hash = hash_of(&envelope);
         let error = reconcile_transaction(
             &state,
             &id,
-            HASH,
+            &hash,
             NOW + 2,
             &observation(TransactionStatus::Success, envelope),
         )
@@ -668,41 +817,50 @@ mod tests {
         );
     }
 
-    /// Serves one `getTransaction` answer for `HASH`, the way the configured
-    /// endpoint would.
-    async fn serve_transaction(answer: serde_json::Value) -> wiremock::MockServer {
+    /// Serves the `getTransaction` answer of a settlement for each of
+    /// `requested_hashes`. It reports `reported_hash`, with a result meta of the
+    /// unknown discriminant 99.
+    async fn serve_transaction(
+        requested_hashes: &[&str],
+        reported_hash: &str,
+        envelope_xdr: &str,
+    ) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "method": "getTransaction",
-                "params": {"hash": HASH},
-            })))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
+        for hash in requested_hashes {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                    "method": "getTransaction",
+                    "params": {"hash": hash},
+                })))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "txHash": reported_hash,
+                        "ledger": 1_234,
+                        "createdAt": "1700000000",
+                        "envelopeXdr": envelope_xdr,
+                        "resultMetaXdr": "AAAAYw==",
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
         server
     }
 
     /// The production RPC reconciles a SUCCESS answer whose result meta is a
-    /// `TransactionMeta` with discriminant 99: status, ledger and hash are
-    /// read as received and only the envelope is decoded.
+    /// `TransactionMeta` with discriminant 99: status and ledger are read as
+    /// received and only the envelope is decoded.
     #[tokio::test]
     #[serial_test::serial]
     async fn production_rpc_reconciles_with_undecodable_meta() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, envelope) = authorized_fixture("raw-meta").await;
-        let server = serve_transaction(serde_json::json!({
-            "status": "SUCCESS",
-            "txHash": HASH,
-            "ledger": 1_234,
-            "createdAt": "1700000000",
-            "envelopeXdr": envelope.to_xdr_base64(Limits::none()).expect("envelope XDR"),
-            "resultMetaXdr": "AAAAYw==",
-        }))
-        .await;
+        let hash = hash_of(&envelope);
+        let server = serve_transaction(&[&hash], &hash, &encoded(&envelope)).await;
         let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
 
-        let result = reconcile_transaction(&state, &id, HASH, NOW + 2, &rpc)
+        let result = reconcile_transaction(&state, &id, &hash, NOW + 2, &rpc)
             .await
             .expect("an answer whose meta does not decode still reconciles");
 
@@ -721,17 +879,10 @@ mod tests {
     async fn production_rpc_refuses_an_undecodable_envelope() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let (_directory, state, id, _envelope) = authorized_fixture("raw-envelope").await;
-        let server = serve_transaction(serde_json::json!({
-            "status": "SUCCESS",
-            "txHash": HASH,
-            "ledger": 1_234,
-            "createdAt": "1700000000",
-            "envelopeXdr": "AAAA",
-        }))
-        .await;
+        let server = serve_transaction(&[MPP_TX_HASH], MPP_TX_HASH, "AAAA").await;
         let rpc = StellarReconciliationRpc::new(&server.uri()).expect("rpc");
 
-        let error = reconcile_transaction(&state, &id, HASH, NOW + 2, &rpc)
+        let error = reconcile_transaction(&state, &id, MPP_TX_HASH, NOW + 2, &rpc)
             .await
             .expect_err("an undecodable envelope cannot be verified");
 

@@ -8,7 +8,9 @@
 //!    with `Content-Type: application/json`.  All parameter values are JSON strings
 //!    (the Anchor Platform rejects JSON numbers and JSON booleans for this endpoint).
 //! 2. Parses the `{ type: "interactive_customer_info_needed", url, id }` response.
-//! 3. Returns the `url`, transaction `id`, and an explicit hand-off note.
+//! 3. Refuses a `url` that is not HTTPS or carries a user name or password.
+//! 4. Returns the `url`, transaction `id`, and a hand-off note, which names a
+//!    page host outside the anchor's domain.
 //!
 //! # No KYC field transmission
 //!
@@ -38,9 +40,14 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value as JsonValue};
+use stellar_agent_core::redact::describe_json_error;
+use stellar_agent_network::counterparty::validation::{
+    is_same_domain_or_subdomain, parse_https_url, strip_trailing_dot,
+};
+use stellar_agent_network::redact::quote_server_text;
 use stellar_agent_network::redact_url_authority;
 
-use crate::client::AnchorClient;
+use crate::client::{AnchorClient, endpoint_url};
 use crate::error::AnchorError;
 use crate::ssrf::assert_same_domain_or_https_fqdn;
 
@@ -157,8 +164,8 @@ pub struct Sep24Params {
 
 /// The result of a successful SEP-24 interactive request.
 ///
-/// Contains the anchor-hosted interactive URL and the transaction ID, plus
-/// an explicit hand-off note documenting that the wallet does NOT open the URL.
+/// Contains the interactive URL and the transaction ID, plus a hand-off note
+/// that says who opens the URL and names a host outside the anchor's domain.
 ///
 /// # Examples
 ///
@@ -176,7 +183,10 @@ pub struct Sep24Params {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Sep24InteractiveResult {
-    /// The URL hosted by the anchor for the interactive KYC/deposit/withdraw flow.
+    /// The URL the anchor names for the interactive KYC/deposit/withdraw flow.
+    ///
+    /// It is HTTPS and carries no user name or password. Its host can be a
+    /// provider of the anchor; [`Self::handoff_note`] then says so.
     ///
     /// The wallet NEVER opens, scrapes, or follows this URL.  The operator/host
     /// is responsible for presenting it to the user in a secure browser context.
@@ -189,11 +199,10 @@ pub struct Sep24InteractiveResult {
     /// Per SEP-24 §5.4.
     pub transaction_id: String,
 
-    /// Explicit hand-off note for the operator.
+    /// Hand-off note for the operator, surfaced in the MCP tool response.
     ///
-    /// Documents the no-follow / no-open posture: the wallet does NOT
-    /// auto-open, scrape, or follow the URL.  Surfaced in the MCP tool
-    /// response so the agent/operator understands what to do with the URL.
+    /// It asks the person to open the URL in a browser. For a page outside the
+    /// anchor's domain it also names the host and asks the person to confirm it.
     pub handoff_note: String,
 }
 
@@ -203,14 +212,9 @@ pub struct Sep24InteractiveResult {
 
 /// Operator-facing note included in every [`Sep24InteractiveResult`].
 ///
-/// Communicates the hand-off-only posture: the wallet returns the interactive
-/// URL but does NOT auto-open, scrape, or follow it.  This deliberately
-/// diverges from SEP-24 §5.4 popup guidance because the operator owns the
-/// browser context in an autonomous self-custodial wallet.
-const HANDOFF_NOTE: &str = "Open this URL in a secure browser context. \
-     The wallet does NOT auto-open, scrape, or follow this URL; \
-     this deliberately diverges from the SEP-24 §5.4 popup guidance \
-     because the operator owns the browser context.";
+/// The operator owns the browser context; the wallet only hands the URL over.
+const HANDOFF_NOTE: &str =
+    "Open this address in a browser. The wallet itself does not open or read it.";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal JSON response shape
@@ -225,7 +229,7 @@ struct InteractiveResponse {
     #[serde(rename = "type")]
     response_type: String,
 
-    /// The anchor-hosted interactive URL.
+    /// The interactive URL, as the anchor wrote it.
     url: String,
 
     /// The anchor's internal transaction ID.
@@ -239,37 +243,61 @@ struct InteractiveResponse {
 /// Decodes the JSON body from the SEP-24 interactive endpoint into a
 /// [`Sep24InteractiveResult`].
 ///
-/// Performs the `serde` decode and verifies the `type` field equals
-/// `"interactive_customer_info_needed"`.  The bearer JWT is deliberately NOT a
-/// parameter of this function, so the token is structurally out of scope during
-/// result assembly, so any leak into a result field is impossible here.
+/// Performs the `serde` decode, verifies the `type` field equals
+/// `"interactive_customer_info_needed"`, and checks the page address. The
+/// standard sets no rule for the host of the page, so a host outside
+/// `anchor_domain` changes the note and is no refusal.
+///
+/// The bearer JWT is deliberately NOT a parameter of this function, so the
+/// token is structurally out of scope during result assembly, so any leak into
+/// a result field is impossible here.
 ///
 /// # Errors
 ///
 /// - [`AnchorError::AnchorResponseDecodeFailed`]: JSON parse error.
 /// - [`AnchorError::Sep24UnexpectedResponseType`]: `type` field is not
 ///   `"interactive_customer_info_needed"`.
+/// - [`AnchorError::Sep24InvalidInteractiveUrl`]: `url` does not parse, is not
+///   HTTPS, has no host, or carries a user name or password.
 fn decode_interactive_response(
     body: &str,
     authority_hint: &str,
+    anchor_domain: &str,
 ) -> Result<Sep24InteractiveResult, AnchorError> {
     let resp: InteractiveResponse =
         serde_json::from_str(body).map_err(|e| AnchorError::AnchorResponseDecodeFailed {
             authority_hint: authority_hint.to_owned(),
-            detail: format!("JSON decode of interactive response failed: {e}"),
+            detail: format!("the interactive answer {}", describe_json_error(&e)),
         })?;
 
     // Per SEP-24 §5.4: `type` MUST be `"interactive_customer_info_needed"`.
     if resp.response_type != "interactive_customer_info_needed" {
         return Err(AnchorError::Sep24UnexpectedResponseType {
-            response_type: resp.response_type,
+            response_type: quote_server_text(&resp.response_type),
         });
     }
 
+    let invalid_url = |reason: &str| AnchorError::Sep24InvalidInteractiveUrl {
+        detail: reason.to_owned(),
+    };
+    let page = parse_https_url(&resp.url).map_err(invalid_url)?;
+    let page_host = page.host_str().ok_or_else(|| invalid_url("has no host"))?;
+    let page_host = strip_trailing_dot(page_host);
+    let handoff_note = if is_same_domain_or_subdomain(page_host, anchor_domain) {
+        HANDOFF_NOTE.to_owned()
+    } else {
+        format!(
+            "{HANDOFF_NOTE} The page is on the host {page_host} and not on the domain of the \
+             anchor, {anchor_domain}. Confirm this host with the anchor before entering any data."
+        )
+    };
+
     Ok(Sep24InteractiveResult {
-        interactive_url: resp.url,
+        // The parsed form is the one that was checked. The raw text can hold
+        // line breaks and backslashes, which a browser drops or rewrites.
+        interactive_url: page.into(),
         transaction_id: resp.id,
-        handoff_note: HANDOFF_NOTE.to_owned(),
+        handoff_note,
     })
 }
 
@@ -282,6 +310,9 @@ fn decode_interactive_response(
 ///
 /// `operation` controls which optional params are included: `claimable_balance_supported`
 /// is transmitted only for `Sep24Operation::Deposit` per SEP-24 §4.3.
+///
+/// The host of the page is compared with `anchor_domain`, or with the host of
+/// `url` when the caller names no anchor domain.
 ///
 /// The body is `Content-Type: application/json` with ALL values as JSON strings.
 /// The Anchor Platform rejects JSON numbers and JSON booleans for this endpoint;
@@ -301,9 +332,11 @@ fn decode_interactive_response(
 ///   valid UTF-8, or JSON decode fails.
 /// - [`AnchorError::Sep24UnexpectedResponseType`]: response `type` is not
 ///   `"interactive_customer_info_needed"`.
+/// - [`AnchorError::Sep24InvalidInteractiveUrl`]: the page address is refused.
 async fn post_and_decode_interactive(
-    url: &str,
+    url: &url::Url,
     authority_hint: &str,
+    anchor_domain: Option<&str>,
     operation: Sep24Operation,
     params: &Sep24Params,
     jwt: &str,
@@ -349,10 +382,13 @@ async fn post_and_decode_interactive(
     // JWT is passed in the Authorization header; never in query params or body
     // (per SEP-24 §4.2).  Never logged.
     let response_body = client
-        .post_json_with_bearer(url, authority_hint, jwt, &json_body)
+        .post_json_with_bearer(url.as_str(), authority_hint, jwt, &json_body)
         .await?;
 
-    decode_interactive_response(&response_body, authority_hint)
+    // An HTTP URL always has a host.
+    let anchor_domain =
+        anchor_domain.unwrap_or_else(|| strip_trailing_dot(url.host_str().unwrap_or_default()));
+    decode_interactive_response(&response_body, authority_hint, anchor_domain)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -375,9 +411,13 @@ async fn post_and_decode_interactive(
 /// - [`AnchorError::AnchorResponseDecodeFailed`]: JSON parse error.
 /// - [`AnchorError::Sep24UnexpectedResponseType`]: `type` field is not
 ///   `"interactive_customer_info_needed"`.
+/// - [`AnchorError::Sep24InvalidInteractiveUrl`]: the page address is refused.
 #[cfg(any(test, feature = "test-helpers"))]
-pub fn parse_interactive_response(json_body: &str) -> Result<Sep24InteractiveResult, AnchorError> {
-    decode_interactive_response(json_body, "<offline-fixture>")
+pub fn parse_interactive_response(
+    json_body: &str,
+    anchor_domain: &str,
+) -> Result<Sep24InteractiveResult, AnchorError> {
+    decode_interactive_response(json_body, "<offline-fixture>", anchor_domain)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -386,16 +426,14 @@ pub fn parse_interactive_response(json_body: &str) -> Result<Sep24InteractiveRes
 
 /// Constructs the POST URL for the SEP-24 interactive endpoint.
 ///
-/// Trims any trailing slash from `transfer_server_sep0024` before appending the
-/// path, so both `"https://anchor.example.com"` and
-/// `"https://anchor.example.com/"` produce the same URL.
-///
 /// Per SEP-24 §4.3: `POST {TRANSFER_SERVER_SEP0024}/transactions/{deposit|withdraw}/interactive`.
-fn build_interactive_url(transfer_server_sep0024: &str, operation: Sep24Operation) -> String {
-    let base = transfer_server_sep0024.trim_end_matches('/');
-    format!(
-        "{base}/transactions/{}/interactive",
-        operation.path_segment()
+fn build_interactive_url(
+    transfer_server_sep0024: &str,
+    operation: Sep24Operation,
+) -> Result<url::Url, AnchorError> {
+    endpoint_url(
+        transfer_server_sep0024,
+        &["transactions", operation.path_segment(), "interactive"],
     )
 }
 
@@ -423,8 +461,8 @@ fn build_interactive_url(transfer_server_sep0024: &str, operation: Sep24Operatio
 ///
 /// - `transfer_server_sep0024`: the validated `TRANSFER_SERVER_SEP0024` URL.
 /// - `anchor_domain`: the operator-typed anchor domain for same-domain SSRF
-///   validation.  Supply `None` if the caller has already validated a
-///   direct-input URL.
+///   validation and for the note about the host of the page.  Supply `None` if
+///   the caller has already validated a direct-input URL.
 /// - `operation`: `Deposit` or `Withdraw`.
 /// - `params`: non-PII transaction parameters.
 /// - `jwt`: the SEP-10 or SEP-45 JWT bearer token.  Never logged.
@@ -448,6 +486,8 @@ fn build_interactive_url(transfer_server_sep0024: &str, operation: Sep24Operatio
 ///   decode failed.
 /// - [`AnchorError::Sep24UnexpectedResponseType`]: response `type` is not
 ///   `"interactive_customer_info_needed"`.
+/// - [`AnchorError::Sep24InvalidInteractiveUrl`]: the page address does not
+///   parse, is not HTTPS, has no host, or carries a user name or password.
 pub async fn start_sep24_interactive(
     transfer_server_sep0024: &str,
     anchor_domain: Option<&str>,
@@ -460,8 +500,8 @@ pub async fn start_sep24_interactive(
 
     // Build the POST URL.
     // Per SEP-24 §4.3: POST TRANSFER_SERVER_SEP0024/transactions/{op}/interactive.
-    let url = build_interactive_url(transfer_server_sep0024, operation);
-    let hint = redact_url_authority(&url);
+    let url = build_interactive_url(transfer_server_sep0024, operation)?;
+    let hint = redact_url_authority(url.as_str());
 
     tracing::debug!(
         authority = %hint,
@@ -469,8 +509,8 @@ pub async fn start_sep24_interactive(
         "sep24: posting interactive request"
     );
 
-    let client = AnchorClient::new()?;
-    post_and_decode_interactive(&url, &hint, operation, params, jwt, &client).await
+    let client = AnchorClient::new();
+    post_and_decode_interactive(&url, &hint, anchor_domain, operation, params, jwt, &client).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -497,60 +537,31 @@ mod tests {
         assert_eq!(Sep24Operation::Withdraw.path_segment(), "withdraw");
     }
 
-    /// `build_interactive_url` constructs the SEP-24 POST URL for Deposit.
-    ///
-    /// Verifies that a base URL without a trailing slash produces exactly
-    /// `{base}/transactions/deposit/interactive`.
+    /// The operation follows the path of the transfer server; its query stays,
+    /// and its fragment and trailing slashes go.
     #[test]
-    fn build_interactive_url_deposit_no_trailing_slash() {
-        let url = build_interactive_url("https://transfer.example.com", Sep24Operation::Deposit);
-        assert_eq!(
-            url, "https://transfer.example.com/transactions/deposit/interactive",
-            "Deposit URL must append /transactions/deposit/interactive to the base"
-        );
-    }
-
-    /// `build_interactive_url` trims a trailing slash before constructing the
-    /// Deposit URL so the path contains no double slash.
-    #[test]
-    fn build_interactive_url_deposit_trailing_slash_trimmed() {
-        let url = build_interactive_url("https://transfer.example.com/", Sep24Operation::Deposit);
-        assert_eq!(
-            url, "https://transfer.example.com/transactions/deposit/interactive",
-            "trailing slash must be trimmed; path must not contain //"
-        );
-        assert!(
-            !url.contains("//transactions"),
-            "URL must not contain double slash before 'transactions'; got: {url:?}"
-        );
-    }
-
-    /// `build_interactive_url` constructs the SEP-24 POST URL for Withdraw.
-    ///
-    /// Verifies that a base URL without a trailing slash produces exactly
-    /// `{base}/transactions/withdraw/interactive`.
-    #[test]
-    fn build_interactive_url_withdraw_no_trailing_slash() {
-        let url = build_interactive_url("https://transfer.example.com", Sep24Operation::Withdraw);
-        assert_eq!(
-            url, "https://transfer.example.com/transactions/withdraw/interactive",
-            "Withdraw URL must append /transactions/withdraw/interactive to the base"
-        );
-    }
-
-    /// `build_interactive_url` trims a trailing slash before constructing the
-    /// Withdraw URL so the path contains no double slash.
-    #[test]
-    fn build_interactive_url_withdraw_trailing_slash_trimmed() {
-        let url = build_interactive_url("https://transfer.example.com/", Sep24Operation::Withdraw);
-        assert_eq!(
-            url, "https://transfer.example.com/transactions/withdraw/interactive",
-            "trailing slash must be trimmed; path must not contain //"
-        );
-        assert!(
-            !url.contains("//transactions"),
-            "URL must not contain double slash before 'transactions'; got: {url:?}"
-        );
+    fn build_interactive_url_appends_the_operation_to_the_path() {
+        use Sep24Operation::{Deposit, Withdraw};
+        for (transfer_server, operation, expected) in [
+            (
+                "https://transfer.example.com",
+                Deposit,
+                "https://transfer.example.com/transactions/deposit/interactive",
+            ),
+            (
+                "https://transfer.example.com/",
+                Withdraw,
+                "https://transfer.example.com/transactions/withdraw/interactive",
+            ),
+            (
+                "https://transfer.example.com/sep24//?tenant=1#section",
+                Deposit,
+                "https://transfer.example.com/sep24/transactions/deposit/interactive?tenant=1",
+            ),
+        ] {
+            let url = build_interactive_url(transfer_server, operation).unwrap();
+            assert_eq!(url.as_str(), expected, "{transfer_server}");
+        }
     }
 
     #[test]
@@ -567,29 +578,59 @@ mod tests {
         assert_eq!(resp.id, "82fhs729f63dh0v4");
     }
 
-    /// Drives the production `parse_interactive_response` path with a wrong
-    /// `type` field and asserts the exact error variant and value returned.
-    ///
-    /// Using the real production function ensures a change to the type-check
-    /// condition is caught offline without a live network call.
+    /// The error for another `type` shows the anchor's text quoted, with control
+    /// characters escaped and at most 200 characters of a longer text.
     #[test]
     fn unexpected_type_returns_error() {
-        let bad = r#"{"type": "non_interactive_customer_info_needed", "url": "https://x.com", "id": "abc"}"#;
-        let result = parse_interactive_response(bad);
-        assert!(
-            matches!(
-                result,
-                Err(AnchorError::Sep24UnexpectedResponseType { ref response_type })
-                if response_type == "non_interactive_customer_info_needed"
+        for (response_type, shown) in [
+            (
+                "non_interactive_customer_info_needed".to_owned(),
+                "\"non_interactive_customer_info_needed\"".to_owned(),
             ),
-            "unexpected type must return Sep24UnexpectedResponseType with the received type value; got: {result:?}"
-        );
+            ("kyc\u{1b}[2J".to_owned(), r#""kyc\u{001b}[2J""#.to_owned()),
+            ("x".repeat(201), format!("\"{}\"...", "x".repeat(200))),
+        ] {
+            let body = serde_json::json!({
+                "type": response_type,
+                "url": "https://x.com",
+                "id": "abc",
+            });
+            let result = parse_interactive_response(&body.to_string(), "example.com");
+            assert!(
+                matches!(
+                    &result,
+                    Err(AnchorError::Sep24UnexpectedResponseType { response_type })
+                        if *response_type == shown
+                ),
+                "{result:?}"
+            );
+        }
     }
 
+    /// The error for an answer of another form names the failure and its
+    /// position, and never the anchor's text.
     #[test]
     fn interactive_response_malformed_returns_error() {
-        let result = serde_json::from_str::<InteractiveResponse>("not-json");
-        assert!(result.is_err());
+        for (body, expected) in [
+            (
+                "not-json",
+                "the interactive answer is not valid JSON (line 1, column 2)",
+            ),
+            (
+                r#""anchor-text""#,
+                "the interactive answer has a missing field or a field of the wrong type or value \
+                 (line 1, column 13)",
+            ),
+        ] {
+            let result = parse_interactive_response(body, "example.com");
+            assert!(
+                matches!(
+                    &result,
+                    Err(AnchorError::AnchorResponseDecodeFailed { detail, .. }) if detail == expected
+                ),
+                "{result:?}"
+            );
+        }
     }
 
     /// Verifies that the Sep24Params struct has NO KYC field.
@@ -658,34 +699,113 @@ mod tests {
         }
     }
 
-    /// Verifies the hand-off note communicates the no-follow / no-open posture.
-    ///
-    /// Drives the production `parse_interactive_response` function with a valid
-    /// fixture and asserts the returned `handoff_note` describes the actual
-    /// behavior: the wallet does NOT auto-open or follow the URL and the note
-    /// references SEP-24 §5.4 so the operator understands the deliberate
-    /// divergence from the popup guidance.
-    #[test]
-    fn handoff_note_describes_no_follow_posture() {
-        let fixture = r#"{
+    fn response_with_page(page: &str) -> String {
+        serde_json::json!({
             "type": "interactive_customer_info_needed",
-            "url": "https://api.example.com/kycflow?account=GACW7",
-            "id": "txid-abc"
-        }"#;
-        let result =
-            parse_interactive_response(fixture).expect("valid fixture must decode without error");
+            "url": page,
+            "id": "txid-abc",
+        })
+        .to_string()
+    }
 
-        assert!(
-            result.handoff_note.contains("does NOT auto-open"),
-            "handoff_note must state the wallet does NOT auto-open the URL; note = {:?}",
-            result.handoff_note
-        );
-        assert!(
-            result.handoff_note.contains("SEP-24"),
-            "handoff_note must reference SEP-24 §5.4 so the operator understands \
-             the deliberate divergence; note = {:?}",
-            result.handoff_note
-        );
+    /// The error of a refused page address names the reason and never the address.
+    #[test]
+    fn a_page_address_a_person_cannot_open_safely_is_refused() {
+        for (page, reason) in [
+            ("page-marker", "is not a valid URL"),
+            ("https://", "is not a valid URL"),
+            ("http://page-marker.anchor.org/kyc", "must use https://"),
+            ("javascript:alert('page-marker')", "must use https://"),
+            (
+                "https://page-marker@anchor.org/kyc",
+                "must not contain a username or password",
+            ),
+            (
+                "https://:page-marker@anchor.org/kyc",
+                "must not contain a username or password",
+            ),
+        ] {
+            let error =
+                parse_interactive_response(&response_with_page(page), "anchor.org").unwrap_err();
+            assert!(
+                matches!(&error, AnchorError::Sep24InvalidInteractiveUrl { detail } if detail == reason),
+                "{page}: {error:?}"
+            );
+            assert!(!error.to_string().contains("page-marker"), "{error}");
+        }
+    }
+
+    /// A page outside the anchor's domain passes with a note that names its host.
+    #[test]
+    fn the_note_names_a_page_host_outside_the_domain_of_the_anchor() {
+        let note = |page: &str| {
+            parse_interactive_response(&response_with_page(page), "anchor.org")
+                .unwrap()
+                .handoff_note
+        };
+        for own in [
+            "https://anchor.org/kyc",
+            "https://kyc.anchor.org/kyc",
+            "https://KYC.anchor.org./kyc",
+        ] {
+            assert_eq!(note(own), HANDOFF_NOTE, "{own}");
+        }
+        for (foreign, host) in [
+            ("https://provider.example/kyc", "provider.example"),
+            ("https://evil-anchor.org/kyc", "evil-anchor.org"),
+            (
+                "https://anchor.org.provider.example/",
+                "anchor.org.provider.example",
+            ),
+        ] {
+            let note = note(foreign);
+            assert_ne!(note, HANDOFF_NOTE, "{foreign}");
+            assert!(note.contains(host), "{note}");
+            assert!(note.contains(", anchor.org."), "{note}");
+        }
+    }
+
+    /// The host of the page is compared with the anchor domain, and with the
+    /// transfer server when the caller names no anchor domain.
+    #[tokio::test]
+    async fn the_page_host_is_compared_with_the_anchor_domain_or_the_transfer_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(response_with_page("https://127.0.0.1/kyc")),
+            )
+            .mount(&server)
+            .await;
+        let url = build_interactive_url(&server.uri(), Sep24Operation::Deposit).unwrap();
+        let client = AnchorClient::new_without_https_enforcement();
+        let params = Sep24Params {
+            asset_code: "USDC".to_owned(),
+            asset_issuer: None,
+            account: None,
+            amount: None,
+            lang: None,
+            claimable_balance_supported: None,
+        };
+        for (anchor_domain, is_own) in [(None, true), (Some("anchor.org"), false)] {
+            let result = post_and_decode_interactive(
+                &url,
+                "localhost",
+                anchor_domain,
+                Sep24Operation::Deposit,
+                &params,
+                "test-jwt",
+                &client,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.handoff_note == HANDOFF_NOTE,
+                is_own,
+                "{anchor_domain:?}: {}",
+                result.handoff_note
+            );
+        }
     }
 
     /// SSRF bind in start_sep24_interactive: invalid anchor_domain → error
@@ -771,7 +891,7 @@ mod tests {
     #[test]
     fn parse_interactive_response_missing_id_returns_error() {
         let bad = r#"{"type": "interactive_customer_info_needed", "url": "https://x.com"}"#;
-        let result = parse_interactive_response(bad);
+        let result = parse_interactive_response(bad, "example.com");
         assert!(
             matches!(result, Err(AnchorError::AnchorResponseDecodeFailed { .. })),
             "missing id field must return AnchorResponseDecodeFailed; got: {result:?}"
@@ -782,33 +902,30 @@ mod tests {
     #[test]
     fn parse_interactive_response_missing_url_returns_error() {
         let bad = r#"{"type": "interactive_customer_info_needed", "id": "abc"}"#;
-        let result = parse_interactive_response(bad);
+        let result = parse_interactive_response(bad, "example.com");
         assert!(
             matches!(result, Err(AnchorError::AnchorResponseDecodeFailed { .. })),
             "missing url field must return AnchorResponseDecodeFailed; got: {result:?}"
         );
     }
 
-    /// The decoded `interactive_url` and `transaction_id` are returned verbatim
-    /// from the anchor's JSON body.
-    ///
-    /// The wallet never modifies or appends to the anchor-supplied URL or ID;
-    /// the values in the result must match what the anchor sent.
+    /// The result holds the anchor's page address in its parsed form, with the
+    /// query unchanged, and the anchor's transaction ID verbatim.
     #[test]
-    fn parse_interactive_response_returns_url_and_id_verbatim() {
+    fn parse_interactive_response_returns_the_parsed_url_and_the_id() {
         let fixture = r#"{
             "type": "interactive_customer_info_needed",
-            "url": "https://api.anchor.org/kycflow?account=GACW7NONV43MZIFHCOKCQJAKSJSISSICFVUJ2C6EZIW5773OU3HD64VI&token=anchor-session-token",
+            "url": "HTTPS://API.anchor.org\\kycflow?account=GACW7NONV43MZIFHCOKCQJAKSJSISSICFVUJ2C6EZIW5773OU3HD64VI&token=anchor-session-token",
             "id": "txid123"
         }"#;
 
-        let result =
-            parse_interactive_response(fixture).expect("valid fixture must decode without error");
+        let result = parse_interactive_response(fixture, "stellar.org")
+            .expect("valid fixture must decode without error");
 
         assert_eq!(
             result.interactive_url,
             "https://api.anchor.org/kycflow?account=GACW7NONV43MZIFHCOKCQJAKSJSISSICFVUJ2C6EZIW5773OU3HD64VI&token=anchor-session-token",
-            "interactive_url must be the anchor-provided URL verbatim"
+            "interactive_url must be the parsed form of the anchor's address"
         );
         assert_eq!(
             result.transaction_id, "txid123",
@@ -835,9 +952,8 @@ mod tests {
 
         // The mock returns a URL that contains only an anchor-supplied session
         // token, entirely independent of the wallet bearer JWT.
-        let response_body = format!(
-            r#"{{"type":"interactive_customer_info_needed","url":"{server_base}/kycflow?token=anchor-session-token","id":"txid123"}}"#
-        );
+        let response_body =
+            response_with_page("https://anchor.example.com/kycflow?token=anchor-session-token");
 
         Mock::given(method("POST"))
             .and(path("/transactions/deposit/interactive"))
@@ -859,9 +975,8 @@ mod tests {
             claimable_balance_supported: None,
         };
 
-        let post_url = format!("{server_base}/transactions/deposit/interactive");
-        let client =
-            AnchorClient::new_without_https_enforcement().expect("test client must construct");
+        let post_url = build_interactive_url(&server_base, Sep24Operation::Deposit).unwrap();
+        let client = AnchorClient::new_without_https_enforcement();
 
         // Drive the seam directly: post_and_decode_interactive exercises the
         // exact form-build → POST-with-jwt → decode → assembly path where a
@@ -871,6 +986,7 @@ mod tests {
         let result = post_and_decode_interactive(
             &post_url,
             "localhost",
+            Some("example.com"),
             Sep24Operation::Deposit,
             &params,
             wallet_jwt,
@@ -957,13 +1073,13 @@ mod tests {
             claimable_balance_supported: Some(true),
         };
 
-        let post_url = format!("{server_base}/transactions/deposit/interactive");
-        let client =
-            AnchorClient::new_without_https_enforcement().expect("test client must construct");
+        let post_url = build_interactive_url(&server_base, Sep24Operation::Deposit).unwrap();
+        let client = AnchorClient::new_without_https_enforcement();
 
         let _result = post_and_decode_interactive(
             &post_url,
             "localhost",
+            Some("example.com"),
             Sep24Operation::Deposit,
             &params,
             "test-jwt",
@@ -1087,13 +1203,13 @@ mod tests {
             claimable_balance_supported: Some(false),
         };
 
-        let post_url = format!("{server_base}/transactions/deposit/interactive");
-        let client =
-            AnchorClient::new_without_https_enforcement().expect("test client must construct");
+        let post_url = build_interactive_url(&server_base, Sep24Operation::Deposit).unwrap();
+        let client = AnchorClient::new_without_https_enforcement();
 
         post_and_decode_interactive(
             &post_url,
             "localhost",
+            Some("example.com"),
             Sep24Operation::Deposit,
             &params,
             "test-jwt",
@@ -1150,13 +1266,13 @@ mod tests {
             claimable_balance_supported: Some(true),
         };
 
-        let post_url = format!("{server_base}/transactions/withdraw/interactive");
-        let client =
-            AnchorClient::new_without_https_enforcement().expect("test client must construct");
+        let post_url = build_interactive_url(&server_base, Sep24Operation::Withdraw).unwrap();
+        let client = AnchorClient::new_without_https_enforcement();
 
         post_and_decode_interactive(
             &post_url,
             "localhost",
+            Some("example.com"),
             Sep24Operation::Withdraw,
             &params,
             "test-jwt",
@@ -1199,8 +1315,8 @@ mod tests {
             "id": "82fhs729f63dh0v4"
         }"#;
 
-        let result =
-            parse_interactive_response(fixture).expect("offline fixture must decode without error");
+        let result = parse_interactive_response(fixture, "stellar.org")
+            .expect("offline fixture must decode without error");
 
         assert!(
             result.interactive_url.starts_with("https://"),
@@ -1210,16 +1326,6 @@ mod tests {
         assert!(
             !result.transaction_id.is_empty(),
             "transaction id must not be empty"
-        );
-        assert!(
-            result.handoff_note.contains("does NOT auto-open"),
-            "handoff_note must document the no-follow / no-open posture; note = {:?}",
-            result.handoff_note
-        );
-        assert!(
-            result.handoff_note.contains("SEP-24"),
-            "handoff_note must reference SEP-24 §5.4; note = {:?}",
-            result.handoff_note
         );
     }
 }

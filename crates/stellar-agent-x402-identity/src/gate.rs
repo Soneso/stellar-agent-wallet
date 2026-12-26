@@ -36,8 +36,9 @@
 //! foot-gun where a caller could supply an auto-follow client that silently
 //! follows a 3xx to an attacker-chosen host.
 //!
-//! The SEP-10 client (`Sep10Client`) is similarly HTTPS-only (`https_only(true)`
-//! configured on its internal `reqwest::ClientBuilder`).
+//! The SEP-10 client (`Sep10Client`) follows no redirect either. It takes only
+//! an HTTPS endpoint on a public domain, and refuses a host name that resolves
+//! to a private or reserved address.
 //!
 //! # SSRF same-domain bind
 //!
@@ -307,8 +308,7 @@ pub async fn resolve_and_verify_counterparty(
     // builds its own no-redirect / HTTPS-only client internally; no caller-side
     // client is needed.
     let resolved = resolve_web_auth(home_domain).await?;
-    let sep10_client = sep10_client(network_passphrase)?;
-    complete_gate(home_domain, resolved, sep10_client).await
+    complete_gate(home_domain, resolved, Sep10Client::new(network_passphrase)).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -380,7 +380,7 @@ pub async fn resolve_and_verify_counterparty_at(
         },
     )
     .await?;
-    let sep10_client = sep10_client_for_test(network_passphrase)?;
+    let sep10_client = Sep10Client::new_for_unit_test(network_passphrase);
     complete_gate(home_domain, resolved, sep10_client).await
 }
 
@@ -587,29 +587,6 @@ fn parse_web_auth_toml(
     })
 }
 
-/// The production HTTPS-only SEP-10 client for `network_passphrase`.
-fn sep10_client(network_passphrase: &str) -> Result<Sep10Client, IdentityError> {
-    Sep10Client::new(network_passphrase).map_err(|e| {
-        warn!("x402-identity: Sep10Client::new failed: {e}");
-        IdentityError::Sep10AuthFailed {
-            posted: false,
-            reason: quote_server_text(&e.to_string()),
-        }
-    })
-}
-
-/// Test-seam plain-HTTP SEP-10 client for wiremock servers.
-#[cfg(any(test, feature = "test-helpers"))]
-fn sep10_client_for_test(network_passphrase: &str) -> Result<Sep10Client, IdentityError> {
-    Sep10Client::new_for_unit_test(network_passphrase).map_err(|e| {
-        warn!("x402-identity[test]: Sep10Client::new_for_unit_test failed: {e}");
-        IdentityError::Sep10AuthFailed {
-            posted: false,
-            reason: quote_server_text(&e.to_string()),
-        }
-    })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Authorized counterparty verification
 // ─────────────────────────────────────────────────────────────────────────────
@@ -637,7 +614,7 @@ pub struct CheckedIdentityInputs<'a, C: CheckedChain = Mainnet> {
 
 impl<C: CheckedChain> std::fmt::Debug for CheckedIdentityInputs<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetIdentityInputs")
+        f.debug_struct("CheckedIdentityInputs")
             .field("profile", &self.context.profile_name())
             .finish_non_exhaustive()
     }
@@ -660,7 +637,7 @@ impl<C: CheckedChain> CheckedCounterpartySession<C> {
 
 impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetCounterpartySession")
+        f.debug_struct("CheckedCounterpartySession")
             .field("session", &self.session)
             .field("receipt", &self.receipt)
             .finish()
@@ -679,8 +656,8 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
 ///    [`web_auth_domain_for_endpoint`].
 /// 5. Build the SEP-10 client on the context's passphrase.
 /// 6. Prepare the ephemeral authentication with [`prepare_ephemeral_auth`],
-///    which requires the challenge's client account to be the ephemeral
-///    account before anything is authorized.
+///    which refuses a challenge for another account or with a memo before
+///    anything is authorized.
 /// 7. Resolve the message authorization of the prepared message facts for
 ///    the authenticated payment with [`resolve_message_sign`].
 /// 8. Consume it with [`consume_message_sign`].
@@ -704,10 +681,9 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
 ///
 /// - Every [`IdentityError`] of [`resolve_and_verify_counterparty`] for the
 ///   resolution, the bind and the SEP-10 exchange.
-/// - [`IdentityError::ProtectedAuthorizationRefused`] when the challenge names
-///   another account, the message authorization is refused at its
-///   resolution or consume, or the completion refuses before its
-///   submission.
+/// - [`IdentityError::ProtectedAuthorizationRefused`] when the message
+///   authorization is refused at its resolution or consume, or the completion
+///   refuses before its submission.
 /// - [`IdentityError::MainnetSigningForbidden`] when the authorization
 ///   reports `FeatureDisabled`, which maps to the signing refusal.
 ///
@@ -719,7 +695,8 @@ pub async fn resolve_and_verify_counterparty_authorized<C: CheckedChain>(
     inputs: CheckedIdentityInputs<'_, C>,
 ) -> Result<CheckedCounterpartySession<C>, IdentityError> {
     let resolved = resolve_web_auth(home_domain).await?;
-    complete_authorized_gate(home_domain, resolved, sep10_client, inputs).await
+    let client = Sep10Client::new(inputs.context.network_passphrase());
+    complete_authorized_gate(home_domain, resolved, client, inputs).await
 }
 
 /// Test seam of [`resolve_and_verify_counterparty_authorized`]: the
@@ -755,21 +732,21 @@ pub async fn resolve_and_verify_counterparty_authorized_at<C: CheckedChain>(
         },
     )
     .await?;
-    complete_authorized_gate(home_domain, resolved, sep10_client_for_test, inputs).await
+    let client = Sep10Client::new_for_unit_test(inputs.context.network_passphrase());
+    complete_authorized_gate(home_domain, resolved, client, inputs).await
 }
 
 /// This function completes authentication after discovery through `stellar.toml`.
 async fn complete_authorized_gate<C: CheckedChain>(
     home_domain: &str,
     resolved: ResolvedWebAuth,
-    make_client: fn(&str) -> Result<Sep10Client, IdentityError>,
+    client: Sep10Client,
     inputs: CheckedIdentityInputs<'_, C>,
 ) -> Result<CheckedCounterpartySession<C>, IdentityError> {
     let web_auth_endpoint = resolved.web_auth_endpoint;
     let sep10_failure = |e: Sep10Error| sep10_identity_error(&e, &web_auth_endpoint, home_domain);
     let web_auth_domain =
         web_auth_domain_for_endpoint(&web_auth_endpoint).map_err(sep10_failure)?;
-    let client = make_client(inputs.context.network_passphrase())?;
 
     debug!(
         authority = %authority_hint(&web_auth_endpoint),

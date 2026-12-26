@@ -21,9 +21,10 @@
 //! SEP-6 §5.1: `GET /info` request and response shape.
 
 use serde::Deserialize;
+use stellar_agent_core::redact::describe_json_error;
 use stellar_agent_network::redact_url_authority;
 
-use crate::client::AnchorClient;
+use crate::client::{AnchorClient, endpoint_url};
 use crate::error::AnchorError;
 use crate::ssrf::assert_same_domain_or_https_fqdn;
 
@@ -70,15 +71,24 @@ pub struct AssetInfo {
 /// SEP-6 feature flags from the `/info` response.
 ///
 /// Per SEP-6 §5.1.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Features {
     /// Whether the anchor supports creating new Stellar accounts on deposit.
-    #[serde(default)]
     pub account_creation: bool,
 
     /// Whether the anchor supports claimable balances.
-    #[serde(default)]
     pub claimable_balances: bool,
+}
+
+/// The values the standard gives to a flag the anchor leaves out.
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            account_creation: true,
+            claimable_balances: false,
+        }
+    }
 }
 
 /// Decoded SEP-6 `/info` response.
@@ -195,12 +205,22 @@ pub async fn get_sep6_info(
         "sep6: fetching /info endpoint"
     );
 
-    let client = AnchorClient::new()?;
+    let client = AnchorClient::new();
     let body = client.fetch_json_str(&info_url, &hint).await?;
 
-    serde_json::from_str::<Sep6Info>(&body).map_err(|e| AnchorError::AnchorResponseDecodeFailed {
-        authority_hint: hint,
-        detail: format!("JSON decode of /info response failed: {e}"),
+    decode_info(&body, &hint)
+}
+
+/// Decodes the body of the `/info` answer.
+///
+/// # Errors
+///
+/// Returns [`AnchorError::AnchorResponseDecodeFailed`] with the kind and the
+/// position of the failure, without text of the anchor.
+fn decode_info(body: &str, authority_hint: &str) -> Result<Sep6Info, AnchorError> {
+    serde_json::from_str(body).map_err(|e| AnchorError::AnchorResponseDecodeFailed {
+        authority_hint: authority_hint.to_owned(),
+        detail: format!("the /info answer {}", describe_json_error(&e)),
     })
 }
 
@@ -212,22 +232,7 @@ fn build_info_url(
     asset_code: Option<&str>,
     lang: Option<&str>,
 ) -> Result<String, AnchorError> {
-    let mut url = url::Url::parse(transfer_server).map_err(|_| AnchorError::InvalidDirectUrl {
-        detail: "transfer_server is not a valid base URL".to_owned(),
-    })?;
-    url.set_fragment(None);
-    let trailing_empty = url.path().bytes().rev().take_while(|&b| b == b'/').count();
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| AnchorError::InvalidDirectUrl {
-                detail: "transfer_server is not a valid base URL".to_owned(),
-            })?;
-        for _ in 0..trailing_empty {
-            segments.pop_if_empty();
-        }
-        segments.push("info");
-    }
+    let mut url = endpoint_url(transfer_server, &["info"])?;
 
     let has_params =
         asset_code.is_some_and(|c| !c.is_empty()) || lang.is_some_and(|l| !l.is_empty());
@@ -517,10 +522,42 @@ mod tests {
         assert!(info.withdraw.is_empty());
     }
 
+    /// A flag the anchor leaves out, and a missing `features` object, take the
+    /// defaults of the standard; a flag the anchor sends keeps its value.
+    #[test]
+    fn absent_features_take_the_defaults_of_the_standard() {
+        for (body, account_creation) in [
+            ("{}", true),
+            (r#"{"features": {}}"#, true),
+            (r#"{"features": {"account_creation": false}}"#, false),
+        ] {
+            let info: Sep6Info = serde_json::from_str(body).unwrap();
+            assert_eq!(info.features.account_creation, account_creation, "{body}");
+            assert!(!info.features.claimable_balances, "{body}");
+        }
+    }
+
+    /// The error for an answer of another form names the failure and its
+    /// position, and never the anchor's text.
     #[test]
     fn sep6_info_malformed_response_returns_error() {
-        let result = serde_json::from_str::<Sep6Info>("not-json");
-        assert!(result.is_err());
+        for (body, detail) in [
+            (
+                "not-json",
+                "the /info answer is not valid JSON (line 1, column 2)",
+            ),
+            (
+                r#""anchor-text""#,
+                "the /info answer has a missing field or a field of the wrong type or value \
+                 (line 1, column 13)",
+            ),
+        ] {
+            let error = decode_info(body, "anchor.example").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("anchor response decode failed at anchor.example: {detail}")
+            );
+        }
     }
 
     /// SSRF bind in get_sep6_info: invalid anchor_domain → error before fetch.

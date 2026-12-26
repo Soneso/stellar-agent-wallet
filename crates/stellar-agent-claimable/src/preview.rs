@@ -227,12 +227,18 @@ pub fn require_predicate_satisfied(preview: &ClaimPreview) -> Result<(), ClaimEr
 }
 
 /// Builds a human-readable hint from a claimability window.
+///
+/// The window holds only the outer limits of the predicate, so each text names
+/// a necessary condition and never promises that a claim succeeds.
 fn window_hint(window: &ClaimabilityWindow) -> String {
     match (window.valid_from, window.valid_until) {
-        (Some(from), Some(until)) => {
-            format!("claimable between unix time {from} and {until}")
+        (Some(from), Some(until)) if from >= until => {
+            "the conditions of this claimant can never be met".to_owned()
         }
-        (Some(from), None) => format!("claimable once unix time reaches {from}"),
+        (Some(from), Some(until)) => {
+            format!("claimable only between unix time {from} and {until}")
+        }
+        (Some(from), None) => format!("not claimable before unix time {from}"),
         (None, Some(until)) => format!("claimable only before unix time {until}"),
         (None, None) => "this balance is not currently claimable".to_owned(),
     }
@@ -586,16 +592,39 @@ mod tests {
 
     #[test]
     fn require_predicate_satisfied_errs_with_window_hint() {
-        let entry = entry_with_claimants(
-            Asset::Native,
-            10_000_000,
-            vec![(CLAIMANT_G, ClaimPredicate::BeforeAbsoluteTime(500))],
-            ClaimableBalanceEntryExt::V0,
-        );
-        let preview = ClaimPreview::build(&entry, CLAIMANT_G, 1_000).unwrap();
-        let err = require_predicate_satisfied(&preview).expect_err("must refuse");
-        assert_eq!(err.code(), "claim.predicate_not_satisfied");
-        assert!(format!("{err}").contains("500"));
+        let before = ClaimPredicate::BeforeAbsoluteTime;
+        let from = |time| ClaimPredicate::Not(Some(Box::new(before(time))));
+        let both = |first, second| ClaimPredicate::And(vec![first, second].try_into().unwrap());
+        for (predicate, hint) in [
+            (before(500), "claimable only before unix time 500"),
+            (from(2_000), "not claimable before unix time 2000"),
+            (
+                both(from(2_000), before(3_000)),
+                "claimable only between unix time 2000 and 3000",
+            ),
+            (
+                both(from(500), before(500)),
+                "the conditions of this claimant can never be met",
+            ),
+            (
+                both(from(2_000), before(500)),
+                "the conditions of this claimant can never be met",
+            ),
+        ] {
+            let entry = entry_with_claimants(
+                Asset::Native,
+                10_000_000,
+                vec![(CLAIMANT_G, predicate)],
+                ClaimableBalanceEntryExt::V0,
+            );
+            let preview = ClaimPreview::build(&entry, CLAIMANT_G, 1_000).unwrap();
+            let err = require_predicate_satisfied(&preview).expect_err("must refuse");
+            assert_eq!(err.code(), "claim.predicate_not_satisfied");
+            assert_eq!(
+                err.to_string(),
+                format!("claim.predicate_not_satisfied: {hint}")
+            );
+        }
     }
 
     #[test]

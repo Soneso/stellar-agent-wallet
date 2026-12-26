@@ -4,8 +4,9 @@
 //! direct input), obtains a SEP-10/-45 Bearer JWT, and POSTs to
 //! `{transfer_server_sep0024}/transactions/{deposit|withdraw}/interactive`.
 //!
-//! Returns the anchor-hosted interactive URL + transaction ID + a hand-off
-//! note for the operator.
+//! Returns the interactive URL + transaction ID + a hand-off note for the
+//! operator.  The URL is HTTPS without a user name or password; the note names
+//! its host when the host is outside the anchor's domain.
 //!
 //! # No KYC field transmission
 //!
@@ -150,8 +151,11 @@ impl WalletServer {
                        Inputs: chain_id, anchor_domain OR transfer_server_sep0024 (direct URL), \
                        operation ('deposit' or 'withdraw'), asset_code, asset_issuer?, \
                        account?, deposit_hint?, lang?, claimable_balances_ok?, jwt (Bearer token). \
-                       Returns: interactive_url (HTTPS, anchor-hosted), transaction_id, \
-                       handoff_note ('open this URL in a secure browser context'). \
+                       Returns: interactive_url, transaction_id, handoff_note. \
+                       interactive_url is HTTPS and carries no user name or password; any other address \
+                       refuses with anchor.sep24_invalid_interactive_url. \
+                       Its host can be outside the anchor's domain: handoff_note then names the host. \
+                       Show handoff_note to the person before they open the URL. \
                        This wallet NEVER opens/scrapes/follows the interactive URL (browser hand-off only). \
                        NEVER transmits SEP-9 KYC fields (privacy posture). \
                        No approval route: a policy that requires approval refuses with \

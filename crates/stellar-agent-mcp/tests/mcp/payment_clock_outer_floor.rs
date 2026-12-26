@@ -936,15 +936,15 @@ async fn payment_clock_failures_are_business_results() {
         failures.extend(c2.effect_failures(&label, routed == "require_approval"));
     }
 
-    // C3 on both envelope commit routes, and C6 on the toolset route. Every
-    // stopped run, by the wall-clock read that fails, is pinned; a run whose
-    // read is tolerated sends. After C3 the toolset route reads the clock
-    // twice for the grant lease. Both routes then load the signer, read the
-    // recorder's clock and read the nonce's expiry clock. C6, the restriction
-    // clock, is the only read after the nonce key.
+    // C3 and C6 on both envelope commit routes. Every stopped run, by the
+    // wall-clock read that fails, is pinned; a run whose read is tolerated
+    // sends. After C3 the toolset route reads the clock twice for the grant
+    // lease. Both routes then load the signer, read the recorder's clock and
+    // read the nonce's expiry clock. C6, the clock under the replay lock, is
+    // the only read after the nonce key.
     for (toolset, stopping, c3_read, c6_read) in [
-        (false, &[1, 3, 4, 5, 6][..], 4, None),
-        (true, &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11], 6, Some(11)),
+        (false, &[1, 3, 4, 5, 6, 7][..], 4, 7),
+        (true, &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11], 6, 11),
     ] {
         let label = format!("C3 toolset={toolset}");
         let h = toolset_harness(
@@ -955,7 +955,7 @@ async fn payment_clock_failures_are_business_results() {
         let runs = stopping_reads(&h, Stage::Commit { toolset }).await;
         let reads: Vec<usize> = runs.iter().map(|run| run.failing).collect();
         assert_eq!(reads, stopping, "{label}");
-        let recorder_read = c6_read.map_or(5, |c6| c6 - 2);
+        let recorder_read = c6_read - 2;
         for run in runs.iter().filter(|run| run.failing >= c3_read) {
             let label = format!("{label} nonce key={}", run.nonce_read);
             failures.extend(run.effect_failures(&label, false));
@@ -966,7 +966,7 @@ async fn payment_clock_failures_are_business_results() {
             } else {
                 failures.extend(clock_result_failure(&run.label(&label), &run.answer));
             }
-            assert_eq!(run.nonce_read, c6_read == Some(run.failing), "{label}");
+            assert_eq!(run.nonce_read, run.failing == c6_read, "{label}");
             assert_eq!(
                 run.signer_reads.0 != run.signer_reads.1,
                 run.failing >= recorder_read,

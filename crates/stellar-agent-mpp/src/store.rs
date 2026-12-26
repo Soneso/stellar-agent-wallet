@@ -37,6 +37,8 @@ type HmacSha256 = Hmac<Sha256>;
 const HMAC_TAG_BYTES: usize = 32;
 const HMAC_DOMAIN: &[u8] = b"stellar-agent-mpp-state:v1\0";
 const STORE_VERSION: u32 = 2;
+/// Largest state file, HMAC tag included. The tag covers the whole body, so a
+/// read holds the file in memory before it can trust it.
 const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ACTIVE_RECORDS: usize = 1_000;
 const MAX_TOTAL_RECORDS: usize = MAX_ACTIVE_RECORDS * 2;
@@ -78,11 +80,10 @@ pub struct MppStateReset {
     /// Generation of the authenticated snapshot the reset carries, or `None`
     /// when no snapshot authenticates and the reset discards the history.
     pub carried_generation: Option<u64>,
-    /// Present when the committed counter proves the carried snapshot older
-    /// than the last committed one, carrying both generations. No write leaves
-    /// the file more than one generation below the committed counter, so a
-    /// larger gap shows that the file was rolled back and the records written
-    /// after that snapshot are lost.
+    /// Present when the carried snapshot is below the committed counter,
+    /// carrying both generations. The counter moves only after its snapshot is
+    /// in place, so a lower file replaced a newer one, through a rollback or a
+    /// stale writer, and the records written after it are lost.
     pub stale_carry: Option<StaleCarry>,
 }
 
@@ -564,7 +565,7 @@ impl MppAuthorizationStore {
             return Err(carry_anchor_error());
         }
         let stale_carry = carried.as_ref().zip(discarded).and_then(|(wire, counter)| {
-            (wire.generation.saturating_add(1) < counter).then_some(StaleCarry {
+            (wire.generation < counter).then_some(StaleCarry {
                 carried_generation: wire.generation,
                 committed_generation: counter,
             })
@@ -803,7 +804,9 @@ impl MppAuthorizationStore {
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns a replay/state error for an invalid transition, and
+    /// `mpp.state_unavailable` for a malformed nonce or one that another record
+    /// carries.
     pub fn mark_approval_pending(
         &self,
         authorization_id: &str,
@@ -1019,18 +1022,30 @@ impl MppAuthorizationStore {
         )
     }
 
-    /// Records a verified ledger outcome.
+    /// Records the verified ledger outcome of the transaction
+    /// `transaction_hash`.
     ///
     /// # Errors
     ///
-    /// Returns a conflict when a contradictory verified outcome already exists.
+    /// Returns `mpp.reconciliation_unavailable` when a recorded receipt names
+    /// another transaction, and a conflict when a contradictory verified
+    /// outcome already exists.
     pub fn record_ledger_outcome(
         &self,
         authorization_id: &str,
+        transaction_hash: &str,
         outcome: LedgerOutcome,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
         self.update_record(authorization_id, MppError::state_unavailable, |record| {
+            // Checked under the lock, so a receipt that arrived while the
+            // ledger was asked counts.
+            if let Some(receipt) = record.host_observation()
+                && receipt.reference_digest
+                    != Sha256::digest(transaction_hash.as_bytes()).as_slice()
+            {
+                return Err(crate::reconcile::unavailable());
+            }
             if !matches!(record.ledger_outcome(), LedgerOutcome::Unknown) {
                 let same = matches!(
                     (record.ledger_outcome(), &outcome),
@@ -1328,24 +1343,10 @@ impl MppAuthorizationStore {
         if !matches!(
             (wire.version, wire.generation),
             (1, 0) | (STORE_VERSION, 1..)
-        ) || wire.records.len() > MAX_TOTAL_RECORDS
-        {
+        ) {
             return Err(MppError::state_unavailable());
         }
-        let mut authorization_ids = HashSet::with_capacity(wire.records.len());
-        let mut fingerprints = HashSet::with_capacity(wire.records.len());
-        let mut approval_nonces = HashSet::with_capacity(wire.records.len());
-        for record in &wire.records {
-            record.validate()?;
-            if !authorization_ids.insert(record.authorization_id())
-                || !fingerprints.insert(*record.fingerprint())
-                || record
-                    .approval_nonce()
-                    .is_some_and(|nonce| !approval_nonces.insert(nonce))
-            {
-                return Err(MppError::state_unavailable());
-            }
-        }
+        validate_records(&wire.records)?;
         Ok(wire)
     }
 
@@ -1353,14 +1354,18 @@ impl MppAuthorizationStore {
     /// as this write observed them under `lock`. An absent committed counter
     /// holds only for an adoption or a discarding reset, and a malformed one
     /// only for a discarding reset.
+    ///
+    /// A snapshot the next read would refuse, by its size or by a record, is
+    /// refused before the write reserves its generation.
     fn write_atomic(
         &self,
         lock: &StoreLock,
         wire: &WireStore,
         expected: &Observed,
     ) -> Result<(), MppError> {
+        validate_records(&wire.records)?;
         let body = serde_json::to_vec(wire).map_err(|_error| MppError::state_unavailable())?;
-        if body.len() > MAX_STORE_BYTES {
+        if body.len().saturating_add(HMAC_TAG_BYTES) > MAX_STORE_BYTES {
             return Err(MppError::state_unavailable());
         }
         let tag = compute_tag(&self.key, &body)?;
@@ -1528,6 +1533,29 @@ fn profile_state_path(profile_name: &str) -> Result<PathBuf, MppError> {
 
 fn load_intent(entry_ref: &KeyringEntryRef) -> Result<Option<u64>, MppError> {
     load_generation(entry_ref)
+}
+
+/// Checks the record count, every record, and that no two records share an
+/// authorization ID, a fingerprint or an approval nonce.
+fn validate_records(records: &[AuthorizationRecord]) -> Result<(), MppError> {
+    if records.len() > MAX_TOTAL_RECORDS {
+        return Err(MppError::state_unavailable());
+    }
+    let mut authorization_ids = HashSet::with_capacity(records.len());
+    let mut fingerprints = HashSet::with_capacity(records.len());
+    let mut approval_nonces = HashSet::with_capacity(records.len());
+    for record in records {
+        record.validate()?;
+        if !authorization_ids.insert(record.authorization_id())
+            || !fingerprints.insert(*record.fingerprint())
+            || record
+                .approval_nonce()
+                .is_some_and(|nonce| !approval_nonces.insert(nonce))
+        {
+            return Err(MppError::state_unavailable());
+        }
+    }
+    Ok(())
 }
 
 fn is_unclaimed(record: &AuthorizationRecord) -> bool {
@@ -3184,6 +3212,7 @@ pub(crate) mod tests {
                 "record_ledger_outcome",
                 store.record_ledger_outcome(
                     UNKNOWN_ID,
+                    &"a".repeat(64),
                     LedgerOutcome::Settled {
                         ledger: 1,
                         reconciled_at: now,
@@ -3413,25 +3442,114 @@ pub(crate) mod tests {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
         let directory = TempDir::new().expect("tempdir");
         let path = directory.path().join("state");
-        let store = test_store(path, [7; 32]);
+        let store = test_store(path.clone(), [7; 32]);
         let (prepared, _signer, _rpc) = prepared_fixture(1_700_000_000).await;
         let record =
             AuthorizationRecord::new("duplicate", TESTNET_PASSPHRASE, &prepared, 1_700_000_000)
                 .expect("record");
+        let wire = WireStore {
+            version: STORE_VERSION,
+            generation: 1,
+            pruned_through: 0,
+            records: vec![record.clone(), record],
+        };
         store.ensure_parent().expect("parent");
         store
             .write_atomic(
                 &store.acquire_lock().expect("lock"),
-                &WireStore {
-                    version: STORE_VERSION,
-                    generation: 1,
-                    pruned_through: 0,
-                    records: vec![record.clone(), record],
-                },
+                &wire,
                 &Observed::new(Some(0), None),
             )
-            .expect_err("invalid snapshot refuses commit");
-        assert!(store.read_for_test().is_err());
+            .expect_err("a write refuses the records");
+        assert!(!path.exists(), "nothing is published");
+
+        let body = serde_json::to_vec(&wire).expect("body");
+        let tag = compute_tag(&[7; 32], &body).expect("tag");
+        fs::write(&path, [tag.as_slice(), body.as_slice()].concat()).expect("snapshot");
+        write_generation(&store.generation_intent_entry, 1).expect("intent");
+        write_generation(&store.generation_entry, 1).expect("counter");
+        assert_eq!(
+            store
+                .read_for_test()
+                .err()
+                .expect("a read refuses them")
+                .code(),
+            STATE_CODE
+        );
+    }
+
+    /// A write that the next read would refuse is refused before it reserves
+    /// its generation, so the file before it stays in place and readable.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_snapshot_the_next_read_would_refuse_is_never_written() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let directory = TempDir::new().expect("tempdir");
+        let path = directory.path().join("state");
+        let store = test_store(path.clone(), [7; 32]);
+        let now = 1_700_000_000;
+        let mut ids = Vec::new();
+        for resource in ["first", "second"] {
+            let (prepared, _, _) =
+                prepared_fixture_for_resource(now, &format!("https://merchant.example/{resource}"))
+                    .await;
+            let record = AuthorizationRecord::new("write", TESTNET_PASSPHRASE, &prepared, now)
+                .expect("record");
+            ids.push(record.authorization_id().to_owned());
+            store.insert_prepared(record, now).expect("insert");
+        }
+        let nonce = "approval_nonce_value12";
+        store
+            .mark_approval_pending(&ids[0], nonce.to_owned(), now)
+            .expect("the nonce of the first record");
+        // Pads the retained challenge of the first record until the whole
+        // file, tag included, has `size` bytes.
+        let pad_to = |size: usize| {
+            store.mutate(|wire| {
+                wire.generation += 1;
+                let mut record = serde_json::to_value(&wire.records[0]).expect("record JSON");
+                let padding = |record: &mut Value, length: usize| {
+                    record["prepared"]["selected"]["echo"]["padding"] =
+                        Value::from("x".repeat(length));
+                };
+                padding(&mut record, 0);
+                wire.records[0] = serde_json::from_value(record.clone()).expect("record");
+                let unpadded = serde_json::to_vec(wire).expect("body").len() + HMAC_TAG_BYTES;
+                padding(&mut record, size - unpadded);
+                wire.records[0] = serde_json::from_value(record).expect("padded record");
+                wire.generation -= 1;
+                Ok(())
+            })
+        };
+        let intact = fs::read(&path).expect("snapshot");
+        let intent = load_intent(&store.generation_intent_entry).expect("intent");
+        for (case, refused) in [
+            (
+                "malformed nonce",
+                store
+                    .mark_approval_pending(&ids[1], "short".to_owned(), now)
+                    .map(|_record| ()),
+            ),
+            (
+                "nonce of another record",
+                store
+                    .mark_approval_pending(&ids[1], nonce.to_owned(), now)
+                    .map(|_record| ()),
+            ),
+            ("file over the limit", pad_to(MAX_STORE_BYTES + 1)),
+        ] {
+            assert_eq!(refused.expect_err(case).code(), STATE_CODE, "{case}");
+            assert_eq!(fs::read(&path).expect("snapshot"), intact, "{case}");
+            assert_eq!(
+                load_intent(&store.generation_intent_entry).expect("intent"),
+                intent,
+                "{case} reserves nothing"
+            );
+            assert!(store.load(&ids[0]).is_ok(), "{case}");
+        }
+        pad_to(MAX_STORE_BYTES).expect("a file at the limit is written");
+        assert_eq!(fs::read(&path).expect("snapshot").len(), MAX_STORE_BYTES);
+        assert!(store.load(&ids[0]).is_ok(), "and read again");
     }
 
     #[tokio::test]
@@ -3626,16 +3744,25 @@ pub(crate) mod tests {
             ledger: 123,
             reconciled_at: now + 8,
         };
+        let received = "a".repeat(64);
+        assert_eq!(
+            store
+                .record_ledger_outcome(&pending_id, &"b".repeat(64), settled.clone(), now + 8)
+                .expect_err("the receipt names another transaction")
+                .code(),
+            "mpp.reconciliation_unavailable"
+        );
         store
-            .record_ledger_outcome(&pending_id, settled.clone(), now + 8)
+            .record_ledger_outcome(&pending_id, &received, settled.clone(), now + 8)
             .expect("settled");
         store
-            .record_ledger_outcome(&pending_id, settled, now + 9)
+            .record_ledger_outcome(&pending_id, &received, settled, now + 9)
             .expect("idempotent outcome");
         assert_eq!(
             store
                 .record_ledger_outcome(
                     &pending_id,
+                    &received,
                     LedgerOutcome::Settled {
                         ledger: 124,
                         reconciled_at: now + 9,
@@ -3683,7 +3810,7 @@ pub(crate) mod tests {
         authorize(&ledger_failed);
         assert_eq!(
             store
-                .record_ledger_outcome(&ledger_failed, LedgerOutcome::Unknown, now + 5)
+                .record_ledger_outcome(&ledger_failed, &received, LedgerOutcome::Unknown, now + 5)
                 .expect("unknown no-op")
                 .status(),
             AuthorizationStatus::Authorized
@@ -3691,6 +3818,7 @@ pub(crate) mod tests {
         store
             .record_ledger_outcome(
                 &ledger_failed,
+                &received,
                 LedgerOutcome::Failed {
                     ledger: 125,
                     reconciled_at: now + 6,

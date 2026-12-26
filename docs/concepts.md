@@ -797,7 +797,9 @@ the wallet consumed value-policy budget, signed once, cleared re-simulation and
 audit, and attempted one-shot credential delivery. `receipt_observed` means a
 trusted host reported success; it is not ledger proof. Only reconciliation can
 set the independent ledger outcome to `settled` or `failed` after verifying the
-exact transaction and payer authorization through RPC.
+exact transaction and payer authorization through RPC. `failed` speaks about the
+transaction that was named, not about the charge: the server can still settle the
+charge with another transaction until the signature expires.
 
 Missing delivery or receipt does not restore policy budget and does not permit a
 fallback signature. `authorized_withheld` and `indeterminate` are no-retry

@@ -12,20 +12,23 @@
 //!
 //! 1. Strips ANSI CSI escape sequences of the form `ESC [ … m` (and other
 //!    common `ESC [` sequences used for cursor control / erase), OSC sequences
-//!    (`ESC ]` up to BEL or `ESC \`) and two-character `ESC` sequences.
+//!    (`ESC ]` up to BEL, `ESC \` or the end of the text) and two-character
+//!    `ESC` sequences.
 //! 2. Truncates the result to `cap` Unicode scalar values (not bytes).
-//! 3. Replaces all ASCII control characters (U+0000–U+001F, U+007F) with `?`,
-//!    and appends `…` (U+2026 HORIZONTAL ELLIPSIS) if truncated so the reader
-//!    knows the output was cut.
+//! 3. Replaces every control and format character, the C1 controls and the
+//!    bidirectional overrides among them, with `?`, and appends `…` (U+2026
+//!    HORIZONTAL ELLIPSIS) if truncated so the reader knows the output was cut.
 //!
 //! The function is public: it is called from the `Display` impls on
 //! `ToolsetFormatError` via the `#[error]` format strings, and is intended for
 //! reuse by the install layer for redacting I/O error paths in install errors.
 
+use stellar_agent_core::observability::redact::is_untrusted_format_character;
+
 /// Sanitise a string for safe inclusion in a rendered error message.
 ///
-/// Truncates to `cap` Unicode scalar values, replacing control characters and
-/// stripping ANSI CSI escape sequences.  Appends `…` (U+2026 HORIZONTAL ELLIPSIS)
+/// Truncates to `cap` Unicode scalar values, replacing control and format
+/// characters and stripping ANSI escape sequences.  Appends `…` (U+2026 HORIZONTAL ELLIPSIS)
 /// if the value was truncated.
 ///
 /// ## Truncation contract
@@ -33,7 +36,7 @@
 /// The output contains at most `cap` Unicode scalar values from the input,
 /// PLUS the single `…` character when truncation occurs.  A 256-character `cap`
 /// therefore yields at most 257 scalar values in the truncated case.
-/// ASCII control characters (U+0000–U+001F, U+007F) are replaced with `?`.
+/// Every character of [`is_untrusted_format_character`] is replaced with `?`.
 /// ANSI CSI sequences (`ESC [` … final-byte) and OSC sequences are stripped
 /// entirely before the cap is applied.
 ///
@@ -73,10 +76,15 @@ pub fn sanitise_display(value: &str, cap: usize) -> String {
         (&chars[..], false)
     };
 
-    // Replace ASCII control characters with '?'.
     let mut out: String = truncated
         .iter()
-        .map(|&ch| if ch.is_ascii_control() { '?' } else { ch })
+        .map(|&ch| {
+            if is_untrusted_format_character(ch) {
+                '?'
+            } else {
+                ch
+            }
+        })
         .collect();
 
     if was_truncated {
@@ -111,17 +119,13 @@ fn strip_ansi_csi(s: &str) -> String {
                     }
                 }
                 Some(&']') => {
-                    // OSC: ESC ] ... BEL or ESC \
+                    // OSC: ESC ] ... BEL or ESC \. An ESC before any other
+                    // character belongs to the sequence: ending there would
+                    // let the rest of its text through.
                     chars.next(); // consume ']'
                     while let Some(inner) = chars.next() {
-                        if inner == '\x07' {
-                            break; // BEL terminates OSC
-                        }
-                        if inner == '\x1B' {
-                            // ST = ESC \
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
+                        if inner == '\x07' || (inner == '\x1B' && chars.next_if_eq(&'\\').is_some())
+                        {
                             break;
                         }
                     }
@@ -177,6 +181,8 @@ mod tests {
         let result = sanitise_display(s, 256);
         // newline (0x0A) is a control char; NUL (0x00) is a control char
         assert_eq!(result, "hello?world?end");
+        // The one-character CSI (C1) and a bidirectional override.
+        assert_eq!(sanitise_display("a\u{9b}31mb\u{202e}c", 256), "a?31mb?c");
     }
 
     #[test]
@@ -201,6 +207,9 @@ mod tests {
         let s = "\x1b]0;window title\x07content";
         let result = sanitise_display(s, 256);
         assert_eq!(result, "content");
+        // An ESC that starts no string terminator does not end the title.
+        let s = "\x1b]0;window\x1b[31m title\x07content";
+        assert_eq!(sanitise_display(s, 256), "content");
     }
 
     #[test]

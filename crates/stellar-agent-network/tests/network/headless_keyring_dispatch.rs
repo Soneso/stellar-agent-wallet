@@ -186,7 +186,10 @@ fn a_registered_headless_store_stays_the_active_backend() {
         init_platform_keyring_store().expect("headless dispatch must succeed");
     }
     assert!(
-        stellar_agent_headless_keyring::requested_backend().is_none(),
+        matches!(
+            stellar_agent_headless_keyring::requested_backend(),
+            Ok(None)
+        ),
         "the guard removed the variable"
     );
     assert_eq!(active_keyring_backend(), KeyringBackend::HeadlessEnv);

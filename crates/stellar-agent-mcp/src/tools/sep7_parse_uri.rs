@@ -41,8 +41,8 @@ use crate::server::WalletServer;
 /// - `verify_origin` — if `true` (default), performs the fresh stellar.toml
 ///   fetch and signature verification when `origin_domain` + `signature` are
 ///   present.  Set to `false` to parse without network I/O (the
-///   `signature_status` will be `absent` or `missing_required` based on
-///   parameter presence alone).
+///   `signature_status` is then `absent`, `missing_required` or
+///   `not_checked`, based on parameter presence alone).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(super) struct Sep7ParseUriArgs {
@@ -79,9 +79,11 @@ fn default_verify_origin() -> bool {
 /// - `operation`: `"tx"` or `"pay"`.
 /// - Parsed fields for the operation.
 /// - `callback`: authority host for SSRF inspection (never auto-posted).
-/// - `origin_domain`: if declared.
+/// - `origin_domain`: the sender's domain when `signature_status` is
+///   `verified`, otherwise `null`.
 /// - `origin_verified`: `true` only when verification passed.
-/// - `signature_status`: one of `verified`, `failed`, `missing_required`, `absent`.
+/// - `signature_status`: one of `verified`, `failed`, `missing_required`,
+///   `absent`, `not_checked`.
 /// - `will_auto_submit`: always `false`.
 /// - `will_auto_post_callback`: always `false`.
 ///
@@ -129,7 +131,10 @@ impl WalletServer {
                        Performs fresh stellar.toml fetch + ed25519 signature verification when \
                        origin_domain+signature are present and verify_origin=true. \
                        Returns structured JSON: operation, fields, callback authority (for SSRF inspection), \
-                       signature_status (verified/failed/missing_required/absent), origin_verified. \
+                       signature_status (verified/failed/missing_required/absent/not_checked), origin_verified, \
+                       origin_domain. origin_domain is null unless signature_status is verified: \
+                       anyone can write a domain into a link. not_checked means verify_origin=false \
+                       for a link with origin_domain+signature. \
                        NEVER auto-signs, NEVER auto-POSTs callback, NEVER submits a transaction. \
                        read_only_hint=true; destructive_hint=false.",
         annotations(read_only_hint = true, destructive_hint = false)
@@ -329,6 +334,31 @@ mod tests {
             value["request_id"].as_str().is_some_and(|s| !s.is_empty()),
             "envelope must carry a non-empty request_id: {value}"
         );
+    }
+
+    /// A link whose signature is not checked shows the status and no sender.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn an_unchecked_link_shows_no_origin_domain() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let result = make_server()
+            .invoke_stellar_sep7_parse_uri(Sep7ParseUriArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                uri: "web+stellar:pay?destination=\
+                      GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
+                      &origin_domain=example.com&signature=AAAA"
+                    .to_owned(),
+                verify_origin: false,
+            })
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["data"]["signature_status"], "not_checked", "{value}");
+        assert_eq!(value["data"]["origin_domain"], serde_json::Value::Null);
     }
 
     /// A malformed `web+stellar:` URI is a business refusal

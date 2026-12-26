@@ -7,10 +7,10 @@ This crate installs and uninstalls toolsets. An install runs under a chain of ch
 - A trust-set check: the publisher key must be in the local trust set.
 - Constant-time SHA-256 comparison of the package bytes against the signed shasum.
 - ed25519 verification of the publisher signature over a canonical, domain-separated, length-prefixed preimage.
-- Safe tar extraction with type-first checks, lexical containment, no-follow writes, an ASCII-only entry-name gate, and size bounds.
+- Safe tar extraction with type-first checks, lexical containment, no-follow writes, a printable-ASCII entry-name gate, and size bounds.
 - A parse-and-validate step via `stellar-agent-toolsets`.
-- An attestation gate for key-touching capabilities that fires after the identity cross-check and before the atomic rename.
-- An atomic pin record written on success.
+- An attestation gate for key-touching capabilities that fires after the identity cross-check and before the package moves into place.
+- An atomic pin record written into the staged package, which then replaces an installed version. A refused or failed install leaves the installed version usable.
 
 Uninstall reads no pin record: the pin file's presence marks the toolset as installed. It removes the directory named by the validated package name and refuses a symlinked directory, so a record that does not verify can still be removed.
 

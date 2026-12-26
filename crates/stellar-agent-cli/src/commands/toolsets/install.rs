@@ -17,10 +17,12 @@ use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, canonical_data_root};
+use stellar_agent_core::regular_file::{FinalLink, read_regular_file};
 use stellar_agent_network::keyring::{init_platform_keyring_store, load_or_mint_secret_32};
 use stellar_agent_toolsets_install::{
-    InstallOptions, MAX_ATTESTATION_BYTES, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME,
-    ToolsetAttestation, install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
+    AUDITOR_TRUST_SET_FILE_NAME, InstallOptions, MAX_ATTESTATION_BYTES,
+    PUBLISHER_TRUST_SET_FILE_NAME, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME, ToolsetAttestation,
+    install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
 };
 use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
@@ -60,10 +62,14 @@ pub(super) struct ToolsetInstallArgs {
     toolsets_dir: Option<PathBuf>,
 
     /// Reinstall even if already installed.
+    ///
+    /// Also replaces a directory of the toolset's name that has no install
+    /// record.  A file or a link of that name is never replaced.
     #[arg(long)]
     force: bool,
 
-    /// Allow installing an older version over a newer one.
+    /// Allow installing an older version over a newer one, or over an install
+    /// record that is malformed or does not verify.
     ///
     /// Only effective with `--force`.
     #[arg(long)]
@@ -169,12 +175,12 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         .map_err(|_| "cannot resolve toolsets directory")?;
     let trust_set_path = match &args.trust_set {
         Some(p) => p.clone(),
-        None => toolsets_root.join("trust.txt"),
+        None => toolsets_root.join(PUBLISHER_TRUST_SET_FILE_NAME),
     };
     // The auditor trust set is distinct from the publisher trust.txt.
     let auditor_trust_set_path = match &args.auditor_trust_set {
         Some(p) => p.clone(),
-        None => toolsets_root.join("auditor-trust.txt"),
+        None => toolsets_root.join(AUDITOR_TRUST_SET_FILE_NAME),
     };
 
     // Load the ToolsetAttestation from a JSON file if provided.
@@ -184,30 +190,20 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
     // compares att.capabilities against the signature-verified TOOLSET.md parse; a
     // correctly-produced attestation file always passes for the artefact it covers.
     //
-    // The file path is attacker-controllable, so the read is capped at
-    // MAX_ATTESTATION_BYTES (16 KiB) via `take`, mirroring the trust-set and
-    // package-file caps elsewhere in this codebase.
+    // The file path is attacker-controllable, so only a regular file or a link
+    // to one is read, up to MAX_ATTESTATION_BYTES (16 KiB).
     let attestation_owned: Option<ToolsetAttestation> = match &args.attestation_file {
         Some(path) => {
-            use std::io::Read as _;
+            let content = read_regular_file(path, FinalLink::Follow, MAX_ATTESTATION_BYTES as u64)
+                .map_err(|e| format!("cannot read attestation file: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "attestation file exceeds the {MAX_ATTESTATION_BYTES}-byte cap; \
+                             a valid ToolsetAttestation JSON is well under 1 KiB"
+                    )
+                })?;
 
-            let file = std::fs::File::open(path)
-                .map_err(|e| format!("cannot open attestation file: {e}"))?;
-            let mut limited = file.take((MAX_ATTESTATION_BYTES as u64) + 1);
-            let mut content = String::new();
-            limited
-                .read_to_string(&mut content)
-                .map_err(|e| format!("cannot read attestation file: {e}"))?;
-
-            if content.len() > MAX_ATTESTATION_BYTES {
-                return Err(format!(
-                    "attestation file exceeds the {MAX_ATTESTATION_BYTES}-byte cap; \
-                     a valid ToolsetAttestation JSON is well under 1 KiB"
-                )
-                .into());
-            }
-
-            let att: ToolsetAttestation = serde_json::from_str(&content).map_err(|e| {
+            let att: ToolsetAttestation = serde_json::from_slice(&content).map_err(|e| {
                 format!(
                     "attestation file must be valid attestation JSON; parse failed at line {}, column {}",
                     e.line(),
@@ -237,8 +233,8 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
     };
 
     // Use install_toolset_from_path so the streaming cap (MAX_PACKAGE_BYTES) is
-    // applied on the OS file handle BEFORE materialising the buffer, so a
-    // multi-GB or FIFO source cannot OOM the process.
+    // applied BEFORE materialising the buffer: a multi-GB source cannot OOM the
+    // process, and a FIFO is refused.
     let outcome = install_toolset_from_path(
         &package,
         &version,
@@ -915,6 +911,40 @@ mod tests {
         assert!(json.contains("line 2"));
     }
 
+    /// Arguments that parse and end at reading `attestation_file`.
+    fn args_with_attestation(dir: &Path, attestation_file: PathBuf) -> ToolsetInstallArgs {
+        ToolsetInstallArgs {
+            pkg_at_version: "test@1.0.0".to_owned(),
+            file: dir.join("unused.tar.gz"),
+            shasum: "0".repeat(64),
+            signature: "0".repeat(128),
+            publisher: StrPublicKey([1; 32]).to_string().as_str().to_owned(),
+            trust_set: None,
+            toolsets_dir: Some(dir.join("toolsets")),
+            force: false,
+            allow_downgrade: false,
+            attestation_file: Some(attestation_file),
+            auditor_trust_set: None,
+            override_attestation: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_attestation_file_is_refused_without_waiting() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("attestation.json");
+        let args = args_with_attestation(dir.path(), path.clone());
+        let error = stellar_agent_test_support::fifo::read_planted_fifo(&path, move || {
+            run_inner(&args).map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "cannot read attestation file: the path must name a regular file"
+        );
+    }
+
     #[test]
     fn rejected_input_install_helpers() {
         capture_refusal(|| {
@@ -941,24 +971,8 @@ mod tests {
                 r#"{"package":"test","version":"1.0.0","capabilities":"CREDMARKER7"}"#,
             )
             .expect("invalid attestation fixture");
-            let args = ToolsetInstallArgs {
-                pkg_at_version: "test@1.0.0".to_owned(),
-                file: dir.path().join("unused.tar.gz"),
-                shasum: "0".repeat(64),
-                signature: "0".repeat(128),
-                publisher: stellar_strkey::ed25519::PublicKey([1; 32])
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
-                trust_set: None,
-                toolsets_dir: Some(dir.path().join("toolsets")),
-                force: false,
-                allow_downgrade: false,
-                attestation_file: Some(path),
-                auditor_trust_set: None,
-                override_attestation: false,
-            };
-            let error = run_inner(&args).expect_err("invalid attestation");
+            let error = run_inner(&args_with_attestation(dir.path(), path))
+                .expect_err("invalid attestation");
             assert_refusal_text(
                 error.as_ref(),
                 "attestation file must be valid attestation JSON; parse failed at line 1, column 64",

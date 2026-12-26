@@ -2,13 +2,15 @@
 //!
 //! This module contains items used by two or more tool implementation modules:
 //! nonce TTL and fee constants, the `ToolCatalogueAdapter` bridge, the
-//! link-time tool-registry builder, and the three centralized dispatch helpers:
+//! link-time tool-registry builder, and the centralized dispatch helpers:
 //!
 //! - [`WalletServer::dispatch_gate`]: the gated-handler preamble performs
 //!   registry lookup, validates the call chain, and evaluates policy with the
 //!   profile-bound descriptor. Returns [`DispatchOutcome`] so simulate handlers
 //!   can observe `Decision::RequireApproval` and persist the pending-approval
 //!   entry.
+//! - [`mint_nonce`]: the nonce mint shared by every tool whose commit call
+//!   presents a nonce, run off the async worker.
 //! - [`commit_envelope_and_verify_nonce`]: the nonce HMAC verify + replay-window
 //!   record block shared by every `*_commit` MCP tool handler.
 //! - [`approval_required_indistinguishable`]: the uniform wire error for
@@ -2199,14 +2201,8 @@ pub(super) fn x402_error_to_tool_result(
 /// provides that validation by delegating to the `WalletServer`'s
 /// `tool_registry` without coupling the nonce crate to the MCP framework types.
 ///
-/// The adapter is private to this crate; callers interact via the
-/// [`ToolCatalogue`] trait object reference passed to `NonceMint::mint`.
-///
-/// # Design note
-///
-/// The adapter holds an `Arc<HashMap<&'static str, ToolDescriptor>>` (cheap clone
-/// from `WalletServer`) rather than a reference, so it can be constructed inside
-/// an async tool handler without lifetime complications.
+/// The server builds one adapter at startup. It holds the shared registry
+/// rather than a reference, so [`mint_nonce`] can move it to a blocking thread.
 pub(crate) struct ToolCatalogueAdapter {
     registry: Arc<HashMap<&'static str, ToolDescriptor>>,
 }
@@ -4091,6 +4087,52 @@ fn envelope_decode_error_kind(
 // commit_envelope_and_verify_nonce: nonce commit substrate
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Mints the nonce of a commit call over `subject` with [`NonceMint::mint`] on
+/// a blocking thread, since the keyring read can wait for a prompt or D-Bus.
+///
+/// `subject` holds the bytes the commit call authenticates: the envelope text,
+/// the subject of a contract payment, or the authorization id of an MPP charge.
+///
+/// The inner result is the one of `mint`, so each tool keeps its own refusal.
+///
+/// # Errors
+///
+/// `internal_error` when the blocking task does not complete.
+pub(super) async fn mint_nonce(
+    nonce_mint: &Arc<NonceMint>,
+    registered_tools: &Arc<ToolCatalogueAdapter>,
+    subject: &[u8],
+    now_ms: u64,
+    expires_at_unix_ms: u64,
+    tool_name: &'static str,
+    chain_id: &str,
+) -> Result<Result<Nonce, NonceError>, ErrorData> {
+    let nonce_mint = Arc::clone(nonce_mint);
+    let registered_tools = Arc::clone(registered_tools);
+    let subject = subject.to_vec();
+    let chain_id = chain_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        nonce_mint.mint(
+            registered_tools.as_ref(),
+            &subject,
+            now_ms,
+            expires_at_unix_ms,
+            tool_name,
+            &chain_id,
+        )
+    })
+    .await
+    .map_err(|error| nonce_task_error(&error))
+}
+
+/// The `internal_error` of a nonce task that did not complete.
+fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
+    ErrorData::internal_error(
+        format!("internal_error: spawn_blocking join error: {error}"),
+        None,
+    )
+}
+
 /// Verifies the nonce's HMAC + expiry + chain binding, then atomically records
 /// it in the replay window, the shared substrate of `*_commit` MCP tools.
 ///
@@ -4099,16 +4141,17 @@ fn envelope_decode_error_kind(
 /// 1. Spawn-blocking call to [`NonceMint::verify_hmac_only`] (keyring-sync I/O).
 ///    On failure (indistinguishability), `Expired`/`HmacMismatch` collapse
 ///    to a single generic message; other variants use `wire_code()` + Display.
-/// 2. Acquire `replay_window` lock briefly (no I/O inside lock). With a
-///    `restriction` or a rebuilt `candidate`, on any chain, read the
-///    authorization clock once after the lock. A `restriction` whose grant
-///    has ended at that time refuses `toolset.grant_expired`. Then a
-///    `candidate` deadline that leaves at most the send margin, or reaches its
-///    authority end or the ceiling, refuses
-///    `network.protected_authorization_refused`. An unreadable clock refuses
-///    `wallet.clock_error`. Each refusal records nothing. Then evict expired
-///    and record the nonce. On `Replayed` → typed
-///    `nonce.replayed` error.
+/// 2. Acquire the `replay_window` lock briefly (no I/O inside the lock) and
+///    read the authorization clock once. Every check below uses that reading,
+///    and each refusal records nothing:
+///    1. An unreadable clock refuses `wallet.clock_error`.
+///    2. A `restriction` whose grant has ended refuses `toolset.grant_expired`.
+///    3. A `candidate` deadline that leaves at most the send margin, or reaches
+///       its authority end or the ceiling, refuses
+///       `network.protected_authorization_refused`.
+///    4. A nonce that has expired refuses as in step 1.
+/// 3. Evict the nonces expired at that reading and record this one, still
+///    under the lock. A nonce the window holds refuses `nonce.replayed`.
 ///
 /// The caller keeps ownership of the restriction for the signing that follows.
 ///
@@ -4128,7 +4171,7 @@ fn envelope_decode_error_kind(
 /// | protocol | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
 /// | business | `toolset.grant_expired` | the restricting grant has ended at the clock read after the replay lock | fixed message |
 /// | business | `network.protected_authorization_refused` | after the grant check, the candidate's `max_time_s` leaves at most the 30-second send margin or its authority end is zero (`DeadlineWithinMargin`), or it reaches the authority end or exceeds the 120-second ceiling (`DeadlineTooFar`) | the refusal's message |
-/// | business | `wallet.clock_error` | the authorization clock is unavailable after the replay lock, for a restriction or a candidate, recording nothing | the wallet clock error envelope |
+/// | business | `wallet.clock_error` | the authorization clock is unavailable after the replay lock, recording nothing | the wallet clock error envelope |
 ///
 /// # Design notes
 ///
@@ -4136,14 +4179,13 @@ fn envelope_decode_error_kind(
 /// on D-Bus / macOS Keychain).  It MUST run inside `spawn_blocking` to avoid
 /// blocking the Tokio executor.
 ///
-/// `ReplayWindow` is not `Send`, so it cannot be moved into the `spawn_blocking`
-/// closure.  The lock is therefore acquired **after** `spawn_blocking` returns.
-/// The TOCTOU gap (a concurrent request could have committed the same nonce
-/// between the HMAC check and the window lock) is bounded by the keyring
-/// round-trip latency and is acceptable because the nonce's remaining replay
-/// protection still holds: the second call verifies the tag over the salt and
-/// the request before the window records the nonce, so it either fails that
-/// check or presents the same 48 bytes and fails the window with `Replayed`.
+/// The lock is acquired **after** `spawn_blocking` returns, so that no request
+/// holds it during a keyring call.  Between the HMAC check and the lock,
+/// another request can record the same nonce, and this one then fails with
+/// `Replayed`.  The nonce can also expire in that time, and another request can
+/// evict it.  The expiry is therefore checked again under the lock, against the
+/// reading the eviction uses: a nonce that was consumed and evicted has expired
+/// at that reading or an earlier one, so it is refused and never recorded twice.
 #[expect(
     clippy::too_many_arguments,
     reason = "nonce authority, identity, envelope, chain, tool, clock, and optional toolset restriction"
@@ -4214,47 +4256,43 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
         })
     })
     .await
-    .map_err(|e| {
-        ToolError::Protocol(ErrorData::internal_error(
-            format!("internal_error: spawn_blocking join error: {e}"),
-            None,
-        ))
-    })?;
+    .map_err(|error| ToolError::Protocol(nonce_task_error(&error)))?;
 
     if let Err(err) = hmac_result {
         tracing::debug!(error = %err, "nonce HMAC/expiry verification failed");
         return Err(ToolError::Business(nonce_verification_error_result(&err)));
     }
 
-    // Phase 2: replay window lock is held for the clock read and the grant and
-    // candidate checks below, then evict_expired + record_verified_nonce
-    // (no I/O; sub-microsecond on non-contended path).
+    // Phase 2: the replay window lock is held for the clock read, the checks
+    // below, evict_expired and record_verified_nonce (no I/O).
     #[cfg(test)]
     restricted_nonce_tests::replay_waiting();
     let mut replay_window_guard = replay_window.lock().await;
-    // A restricting grant must still be live, and a rebuilt candidate's
-    // deadline still timely, after both waits above, on a clock read now,
-    // before the window records the nonce.
-    if restriction.is_some() || candidate.is_some() {
-        let now = stellar_agent_network::clock::now_ms()
-            .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
-        if restriction.is_some_and(|restriction| restriction.check_unexpired(now).is_err()) {
-            return Err(ToolError::Business(business_error_result(
-                "toolset.grant_expired",
-                "the verified grant has expired; the first-invoke approval is required again",
-            )));
-        }
-        if let Some((max_time_s, authority_end_ms)) = candidate {
-            stellar_agent_network::operation_entry::canonical_candidate_timing(
-                max_time_s,
-                now,
-                authority_end_ms,
-            )
-            .map_err(|error| ToolError::Business(ledger_err_result(&error.into())))?;
-        }
+    // `now_ms` is older than both waits above. A restricting grant must still
+    // be live, a rebuilt candidate's deadline timely, and the nonce unexpired
+    // on a clock read now, before the window records the nonce.
+    let now = stellar_agent_network::clock::now_ms()
+        .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
+    if restriction.is_some_and(|restriction| restriction.check_unexpired(now).is_err()) {
+        return Err(ToolError::Business(business_error_result(
+            "toolset.grant_expired",
+            "the verified grant has expired; the first-invoke approval is required again",
+        )));
+    }
+    if let Some((max_time_s, authority_end_ms)) = candidate {
+        stellar_agent_network::operation_entry::canonical_candidate_timing(
+            max_time_s,
+            now,
+            authority_end_ms,
+        )
+        .map_err(|error| ToolError::Business(ledger_err_result(&error.into())))?;
+    }
+    if let Err(err) = NonceMint::check_not_expired(expires_at_unix_ms, now) {
+        tracing::debug!(error = %err, "nonce expired before the replay window lock");
+        return Err(ToolError::Business(nonce_verification_error_result(&err)));
     }
     // Evict before record to bound HashMap memory growth.
-    replay_window_guard.evict_expired(now_ms);
+    replay_window_guard.evict_expired(now);
     if let Err(replay_err) =
         nonce_mint.record_verified_nonce(&mut replay_window_guard, nonce, expires_at_unix_ms)
     {
@@ -15627,7 +15665,7 @@ pub(crate) mod tests {
                 blob: &str,
             ) -> serde_json::Value {
                 let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-                let expiry = now + 60_000;
+                let expiry = now + DEFAULT_NONCE_TTL_MS;
                 let nonce = self
                     .f
                     .server
@@ -23771,6 +23809,37 @@ pub(super) mod restricted_nonce_tests {
         (Arc::new(mint), nonce)
     }
 
+    /// Holds one keyring read of the nonce key while a test acts.
+    #[derive(Default)]
+    struct ReadGate {
+        /// Signaled when the held read starts.
+        waiting: tokio::sync::Notify,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ReadGate {
+        /// The longest a read is held. A test that never releases it fails
+        /// after this time instead of hanging.
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// Holds the next read until the returned sender sends.
+        fn hold_next(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel();
+            *self.release.lock().unwrap() = Some(held);
+            release
+        }
+
+        /// The read hook for [`mint`].
+        fn on_read(&self) {
+            let held = self.release.lock().unwrap().take();
+            if let Some(held) = held {
+                self.waiting.notify_one();
+                held.recv_timeout(Self::LIMIT)
+                    .unwrap_or_else(|error| panic!("the held keyring read: {error}"));
+            }
+        }
+    }
+
     async fn verify(
         mint: &Arc<NonceMint>,
         window: &TokioMutex<ReplayWindow>,
@@ -23778,12 +23847,23 @@ pub(super) mod restricted_nonce_tests {
         restriction: Option<&ToolsetRestriction>,
         now: u64,
     ) -> Result<(), String> {
+        verify_until(mint, window, nonce, restriction, now + 300_000, now).await
+    }
+
+    async fn verify_until(
+        mint: &Arc<NonceMint>,
+        window: &TokioMutex<ReplayWindow>,
+        nonce: &Nonce,
+        restriction: Option<&ToolsetRestriction>,
+        expiry: u64,
+        now: u64,
+    ) -> Result<(), String> {
         commit_envelope_and_verify_nonce(
             mint,
             window,
             nonce,
             "envelope",
-            now + 300_000,
+            expiry,
             "stellar:testnet",
             "stellar_pay_commit",
             now,
@@ -23813,6 +23893,112 @@ pub(super) mod restricted_nonce_tests {
     #[serial_test::serial]
     async fn restricted_nonce_expiry_during_hmac_does_not_consume_replay_state() {
         nonce_wait_case(true).await;
+    }
+
+    /// A consumed nonce whose second commit passes the first expiry check, and
+    /// which another commit evicts during the keyring read, is refused.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_consumed_nonce_evicted_during_the_keyring_read_is_refused() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let expiry = now + DEFAULT_NONCE_TTL_MS;
+        let other_expiry = expiry + DEFAULT_NONCE_TTL_MS;
+        let gate = Arc::new(ReadGate::default());
+        let hook = Arc::clone(&gate);
+        let (mint, consumed) = mint(now, expiry, move || hook.on_read());
+        let other = mint
+            .mint(
+                &Catalogue,
+                b"envelope",
+                expiry,
+                other_expiry,
+                "stellar_pay_commit",
+                "stellar:testnet",
+            )
+            .unwrap();
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        verify_until(&mint, &window, &consumed, None, expiry, now)
+            .await
+            .unwrap();
+
+        let release = gate.hold_next();
+        let (second, ()) = tokio::join!(
+            verify_until(&mint, &window, &consumed, None, expiry, expiry - 1),
+            async {
+                gate.waiting.notified().await;
+                clock.set(expiry);
+                verify_until(&mint, &window, &other, None, other_expiry, expiry)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    window.lock().await.len(),
+                    1,
+                    "the consumed nonce is evicted"
+                );
+                release.send(()).unwrap();
+            }
+        );
+        assert_eq!(second, Err("nonce.expired".to_owned()));
+        assert_eq!(window.lock().await.len(), 1, "the refusal records nothing");
+    }
+
+    /// Every commit reads the clock after the lock: an unreadable one refuses
+    /// and records nothing without a restriction and without a candidate too.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn an_unreadable_clock_refuses_a_commit_without_restriction_or_candidate() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let expiry = now + DEFAULT_NONCE_TTL_MS;
+        let (mint, nonce) = mint(now, expiry, || {});
+        let window = TokioMutex::new(ReplayWindow::new());
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        assert_eq!(
+            verify_until(&mint, &window, &nonce, None, expiry, now).await,
+            Err("wallet.clock_error".to_owned())
+        );
+        assert!(window.lock().await.is_empty());
+    }
+
+    /// A mint whose keyring read waits leaves the only worker of the runtime to
+    /// other futures: the one that releases the read runs on it.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_waiting_mint_leaves_the_worker_to_other_futures() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let gate = Arc::new(ReadGate::default());
+        let hook = Arc::clone(&gate);
+        let expiry = now + DEFAULT_NONCE_TTL_MS;
+        let (mint, _) = mint(now, expiry, move || hook.on_read());
+        let tools = super::bounds_test_support::server(false).tool_catalogue;
+        let release = gate.hold_next();
+        let (minted, ()) = tokio::join!(
+            mint_nonce(
+                &mint,
+                &tools,
+                b"envelope",
+                now,
+                expiry,
+                "stellar_pay_commit",
+                "stellar:testnet",
+            ),
+            async {
+                gate.waiting.notified().await;
+                release.send(()).unwrap();
+            }
+        );
+        minted.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -24057,30 +24243,18 @@ pub(super) mod restricted_nonce_tests {
     async fn nonce_wait_case(during_hmac: bool) {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        use std::sync::atomic::{AtomicBool, Ordering};
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let armed = Arc::new(AtomicBool::new(false));
-        let hmac_waiting = Arc::new(tokio::sync::Notify::new());
-        let hmac_release = Arc::new(std::sync::Barrier::new(2));
-        let (arm, waiting, release) = (
-            Arc::clone(&armed),
-            Arc::clone(&hmac_waiting),
-            Arc::clone(&hmac_release),
-        );
-        let (mint, nonce) = mint(now, now + 300_000, move || {
-            if arm.swap(false, Ordering::SeqCst) {
-                waiting.notify_one();
-                release.wait();
-            }
-        });
+        let gate = Arc::new(ReadGate::default());
+        let hook = Arc::clone(&gate);
+        let (mint, nonce) = mint(now, now + 300_000, move || hook.on_read());
         let (live, grants, end) = lease(&sandbox.path().join("toolsets"));
         let window = TokioMutex::new(ReplayWindow::new());
         let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         if during_hmac {
-            armed.store(true, Ordering::SeqCst);
+            let release = gate.hold_next();
             let (result, ()) =
                 tokio::join!(verify(&mint, &window, &nonce, Some(&live), now), async {
-                    hmac_waiting.notified().await;
+                    gate.waiting.notified().await;
                     assert!(
                         matches!(
                             stellar_agent_core::approval::ToolsetGrantStore::open(
@@ -24092,7 +24266,7 @@ pub(super) mod restricted_nonce_tests {
                         "revocation is blocked during HMAC key access"
                     );
                     clock.set(end);
-                    hmac_release.wait();
+                    release.send(()).unwrap();
                 });
             assert_eq!(result, Err("toolset.grant_expired".to_owned()));
             assert!(
@@ -24137,8 +24311,8 @@ pub(super) mod restricted_nonce_tests {
         clock.set(u64::MAX);
         assert_eq!(
             verify(&mint, &window, &nonce, None, now).await,
-            Err("nonce.replayed".to_owned()),
-            "without a restriction the clock is not read"
+            Err("nonce.expired".to_owned()),
+            "the expiry is checked against the clock without a restriction too"
         );
         drop(live);
         assert_eq!(
