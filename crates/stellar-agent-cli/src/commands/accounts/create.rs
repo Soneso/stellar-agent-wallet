@@ -1,147 +1,33 @@
-//! `stellar-agent accounts create` subcommand: account creation.
+//! `stellar-agent accounts create`: creates a Stellar account.
 //!
-//! Creates or funds a Stellar account on-chain in one of two mutually-exclusive
-//! modes:
+//! # Sponsored
 //!
-//! ## Mode A: sponsored `CreateAccount`
+//! An account of the operator pays the starting balance. The creation runs
+//! through the workflow that [`crate::commands::pay`] describes, always as a
+//! full run. The balance, the sponsor and the new account are checked before the
+//! keyring and any request. On standard testnet the submission record is
+//! prepared before the signature.
 //!
-//! Required flags: `--sponsor <G-strkey>` and `--starting-balance <amount>`.
-//! On standard testnet a signer source (`--secret-env <VAR>` or
-//! `--sign-with-ledger`) is required. Protected profiles refuse
-//! `--secret-env` before identity preflight, and sign with the enrolled seed
-//! in the keyring when no signer flag is given. They also require
-//! `--business-id`. A retry with the same id resumes an operation that can
-//! still go on, or returns its stored state.
+//! # Friendbot
 //!
-//! The new account public key is supplied as a positional `<new-G-strkey>`
-//! argument OR generated in-process with `--generate`. The sponsor's public
-//! key must match the signer-derived public key (same guard as the `pay`
-//! command). The creation runs through the payment workflow of
-//! `stellar_agent_network::payment`, which `pay` shares. The starting balance
-//! is at least two base reserves, and the sponsor must be able to spend it and
-//! the fee above its own reserve.
+//! The external testnet faucet pays. Nothing of the wallet is spent or signed,
+//! so this mode has no policy check, no keyring access and no audit row. A
+//! halted profile refuses it like the sponsored mode.
 //!
-//! On a mainnet profile a build without the `mainnet-write` feature refuses
-//! with `network.mainnet_write_forbidden`. A protected profile refuses
-//! `--generate` with `accounts.create.generate_refused_on_protected`. The run
-//! takes the stored profile of an explicit `--profile` selection, a verified
-//! signed policy with a `[protections]` or `[mainnet]` table and its
-//! enablement, the enrolled sponsor signer, and the independent witness the
-//! effective witness rule requires. Under `allow` the run signs with policy
-//! authority and no passkey ceremony. An `approval_above` escalation or a
-//! `require_approval` rule runs the passkey ceremony, which records consent
-//! from an approval credential in the signed policy. The seed is read and the
-//! Ledger opened only after the wallet claims the authorization.
+//! Mainnet is refused twice: here by the chain of the profile, and in
+//! [`fund_with_friendbot`] by the network passphrase, before any request.
+//! [`fund_with_friendbot`] also accepts known Friendbot hosts only.
 //!
-//! ## Mode B: Friendbot
+//! # Generated key
 //!
-//! Required flag: `--fund-with-friendbot`. The account public key is
-//! supplied as a positional argument or generated with `--generate`.
-//! Friendbot creates a missing account and pays an existing account whose
-//! balance is below the Friendbot starting balance. At or above the Friendbot
-//! starting balance, it refuses funding.
-//! `--friendbot-url` is checked against the Friendbot host allow-list inside
-//! `fund_with_friendbot` before any network request.
-//! A protected testnet profile refuses with
-//! `profile.protected_writes_unavailable` before any HTTP call or key.
-//! Structurally refused on mainnet at two layers:
+//! `--generate` makes the key in this process. Its secret key goes out in the
+//! JSON output only: in `data.secret_key` on success, and in `error.details`
+//! when a failed run can still have created the account. `--generate` with table
+//! output is therefore refused before the profile is loaded. The log never
+//! carries the key. An interrupted run or an unwritable stdout loses it.
 //!
-//! 1. Profile chain: a mainnet profile returns
-//!    `network.friendbot_mainnet_forbidden` before any HTTP call. A
-//!    `--network` flag that differs from the profile's chain refuses
-//!    separately with `profile.network_flag_mismatch`.
-//! 2. Network layer: `fund_with_friendbot` rejects mainnet passphrases and
-//!    refuses URLs outside the Friendbot allow-list.
-//!
-//! ## Keypair generation (`--generate`)
-//!
-//! When `--generate` is present, a fresh ed25519 keypair is generated
-//! in-process: `OsRng` fills a 32-byte seed held in `Zeroizing`, and
-//! `SigningKey::from_bytes` builds the key from it. The output envelope
-//! carries the G-strkey (public) in `data.account_id` and the S-strkey
-//! (secret) in `data.secret_key`. A failure after the send or the Friendbot
-//! request can leave a created account, so its envelope carries both in
-//! `error.details`; an earlier failure carries neither. An interrupted run and
-//! a stdout that cannot be written still lose the key. The S-strkey is NEVER
-//! emitted in table-mode output or in any `tracing` event, so `--generate` with
-//! `--output table` refuses with `accounts.create.generate_requires_json`
-//! before the profile is loaded.
-//!
-//! ## Mutual exclusivity
-//!
-//! - `--fund-with-friendbot` and `--sponsor` are mutually exclusive
-//!   (verified at argument-group level by clap).
-//! - `--generate` and the positional `<new-G-strkey>` are mutually exclusive.
-//! - Providing neither mode is a missing-required-group parse error.
-//!
-//! # mlock-protected signing window
-//!
-//! The `--secret-env` sponsored-mode path routes through the shared
-//! `resolve_software_signer_from_env` ceremony (`Wallet::unlock` →
-//! `LockedSeed` mlock-protected page → `signer_from_wallet`) →
-//! `attach_signature` → drop. The `--sign-with-ledger` path uses
-//! `signer_from_ledger` (hardware signer; no seed ever held in process memory).
-//!
-//! # Operator policy evaluation (sponsored mode only)
-//!
-//! After the `--generate` output check the profile is resolved. Sponsored mode
-//! then validates `--starting-balance`, `--sponsor` and the new account's public
-//! key before the keyring and any network request. A protected profile then
-//! refuses the `Noop` engine; a standard profile initialises the platform keyring
-//! store under either engine. The sponsored `CreateAccount` is then evaluated
-//! against the operator-signed `PolicyEngineV1` (V1 profiles) or the permissive
-//! `NoopPolicyEngine` (`Noop` profiles), mirroring the `stellar_create_account`
-//! MCP tool's dispatch gate. When NO profile was
-//! named and no persisted `default.toml` file exists, an in-memory
-//! `Noop`-engine testnet profile is synthesized (tagged
-//! [`crate::common::profile_access::ProfileOrigin::Synthesized`]) so
-//! sponsored mode keeps working without an authored profile file; a profile
-//! the operator NAMED (through `--profile` or `STELLAR_AGENT_PROFILE`) but
-//! never authored is refused instead. Friendbot
-//! mode is not gated: it funds an eligible account from the external Friendbot
-//! faucet and debits no wallet-held funds, and touches no keyring.
-//!
-//! # Halted profile (both modes)
-//!
-//! After structural/build refusal and endpoint validation, a halted profile refuses both modes with
-//! `profile.halted`, or `profile.halt_unreadable` for a marker that cannot be
-//! read, before any keyring access, signer read, or network request. The MCP
-//! `stellar_friendbot` tool also checks halt. Mainnet Friendbot creation
-//! refuses before endpoint flags and halt in both builds.
-//!
-//! # Audit pre-flight (sponsored mode only; fail-closed for a persisted
-//! profile, fail-open for the synthesized zero-config profile)
-//!
-//! Before the workflow touches the signer or submits, it resolves the audit
-//! writer via
-//! [`stellar_agent_network::audit_acquisition::for_origin`].
-//! For a persisted `<name>.toml` profile this fails closed with
-//! `audit.chain_key_unavailable` if the profile's audit chain-root HMAC key
-//! is not acquirable. `stellar-agent profile init` creates the key. For the
-//! synthesized zero-config profile the pre-flight stays fail-open (warn-only,
-//! no refusal). Friendbot mode signs nothing and emits no audit row, so it is
-//! exempt (same rationale as the policy gate above). Where a writer was
-//! acquired, the submission recorder reuses it (not re-acquired) for the
-//! `value_action_pending` row it writes before the send.
-//!
-//! # Endpoint identity (sponsored mode)
-//!
-//! Sponsored mode builds one client and asks the endpoint which network it
-//! serves before the sponsor read. On a protected profile the reconcile and the
-//! business id lookup precede that read. The read feeds the witness and the
-//! envelope sequence. Policy reuses it unless a matched balance floor
-//! supplies another observed sponsor read with retained reservations.
-//! The reconcile, fee read, and send use the same client.
-//! The submit layer checks the sending
-//! client again before the send, and it separately reads the sponsor's signer
-//! set to verify the signature binding.
-//!
-//! # Behavior
-//!
-//! - All RPC calls go through Stellar RPC.
-//! - Ledger signing is available via `--sign-with-ledger`.
-//! - The `--secret-env` path holds the seed only inside an mlock-protected
-//!   signing window.
+//! A protected profile refuses the flag, so a secret that controls mainnet
+//! funds never passes through the output.
 
 use std::{cell::Cell, ops::ControlFlow};
 
@@ -175,100 +61,44 @@ use crate::common::protected_write::mainnet_write_build_refusal;
 use crate::common::render::{print_error, print_success, push_sentence, render_json};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default Friendbot URL for testnet (SDF operated).
 const DEFAULT_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CreateMode: typed mode discriminant
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Discriminant for the account-creation mode used in [`CreateAccountResult`].
-///
-/// Serialises to `"sponsored"` / `"friendbot"` (lowercase). Round-trip tests
-/// verify the serialised form.
-///
-/// `render_table` matches every variant without a `_` arm, so a new variant
-/// needs its own table rendering.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum CreateMode {
-    /// Account created via a sponsored `CreateAccount` operation.
     Sponsored,
-    /// Account funded via the Stellar Friendbot HTTP endpoint.
     Friendbot,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CreateAccountResult: the structured success payload
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured payload returned in the JSON envelope on a successful account
-/// creation.
-///
-/// # Secret-key discipline
-///
-/// `secret_key` is populated only when `--generate` is used. It is captured
-/// by the caller from the JSON output; it is **never** emitted in table-mode
-/// output and **never** passed through any `tracing` event. The operator is
-/// responsible for storing the S-strkey securely after capturing it from the
-/// JSON envelope.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CreateAccountResult {
-    /// The new account's G-strkey.
     account_id: String,
 
-    /// The generated S-strkey for the new account.
+    /// Secret key that `--generate` made: the operator's only copy.
     ///
-    /// Populated only when `--generate` is passed; `None` when the caller
-    /// supplied a positional `<new-G-strkey>`.
-    ///
-    /// Captured by the caller; never logged.
-    ///
-    /// # Capture warning
-    ///
-    /// This field is the operator's only copy of the newly-generated private
-    /// key. On its way to the operator it transits multiple non-zeroised
-    /// heap allocations (this field, the serialized JSON, its escaped copy,
-    /// the stdout buffer). Operational consequences:
-    ///
-    /// - **Terminal scrollback** retains the S-strkey until cleared.
-    /// - **Log aggregators** that ingest stdout keep the secret indefinitely.
-    /// - **Core dumps** may capture the serialisation buffers verbatim.
-    ///
-    /// Recommended capture pattern: pipe the JSON output directly to a
-    /// restrictive-permission file or a secret-manager CLI, never interactively.
-    /// For example, `umask 077 && stellar-agent accounts create --generate ... >
-    /// secret.json` places the output in a file the caller's umask restricts.
+    /// The value passes through buffers that are not zeroized, so a core dump
+    /// can hold it. It also stays in a terminal's scrollback and in a log that
+    /// collects stdout. Write the output to a file with restricted permissions,
+    /// or to a secret manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     secret_key: Option<String>,
 
-    /// Which mode produced this result.
     mode: CreateMode,
 
-    /// Transaction hash (64-character hex), present after sponsored
-    /// submission or from the Friendbot response.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
 
-    /// Confirmed ledger sequence number (sponsored mode only).
+    /// Ledger that the primary endpoint reported. Sponsored mode only.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<u32>,
 
-    /// The Friendbot endpoint URL that was called (friendbot mode only).
+    /// Friendbot address that was called. Friendbot mode only.
     #[serde(skip_serializing_if = "Option::is_none")]
     friendbot_url_used: Option<String>,
 
-    /// Selected per-operation fee in stroops for sponsored mode.
-    ///
-    /// Encoded as a decimal string on the wire (`serde(with =
-    /// "stellar_agent_core::wire_stroops::u32_opt")`). The Rust field type
-    /// stays `Option<u32>`.
+    /// Selected per-operation fee in stroops. Sponsored mode only.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -276,34 +106,19 @@ struct CreateAccountResult {
     )]
     selected_fee_per_op_stroops: Option<u32>,
 
-    /// Fee selection source for sponsored mode.
+    /// How the fee was selected. Absent with the fee.
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_fee_percentile: Option<String>,
 
-    /// Transaction-specific cross-check outcome for sponsored creation.
+    /// Outcome of the witness obtained before the signature. Sponsored mode
+    /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cross_check: Option<CrossCheckView>,
 
-    /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CreateArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `accounts create` subcommand.
-///
-/// Two mutually-exclusive mode groups:
-/// - **sponsored**: `--sponsor` + (`--secret-env` | `--sign-with-ledger`) +
-///   `--starting-balance`. Positional `<new-G-strkey>` or `--generate`.
-/// - **friendbot**: `--fund-with-friendbot`. Positional `<new-G-strkey>` or
-///   `--generate`.
-///
-/// The `mode_group` ArgGroup enforces that at least one mode flag is present
-/// and that the two modes are mutually exclusive. The `account_group` enforces
-/// that exactly one of positional `<new-G-strkey>` or `--generate` is used.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(
@@ -387,44 +202,11 @@ pub struct CreateArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// run: main dispatch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the `accounts create` subcommand.
-///
-/// Dispatches to sponsored mode or Friendbot mode based on the provided flags,
-/// then renders the result per `args.output`.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub async fn run(args: &CreateArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser to assert the keyring store is registered before the V1
-/// policy gate's owner-key read without touching the OS
-/// keychain. Both arms receive the loaded profile; only the sponsored arm
-/// receives the keyring initialiser, because Friendbot mode is not gated (see
-/// the module-level doc comment) and touches no keyring.
-///
-/// # The injected closure LOADS ONLY
-///
-/// `load_profile` performs the load and nothing else. Whether a `NotFound`
-/// may be replaced by the synthesized zero-config profile is decided by
-/// [`load_profile_or_synthesize_testnet_with`], which this function calls once,
-/// at entry, with the resolved name. The refusal for a named-but-missing
-/// profile therefore runs on the injected path exactly as it does in
-/// production. A check placed inside the closure would be bypassed by every
-/// test that supplies its own.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &CreateArgs,
     load_profile: LoadProfile,
@@ -485,16 +267,14 @@ where
         return 1;
     }
     tracing::debug!(profile = %resolved.name, profile_source = resolved.source.as_str(), "accounts create: profile resolved");
-    // On standard testnet a supplied business id is validated and echoed, and
-    // no record exists.
+    // Checked here for both modes, because Friendbot mode never reaches the
+    // workflow that checks it for a sponsored creation.
     if !profile.protection_requirements().is_protected()
         && let Err(e) = entry_business_id(&profile, args.business_id.as_deref())
     {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
-    // clap's `mode_group` names exactly one of `--sponsor` and
-    // `--fund-with-friendbot`, so a run without a sponsor is a Friendbot run.
     match args.sponsor.as_deref() {
         None => run_friendbot(&context, args, &profile, &resolved).await,
         Some(sponsor) => {
@@ -512,27 +292,12 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Keypair resolution
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The resolved new-account identity: G-strkey plus an optional S-strkey.
+/// The account to create, with its secret key when `--generate` made it.
 ///
-/// `secret` is `Some` only when `--generate` was passed. It is handled as a
-/// `Zeroizing<String>` so the heap allocation is cleared when this struct
-/// drops.
-///
-/// The hand-written `Debug` prints `g_strkey` and prints `secret` as
-/// `Some("[REDACTED]")` or `None`, so `assert!` and `unwrap_err` output never
-/// holds the secret. `Zeroizing<String>` derives a plain `Debug` that prints
-/// its content, so the derive is not used.
+/// `Debug` is written by hand, because `Zeroizing<String>` prints its content.
 #[derive(Default)]
 struct NewAccount {
-    /// G-strkey of the new account.
     g_strkey: String,
-    /// S-strkey, present only when generated in-process.
-    ///
-    /// Captured by the caller; never logged.
     secret: Option<Zeroizing<String>>,
 }
 
@@ -545,20 +310,10 @@ impl std::fmt::Debug for NewAccount {
     }
 }
 
-/// Resolves or generates the new account keypair.
-///
-/// Parses and validates the positional G-strkey. Without one, clap's
-/// `account_group` has required `--generate`, and a fresh ed25519 keypair is
-/// generated using `OsRng`.
-///
-/// # Errors
-///
-/// Returns [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
-/// if the positional argument is not a valid G-strkey.
+/// A missing address means `--generate`: clap requires one of the two.
 fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     if let Some(addr) = args.new_account.as_deref() {
-        // Positional arg: the created account is an AccountId, so it must be
-        // a plain G-strkey and an M input refuses with that reason.
+        // The ledger creates an account id, so an M address is refused here.
         require_account_id(addr, "new_account").map_err(WalletError::Validation)?;
 
         return Ok(NewAccount {
@@ -566,8 +321,6 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
             secret: None,
         });
     }
-    // Generate a fresh ed25519 keypair in-process.
-    // `SigningKey` is `ZeroizeOnDrop` via ed25519-dalek's `zeroize` feature.
     let mut generated_seed = Zeroizing::new([0u8; 32]);
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut *generated_seed);
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&generated_seed);
@@ -584,7 +337,6 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     let mut s_strkey = Zeroizing::new(String::with_capacity(encoded.len()));
     s_strkey.push_str(&encoded);
     zeroize::Zeroize::zeroize(&mut private_key.0);
-    // signing_key drops here via ZeroizeOnDrop.
     drop(signing_key);
 
     Ok(NewAccount {
@@ -593,11 +345,7 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Friendbot mode
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Friendbot serves no profile with mainnet protections.
+/// Refuses a protected profile before the faucet is called.
 async fn run_friendbot(
     context: &NetworkContext,
     args: &CreateArgs,
@@ -635,10 +383,6 @@ async fn run_friendbot_with<F>(
 where
     F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, FriendbotError>,
 {
-    // No operator-policy gate here: Friendbot mode funds the account from
-    // the external testnet faucet and debits no wallet-held funds, so there is
-    // no value-moving leg for the policy engine to evaluate.
-    // `run_with_dependencies` refuses a mainnet profile before this point.
     let new_account = match resolve_new_account(args) {
         Ok(a) => a,
         Err(e) => {
@@ -650,8 +394,6 @@ where
 
     let passphrase = context.network_passphrase();
 
-    // Second layer: the funding entry rejects mainnet passphrases and checks
-    // the Friendbot URL before any network call.
     match fund(
         &args.friendbot_url,
         &new_account.g_strkey,
@@ -681,10 +423,6 @@ where
 }
 
 fn build_friendbot_result(new_account: &NewAccount, fb: &FriendbotResult) -> CreateAccountResult {
-    // secret_key: clone out of Zeroizing<String> only for JSON output.
-    // The cloned String value is stored in the envelope; the Zeroizing
-    // wrapper on `new_account.secret` continues to hold its copy and
-    // zeroes it on drop when the NewAccount goes out of scope.
     let secret_key = new_account.secret.as_ref().map(|s| s.as_str().to_owned());
 
     CreateAccountResult {
@@ -716,8 +454,16 @@ impl CreateArgs {
         }
     }
 
-    /// Refuses `--generate` on a protected profile, and leaves the resolved
-    /// new account in `made`.
+    /// Supplies the checks of the terms. The workflow runs them before the keyring
+    /// and any request.
+    ///
+    /// The workflow itself requires a balance of at least two base reserves, see
+    /// [`check_starting_balance`](stellar_agent_network::payment::check_starting_balance).
+    /// It also requires that the sponsor can spend the balance and the fee above
+    /// its own reserve.
+    ///
+    /// `made` receives the new account, so its secret key stays out of the
+    /// shared workflow.
     fn creation<'a>(
         &'a self,
         sponsor: &'a str,
@@ -758,10 +504,10 @@ impl CreateArgs {
     }
 }
 
-/// Runs sponsored mode through the payment workflow and prints its result.
+/// Creates the account from the sponsor's balance.
 ///
-/// The caller must enforce the halt marker, the mainnet refusal in builds without `mainnet-write` and endpoint
-/// flag validation before dispatch.
+/// The caller owes the checks that
+/// [`stellar_agent_network::payment::PaymentSession::run`] names.
 pub(crate) async fn run_admitted(
     args: &CreateArgs,
     sponsor: &str,
@@ -828,12 +574,6 @@ pub(crate) async fn run_admitted(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Output helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Renders a result as its `--output table` lines, with the transaction hash
-/// as first-8-last-8. The secret key is never among them.
 fn render_table(result: &CreateAccountResult) -> std::io::Result<String> {
     let hash = result
         .tx_hash
@@ -866,13 +606,12 @@ fn render_table(result: &CreateAccountResult) -> std::io::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// Prints the failure `envelope` of a run that asked for the account to be
-/// created, and returns the exit code `1`.
+/// Prints the failure of a run that asked for the account to be created, and
+/// returns the exit code.
 ///
-/// The request can still take effect, so a key that `--generate` made goes
-/// out with the failure, in `error.details`, and the message says to store
-/// it. The key is added to a serialized copy: [`Envelope`] derives `Debug`,
-/// so the key never enters one. No event may carry that copy.
+/// The request can still take effect, so the generated key goes out with the
+/// failure. It is added to a serialized copy, because [`Envelope`] derives
+/// `Debug`. No event may carry that copy.
 fn print_unsettled_failure(
     mut envelope: Envelope<()>,
     account: &NewAccount,
@@ -904,10 +643,6 @@ fn print_unsettled_failure(
     render_json(&failure);
     1
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -10,15 +10,11 @@ their Bash blocks with step variables and a stub gh on PATH.
 The stub serves per-case JSON pages, stores labels per issue, and records
 every argument list. Cases assert exact calls, labels, output, and exit codes.
 Review signal cases check the output, digits guard, exit code, and no API calls.
-Needs Python 3.9+, PyYAML, bash, and jq.
+Needs Python 3.10+, PyYAML, bash, and jq.
 
 --case selects behavior cases by name. The structure case always runs, and
---case "workflow structure" runs it alone. Mutation controls change rules,
-guards, workflow names, triggers, trigger types, job conditions, permissions,
-concurrency groups, sweep filters, payload fields, and API calls in scratch copies.
-They also change the review echo, the approval stop, contributor review input,
-and head or label-time comparisons.
-Each control requires named cases to fail.
+--case "workflow structure" runs it alone. --mutations changes one rule at a
+time in scratch copies and requires the cases it names to fail.
 """
 
 import json

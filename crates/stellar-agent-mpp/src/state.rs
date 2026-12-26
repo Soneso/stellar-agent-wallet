@@ -1,4 +1,4 @@
-//! Durable MPP authorization record and state machine.
+//! The stored record of one charge and the states that it can take.
 
 use std::fmt;
 
@@ -11,11 +11,11 @@ use crate::{
     sponsored::{PreparedSponsoredCharge, StoredPreparedCharge, update_length_prefixed},
 };
 
-/// Prefix of every durable MPP authorization identifier.
+/// Start of every authorization identifier.
 pub(crate) const AUTHORIZATION_ID_PREFIX: &str = "mpp_";
 
-/// Number of lowercase hex characters taken from the authorization fingerprint
-/// after [`AUTHORIZATION_ID_PREFIX`] (16 fingerprint bytes = 32 hex chars).
+/// Hex characters of the fingerprint in an identifier, which are its first 16
+/// bytes.
 pub(crate) const AUTHORIZATION_ID_HEX_LEN: usize = 32;
 
 pub(crate) fn format_authorization_id(fingerprint: &[u8; 32]) -> String {
@@ -36,43 +36,53 @@ pub(crate) fn validate_approval_nonce(value: &str) -> Result<(), MppError> {
     Ok(())
 }
 
-/// Durable authorization lifecycle state.
+/// The state of an authorization.
+///
+/// A charge can be signed only once: no state from [`Self::Authorizing`] on leads
+/// back to [`Self::Ready`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorizationStatus {
-    /// Prepared and awaiting policy or approval resolution.
+    /// The first state, before a commit is allowed or an approval is requested.
     Prepared,
-    /// A dedicated approval is pending.
+    /// The operator has not approved yet, or a commit has not checked the approval
+    /// yet.
     ApprovalPending,
-    /// Commit must still verify any approval nonce before claiming the record.
+    /// A commit may claim it. If it has an approval nonce, the commit checks the
+    /// approval first.
     Ready,
-    /// Commit has exclusively claimed the record.
+    /// A commit has claimed it, so no other commit can.
     Authorizing,
-    /// Credential was built but final delivery gates have not cleared.
+    /// The credential exists, but its release is not stored yet. The audit row may
+    /// be missing.
     DeliveryPending,
-    /// Credential delivery gates cleared and one-shot return was attempted.
+    /// The credential may be released. Neither the caller nor the payee needs to
+    /// have received it.
     Authorized,
-    /// A delivery gate failed after credential construction, or the process
-    /// ended before the gates cleared. The signature can still settle the
-    /// charge.
+    /// The credential exists but was not released, or the process ended before the
+    /// release was stored. The signature can still settle the charge.
     AuthorizedWithheld,
-    /// A receipt was reported by the trusted host.
+    /// The host reported a receipt, which does not prove a payment.
     ReceiptObserved,
-    /// Ledger reconciliation verified successful settlement. The record has no
-    /// credential digest when the commit stopped before it stored one.
+    /// The ledger shows that a transaction with the transfer succeeded. The record
+    /// has no credential digest when the commit stopped before it stored one.
     Settled,
-    /// Ledger reconciliation verified a failure, or the commit stopped after the
-    /// claim because the approval could not be saved as spent. Only the first
-    /// kind has a ledger outcome.
+    /// A reconciled transaction with the transfer failed, or
+    /// [`crate::MppAuthorizationStore::mark_failed`] closed the charge. Only the
+    /// first case has a [`LedgerOutcome`].
+    ///
+    /// A failed transaction does not prove that nothing was paid. It does not use
+    /// up the nonce of the signed entry, so the payee can still settle the charge
+    /// with another transaction until the signature expires.
     Failed,
-    /// Policy refused admission before window accounting or credential construction.
+    /// The policy refused after the claim. Nothing was booked and nothing signed.
     Refused,
-    /// Authorization expired without a verified outcome. With a credential
-    /// digest the charge was signed, and it can have settled before the expiry.
+    /// It expired, or a reset closed it before a claim, and no outcome is known.
+    /// One with a credential digest was signed and can still have been paid.
     ExpiredUnresolved,
-    /// The commit stopped, or its process ended, after the policy budget may have
-    /// been booked or key access began, so it cannot safely be retried. A
-    /// signature that left the wallet can still settle the charge.
+    /// A commit failed, or its process ended, after the claim and before the
+    /// credential was recorded. The charge may be booked and signed, so it is never
+    /// tried again. A signed one can still be paid.
     Indeterminate,
 }
 
@@ -102,8 +112,9 @@ impl AuthorizationStatus {
         self.is_terminal() || matches!(self, Self::Authorized | Self::ReceiptObserved)
     }
 
-    /// Returns whether a commit, a receipt, or the expiry moves a record from
-    /// this state to `next`. A verified ledger result does not pass here:
+    /// Returns whether a step may move a record from this state to `next`.
+    ///
+    /// A verified ledger result does not pass here:
     /// [`AuthorizationRecord::record_ledger_result`] decides about it.
     const fn allows(self, next: Self) -> bool {
         matches!(
@@ -133,40 +144,43 @@ impl AuthorizationStatus {
     }
 }
 
-/// Host-reported receipt observation, separate from ledger proof.
+/// What the host reported about the receipt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HostObservation {
-    /// Canonical receipt SHA-256 digest.
+    /// SHA-256 of the canonical JSON of the receipt.
     pub receipt_digest: [u8; 32],
-    /// SHA-256 digest of the transaction reference.
+    /// SHA-256 of the transaction hash as text. The hash itself is not stored.
     pub reference_digest: [u8; 32],
-    /// Observation Unix timestamp.
+    /// Unix seconds.
     pub observed_at: i64,
 }
 
-/// Ledger reconciliation axis, independent of host receipt state.
+/// What the ledger showed about the transaction that a reconciliation checked.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum LedgerOutcome {
-    /// No verified ledger result is available.
+    /// No result is stored.
     Unknown,
-    /// Exact payment was verified successful in a ledger.
+    /// The transaction succeeded.
     Settled {
-        /// Confirming ledger sequence.
+        /// Ledger of the transaction.
         ledger: u32,
-        /// Reconciliation Unix timestamp.
+        /// Unix seconds.
         reconciled_at: i64,
     },
-    /// Exact transaction was verified failed.
+    /// The transaction failed. Another one can still settle the charge; see
+    /// [`AuthorizationStatus::Failed`].
     Failed {
-        /// Final ledger sequence.
+        /// Ledger of the transaction.
         ledger: u32,
-        /// Reconciliation Unix timestamp.
+        /// Unix seconds.
         reconciled_at: i64,
     },
 }
 
-/// HMAC-protected durable authorization record.
+/// The stored record of one authorization.
+///
+/// It holds no signature, no credential and no transaction hash.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AuthorizationRecord {
     authorization_id: String,
@@ -188,12 +202,11 @@ pub struct AuthorizationRecord {
 }
 
 impl AuthorizationRecord {
-    /// Creates the initial prepared record from a validated transaction artifact.
+    /// Creates the record of a prepared charge.
     ///
     /// # Errors
     ///
-    /// Returns a stable state or simulation error if fingerprinting or artifact
-    /// serialization fails.
+    /// Returns an error when the context or the charge cannot be encoded.
     pub fn new(
         profile_name: &str,
         network_passphrase: &str,
@@ -224,25 +237,26 @@ impl AuthorizationRecord {
         })
     }
 
-    /// Returns the opaque authorization identifier.
+    /// Returns the identifier, which holds the start of the fingerprint.
     #[must_use]
     pub fn authorization_id(&self) -> &str {
         &self.authorization_id
     }
 
-    /// Returns the authorization fingerprint.
+    /// Returns the value of [`authorization_fingerprint`] for the charge.
     #[must_use]
     pub const fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
     }
 
-    /// Computes the replay identity from payer, request context, and exact challenge.
-    /// The identity is independent of the preparation time; the challenge's
-    /// own expiry is part of the exact challenge.
+    /// Computes the identity by which a repeated prepare finds this record.
+    ///
+    /// It covers the payer, the request and the challenge. The preparation time is
+    /// left out, so preparing a challenge again cannot make a second payment.
     ///
     /// # Errors
     ///
-    /// Returns a redacted challenge error if context serialization fails.
+    /// Returns an error when the context cannot be encoded.
     pub(crate) fn challenge_identity(&self) -> Result<[u8; 32], MppError> {
         let selected = self.prepared.selected();
         let context_digest = selected.context().digest()?;
@@ -262,7 +276,8 @@ impl AuthorizationRecord {
         self.created_at
     }
 
-    /// Returns the current lifecycle state.
+    /// Returns the stored state. An expired record can keep its old state until
+    /// [`crate::MppAuthorizationStore::prune`].
     #[must_use]
     pub const fn status(&self) -> AuthorizationStatus {
         self.status
@@ -271,9 +286,8 @@ impl AuthorizationRecord {
     /// Returns the status that closes this record at `now_unix`. It is `None`
     /// before the expiry and for a status that the expiry does not change.
     ///
-    /// A claimed record is one whose process ended during the commit. After the
-    /// expiry no signature of the charge can be used, so it is closed as the
-    /// commit closes a failure at the same step.
+    /// The commit of an expired claim may have stopped at any point, so the claim
+    /// never closes as failed or refused.
     pub(crate) const fn expired_status(&self, now_unix: i64) -> Option<AuthorizationStatus> {
         if self.expires_at > now_unix {
             return None;
@@ -288,43 +302,45 @@ impl AuthorizationRecord {
         }
     }
 
-    /// Returns the effective challenge expiry.
+    /// Returns the expiry of the challenge in Unix seconds.
     #[must_use]
     pub const fn expires_at(&self) -> i64 {
         self.expires_at
     }
 
-    /// Returns the dedicated approval nonce when policy required consent.
+    /// Returns the nonce of the approval, if the charge needs one.
     #[must_use]
     pub fn approval_nonce(&self) -> Option<&str> {
         self.approval_nonce.as_deref()
     }
 
-    /// Returns the last state update timestamp.
+    /// Returns the time of the last change in Unix seconds.
     #[must_use]
     pub const fn updated_at(&self) -> i64 {
         self.updated_at
     }
 
-    /// Returns whether a credential was constructed, without exposing it.
+    /// Returns whether a built credential is recorded. `false` after a failed commit
+    /// does not show that nothing was signed.
     #[must_use]
     pub const fn credential_constructed(&self) -> bool {
         self.credential_digest.is_some()
     }
 
-    /// Returns whether value-policy window usage was durably accounted.
+    /// Returns whether the charge is known to be booked. `false` after a failed
+    /// commit does not show that nothing was booked.
     #[must_use]
     pub const fn policy_accounted(&self) -> bool {
         self.policy_accounted
     }
 
-    /// Returns the host receipt axis.
+    /// Returns what the host reported.
     #[must_use]
     pub const fn host_observation(&self) -> Option<&HostObservation> {
         self.host_observation.as_ref()
     }
 
-    /// Returns the ledger reconciliation axis.
+    /// Returns the outcome that a reconciliation stored.
     #[must_use]
     pub const fn ledger_outcome(&self) -> &LedgerOutcome {
         &self.ledger_outcome
@@ -336,11 +352,11 @@ impl AuthorizationRecord {
         self.superseded_failure.as_ref()
     }
 
-    /// Reconstructs and revalidates the prepared transaction artifact.
+    /// Rebuilds the prepared charge and checks it again.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.state_unavailable` if persisted artifact validation fails.
+    /// Returns `mpp.state_unavailable` when the stored charge breaks a check.
     pub fn prepared_charge(&self) -> Result<PreparedSponsoredCharge, MppError> {
         PreparedSponsoredCharge::from_stored(self.prepared.clone()).map_err(|_error| {
             MppError::new(
@@ -443,8 +459,8 @@ impl AuthorizationRecord {
         Ok(())
     }
 
-    /// Moves the record to `next` for a commit, a receipt, or the expiry.
-    /// `updated_at` never goes back, also when the clock does.
+    /// Moves the record to `next`. `updated_at` never goes back, also when the
+    /// clock does.
     ///
     /// # Errors
     ///
@@ -592,17 +608,15 @@ impl fmt::Debug for AuthorizationRecord {
     }
 }
 
-/// Computes the versioned authorization fingerprint that binds profile,
-/// network, payer, transport context, exact challenge, terms, and expiry.
+/// Computes the digest that an approval binds: profile, network, payer, request,
+/// challenge, terms and expiry.
 ///
-/// The bytes are those of
-/// [`stellar_agent_core::approval::mpp::authorization_fingerprint`], which
-/// pending approvals are checked against. Challenge identity supplies the replay
-/// key independently of the fingerprint and authorization identifier.
+/// Pending approvals are checked against the same function in
+/// [`stellar_agent_core::approval::mpp::authorization_fingerprint`].
 ///
 /// # Errors
 ///
-/// Returns a redacted challenge error if context serialization fails.
+/// Returns an error when the context is not valid or cannot be encoded.
 pub fn authorization_fingerprint(
     profile_name: &str,
     network_passphrase: &str,

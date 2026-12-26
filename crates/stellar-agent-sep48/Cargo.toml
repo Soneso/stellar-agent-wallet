@@ -11,10 +11,10 @@ keywords = ["stellar", "sep-48", "sep-47", "soroban", "contract"]
 categories = ["cryptography::cryptocurrencies", "api-bindings"]
 
 [features]
-# Exposes test-only constructors used by cross-crate tests. Never enable in
-# production binaries.
+# Exposes error constructors to cross-crate tests. Never enable in production
+# binaries.
 test-helpers = []
-# Gated testnet acceptance tests. Implies test-helpers.
+# Builds the live testnet suites.
 testnet-acceptance = ["test-helpers"]
 
 [dependencies]
@@ -29,7 +29,6 @@ stellar-agent-core    = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
 tracing               = { workspace = true }
-# Verifies that fetched contract code hashes to the requested Wasm hash.
 sha2                  = { workspace = true }
 
 [dev-dependencies]

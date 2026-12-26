@@ -1,4 +1,5 @@
-//! Classic CLI entry points and rendering of a retained operation.
+//! The answer of a run whose business id names an operation that the run must
+//! not continue. The outcome of that operation can still be open.
 
 use crate::common::render::{exit_code_after_output, write_envelope};
 use std::io::Write;
@@ -14,14 +15,11 @@ use stellar_agent_network::{
     policy_state::{OperationState, OperationView},
 };
 
-/// The exit code of a verb whose first run ends with an unknown outcome:
-/// every refusal of a mainnet pipeline, the unknown-outcome submission
-/// errors among them, exits with it.
+/// Equals the exit code of the run that first ended with an unknown outcome, so
+/// a repeated run gives a script the same answer.
 const UNKNOWN_OUTCOME_EXIT: i32 = 1;
 
-/// The exit code of a run that answers with `view`: `0` for a succeeded
-/// operation, the verb's unknown-outcome code while the outcome is open,
-/// and `1` otherwise.
+/// `0` only when the operation succeeded. An open outcome is not a success.
 #[must_use]
 pub(super) fn replay_exit_code(view: &OperationView) -> i32 {
     match view.state {
@@ -31,7 +29,6 @@ pub(super) fn replay_exit_code(view: &OperationView) -> i32 {
     }
 }
 
-/// The one-line form of a replayed operation.
 #[must_use]
 fn replay_line(view: &OperationView) -> String {
     let mut line = format!(
@@ -74,8 +71,6 @@ fn replay_line(view: &OperationView) -> String {
     line
 }
 
-/// Prints the stored state of a replayed operation to stdout as
-/// [`write_replay`] writes it, and returns the run's exit code.
 #[must_use]
 pub(crate) fn print_replay(view: &OperationView, format: OutputFormat) -> i32 {
     #[cfg(all(test, feature = "mainnet-write"))]
@@ -99,8 +94,8 @@ pub(crate) fn take_printed_replays_for_test() -> Vec<String> {
     PRINTED.with(|printed| printed.borrow_mut().drain(..).collect())
 }
 
-/// Writes the stored state of a replayed operation to `out` per `format` and
-/// returns the run's exit code, or `1` when the output fails.
+/// Writes the stored state and returns the exit code of the run, or `1` when
+/// the output fails.
 #[must_use]
 pub(crate) fn write_replay(out: &mut dyn Write, format: OutputFormat, view: &OperationView) -> i32 {
     let code = replay_exit_code(view);

@@ -1,148 +1,54 @@
-//! `stellar-agent pay` subcommand: payment spine.
+//! `stellar-agent pay`, and the payment workflow it shares with `claim`,
+//! `accounts create` and `trustline`.
 //!
-//! Supports three execution stages that may be chained or used independently:
+//! The four verbs run through [`run_payment`]. The order of the checks belongs
+//! to [`stellar_agent_network::payment`]. This module supplies the policy
+//! engine, the signer and the protected ceremony.
 //!
-//! 1. **Build** (`--build-only`): constructs the transaction envelope, runs
-//!    SEP-29 memo-required enforcement, checks that the source can spend the
-//!    amount and the fee, and emits unsigned base64 XDR.
-//! 2. **Sign** (`--sign-only <base64-xdr>`): signs a previously-built envelope
-//!    and emits signed base64 XDR.
-//! 3. **Submit** (`--submit-only <base64-xdr>`): submits a signed envelope and
-//!    polls until confirmation.
+//! # Stages
 //!
-//! With no stage flag, one invocation builds, signs and submits the payment.
+//! `pay` and `claim` build, sign and submit in one run, or run one stage with
+//! `--build-only`, `--sign-only` or `--submit-only`. Each stage evaluates the
+//! operator policy. `--submit-only` does so for an envelope that is already
+//! signed, because sending it is what spends the funds. `--build-only` neither
+//! signs nor sends, so it takes no signer, audit writer or witness.
 //!
-//! # Stage flag mutual exclusivity
+//! A supplied envelope is decoded, and the policy judges the decoded fields.
+//! An envelope that cannot be decoded into a sized payment or claim is judged
+//! by [`evaluate_opaque_signing_policy`]. It gets no profile fee cap and no
+//! witness, but the network minimums hold for it too. A payment whose asset code
+//! the network refuses ends before the policy, because no policy may allow it.
 //!
-//! `--build-only`, `--sign-only`, and `--submit-only` are structurally
-//! mutually exclusive via a `clap` argument group. Passing more than one
-//! is a parse error before `run` is called.
+//! # Standard testnet
+//!
+//! After the build, the order is: policy, spendable balance, fee cap, witness,
+//! audit writer, signature and send. For a contract destination, the build
+//! itself already checks the signed fee cap and the payer's balance. `claim` and
+//! `trustline` add their own guards after the policy.
+//!
+//! Under a V1 policy the recorder loads the policy again and refuses a changed
+//! one before the reservation and the send. A full payment or trustline change
+//! has already been signed at that point; a claim and a creation have not.
+//!
+//! [`stellar_agent_network::audit_acquisition::for_origin`] opens the audit
+//! writer before a signature and before a send. A profile file whose audit key
+//! is not available therefore signs and sends nothing. Only the profile that
+//! is synthesized without a file goes on without a writer.
 //!
 //! # Protected profiles
 //!
-//! On a protected profile only the full pipeline runs: `--build-only`,
-//! `--sign-only` and `--submit-only` refuse before the write context, the
-//! halt check, the keyring and any request; the profile and the selection
-//! variable are read earlier. Mainnet refuses with
-//! `network.mainnet_write_forbidden`, and testnet with mainnet protections
-//! with `profile.protected_writes_unavailable`.
-//! Without `mainnet-write`, mainnet refuses with `network.mainnet_write_forbidden`.
-//! Checked execution uses the stored profile of an
-//! explicit `--profile` selection, a verified signed policy with a
-//! `[protections]` or `[mainnet]` table and its enablement, the enrolled signer, and the
-//! independent witness the effective witness rule requires. Under `allow` the
-//! run signs with policy authority and no passkey ceremony. An
-//! `approval_above` escalation or a `require_approval` rule runs the passkey
-//! ceremony, which records consent from an approval credential in the signed
-//! policy. The seed is read and the Ledger opened only after the wallet claims
-//! the authorization, and the submit layer checks the endpoint and passphrase
-//! again.
+//! Only the full run is allowed. It takes the stored profile that `--profile`
+//! names, a verified and enabled signed policy, and the enrolled signer.
+//! Here the fee cap and the audit writer come before the witness. See
+//! [`crate::common::protected_write`] for the consent and signing steps.
 //!
-//! # Endpoint identity
+//! # Endpoint
 //!
-//! A stage that reads from the endpoint builds one client and asks the
-//! endpoint which network it serves before its first read. Every later read
-//! and the send use that same client. The full pipeline and `--submit-only`
-//! check before the reservation reconcile, and `--build-only` before the fee
-//! and sequence reads. `--sign-only` checks before the account reads of an
-//! envelope it can decode, and makes no request for an envelope it cannot
-//! decode. The submit layer checks the sending client again before the send.
-//!
-//! # Secret-material policy
-//!
-//! `--secret-env VAR` reads the secret key from the environment variable
-//! named `VAR` through the shared
-//! [`crate::common::signer_ceremony::resolve_software_signer_from_env`]
-//! ceremony: the value is wrapped in `Zeroizing<String>` immediately, loaded
-//! into a [`stellar_agent_core::wallet::Wallet`] via
-//! [`stellar_agent_core::wallet::Wallet::unlock`], and consumed by
-//! [`stellar_agent_network::signing::wallet::signer_from_wallet`].  The
-//! signer owns the wallet's stable seed home until drop, which zeroizes
-//! before unlocking and freeing it. Standard testnet retains the signer
-//! through signature attachment. A protected profile refuses
-//! `--secret-env` before identity preflight and the write context. Both mainnet
-//! and protected testnet sign with the enrolled seed in the keyring when no signer flag is given.
-//!
-//! # mlock-protected signing window
-//!
-//! The `--secret-env` path routes through the shared ceremony
-//! (`Wallet::unlock` → `LockedSeed` → `signer_from_wallet`) →
-//! `attach_signature` → drop. The `--sign-with-ledger` path uses
-//! `signer_from_ledger` (hardware signer; no seed ever in memory).
-//!
-//! # Operator policy evaluation
-//!
-//! The profile is resolved (and, when it carries `policy.engine = "v1"`, the
-//! platform keyring store is initialised) before any network build, in every
-//! stage. In the full pipeline and `--build-only`, the resolved
-//! amount/asset/destination are evaluated after the envelope is built and
-//! before signing. `--sign-only` and `--submit-only` gate too: each decodes
-//! the supplied envelope through
-//! [`stellar_agent_core::envelope_decode::decode_pay_envelope`] (built on the
-//! same authoritative decoder the MCP `stellar_pay_commit` path uses) and
-//! evaluates the decoded fields before signing or broadcasting; `--submit-only`
-//! gates even though the envelope arrives pre-signed, because broadcasting still
-//! spends funds. An envelope the decoder cannot classify into a sized shape follows
-//! the opaque-signing posture (`policy.deny.unsizable_value_effect` under a
-//! matched value rule, unless the rule sets `allow_opaque_signing = true`).
-//! An asset code that the network refuses ends the command before the policy,
-//! with `validation.asset_invalid`.
-//! Every stage evaluates against the operator-signed `PolicyEngineV1` (V1
-//! profiles) or the permissive `NoopPolicyEngine` (`Noop` profiles), mirroring
-//! the `stellar_pay` / `stellar_pay_commit` MCP tools' dispatch gates. When NO
-//! profile was named and no persisted `default.toml` file exists, an in-memory
-//! `Noop`-engine testnet profile is synthesized (tagged
-//! [`crate::common::profile_access::ProfileOrigin::Synthesized`]) so the
-//! command keeps working without an authored profile file. A profile the
-//! operator NAMED (through `--profile` or `STELLAR_AGENT_PROFILE`) but never
-//! authored is refused instead.
-//!
-//! # Audit pre-flight (fail-closed for a persisted profile; fail-open for the
-//! synthesized zero-config profile)
-//!
-//! Every stage that touches a signing key (`--sign-only`, the full pipeline)
-//! or submits a transaction (`--submit-only`, the full pipeline) resolves the
-//! audit writer via
-//! [`stellar_agent_network::audit_acquisition::for_origin`]
-//! BEFORE that signing/submission. For a persisted `<name>.toml` profile this
-//! fails closed with `audit.chain_key_unavailable` if the profile's audit
-//! chain-root HMAC key is not acquirable. `stellar-agent profile init` creates
-//! the key.
-//! For the synthesized zero-config profile the pre-flight stays fail-open
-//! (warn-only, no refusal), so an unauthored profile never blocks signing on a
-//! key-rotation step the operator never opted into. `--build-only` is exempt:
-//! it neither signs nor submits. Ordinary submissions reuse the writer for
-//! `value_action_pending`. For sized effects the recorder reloads policy and
-//! refuses a changed digest before reserving or sending. A full payment has
-//! already signed at this point.
-//!
-//! # Balance, fee cap and cross-check witness
-//!
-//! After the policy gate, the full pipeline and `--build-only` refuse a source
-//! that cannot spend the amount and the fee. For a C destination, in order:
-//! cap present, amount and trustline, simulation, total within cap, policy,
-//! amount and fee. Otherwise the per-operation fee is next checked against the
-//! profile's `classic_max_fee_per_op_stroops`: the selected
-//! fee in the full pipeline and `--build-only`, and the decoded envelope fee for decoded
-//! payments in `--sign-only` and `--submit-only` (opaque staged envelopes skip
-//! this fee cap and witness path). A protected profile without the cap refuses.
-//! The signing and submitting stages then obtain the cross-check witness for
-//! built and decoded payments: the oracle re-reads the source account, the
-//! destination, the SEP-29 flag when it was read, and the source trustline of
-//! an issued send asset, valued on the source debit leg. A staged envelope's
-//! SEP-29 flag is read on the primary only when the decoded transaction
-//! carries no memo and pays a plain G destination. On standard testnet these
-//! checks precede audit preflight, signing and submission. For a protected payment,
-//! the signed fee cap precedes the audit pre-flight, which precedes the bound
-//! witness and signing. The outcome is the result's `cross_check` field and
-//! travels into the pending audit row. `--build-only` obtains no witness.
-//!
-//! # Behavior
-//!
-//! All network calls go through Stellar RPC. SEP-29 on-chain data-entry
-//! enforcement runs before signing. Ledger signing is available via
-//! `--sign-with-ledger`. The `--secret-env` path uses an mlock-protected
-//! signing window.
+//! A stage asks the primary endpoint which network it serves before any other
+//! read of its transaction. These reads and the send use one client, so the
+//! probed endpoint is the one that receives the transaction. `--sign-only` reads
+//! nothing for an envelope that it cannot decode. Earlier open intents may
+//! trigger requests to the stored profile's endpoints.
 
 use clap::{ArgGroup, Args};
 use std::ops::ControlFlow;
@@ -197,16 +103,10 @@ use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestination
 use stellar_agent_network::operation_entry::envelope_result_destinations;
 use stellar_agent_network::policy_state::OperationView;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// AGPL-3.0 disclosure text emitted to stderr when `--use-oz-relayer` is set.
+/// License notice that `--use-oz-relayer` prints before it refuses.
 ///
-/// This is the informed-consent banner. The text is conditional (WOULD subject
-/// / links no AGPL code) because the path discloses and then REFUSES (no
-/// relayer actually runs at this point). The phrase "links no AGPL code" is
-/// legally load-bearing and must not be changed without a decision record.
+/// The text says "WOULD" because no relayer runs. "Links no AGPL code" is a
+/// legal statement: change the wording only with a decision record.
 const RELAYER_AGPL_DISCLOSURE: &str = "\
 NOTICE: --use-oz-relayer is the opt-in for routing submission through a \
 self-hosted OpenZeppelin Relayer Channels Plugin. That relayer is AGPL-3.0; \
@@ -215,11 +115,6 @@ obligations. This wallet is Apache-2.0 and links no AGPL code. Relayer submissio
 is not implemented in this build; the default in-process path requires no such \
 dependency \u{2014} re-run without --use-oz-relayer.";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PayResult: the structured success payload
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured payload returned in the JSON envelope on a successful payment.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PayResult {
@@ -227,21 +122,19 @@ struct PayResult {
     /// and signed for `--sign-only`, `--submit-only`, and the full pipeline.
     envelope_xdr: String,
 
-    /// Transaction hash (64-character hex), present after submission.
-    ///
-    /// Absent for `--build-only` and `--sign-only`.
+    /// Transaction hash (64 hex characters). Absent for `--build-only` and
+    /// `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
 
-    /// Ledger sequence number reported by the endpoint.
+    /// Ledger that the primary endpoint reported. Absent for `--build-only`
+    /// and `--sign-only`.
     ///
-    /// On protected profiles this is the primary transport observation while the receipt
-    /// remains pending without a final ledger until checked recovery.
-    /// Absent for `--build-only` and `--sign-only`.
+    /// On a protected profile the receipt stays pending and names no final
+    /// ledger until recovery has checked it.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<u32>,
 
-    /// The stage that produced this result.
     stage: String,
 
     /// The complete destinations of the envelope's payment operations:
@@ -250,11 +143,8 @@ struct PayResult {
     #[serde(flatten)]
     destinations: DestinationFields,
 
-    /// Selected per-operation fee in stroops.
-    ///
-    /// Encoded as a decimal string on the wire (`serde(with =
-    /// "stellar_agent_core::wire_stroops::u32_opt")`). The Rust field type
-    /// stays `Option<u32>`.
+    /// Selected fee in stroops: per operation, or the inclusion bid of a
+    /// contract payment. Absent for `--sign-only` and `--submit-only`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -262,18 +152,17 @@ struct PayResult {
     )]
     selected_fee_per_op_stroops: Option<u32>,
 
-    /// Fee selection source.
+    /// How the fee was selected. Absent with the fee.
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_fee_percentile: Option<String>,
 
-    /// Outcome of the cross-check witness a signing or submitting stage
-    /// obtained before it signed or sent.
+    /// Outcome of the witness obtained before the signature or the send.
     ///
-    /// Absent for `--build-only`, which neither signs nor sends.
+    /// Absent for `--build-only`, and for a supplied envelope that cannot be
+    /// decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cross_check: Option<CrossCheckView>,
 
-    /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_id: Option<String>,
 }
@@ -347,15 +236,6 @@ impl PayArgs {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PayArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `pay` subcommand.
-///
-/// Stage flags (`--build-only`, `--sign-only`, `--submit-only`) are
-/// mutually exclusive via an `ArgGroup`. Memo flags are also mutually
-/// exclusive via a separate `ArgGroup`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(
@@ -442,42 +322,11 @@ pub(crate) struct PayArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// run: main dispatch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the `pay` subcommand.
-///
-/// Dispatches to the appropriate stage (build, sign, submit, or the default
-/// full pipeline) and renders the result per `args.output`.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub(crate) async fn run(args: &PayArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser to assert the keyring store is registered before the V1
-/// policy gate's owner-key read
-/// without touching the OS keychain.
-///
-/// # The injected closure LOADS ONLY
-///
-/// `load_profile` performs the load and nothing else. Whether a `NotFound`
-/// may be replaced by the synthesized zero-config profile is decided by
-/// [`load_profile_or_synthesize_testnet_with`], which this function calls once,
-/// at entry, with the resolved name. Every stage receives the loaded profile.
-/// The refusal for a named-but-missing profile therefore runs on the injected
-/// path exactly as it does in production. A check placed inside the closure
-/// would be bypassed by every test that supplies its own.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &PayArgs,
     load_profile: LoadProfile,
@@ -498,9 +347,8 @@ where
     run_loaded(args, &resolved, &profile, origin, init_keyring).await
 }
 
-/// Refuses a staged mode by the loaded protections and a build without mainnet
-/// writes by the loaded chain, resolves endpoint flags and the network context,
-/// then checks write halt admission before stage dispatch.
+/// Refuses what needs neither endpoint nor marker first: a stage on a
+/// protected profile, then a mainnet write in a build without `mainnet-write`.
 async fn run_loaded<InitKeyring>(
     args: &PayArgs,
     resolved: &ResolvedProfileName,
@@ -533,7 +381,7 @@ where
             return 1;
         }
     };
-    // Standard testnet build-only keeps its halt exemption after endpoint validation.
+    // A build signs and sends nothing, so a halted profile may still build.
     if !args.build_only
         && let Err(e) =
             stellar_agent_core::profile::halt::ensure_write_admitted(profile, &resolved.name)
@@ -544,9 +392,7 @@ where
     run_admitted(args, resolved, profile, origin, &context, init_keyring).await
 }
 
-/// The caller must enforce the halt marker (except ordinary build-only),
-/// the mainnet refusal in builds without
-/// `mainnet-write` and endpoint flag validation before dispatch.
+/// The caller owes the checks that [`PaymentSession::run`] names.
 pub(crate) async fn run_admitted(
     args: &PayArgs,
     resolved: &ResolvedProfileName,
@@ -606,6 +452,13 @@ impl PayArgs {
     }
 }
 
+/// Runs `request` under the rules of `profile`: the ordinary workflow on
+/// standard testnet, [`run_checked`] on a protected profile.
+///
+/// The caller owes the checks that [`PaymentSession::run`] names. `Break`
+/// carries the stored state of an operation that this run must not continue,
+/// and this run signed and sent nothing. The outcome of that operation can
+/// still be open.
 pub(super) async fn run_payment(
     args: &PaymentFlags<'_>,
     request: Request<'_>,
@@ -671,7 +524,6 @@ pub(super) async fn run_payment(
     .await
 }
 
-/// The code of a policy engine that cannot be built.
 fn engine_code(request: Request<'_>) -> &'static str {
     match request {
         Request::Pay(_) | Request::Claim(_) | Request::Create(_) => "policy.engine_unavailable",
@@ -689,6 +541,10 @@ pub(super) fn payment_error(error: PaymentError, verb: &str) -> Envelope<()> {
     }
 }
 
+/// Evaluates the policy on the facts of an envelope.
+///
+/// An envelope whose value cannot be sized goes to the opaque-signing rule, so
+/// a decode failure never passes as a harmless call. It yields no effects.
 pub(super) fn dispatch_pay_gate(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
@@ -724,6 +580,12 @@ pub(super) fn dispatch_pay_gate(
     }
 }
 
+/// Resolves the signer that the flags name for an ordinary run.
+///
+/// The signer's public key must equal the source account, so a wrong seed or
+/// device account is refused before it signs. The enrolled-signer check is a
+/// second lock: a protected run takes its signer from
+/// [`ProtectedSignerChoice`] and does not come here.
 pub(super) async fn payment_signer(
     args: &PaymentFlags<'_>,
     profile: &Profile,
@@ -781,26 +643,12 @@ pub(super) async fn payment_signer(
     ))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Relayer opt-in gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks whether `--use-oz-relayer` was set and, if so, emits the AGPL-3.0
-/// disclosure banner to stderr and returns a typed refuse error.
+/// Prints the AGPL-3.0 notice and refuses when `--use-oz-relayer` is set.
 ///
-/// This function is the **sole** enforcement point for the informed-consent
-/// discipline. It must be called AFTER network/arg validation gates (e.g.
-/// mainnet reject) but BEFORE any keyring/signer touch or RPC client
-/// construction, so that the refuse path provably loads no secret and performs
-/// no network call.
-///
-/// When `args.use_oz_relayer` is `false`, returns `Ok(())` and the call site
-/// continues normally.
-///
-/// # Errors
-///
-/// Returns `Err(WalletError::Validation(ValidationError::RelayerNotImplemented))`
-/// when `args.use_oz_relayer` is `true`.
+/// This is the only place that enforces the informed consent. Callers run it
+/// after the checks of the network and the flags, and before the keyring, the
+/// signer and the first client. The refusal therefore reads no secret and
+/// contacts nobody.
 fn check_relayer_opt_in(use_oz_relayer: bool) -> Result<(), WalletError> {
     if use_oz_relayer {
         #[allow(
@@ -819,12 +667,6 @@ fn check_relayer_opt_in(use_oz_relayer: bool) -> Result<(), WalletError> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Output helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Renders a result as its `--output table` lines, with the transaction hash
-/// as first-8-last-8.
 fn render_table(result: &PayResult) -> std::io::Result<String> {
     let mut lines = vec![match (&result.tx_hash, &result.ledger) {
         (Some(hash), Some(ledger)) => format!(
@@ -832,8 +674,6 @@ fn render_table(result: &PayResult) -> std::io::Result<String> {
             stellar_agent_network::submit::redact_tx_hash(hash)
         ),
         _ => {
-            // Build or sign stage. Use chars().take(32) to avoid a
-            // byte-boundary panic on multi-byte UTF-8 input.
             let prefix: String = result.envelope_xdr.chars().take(32).collect();
             format!(
                 "[{}] envelope_xdr (first 32 chars): {prefix}...",
@@ -855,7 +695,6 @@ fn render_table(result: &PayResult) -> std::io::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// The table lines of a result's destinations, escaped for the terminal.
 fn destination_lines(destinations: &DestinationFields) -> Vec<String> {
     match &destinations.0 {
         PaymentDestinations::None => Vec::new(),
@@ -875,9 +714,11 @@ fn destination_lines(destinations: &DestinationFields) -> Vec<String> {
     }
 }
 
-/// The caller must enforce the halt marker,
-/// the mainnet refusal in builds without
-/// `mainnet-write` and endpoint flag validation before dispatch.
+/// Runs `payment` on a protected profile.
+///
+/// The caller owes the checks that [`PaymentSession::run`] names. The signer
+/// flags are judged first, so a seed variable is refused before the write
+/// context, the keyring and any request.
 async fn run_checked<C: CheckedChain>(
     args: &PaymentFlags<'_>,
     payment: Request<'_>,
@@ -1001,10 +842,6 @@ where
     )
     .await
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

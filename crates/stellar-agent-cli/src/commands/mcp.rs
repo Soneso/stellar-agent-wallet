@@ -1,16 +1,13 @@
-//! Help schema for the MCP server route selected before CLI startup.
+//! Help of `stellar-agent mcp`. The server itself starts before the CLI parses its arguments.
 
 use clap::{Args, Subcommand};
 
-/// MCP server commands.
 #[derive(Debug, Args)]
 pub(crate) struct McpArgs {
-    /// Server operation.
     #[command(subcommand)]
     command: Option<McpCommand>,
 }
 
-/// Operations exposed in CLI help.
 #[derive(Debug, Subcommand)]
 enum McpCommand {
     /// Serve MCP over standard input and standard output.

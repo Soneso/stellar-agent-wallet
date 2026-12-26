@@ -1,78 +1,31 @@
-//! `stellar-agent approve --id <nonce> --profile <name>`: interactive y/n for a pending approval.
+//! `approve --id`: lets the operator decide one pending approval.
 //!
-//! Fetches the pending approval entry from the on-disk store, renders a
-//! wallet-controlled summary to stderr (NOT the agent's rendering, and NOT
-//! stdout, which is reserved for the single terminal JSON envelope), reads
-//! y/n from stdin, and on approval:
+//! # What the operator consents to
 //!
-//! - For `PaymentSimulated`, `ClaimSimulated`, `TrustlineSimulated`, and
-//!   `MppChargeSimulated`: computes the HMAC-SHA256 attestation blob and
-//!   persists it via `PendingApprovalStore::record_attestation`.
-//! - For `ToolsetFirstInvokeGate`: builds a `ToolsetGrant`, persists it to the
-//!   grant store, and CONSUMES (removes) the pending entry.
+//! This command builds the summary; it never shows a text that the agent wrote as a summary. A
+//! payment, claim or trustline is decoded from the envelope of the entry. An entry whose digest and
+//! envelope disagree is refused before the question. On a protected profile, an entry that binds an
+//! intent shows that stored intent instead, because the attestation then binds the digest of the
+//! intent. Stdout carries only the final JSON envelope.
 //!
-//! The pending store stays closed while the owner answers and while the
-//! attestation key loads. The entry is then read and checked again, and an entry
-//! whose terms are not the shown ones refuses with `approval.presence_changed`.
+//! # Who may approve
 //!
-//! # Security properties
+//! The entry records the user that created it. Another local user is refused, and the attestation
+//! binds the same identity, so that user cannot reuse it.
 //!
-//! 1. **Wallet-controlled rendering**: the summary is produced by this
-//!    command, not forwarded from agent output. A payment, claim, or trustline
-//!    summary is decoded from the envelope whose digest the attestation binds,
-//!    so the operator sees the transaction an approval signs; an entry whose
-//!    digest does not name its envelope is refused before the prompt. Every
-//!    untrusted value is rendered with control characters escaped.
+//! On standard testnet the answer is `y` or `yes` at the prompt, or `--yes`. For a tool grant the
+//! command stores the grant and tries to remove its entry. The other kinds that can be approved
+//! here get an attestation; passkey registration and signing requests are refused.
 //!
-//! 2. **Cross-account-on-host non-replay**: `process_uid_for_attestation()`
-//!    is re-derived at CLI time and compared to `entry.process_uid` stored at
-//!    simulate time.  A different local user cannot produce a valid attestation.
+//! On a protected profile terminal input is never consent, and `--yes` is refused.
+//! [`approve_with_presence`] waits for a verified assertion of a passkey in the owner-signed
+//! policy.
 //!
-//! 3. **Indistinguishability for the MCP commit path**: the MCP `_commit`
-//!    verifier collapses absent/expired/forged errors to the same
-//!    `policy.approval_required` code.  This CLI layer surfaces
-//!    distinguishable errors to the user (UX clarity is not a security leak
-//!    here, because the user is the wallet owner).
+//! # Errors to the operator and to the agent
 //!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "approval_nonce": "ABCxyzNonce",
-//!     "attested": true,
-//!     "process_uid": "501",
-//!     "expires_at_unix_ms": 1717000000000,
-//!     "approval_attestation": "Base64UrlNoPadBlob"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! `approval_attestation` is present only for a rule proposal, whose commit
-//! takes it as an argument. Every other commit reads the recorded approval, so
-//! the command prints [`APPROVED_MESSAGE`] on stderr instead.
-//!
-//! # Exit codes
-//!
-//! - `0`: approved and attested.
-//! - `1`: denied, expired, not found, user mismatch, or I/O error.
-//!
-//! This is the `approve --id <nonce> --profile <name>` CLI path of the wallet-owned approval spine.
-//!
-//! # Protected consent
-//!
-//! On a protected profile `--yes` is refused, no y/n prompt runs, and terminal
-//! input is never consent. The summary is rendered for orientation, the
-//! pending store is released, and the command awaits a verified WebAuthn
-//! assertion from an approval credential in the owner-signed policy through
-//! [`acquire_presence_with_mode`]. It then loads the attestation key, reopens
-//! the store, checks the entry and the current policy again, and records
-//! version 5 or 6 consent. The success envelope names
-//! the ceremony in `presence` and carries its consent request ID.
+//! This command names the exact cause, because the operator owns the wallet. The MCP commit gives
+//! one common code for an absent, an expired and a forged approval, so an agent cannot tell them
+//! apart.
 
 use std::io::Write;
 use std::path::Path;
@@ -115,7 +68,6 @@ use crate::common::profile_access::{load_profile_reconciled, profile_access_enve
 use crate::common::protected_confirm::{CONSENT_LINE, SIGNED_CONSENT_LINE, show_summary};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent approve --id <nonce> --profile <name>`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct RunArgs {
@@ -135,39 +87,27 @@ pub(crate) struct RunArgs {
     pub(crate) yes: bool,
 }
 
-/// Success payload for the `approve --id <nonce> --profile <name>` JSON envelope.
 #[derive(Debug, Serialize)]
 struct ApproveRunData {
-    /// The approval nonce that was attested.
     approval_nonce: String,
-    /// Always `true` on success (the approval was attested).
     attested: bool,
-    /// Platform-stable user identity that was bound into the attestation.
-    ///
-    /// Numeric UID on Unix (e.g. `"501"`); `"non-unix-stub"` on non-Unix.
+    /// The local user that the attestation binds; see [`process_uid_for_attestation`].
     process_uid: String,
-    /// Unix epoch timestamp (milliseconds) when the approval expires.
     expires_at_unix_ms: u64,
-    /// The attestation of a rule proposal, which the owner hands to the agent
-    /// for `stellar_rule_create_commit`. Absent for every other kind, whose gate
-    /// reads the recorded approval from the store.
+    /// Present only for a rule proposal. The owner hands it to the agent for
+    /// `stellar_rule_create_commit`. Every other commit reads the approval from the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_attestation: Option<String>,
-    /// Where the consent row went: `"written"` to the audit log, or `"queued"`
-    /// in the audit outbox for the draining writer of a running MCP server or
-    /// approval inbox.
     audit: OperatorRowOutcome,
-    /// The queued-row diagnostic; omitted for a directly written row.
+    /// Absent for a row that is already in the log.
     #[serde(skip_serializing_if = "Option::is_none")]
     audit_code: Option<&'static str>,
-    /// The presence ceremony of protected consent on the profile's actual chain.
+    /// Present only for protected consent.
     #[serde(skip_serializing_if = "Option::is_none")]
     presence: Option<PresenceData>,
 }
 
 impl ApproveRunData {
-    /// The success data of an attested approval. The consent row's outcome
-    /// alone names `audit_code`, so both chains report it alike.
     fn attested(
         approval_nonce: String,
         process_uid: String,
@@ -189,31 +129,24 @@ impl ApproveRunData {
     }
 }
 
-/// Tells the owner on stderr how the agent goes on. The attestation of a rule
-/// proposal stands in the JSON instead, because the owner hands it over.
-///
-/// The approval is stored, so a stderr that cannot be written changes neither
-/// the envelope nor the exit code.
+/// Tells the owner how the agent goes on. A rule proposal gets no notice, because the owner has to
+/// hand over the attestation from the JSON. A failed write is ignored: the approval is already
+/// stored.
 fn print_approved_notice(attestation: Option<&str>) {
     if attestation.is_none() {
         let _ = writeln!(std::io::stderr(), "{APPROVED_MESSAGE}");
     }
 }
 
-/// The `presence` field of a mainnet success envelope.
 #[derive(Debug, Serialize)]
 struct PresenceData {
-    /// Always `"webauthn_uv"`: a WebAuthn assertion with user presence and
-    /// user verification.
+    /// Always `"webauthn_uv"`: user presence and user verification.
     method: &'static str,
-    /// The fingerprint of the approval credential that signed.
     credential_fingerprint: String,
-    /// The consent request ID, also the envelope's `request_id` and the
-    /// consent row's.
+    /// The consent request id. The envelope and the consent row carry the same one.
     request_id: String,
 }
 
-/// The refusal of `stellar-agent approve` without a nonce.
 fn missing_id_refusal() -> WalletError {
     WalletError::Validation(ValidationError::ConfigInvalid {
         component: "approve",
@@ -221,13 +154,6 @@ fn missing_id_refusal() -> WalletError {
     })
 }
 
-/// Runs `stellar-agent approve --id <nonce> --profile <name>`.
-///
-/// Returns `0` on approval and attestation, `1` on any error or denial.
-///
-/// # Panics
-///
-/// Never panics.
 pub(crate) async fn run(args: RunArgs) -> i32 {
     let nonce = match &args.id {
         Some(n) if !n.is_empty() => n.clone(),
@@ -240,9 +166,8 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: the attestation and approval-store coordinates below come
-    // from this file, so a file that names another profile is refused here
-    // rather than used to attest under a name it does not own.
+    // Reconciled, because the attestation key and the approval store come from this file. A file
+    // that names another profile must not attest under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -252,8 +177,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // Protected consent requires a passkey assertion.
-    // Before the store opens, so a refused approval leaves it untouched.
+    // Before the store opens, so a refused option changes nothing.
     if let Err(envelope) = protected_approve_rule(&profile, args.yes) {
         render::render_json(&envelope);
         return 1;
@@ -289,7 +213,6 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
             }
         };
 
-    // ── Derive process_uid and validate the stored entry ─────────────────────
     let our_uid = match process_uid_for_attestation() {
         Ok(uid) => uid,
         Err(e) => {
@@ -309,8 +232,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
             return 1;
         }
     };
-    // The CLI only ever constructs an `OsUid` identity, so the allowlist is
-    // never consulted; pass an empty slice.
+    // The empty allowlist is never read: it applies to a remote identity only.
     let entry = match load_and_validate_entry(&store, &nonce, &identity, &[]) {
         Ok(entry) => entry,
         Err(e) => {
@@ -319,7 +241,6 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── Protected consent: presence, no prompt ──────────────────────────────
     if profile.protection_requirements().is_protected() {
         return match approve_with_presence(
             store,
@@ -354,10 +275,8 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         };
     }
 
-    // ── Render wallet-controlled summary and read y/n ────────────────────────
-    // The owner can take any time to answer, and the keyring can ask for a
-    // password. The agent's calls need the store meanwhile, so it stays closed
-    // until the key is loaded.
+    // The owner can take any time to answer, and the keyring can ask for a password. The agent's
+    // calls need the store meanwhile, so it stays closed until the key is loaded.
     drop(store);
     match prompt_approval(&entry, &context, args.yes) {
         Ok(true) => {}
@@ -392,7 +311,6 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── Check the entry again, as it is stored now ──────────────────────────
     let (mut store, entry) =
         match super::common::reopen_shown_entry(&store_path, &context.binding(), &entry) {
             Ok(reopened) => reopened,
@@ -402,10 +320,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
             }
         };
 
-    // ── Write the consent row, then persist the attestation ─────────────────
-    // The row is written through this process's writer, or queued for the
-    // draining writer of another process, before anything is persisted. Any
-    // audit refusal refuses the approval with nothing persisted.
+    // The row comes first. When the audit log refuses it, nothing is persisted.
     let (approval_attestation, audit) =
         match approve_with_consent_row(&mut store, &entry, &key_bytes, &context, &profile) {
             Ok(approved) => approved,
@@ -414,8 +329,6 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
                 return 1;
             }
         };
-
-    // key_bytes is Zeroizing; erased on drop after this point.
 
     print_approved_notice(approval_attestation.as_deref());
     render::render_json(&Envelope::ok(ApproveRunData::attested(
@@ -429,43 +342,38 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
     0
 }
 
-/// A recorded protected consent.
 struct PresenceApproved {
     attestation: Option<String>,
     audit: OperatorRowOutcome,
     presence: PresenceData,
 }
 
-/// Records the protected consent of `entry`.
+/// Obtains and records the protected consent of `entry`.
 ///
-/// The entry is checked as on standard testnet and its summary shown on stderr;
-/// a summary or consent line that cannot be shown refuses, so no owner consents
-/// to a summary they did not see. The kind must have a protected consent path,
-/// and the pending store is released before the presence wait. The attestation
-/// key loads after that wait and before the policy guard and the store are
-/// taken. Then the entry is read and checked again, the current policy is read
-/// under the held admission, and the version 5 or 6 consent is recorded; the
-/// attester rechecks the entry, the policy and the ceremony's deadlines under
-/// the store lock.
-/// A linked value approval releases the inbox and commits durable consent
-/// before this function returns success.
+/// The order matters:
 ///
-/// For a kind the shared capability integrates, the record's evidence slot
-/// is reacquired through the keyed outbox before presence, without an audit
-/// writer. The policy then loads under the held admission, which drops with
-/// the inbox before the publication commit.
+/// 1. Check the entry, show the summary and check the durable record.
+/// 2. For a published kind, reacquire the evidence slot. No audit writer is held for it.
+/// 3. Wait for the passkey with the pending store released, so other processes can use it.
+/// 4. Load the attestation key while no lock is held.
+/// 5. Reopen the store and check the entry, the durable record and the current policy again,
+///    because each can change during the wait. The attester repeats the checks of the entry, the
+///    policy and the deadlines of the ceremony under the store lock.
+/// 6. Write the row and the attestation, release the store and the admission, and commit the
+///    durable consent. An entry with a durable record succeeds only after that commit.
 ///
 /// # Errors
 ///
-/// `approval.wrong_kind` for a kind without a protected consent path,
-/// `approval.presence_unavailable` when the summary or the consent line cannot
-/// be shown, `approval.not_found` for a value entry that no durable record
-/// names, the refusals of [`validate_durable_approval`] for that entry's
-/// record, the presence refusals of [`acquire_presence_with_mode`],
-/// `approval.presence_changed` for an entry that changed since it was shown,
-/// and the policy, key, sink, attester and durable store refusals. An
-/// integrated kind also refuses with `audit.outbox_evidence_unusable` for an unready scope or unusable
-/// evidence and `approval.evidence_capacity` for a full scope.
+/// - `approval.wrong_kind` for a kind without a protected consent path.
+/// - `approval.presence_unavailable` when the summary or the consent line cannot be shown.
+/// - `approval.not_found` for a value entry without a durable record, and the refusals of
+///   [`validate_durable_approval`].
+/// - `approval.presence_changed` for an entry that changed since it was shown.
+/// - `audit.outbox_evidence_unusable` or `approval.evidence_capacity` when a published kind gets no
+///   evidence slot.
+/// - The refusals of [`acquire_presence_with_mode`], the policy, the key, the audit log and the
+///   stores. After the attestation is stored, a failed commit leaves it in place, and the next run
+///   tries to complete it through [`recover_durable_consent`].
 async fn approve_with_presence(
     store: PendingApprovalStore,
     store_path: &Path,
@@ -528,8 +436,8 @@ async fn approve_with_presence(
         credential_fingerprint: presence.credential_fingerprint().to_owned(),
         request_id: presence.request_id().to_owned(),
     };
-    // The keyring can ask for a password, so the key loads before the policy
-    // guard and the inbox lock are taken.
+    // The keyring can ask for a password, so the key loads before the policy guard and the store
+    // lock are taken.
     let key = load_attestation_key(
         &profile.attestation_key_id,
         &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
@@ -541,7 +449,7 @@ async fn approve_with_presence(
     let (mut store, entry) =
         super::common::reopen_shown_entry(store_path, &context.binding(), entry)?;
     let entry = &entry;
-    // Revocation may commit while the ceremony and the key load hold no inbox lock.
+    // A revocation can commit while the ceremony and the key load hold no store lock.
     durable_approval(&window, profile, context, entry, intent.as_ref())?;
     let current = authority.load_admitted(&admission)?;
     context.check_policy(&current)?;
@@ -597,14 +505,14 @@ async fn approve_with_presence(
     })
 }
 
-/// Reads the durable record that names `entry`'s nonce and checks it against
-/// this entry with [`validate_durable_approval`]. Only a protected value
-/// approval has a record; every other entry returns `None`.
+/// The durable record of `entry`, checked by [`validate_durable_approval`].
+///
+/// Returns `None` for a profile that is not protected and for a kind that has no record.
 ///
 /// # Errors
 ///
-/// `approval.not_found` when no durable record names the nonce, the store's
-/// read refusals, and the refusals of [`validate_durable_approval`].
+/// `approval.not_found` when a value entry has no record, the store's read refusals, and the
+/// refusals of [`validate_durable_approval`].
 pub(crate) fn durable_approval(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -636,16 +544,17 @@ pub(crate) fn durable_approval(
     Ok(Some(view))
 }
 
-/// Checks the durable disposition of `entry`'s record and the entry's signed
-/// facts against it before consent.
+/// Checks that the durable record is still open and that `entry` states the same facts.
+///
+/// The pending file is not authenticated, so its kind, subject and times must equal those of the
+/// record. An entry that is already attested under an intent may be past its waiting time, because
+/// its consent only has to be completed.
 ///
 /// # Errors
 ///
-/// `approval.revoked` or `approval.consumed` for the record's state,
-/// `approval.clock_error` without a clock, `approval.expired` outside the
-/// waiting window, `approval.wrong_kind` for
-/// another kind or subject convention, and `approval.attestation_invalid`
-/// when the subject or the signed clocks differ.
+/// `approval.revoked`, `approval.consumed`, `approval.expired`, `approval.clock_error`,
+/// `approval.wrong_kind` for another kind or subject, and `approval.attestation_invalid` when the
+/// subject or the times differ.
 fn validate_durable_approval(
     view: &ApprovalView,
     entry: &PendingApproval,
@@ -709,8 +618,10 @@ fn validate_durable_approval(
     Ok(())
 }
 
-/// Completes an attested entry from its authenticated receipt before ordinary
-/// entry validation returns the existing attested refusal.
+/// Completes a consent that was attested but not committed to the window.
+///
+/// Returns the reopened store. It runs before the entry is validated, which would refuse an entry
+/// that is already attested. Without anything to complete, the store comes back unchanged.
 fn recover_durable_consent(
     store: PendingApprovalStore,
     store_path: &Path,
@@ -732,9 +643,9 @@ fn recover_durable_consent(
         )),
     )?;
     let window = PersistedWindowStore::for_profile(&context.profile_name);
-    // Keep legacy non-value, unattested and already-completed entries outside
-    // the ceremony. An envelope value entry needs its record even unattested;
-    // standard entries require authenticated absence of protected provenance.
+    // Without a record nothing needs completion. An envelope entry of a value kind must have its
+    // record even before it is attested. For a standard entry, `check_consent_origin` above already
+    // proved that no protected record exists.
     if entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::EnvelopeText {
         let durable = durable_approval(&window, profile, context, &entry, None)?;
         if entry.attestation_blob_b64.is_none()
@@ -767,7 +678,7 @@ fn recover_durable_consent(
             view.record.kind,
         )
     }) {
-        // The reservation is reacquired before admission, as on the ceremony path.
+        // Both guards go before the outbox is used, as on the ceremony path, and are taken again.
         drop(store);
         drop(current);
         drop(admission);
@@ -816,12 +727,6 @@ fn recover_durable_consent(
         .map_err(|error| super::common::approval_store_open_error(&error))
 }
 
-/// Writes the consent row and persists the testnet approval of the local
-/// operator, in that order.
-///
-/// # Errors
-///
-/// As [`record_consent`].
 fn approve_with_consent_row(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
@@ -841,17 +746,18 @@ fn approve_with_consent_row(
     .map(|(attestation, outcome, _row)| (attestation, outcome))
 }
 
-/// Writes the consent row and persists the approval `authorization` admits,
-/// in that order. The origin of the consent and a durable revocation are
-/// checked after the last wait for the audit log.
+/// Writes the consent row, then persists the approval.
 ///
 /// # Errors
 ///
-/// The acquisition refusal of [`acquire_operator_row_sink`], a poisoned writer
-/// mutex, the [`audit_writer_refusal`] of a row that cannot be prepared, the
-/// refusals of [`check_consent_origin`] and [`check_consent_revocation`], or any
-/// error of `attest_and_persist_with_row`. A refusal before the row writes no row,
-/// and nothing is persisted when the row is refused.
+/// The refusals of [`acquire_operator_row_sink`], [`check_consent_origin`],
+/// [`check_consent_revocation`] and [`attest_and_persist_with_row`], the [`audit_writer_refusal`]
+/// of a row that cannot be prepared, and `audit.chain_key_unavailable` for a poisoned writer. A
+/// refused row leaves the store unchanged; after a failure of the anchor alone, the log can hold it.
+/// A store failure leaves the row, and after an unconfirmed write the approval can be in force.
+///
+/// A tool grant is stored before its pending entry is removed, and a failed removal is only logged.
+/// So a success can leave the entry, which can then be approved again until it expires.
 fn record_consent(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
@@ -911,9 +817,9 @@ fn record_consent(
         })?
         .prepare()
         .map_err(|error| audit_writer_refusal(profile_name, &error))?;
-    // Another process can change the profile while the audit log waits, and a
-    // caller that holds no policy guard keeps no revocation out. The row is
-    // prepared, so no wait for the log follows these two checks.
+    // While this waits for the audit log, another process can change the profile and, when the
+    // caller holds no policy guard, revoke the approval. The row is prepared, so no wait for the
+    // log follows these two checks.
     let consents = super::consent_record::DurableConsents::new(profile_name, profile);
     check_consent_origin(context, store, entry, Some(&consents))?;
     check_consent_revocation(context, entry, Some(&consents))?;
@@ -930,17 +836,12 @@ fn record_consent(
     Ok((attestation, outcome, outbox_row))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Refuses `--yes` on protected profiles, where consent requires a verified
-/// passkey assertion. Standard testnet permits non-interactive approval.
+/// Refuses `--yes` on a protected profile, where only a passkey gives consent.
 ///
 /// # Errors
 ///
-/// `approve.yes_refused_on_mainnet` on mainnet, or `approval.presence_required`
-/// on protected testnet.
+/// `approve.yes_refused_on_mainnet` on mainnet and `approval.presence_required` on protected
+/// testnet.
 fn protected_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
     if profile.chain_id.is_mainnet() && yes {
         return Err(Envelope::<()>::err_raw(
@@ -957,12 +858,11 @@ fn protected_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<(
     Ok(())
 }
 
-/// The message of `approve.yes_refused_on_mainnet`.
 const YES_REFUSED_ON_MAINNET: &str = "approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.";
 
-/// Refuses `entry` when its stored terms, its stored payment destination or
-/// its classic summary does not check. Both approval paths run it before
-/// presence, the prompt and the audit sink.
+/// Refuses an entry whose stored terms, destination or envelope contradict each other.
+///
+/// Both approval paths call it before the question or the ceremony, and before the audit sink.
 fn check_entry_terms(entry: &PendingApproval) -> Result<(), WalletError> {
     stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
     stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
@@ -972,26 +872,19 @@ fn check_entry_terms(entry: &PendingApproval) -> Result<(), WalletError> {
     }
 }
 
-/// Renders the summary, then asks for consent.
-///
-/// A classic entry that fails [`classic_entry_summary`] is refused with
-/// `approval.entry_inconsistent` after its summary, before any prompt and
-/// whatever `auto_approve` says.
+/// Shows the summary, checks the entry, and asks. `--yes` skips the question, never the check.
 ///
 /// # Errors
 ///
-/// Without `auto_approve`, `internal.unexpected_state` with
-/// `approve.summary_unwritable` and the error kind when stderr does not take
-/// the summary, because the owner did not see what the prompt asks about.
-/// Otherwise the refusal of [`check_entry_terms`].
+/// The refusal of [`check_entry_terms`]. Without `--yes` also `internal.unexpected_state` when the
+/// summary cannot be written, because the owner would answer without having seen it.
 fn prompt_approval(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
     auto_approve: bool,
 ) -> Result<bool, WalletError> {
     let shown = render_summary(entry, context);
-    // With `--yes` the caller has decided and nobody reads the summary, so a
-    // failed write does not stop the approval.
+    // With `--yes` the caller has decided already, so a failed write does not stop the approval.
     if !auto_approve {
         shown.map_err(|error| {
             WalletError::Internal(InternalError::UnexpectedState {
@@ -1011,14 +904,12 @@ fn prompt_approval(
     Ok(prompt_yn())
 }
 
-/// Formats the CLI summary block of a `RuleProposalSimulated` entry: the
-/// FULL resolved rule definition with context type (with a prominent
-/// account-wide-authority callout for `Default`), name, expiry, every signer
-/// (kind, address/verifier, the FULL pubkey hex, not a prefix, so it is
-/// meaningfully verifiable against the digest bound into `proposal_sha256`,
-/// and a PROPOSER tag), every policy (typed params where recognized, else
-/// the raw base64 XDR params string), `auth_rule_ids`, and the two override
-/// warning lines when set.
+/// Formats the full rule that a rule proposal would install.
+///
+/// The digest binds these fields, so none is shortened: every signer appears with its full
+/// delegated address or available external public key, and every policy with its decoded limit or
+/// its raw parameters. The digest also binds the account, the summary line and the snapshot
+/// version, which are not part of this text.
 fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> String {
     use render::escape_for_terminal as esc;
     let mut lines = Vec::new();
@@ -1045,8 +936,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
                 esc(wasm_hash_hex)
             ));
         }
-        // Any other context type renders as unrecognized, and the operator
-        // still sees every other field.
+        // A new context type must not hide the other fields.
         other => {
             lines.push(format!(
                 "  Context:           (unrecognized: {})",
@@ -1076,9 +966,6 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
             }
             RuleProposalSignerKind::External => {
                 let verifier = signer.verifier.as_deref().unwrap_or("<missing verifier>");
-                // WYSIWYS: the FULL pubkey is rendered, not a prefix, so
-                // the operator can meaningfully verify it against the
-                // signer bytes bound into proposal_sha256.
                 let pubkey_hex = signer
                     .pubkey_data
                     .as_deref()
@@ -1096,10 +983,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
         for (idx, policy) in definition.policies.iter().enumerate() {
             let detail = match try_decode_spending_limit_params(&policy.params_xdr_b64) {
                 Some(decoded) => {
-                    // limit_stroops is i128 on-chain; StellarAmount::from_stroops
-                    // takes i64. A limit outside i64 range (astronomically
-                    // larger than total XLM supply) falls back to a bare
-                    // stroops figure rather than panicking or truncating.
+                    // The limit is an i128 on chain. One outside i64 is shown in stroops only.
                     let limit_display = match i64::try_from(decoded.limit_stroops) {
                         Ok(stroops_i64) => format!(
                             "{} XLM ({} stroops)",
@@ -1113,10 +997,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
                         decoded.period_ledgers
                     )
                 }
-                // WYSIWYS: an unrecognized policy still must show what the
-                // operator is actually attesting to, not just its byte
-                // count. The base64 XDR string is size-bounded (OZ policy
-                // install params) so truncation is not a concern here.
+                // The raw parameters, because a byte count says nothing about what is attested.
                 None => format!("(raw XDR params) {}", esc(&policy.params_xdr_b64)),
             };
             lines.push(format!(
@@ -1149,22 +1030,12 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
     lines.join("\n")
 }
 
-/// Writes the wallet-controlled approval summary to `out`.
+/// Writes the approval summary to `out`.
 ///
-/// Formats the pending approval details in a human-readable block. Production
-/// shows it on stderr (see [`render_summary`] and [`show_summary`]) so stdout
-/// carries only the single terminal JSON envelope; factored out so the block
-/// formatting is unit-testable against an in-memory sink.
-///
-/// Every kind opens with the context's profile, network, endpoint, and signer
-/// rows. A payment, claim, or trustline entry is rendered from its envelope
-/// through [`classic_entry_summary`]: the effective source, every amount,
-/// asset, destination, memo, fee and sequence number are the envelope's, and
-/// a contract payment's cached summary must agree. An entry that fails
-/// that check renders as inconsistent and is never prompted for. Every value
-/// that does not come from this command passes through
-/// [`render::escape_for_terminal`], so a control or direction-override
-/// character shows as an escape instead of acting on the terminal.
+/// A payment, claim or trustline is rendered from its envelope through [`classic_entry_summary`],
+/// not from the stored summary fields. An entry that fails the check is shown as inconsistent. Text
+/// that this command did not produce passes through [`render::escape_for_terminal`], so it cannot
+/// control the terminal.
 #[allow(
     clippy::too_many_lines,
     reason = "one arm per approval kind, each rendering every field it consents to"
@@ -1400,10 +1271,8 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            // Fields are rendered from validated stored values, never from
-            // agent-relayed content. The destination shows in full, with the
-            // base account of an M address, because the grant covers that
-            // exact account.
+            // The full destination with the base account of an M address, because the grant covers
+            // exactly that address.
             format!(
                 "  Kind:              ToolsetFirstInvokeGate\n  \
                  Toolset:           {toolset}\n  \
@@ -1535,10 +1404,8 @@ pub(super) fn write_summary(
             )
         }
         (other, _) => {
-            // ApprovalKind is #[non_exhaustive]; a future variant renders its
-            // kind name and says that its terms cannot be shown. The CLI never
-            // attests an unknown kind (attest_and_persist's match also catches
-            // unknown variants and returns wrong-kind).
+            // A newer kind. It cannot be attested, so the operator learns that its terms are not
+            // shown.
             format!(
                 "  Kind:              {}\n  \
                  Terms:             this build cannot show the terms of this kind",
@@ -1564,12 +1431,10 @@ pub(super) fn write_summary(
     write!(out, "{summary}")
 }
 
-/// What a claim summary shows for the balance's asset and amount: the claim
-/// transaction names the balance by id only.
+/// Stands for the asset and the amount: a claim transaction names the balance by its id only.
 const CLAIM_VALUE_NOTE: &str = "not part of the signed claim transaction";
 
-/// The `Base account` line of a muxed destination, ending in a newline, or
-/// nothing for any other destination.
+/// The extra line for a muxed destination, or an empty string.
 fn base_account_line(destination: &str) -> String {
     stellar_agent_core::payment_accounts::PaymentAccount::parse(destination)
         .ok()
@@ -1578,8 +1443,7 @@ fn base_account_line(destination: &str) -> String {
         .unwrap_or_default()
 }
 
-/// An amount in stroops: `"<decimal> XLM (<n> stroops)"` for XLM, else
-/// `"<n> stroops"`.
+/// Only XLM gets a decimal value, because only its unit is known here.
 fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
     if asset == "XLM" {
         format!(
@@ -1591,16 +1455,7 @@ fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
     }
 }
 
-/// Shows the summary of [`write_summary`] on stderr.
-///
-/// STDOUT carries only the single terminal JSON envelope (the documented
-/// programmatic contract: `approve ... > out.json` must yield exactly one
-/// parseable envelope). Runs with and without `--yes`, so there is a visible
-/// record.
-///
-/// # Errors
-///
-/// The I/O error of [`show_summary`].
+/// Writes the summary to stderr, also with `--yes`, so that the terminal keeps a record.
 fn render_summary(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
@@ -1610,11 +1465,8 @@ fn render_summary(
     show_summary(&rendered)
 }
 
-/// Prompts `Approve? [y/N]: ` on stderr and reads a line from stdin.
-///
-/// Accepts `y` or `yes`, case-insensitive, after trimming whitespace.
-/// Everything else (including empty input, `n`, `N`, EOF) is treated as denial.
-/// No external prompt crate; uses `std::io::stdin().lock().read_line`.
+/// Asks on stderr and reads one line. Everything except `y` or `yes` is a denial, also the end of
+/// the input and a read error.
 #[cfg(not(test))]
 fn prompt_yn() -> bool {
     use std::io::BufRead as _;
@@ -1626,7 +1478,6 @@ fn prompt_yn() -> bool {
     {
         eprint!("Approve? [y/N]: ");
     }
-    // Flush stderr so the prompt appears before blocking on read.
     let _ = std::io::stderr().flush();
 
     let mut line = String::new();
@@ -1653,19 +1504,13 @@ fn prompt_yn() -> bool {
     QUESTION.take().is_some_and(|answer| answer())
 }
 
-/// Formats a Unix-epoch-millisecond timestamp as an RFC 3339 date-time string.
-///
-/// Falls back to `"<timestamp> ms"` if the system time conversion overflows.
+/// Falls back to `"<n> ms"` for a time that the system cannot represent.
 fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
     let Some(dt) = UNIX_EPOCH.checked_add(Duration::from_millis(unix_ms)) else {
         return format!("{unix_ms} ms");
     };
     timefmt::format_rfc3339_utc(dt)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

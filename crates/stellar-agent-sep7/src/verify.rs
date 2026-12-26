@@ -1,41 +1,8 @@
-//! SEP-7 origin_domain signature verification.
+//! Check of the SEP-7 origin signature.
 //!
-//! # What this module does
-//!
-//! Implements the SEP-7 anti-phishing origin_domain flow.
-//!
-//! - Step 1: If `origin_domain` is absent, no verification: `signature_status = absent`.
-//! - Step 2: If `origin_domain` present but `signature` absent, a security red flag:
-//!   `signature_status = missing_required`.
-//! - Step 3: If both present, validate FQDN, **FETCH FRESH** stellar.toml
-//!   (anti-phishing freshness per `sep-0007.md`; calls `fetch_stellar_toml`
-//!   directly rather than a caching resolver), extract `URI_REQUEST_SIGNING_KEY`,
-//!   build the signature payload, ed25519-verify, and return `verified` or `failed`.
-//!
-//! # Signature payload byte layout
-//!
-//! ```text
-//! [0x00] × 35 bytes   (leading null prefix)
-//! [0x04]              (type discriminant, 1 byte)
-//! "stellar.sep.7 - URI Scheme" (26 bytes UTF-8)
-//! <uri-bytes>         (the URI string WITHOUT the &signature=... param)
-//! ```
-//!
-//! Byte-layout citations:
-//! - Flutter `URIScheme.dart`: `payloadStart[35] = 4; b.add(payloadStart); b.add(url8List)`.
-//! - iOS `URISchemeValidator.swift`: `payloadStart[35] = 4` (same layout).
-//! - Python stellar-sdk `stellar_uri.py`:
-//!   `b"\0"*35 + b"\4" + b"stellar.sep.7 - URI Scheme" + data.encode()`.
-//!
-//! NOTE: ed25519 signs/verifies the raw payload bytes directly; there is NO
-//! additional pre-hash step in the SEP-7 specification.  The 36-byte prefix
-//! structure uses byte `4` as a domain-separator.
-//!
-//! # Anti-phishing freshness
-//!
-//! Per `sep-0007.md`, wallets SHOULD NOT cache `stellar.toml` files for URI
-//! signature verification.  This module calls `fetch_stellar_toml` directly
-//! (the non-cached path), bypassing any caching resolver.
+//! A valid signature shows that the holder of the domain's
+//! `URI_REQUEST_SIGNING_KEY` signed the URI. It says nothing about whether the
+//! requested transaction is safe.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use stellar_agent_network::counterparty::{
@@ -45,38 +12,33 @@ use stellar_agent_network::counterparty::{
 use crate::error::Sep7Error;
 use crate::parse::{decode_base64_either, signed_prefix};
 
-/// SEP-7 signature verification verdict.
+/// Result of the origin signature check.
 ///
-/// Distinguishes the five possible states for the `origin_domain` / `signature`
-/// combination.
+/// Only [`SignatureStatus::Verified`] authenticates the `origin_domain`. With
+/// any other status the caller must not show the domain as the sender.
+///
+/// SEP-7 forbids signing for [`SignatureStatus::Failed`] and
+/// [`SignatureStatus::MissingRequired`], and asks the wallet to tell the user
+/// why. The same holds for an error of the check. The caller enforces this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureStatus {
-    /// Both `origin_domain` and `signature` present; verification passed.
+    /// The signature matches the key that the domain publishes. The crate does not
+    /// report whether the domain changed that key since an earlier request.
     Verified,
-    /// Both `origin_domain` and `signature` present; verification failed.
+    /// The signature does not verify under the domain's key. The cause is unknown.
     Failed,
-    /// `origin_domain` present but `signature` absent: a security red flag per
-    /// `sep-0007.md`.
+    /// The URI names an `origin_domain` and has no `signature`. A URI whose
+    /// signature was removed looks like this.
     MissingRequired,
-    /// `origin_domain` absent; no verification performed.
+    /// The URI names no `origin_domain`. A `signature` without one is ignored.
     Absent,
-    /// Both `origin_domain` and `signature` are present, but the caller used
-    /// [`crate::parse_uri`] (parse-only, `verify_origin = false`) so no live
-    /// verification was performed.
-    ///
-    /// Wire value: `"not_checked"`.
-    ///
-    /// This is distinct from [`SignatureStatus::Absent`] (which means no signature was supplied
-    /// at all).  The preview must not represent this as verified or trusted.
+    /// Both parameters are present, and the caller used [`crate::parse_uri`],
+    /// which does not check the signature.
     NotChecked,
 }
 
 impl SignatureStatus {
-    /// Returns the wire string used in the JSON preview output.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// Returns the `signature_status` value of the JSON preview.
     #[must_use]
     pub(super) fn as_str(&self) -> &'static str {
         match self {
@@ -89,50 +51,29 @@ impl SignatureStatus {
     }
 }
 
-/// Verifies the SEP-7 origin_domain signature against an already-fetched
-/// stellar.toml body.
+/// Checks the origin signature of `uri` against a given `stellar.toml` body.
 ///
-/// Single source of truth for the post-fetch verification logic:
-/// signature-position check → TOML parse → `URI_REQUEST_SIGNING_KEY`
-/// extraction → payload build → signature base64-decode (URL-safe no-pad
-/// first, then standard) → `VerifyingKey::verify`.
+/// `origin_domain` and `sig_b64` must be the decoded values from this `uri`,
+/// and `toml_body` must come fresh from that domain. The function checks
+/// neither. [`crate::parse_and_verify_uri`] ensures both.
 ///
-/// `verify_origin_signature` calls this after its fresh fetch.  The
-/// `test-helpers` re-export allows tests to inject a stellar.toml body
-/// without re-implementing the decode order or key-extraction logic.
-///
-/// # Parameters
-///
-/// - `uri`: the complete original URI string (including `signature=`; the
-///   function strips it before building the payload).
-/// - `origin_domain`: the validated domain, which an error names.
-/// - `sig_b64`: the URL-decoded signature string.
-/// - `toml_body`: the raw stellar.toml body text (already fetched).
+/// `sig_b64` is base64url without padding or standard base64.
 ///
 /// # Errors
 ///
-/// Returns [`Sep7Error`] on TOML parse failure, missing/invalid
-/// `URI_REQUEST_SIGNING_KEY`, or non-base64 / wrong-length signature bytes.
-/// A parameter after `signature` yields [`Sep7Error::SignatureVerificationFailed`].
-///
-/// # Panics
-///
-/// Never panics.
-// `pub` visibility: the function is safe to call directly (it just skips the
-// HTTP fetch step). The crate-root `lib.rs` re-export is gated on
-// `test-helpers`, but `pub mod verify` makes the function reachable at
-// `verify::verify_against_toml_body` in every build.
+/// - [`Sep7Error::SignatureVerificationFailed`] if a parameter follows
+///   `signature`, or if the key or the signature does not decode.
+/// - [`Sep7Error::TomlFetchFailed`] if `toml_body` does not parse.
+/// - [`Sep7Error::SigningKeyNotInToml`] if it has no `URI_REQUEST_SIGNING_KEY`.
 pub fn verify_against_toml_body(
     uri: &str,
     origin_domain: &str,
     sig_b64: &str,
     toml_body: &str,
 ) -> Result<SignatureStatus, Sep7Error> {
-    // Text after the signature pair is outside the signed payload; refuse it
-    // before any TOML work.
+    // Text after the signature pair is outside the signed payload.
     let signed = signed_prefix(uri)?;
 
-    // Parse the TOML body to extract URI_REQUEST_SIGNING_KEY.
     let minimal = parse_minimal_sep1(toml_body).map_err(|e| {
         tracing::warn!(
             authority = %origin_domain,
@@ -147,10 +88,8 @@ pub fn verify_against_toml_body(
         .as_deref()
         .ok_or(Sep7Error::SigningKeyNotInToml)?;
 
-    // Decode the URI_REQUEST_SIGNING_KEY from G-strkey to an ed25519 key.
-    // `parse_minimal_sep1` keeps the key only after the same G-strkey decode,
-    // so that decode cannot fail here; a checksum-valid G-strkey can still
-    // carry 32 bytes that are not a curve point, which `from_bytes` refuses.
+    // `parse_minimal_sep1` already decoded this G-strkey. Its 32 bytes can still
+    // be no curve point, which `from_bytes` refuses.
     let verifying_key = stellar_strkey::ed25519::PublicKey::from_string(signing_key_str)
         .ok()
         .and_then(|pk| VerifyingKey::from_bytes(&pk.0).ok())
@@ -159,10 +98,8 @@ pub fn verify_against_toml_body(
                 .to_owned(),
         })?;
 
-    // Build the signature payload.
     let payload = payload_for(signed);
 
-    // Decode the base64 signature (URL-safe no-pad first, then standard).
     let sig_bytes =
         decode_base64_either(sig_b64).map_err(|_| Sep7Error::SignatureVerificationFailed {
             detail: "signature is not valid base64".to_owned(),
@@ -183,35 +120,10 @@ pub fn verify_against_toml_body(
     }
 }
 
-/// Verifies the SEP-7 origin_domain signature, performing a fresh
-/// stellar.toml fetch (non-cached).
+/// Checks the origin signature of `uri` with a fresh `stellar.toml`.
 ///
-/// # Parameters
-///
-/// - `uri`: the complete original URI string (including the `signature=`
-///   parameter if present; the function strips it internally before building
-///   the payload).
-/// - `origin_domain`: the parsed, validated FQDN from the URI.
-/// - `signature_b64`: the URL-decoded signature string (standard or URL-safe
-///   base64); `None` if the `signature` parameter was absent.
-///
-/// # Returns
-///
-/// - [`SignatureStatus::Absent`] if `origin_domain` is `None`.
-/// - [`SignatureStatus::MissingRequired`] if `origin_domain` is `Some` but
-///   `signature_b64` is `None`.
-/// - [`SignatureStatus::Verified`] or [`SignatureStatus::Failed`] for the
-///   cryptographic check.
-///
-/// # Errors
-///
-/// Returns [`Sep7Error`] on fetch failures, key-not-in-toml, or when the
-/// signature cannot be decoded at all.
-/// A parameter after `signature` yields [`Sep7Error::SignatureVerificationFailed`].
-///
-/// # Panics
-///
-/// Never panics.
+/// `origin_domain` must have passed the parser: its syntax check is the first
+/// SSRF guard. [`fetch_stellar_toml`] filters the resolved addresses.
 pub(super) async fn verify_origin_signature(
     uri: &str,
     origin_domain: Option<&str>,
@@ -222,18 +134,15 @@ pub(super) async fn verify_origin_signature(
         Some(d) => d,
     };
 
-    // origin_domain present but signature absent: a security red flag, with
-    // no network fetch for an obviously-invalid request.
     let Some(sig_b64) = signature_b64 else {
         return Ok(SignatureStatus::MissingRequired);
     };
 
-    // A URI with text after the signature pair cannot verify, so it refuses
-    // before the network fetch.
+    // Refuse before the fetch: such a URI cannot verify.
     signed_prefix(uri)?;
 
-    // Fetch fresh stellar.toml, NOT the cache.
-    // Anti-phishing freshness per sep-0007.md.
+    // Fetch directly, not through the counterparty cache: a cached key would keep
+    // verifying after the domain replaced it.
     let body = fetch_stellar_toml(domain).await.map_err(|e| {
         tracing::warn!(
             authority = %domain,
@@ -243,12 +152,9 @@ pub(super) async fn verify_origin_signature(
         toml_refusal(domain, &e)
     })?;
 
-    // Delegate to the single post-fetch verify path.
     verify_against_toml_body(uri, domain, sig_b64, &body)
 }
 
-/// The refusal for the stellar.toml of `domain` whose fetch or parse failed
-/// with `error`.
 fn toml_refusal(domain: &str, error: &CounterpartyError) -> Sep7Error {
     Sep7Error::TomlFetchFailed {
         authority_hint: format!("{domain}/.well-known/stellar.toml"),
@@ -262,17 +168,17 @@ pub fn build_signature_payload(uri: &str) -> Vec<u8> {
     payload_for(crate::parse::strip_signature_param(uri))
 }
 
+/// Builds the bytes that a SEP-7 signature covers: 35 zero bytes, the byte
+/// `0x04`, the text `stellar.sep.7 - URI Scheme`, and `prefix`.
+///
+/// `prefix` is the URI as received, still percent-encoded, up to the signature
+/// pair. Ed25519 signs these bytes without a separate hash step.
 pub(crate) fn payload_for(prefix: &str) -> Vec<u8> {
     const PREFIX: &[u8] = b"stellar.sep.7 - URI Scheme";
-    // Total prefix: 35 zero bytes + 0x04 + "stellar.sep.7 - URI Scheme" = 62 bytes.
     let mut payload = Vec::with_capacity(36 + PREFIX.len() + prefix.len());
-    // 35 zero bytes.
     payload.extend_from_slice(&[0u8; 35]);
-    // Byte 36: type discriminant 0x04.
     payload.push(0x04);
-    // The prefix string.
     payload.extend_from_slice(PREFIX);
-    // The URI bytes (without signature param).
     payload.extend_from_slice(prefix.as_bytes());
     payload
 }

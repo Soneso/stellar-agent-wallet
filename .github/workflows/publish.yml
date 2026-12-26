@@ -136,8 +136,7 @@ jobs:
           set -euo pipefail
           "$GITHUB_WORKSPACE/wf/.github/scripts/release-preflight-version-check.sh"
 
-      # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
-      # enumeration. The runner ships pkg-config but not the libudev headers.
+      # stellar-ledger pulls hidapi, which links libudev on Linux.
       - name: Install libudev (Linux hidapi)
         timeout-minutes: 5
         run: bash "$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh" libudev-dev pkg-config
@@ -277,7 +276,8 @@ jobs:
     if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-24.04
     environment: crates-io
-    # Uploads only, plus registry rate-limit and index waits.
+    # Builds nothing: the time goes to the uploads and to registry rate-limit
+    # and index waits.
     timeout-minutes: 300
     permissions:
       contents: read
@@ -440,8 +440,6 @@ jobs:
           path: src
           persist-credentials: false
 
-      # The commit of this workflow; its scripts install and check the
-      # published binaries.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}

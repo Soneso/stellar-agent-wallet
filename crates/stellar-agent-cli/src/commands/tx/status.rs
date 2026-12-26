@@ -1,145 +1,23 @@
-//! `stellar-agent tx status <HASH>`: reconcile one submitted transaction
-//! against the chain.
+//! `tx status`: looks up one submission on the chain and reconciles the wallet's records with it.
 //!
-//! # What it is for
+//! It is the answer to `submission.tx_timeout`. Building and sending the payment again is not,
+//! because the first transaction can still apply and the payment would go out twice. No step here
+//! sends a transaction. `--retry-recovery` collects evidence only and authorizes no successor.
 //!
-//! A value verb records its submission before the transaction is sent, so a
-//! submission whose confirmation never arrived leaves a receipt behind. It
-//! also leaves a spending-window reservation when the policy produced window
-//! entries for the submission. Those hold the operator's caps and the
-//! wallet's duplicate check. This verb asks the endpoint what became of the
-//! transaction. For an ordinary testnet exposure it records a reported
-//! success on the receipt and classifies a missing transaction against the
-//! endpoint's retention. Accounting expiry ends the reservation independently
-//! of any answer.
-//!
-//! It is also the answer to `submission.tx_timeout`: rebuilding and
-//! re-submitting the same intent is never the answer, because the sequence the
-//! transaction consumes may already be spent by it.
-//!
-//! # What it changes
-//!
-//! The endpoint answers below are those of an ordinary testnet exposure. A
-//! mainnet subject and a protected testnet target follow the recovery results
-//! below, and a testnet hold the exposure classification keeps settles on no
-//! endpoint answer; accounting expiry applies to every hold.
-//!
-//! - `SUCCESS` is recorded on the receipt as a report, unless the receipt of
-//!   an untimed hold already records another outcome, which it keeps.
-//!   The reservation keeps counting through the transaction's accounting
-//!   horizon. No submitted row is written, and the pending row stays open.
-//! - A reported failure or missing transaction does not release possible
-//!   spending. `FAILED`, and `NOT_FOUND` with a consumed sequence or a ledger
-//!   close time past the time bound, keep the reservation, preserve the
-//!   existing receipt status, and owe no `value_action_failed` row.
-//! - The accounting horizon is the later of the signed time bound and the
-//!   first local success observation, plus each affected window's duration.
-//!   Once it has passed on this host's clock, the reservation ends with the
-//!   outcome unknown, and no failed row is owed. A `pending` or `ambiguous`
-//!   receipt is marked ambiguous with `release_code`
-//!   `submission.accounting_expired`; a receipt with another status keeps its
-//!   status and code. Every projected receipt carries the decision
-//!   identifier. The expiry owes one `submission_accounting_expired` audit event,
-//!   which this verb delivers from the verified window state. An absent
-//!   receipt is rebuilt from the committed expiry.
-//! - The receipt is display data. `record` carries
-//!   `settlement_evidence: "unavailable"`, and no receipt status writes an
-//!   audit row.
-//! - When the submission ledger predates the endpoint's retention floor,
-//!   `NOT_FOUND` proves nothing, so the reservation stands. A `pending` or
-//!   `ambiguous` receipt is marked ambiguous and keeps any release evidence
-//!   it already carries; `tx receipt clear` resolves it. The receipt of an
-//!   untimed hold keeps a recorded outcome. Any other receipt refuses
-//!   the transition, which the verb logs as a receipt write failure. An
-//!   absent receipt leaves an authenticated hold marked `operator_required`
-//!   unless the hold records a reported success.
-//!
-//! No step sends the transaction again.
-//!
-//! # Settlement readiness
-//!
-//! The selectors resolve first; settlement readiness is checked only for a
-//! selected transaction hash. Every mainnet target, and a testnet target whose
-//! retained operation opened protected or that detached recovery material
-//! records, runs the steps above only after the enablement verifies, with
-//! clients built from the profile whose primary and oracle hosts the signed
-//! policy binds. When the signed policy has a `[protections]` or `[mainnet]`
-//! table and the enablement does not verify, the verb refuses with
-//! `profile.protections_enablement_invalid` before any client is built. When the
-//! owner key or the signed policy does not load and the installation holds an
-//! enablement nonce, or its nonce entry is unreadable, the verb refuses with
-//! that load's code before any client is built. A profile without an
-//! enablement record, because its verified policy has no `[protections]` or
-//! `[mainnet]` table or its installation holds no enablement nonce, runs no
-//! reconciliation, recovery or release, and `--retry-recovery` has no effect. A protected
-//! testnet target under a profile whose current requirements are standard
-//! runs none of them either, without the check, and its stored provenance
-//! stays as it opened. Every wallet-owned mainnet transaction and every
-//! protected or ambiguous testnet subject without a checked decision reports
-//! `UNKNOWN` with no primary fallback; any other hash uses the primary lookup.
-//!
-//! # Recovery results
-//!
-//! For a managed mainnet or protected testnet attempt, `recovery` carries its typed
-//! result (`Included`, `NeverApplicable` or `NeedsEvidence`), its retry
-//! class, earliest retry time and next action, plus any refusal code. A
-//! compacted tombstone carries no `recovery` object. Recovery requires current
-//! protection and verified enablement; otherwise the answer uses stored results
-//! and `--retry-recovery` starts no run. Ordinary testnet runs no recovery.
-//! Recovery runs from maxTime + 6 s, the reported earliest retry time;
-//! before it the verb sends no recovery request. An inclusion decision needs
-//! the primary and the oracle to report the same inclusion. It ends the hold
-//! and writes
-//! one `operation_transition` audit row with the evidence digest and both
-//! ledgers. A disagreement decides nothing and keeps the hold.
-//! `--retry-recovery` starts one new bounded evidence run for a stopped
-//! attempt, also before its retry time or after `RetriesExhausted`. That run
-//! resets the attempt's run count to one, so at most 15 automatic runs
-//! follow. It refuses a live lease, an earlier clock and unusable metadata.
-//! It collects evidence only: it never resubmits and authorizes no
-//! successor.
-//!
-//! # Selectors
-//!
-//! `HASH`, `--business-id`, or both select the submission. Neither refuses
-//! with `validation.usage_error`. On either network the selectors resolve
-//! from the authenticated window before settlement readiness and recovery:
-//! both must name one operation, an unknown business id refuses with
-//! `operation.unknown`, and a business id alone targets the operation's
-//! latest exposed classic hash, or reads no network when it has none.
-//! `operation` projects the stored state, attempts, last transition, bucket
-//! hold, awaiting approval and result, or is null for a hash no operation
-//! exposed. A selected tombstone with protected provenance and no checked
-//! decision reports `UNKNOWN` with no request.
+//! [`submission_flow::transaction_status`] defines the lookup of a target that may settle and
+//! [`submission_flow::transaction_status_unsettled`] the lookup of one that may not.
+//! [`settlement_readiness`] chooses between them. Neither releases possible spending because one
+//! endpoint reports a failure or a missing transaction; see [`PersistedWindowStore::reconcile_due`]
+//! for the rule.
 //!
 //! # Concurrency
 //!
-//! Checked recovery, the checked receipt repair of a mainnet or protected
-//! testnet target, and the delivery of an unacknowledged accounting audit
-//! event each need the audit writer's exclusive lock, and the verb acquires
-//! the writer only for them. While another process, such as an MCP server,
-//! holds that profile's writer, the verb still reconciles, reports and exits
-//! 0. It skips recovery, reports `recovery.refusal.code`
-//! `audit.chain_key_unavailable` and keeps the hold. An owed event stays
-//! owed, and the refusal is logged at WARN with `audit.writer_locked`. Stop
-//! that server and run the verb again to settle and deliver. The server
-//! acquires its writer when needed, including for V1 reservation
-//! reconciliation during simulation. The registry normally retains it until
-//! exit. A replaced-file
-//! refusal during acquisition marks it for eviction; a later acquisition
-//! drops it once callers release it.
+//! While another process, such as an MCP server, holds the profile's audit writer, the verb still
+//! answers with exit code 0. Checked recovery does not run, and an owed audit event stays owed. The
+//! reconciliation needs no writer, so it can still end a hold whose accounting horizon has passed.
 //!
-//! # Output
-//!
-//! With `--output json` (the default): a JSON envelope wrapping `StatusData`.
-//! With `--output table`: one `name: value` line per field of `StatusData`, or
-//! the shared error line.
-//!
-//! # Exit codes
-//!
-//! - 0 when the lookup completes, whatever the chain reported.
-//! - 1 on a refused selector, when the profile, the record, or the endpoint
-//!   could not be reached, and when the output cannot be written.
+//! `recovery.refusal.code` names the writer refusal for a mainnet or protected testnet target that
+//! may settle. For every other target only the log does. Stop that process and run the verb again.
 
 use clap::Args;
 use serde::Serialize;
@@ -180,59 +58,50 @@ pub(crate) struct StatusArgs {
     pub(crate) retry_recovery: bool,
 }
 
-/// The wallet's record of one submission, as reported to the operator.
 #[derive(Debug, Serialize)]
 struct RecordView {
     #[serde(flatten)]
     projection: ReceiptStatusProjection,
-    /// Complete payment provenance carried by the receipt.
     #[serde(flatten)]
     destinations: stellar_agent_core::profile::receipt::DestinationFields,
 }
 
-/// Authenticated hold identity, available even when its receipt is absent.
+/// The authenticated hold, reported even when its receipt is absent.
 #[derive(Debug, Serialize)]
 struct ReservationView {
     envelope_hash: String,
     operator_required: bool,
 }
 
-/// Success payload of `tx status`.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct StatusData {
-    /// The transaction hash that was reconciled; absent when a business id
-    /// names an operation with no exposed hash.
+    /// Absent when a business id names an operation with no exposed hash.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
-    /// The business id the call named.
     #[serde(skip_serializing_if = "Option::is_none")]
     business_id: Option<BusinessId>,
-    /// What the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`); for a
-    /// wallet-owned mainnet subject and a protected testnet target, the
-    /// checked recovery result or `UNKNOWN`.
+    /// The endpoint's answer (`SUCCESS`, `FAILED` or `NOT_FOUND`). For a mainnet transaction of the
+    /// wallet and a protected testnet target, the checked result or `UNKNOWN`.
     #[serde(skip_serializing_if = "Option::is_none")]
     chain_status: Option<String>,
-    /// The ledger the endpoint reports the transaction in.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<u32>,
-    /// The wallet's record of the submission, when it holds one.
+    /// Absent when no receipt exists, also while `reservation` shows a hold.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<RecordView>,
-    /// A held debit, including an orphan requiring operator recovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     reservation: Option<ReservationView>,
-    /// Typed recovery results and any refusal for managed mainnet attempts
-    /// and protected testnet targets.
+    /// Present only for mainnet transactions of the wallet and protected testnet targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<serde_json::Value>,
-    /// The stored operation the selectors name; null otherwise.
     operation: Option<OperationProjection>,
 }
 
 /// Runs `tx status`.
 ///
-/// Returns an exit code: `0` on success, `1` on any error.
+/// Returns `0` when the lookup completes, whatever the chain reports. Returns `1` on a refusal and
+/// when the answer cannot be printed.
 pub(crate) async fn run(args: &StatusArgs) -> i32 {
     if args
         .tx_hash
@@ -258,11 +127,8 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
         };
 
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // The same origin rule the value verbs use. A zero-config operator's
-    // submission is recorded on a synthesized profile, and the verb that
-    // settles it has to be runnable on that same profile: refusing here would
-    // leave a dropped submission holding its sequence with nothing able to
-    // free it.
+    // The origin rule of the value verbs. A dropped submission on a synthesized profile would
+    // otherwise hold its sequence with no command able to free it.
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -275,9 +141,8 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
         return 1;
     }
 
-    // The target is selected from the authenticated window first, on either
-    // network; an unknown or mismatched selector and a target without an
-    // exposed hash never reach settlement readiness or a client.
+    // Before the enablement check and any client, so an unknown or mismatched selector sends no
+    // request.
     let window = PersistedWindowStore::for_profile(&resolved.name);
     let target = match submission_flow::select_status(&profile, &window, &selectors) {
         Ok(target) => target,
@@ -330,20 +195,17 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
     }
 }
 
-/// Whether the lookup of the selected `target` may settle.
+/// Whether the lookup of `target` may settle its records.
 ///
-/// A target whose opening requirements are standard settles, as ordinary
-/// testnet does. Protected requirements, a mainnet profile's and a protected
-/// testnet target's, settle only on a verified enablement, whose record
-/// binds the primary and oracle hosts the clients are built from. A profile
-/// whose current requirements are not protected cannot pass that check, so
-/// its protected target is looked up without settlement and without the
-/// check. A profile without an enablement record answers without settlement.
+/// A target that opened standard may. A protected one, and every one on mainnet, may only when the
+/// enablement verifies, because that record binds the hosts of the primary and the oracle. A
+/// profile that is standard now cannot pass that check, so the answer is `false` without it. It is
+/// also `false` for a profile without an enablement record.
 ///
 /// # Errors
 ///
-/// The window's read refusal for invalid stored provenance, and the
-/// refusals of [`crate::commands::policy_engine::settlement_enablement`].
+/// The window's refusal of invalid stored provenance, and the refusals of
+/// [`crate::commands::policy_engine::settlement_enablement`].
 fn settlement_readiness(
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -367,9 +229,7 @@ fn settlement_readiness(
     .map(|record| record.is_some())
 }
 
-/// Reconciles `tx_hash` into its hash view, or prints the refusal and
-/// returns its exit code. Without `settle` the lookup runs no
-/// reconciliation, recovery stage, or release.
+/// Looks up `tx_hash`, or prints the refusal and returns its exit code.
 async fn hash_status(
     args: &StatusArgs,
     tx_hash: &str,
@@ -383,8 +243,7 @@ async fn hash_status(
     let client = match context.primary_client() {
         Ok(c) => c,
         Err(e) => {
-            // An unreadable window file refuses before a client failure, as
-            // the window is read first.
+            // An unreadable window is the graver refusal, so it goes before the client failure.
             if let Err(error) = window.pending_reservations(profile) {
                 print_error(
                     &status_error_envelope(StatusFailure::WindowUnreadable(error)),
@@ -426,8 +285,6 @@ async fn hash_status(
     Ok(status_data(tx_hash, outcome))
 }
 
-/// Builds the hash part of the payload; [`run`] adds the business id and the
-/// operation.
 fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> StatusData {
     StatusData {
         tx_hash: Some(tx_hash.to_owned()),
@@ -446,7 +303,6 @@ fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> Status
     }
 }
 
-/// Projects a receipt into the `record` object.
 fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
     RecordView {
         projection: ReceiptStatusProjection::from_receipt(receipt, reservation_open),
@@ -485,8 +341,6 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
     ]
 }
 
-/// The refusal envelope of a failed lookup, with the wire code and message the
-/// submission flow assigns.
 fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
     let (code, message) = error.to_wire_error(|e| e.to_string(), |e| (e.code(), e.message()));
     Envelope::err_raw(code, message)

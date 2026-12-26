@@ -1,4 +1,4 @@
-//! Bounded challenge parsing, selection, and Stellar charge validation.
+//! Reads payment challenges and selects the one to pay.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -44,20 +44,20 @@ pub enum ChallengeInput {
     },
 }
 
-/// Exact selected challenge representation used in credentials.
+/// The selected challenge as the credential returns it to the payee.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ChallengeEcho(Value);
 
 impl ChallengeEcho {
-    /// Returns the selected challenge object exactly as retained for its
-    /// transport credential.
+    /// Returns the challenge. An HTTP challenge is an object of its parameters, with
+    /// their names in lower case.
     #[must_use]
     pub const fn as_value(&self) -> &Value {
         &self.0
     }
 
-    /// Returns the selected challenge identifier.
+    /// Returns the identifier of the challenge.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.0.get("id").and_then(Value::as_str)
@@ -70,7 +70,7 @@ impl fmt::Debug for ChallengeEcho {
     }
 }
 
-/// Validated Stellar charge terms.
+/// The terms of a charge, checked by [`select_and_validate`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StellarChargeRequest {
     amount: i128,
@@ -82,82 +82,84 @@ pub struct StellarChargeRequest {
 }
 
 impl StellarChargeRequest {
-    /// Returns the positive amount in token base units.
+    /// Returns the positive amount in the smallest units of the token.
     #[must_use]
     pub const fn amount(&self) -> i128 {
         self.amount
     }
 
-    /// Returns the canonical decimal amount exactly as challenged.
+    /// Returns the amount as the challenge wrote it, without a leading zero.
     #[must_use]
     pub fn amount_decimal(&self) -> &str {
         &self.amount_decimal
     }
 
-    /// Returns the SEP-41 token contract C-strkey.
+    /// Returns the C-strkey of the token contract.
     #[must_use]
     pub fn currency(&self) -> &str {
         &self.currency
     }
 
-    /// Returns the recipient G- or C-strkey.
+    /// Returns the G- or C-strkey of the recipient.
     #[must_use]
     pub fn recipient(&self) -> &str {
         &self.recipient
     }
 
-    /// Returns the optional payment description.
+    /// Returns the payee's description of the payment.
     #[must_use]
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
-    /// Returns the optional merchant reconciliation identifier.
+    /// Returns the payee's own reference for the payment.
     #[must_use]
     pub fn external_id(&self) -> Option<&str> {
         self.external_id.as_deref()
     }
 }
 
-/// Fully selected, validated, and context-bound sponsored charge challenge.
+/// A challenge with the request that it belongs to, checked by
+/// [`select_and_validate`].
+///
+/// Deserializing one checks nothing. Do it only with data that the wallet has
+/// authenticated, and never with data from a payee or a host.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SelectedChallenge {
     echo: ChallengeEcho,
     request: StellarChargeRequest,
     context: RequestContext,
-    /// Expiry of this selection as a Unix timestamp. Admission sets it to the
-    /// challenge's own `expires`; a stored record keeps the value written with it.
-    /// The name is part of the stored authorization record.
+    /// Unix seconds. The name is part of the stored record.
     effective_expires_at: i64,
     challenge_digest: [u8; 32],
 }
 
 impl SelectedChallenge {
-    /// Returns the exact challenge echo.
+    /// Returns the challenge for the credential.
     #[must_use]
     pub const fn echo(&self) -> &ChallengeEcho {
         &self.echo
     }
 
-    /// Returns the validated payment terms.
+    /// Returns the checked terms.
     #[must_use]
     pub const fn request(&self) -> &StellarChargeRequest {
         &self.request
     }
 
-    /// Returns the normalized transport request context.
+    /// Returns the request that the challenge belongs to.
     #[must_use]
     pub const fn context(&self) -> &RequestContext {
         &self.context
     }
 
-    /// Returns the expiry of this selection as a Unix timestamp.
+    /// Returns the expiry of the challenge in Unix seconds.
     #[must_use]
     pub const fn effective_expires_at(&self) -> i64 {
         self.effective_expires_at
     }
 
-    /// Returns the SHA-256 digest of the exact selected challenge object.
+    /// Returns the SHA-256 of the challenge as the credential returns it.
     #[must_use]
     pub const fn challenge_digest(&self) -> &[u8; 32] {
         &self.challenge_digest
@@ -192,7 +194,7 @@ struct MethodDetailsWire {
     network: String,
     fee_payer: Option<bool>,
     credential_types: Option<Vec<String>>,
-    /// Announces a breaking change of the method; absent means 1.
+    /// A new number announces a breaking change of the method. Absent means 1.
     #[serde(default = "first_version")]
     version: Value,
 }
@@ -207,18 +209,28 @@ struct Candidate {
     context: RequestContext,
 }
 
-/// Parses all Payment challenges, selects exactly one supported Stellar charge,
-/// and validates its request and request-context binding.
+/// Selects the one supported Stellar charge and checks its terms.
 ///
-/// `now_unix` is injected so expiry tests and calling processes use one clock
-/// observation.
+/// Every challenge in the input must parse and carry a `request` within the
+/// limits, also one that is not selected. The terms, the other fields and the
+/// expiry are checked only for the selected one. If it carries a digest of the
+/// HTTP body, the request context must have the same digest.
+///
+/// `now_unix` is in seconds. Use the same clock reading for the whole prepare.
 ///
 /// # Errors
 ///
-/// Returns a stable `mpp.*` error for malformed, unsupported, ambiguous,
-/// expired, or context-mismatched input. A challenge without an `expires`
-/// member and a challenge expiring more than
-/// [`MAX_CHALLENGE_LIFETIME_SECS`] ahead of `now_unix` are refused as invalid.
+/// - `mpp.challenge_invalid` for a malformed challenge or context encoding, an
+///   unknown selected identifier, or an expiry that is missing or more than
+///   [`MAX_CHALLENGE_LIFETIME_SECS`] ahead
+/// - `mpp.input_too_large` when a limit is exceeded
+/// - `mpp.challenge_mismatch` for an invalid context or another body digest
+/// - `mpp.challenge_ambiguous` when more than one supported charge is left
+/// - `mpp.unsupported_method`, `mpp.unsupported_intent` or
+///   `mpp.unsupported_mode` when the wallet cannot pay the charge
+/// - `mpp.network_forbidden` for a network other than testnet
+/// - `mpp.challenge_expired` when less than [`MIN_CHALLENGE_LIFETIME_SECS`]
+///   remain
 pub fn select_and_validate(
     input: &ChallengeInput,
     now_unix: i64,
@@ -249,8 +261,7 @@ pub fn select_and_validate(
     };
     validate_selected_id(selected_id)?;
 
-    // Retained pre-filter so an empty selection can be classified with the
-    // same precision on both transports.
+    // Kept to say why nothing matched.
     let echoes: Vec<Value> = candidates
         .iter()
         .map(|candidate| candidate.echo.0.clone())
@@ -310,8 +321,9 @@ fn validate_candidate(candidate: Candidate, now_unix: i64) -> Result<SelectedCha
     let terms = validate_request(request)?;
     validate_digest_binding(object, &candidate.context)?;
     let effective_expires_at = challenge_expiry(object, now_unix)?;
-    // The bytes the credential carries. The canonical form writes numbers as
-    // doubles, so different echoes could share one digest.
+    // The digest covers the bytes that the credential carries. The canonical
+    // form writes numbers as doubles, so different challenges could share one
+    // digest.
     let echo_bytes = serde_json::to_vec(&candidate.echo.0).map_err(|_error| invalid_challenge())?;
     let challenge_digest = Sha256::digest(echo_bytes).into();
     Ok(SelectedChallenge {
@@ -352,6 +364,7 @@ fn parse_http_candidates(
                 return Err(MppError::input_too_large());
             }
             let request_value = parse_strict_json(&request_bytes)?;
+            // Only the canonical form is accepted, so that the text has one reading.
             if canonical_json(&request_value)? != request_bytes {
                 return Err(invalid_challenge());
             }
@@ -394,8 +407,7 @@ fn parse_mcp_candidates(
                 .filter(|value| value.is_object())
                 .cloned()
                 .ok_or_else(invalid_challenge)?;
-            // The native transport has no header-size ceiling, so the decoded
-            // request bound is enforced here directly.
+            // No header limit applies here.
             if canonical_json(&request_value)?.len() > MAX_REQUEST_BYTES {
                 return Err(MppError::input_too_large());
             }
@@ -470,10 +482,8 @@ fn parse_token(bytes: &[u8], start: usize) -> Result<(String, usize), MppError> 
     token_run(bytes, start, MAX_FIELD_BYTES)
 }
 
-// Auth-param VALUES are structurally bounded by the header-field limit during
-// parsing; per-field semantic caps (short fields, long fields, the encoded
-// request) are enforced after selection so the `request` parameter can carry
-// its full encoded payload.
+/// Reads a value up to the header limit. The limit of each field applies after
+/// the selection, because `request` is longer than any other field.
 fn parse_value_token(bytes: &[u8], start: usize) -> Result<(String, usize), MppError> {
     token_run(bytes, start, MAX_HEADER_BYTES)
 }
@@ -548,9 +558,8 @@ fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(),
     if let Some(value) = object.get("opaque") {
         validate_long_field(value.as_str().ok_or_else(invalid_challenge)?)?;
     }
-    // Unknown members are retained only for exact challenge echo; bound each
-    // one so the echo cannot smuggle oversized data past the named limits.
-    // `request` and `expires`/`digest` carry their own dedicated bounds.
+    // Unknown members return to the payee in the credential. The limit keeps
+    // them from making the stored record and the credential large.
     for (key, value) in object {
         if matches!(
             key.as_str(),
@@ -667,13 +676,12 @@ fn validate_digest_binding(
     }
 }
 
-/// Returns the challenge's own expiry after admitting it.
+/// Checks the expiry of a challenge and returns it in Unix seconds.
 ///
-/// The expiry belongs to the exact challenge behind the replay identity, so
-/// it is the same at every prepare of that challenge. Nothing defaults or
-/// clips it: an admitted challenge expires within
-/// [`MAX_CHALLENGE_LIFETIME_SECS`] of its prepare, which is the bound the
-/// store's replay horizon relies on after it loses a record.
+/// It is never defaulted or shortened, so every prepare of a challenge sees the
+/// same expiry. The replay protection after a lost record relies on the upper
+/// limit: a challenge from before the loss has expired when
+/// [`MAX_CHALLENGE_LIFETIME_SECS`] have passed.
 fn challenge_expiry(object: &Map<String, Value>, now_unix: i64) -> Result<i64, MppError> {
     let maximum = now_unix
         .checked_add(MAX_CHALLENGE_LIFETIME_SECS)

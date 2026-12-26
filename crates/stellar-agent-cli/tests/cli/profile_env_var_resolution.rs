@@ -9,6 +9,9 @@
 //! subprocess is what makes the assertion cover real clap dispatch rather than
 //! a re-implementation of it.
 //!
+//! `balances` and `fees stats` do not fall back to `"default"` for their
+//! endpoint. The startup advisory of the same run still does.
+//!
 //! # What each test observes
 //!
 //! Every test asserts the profile that was actually LOADED, never the exit

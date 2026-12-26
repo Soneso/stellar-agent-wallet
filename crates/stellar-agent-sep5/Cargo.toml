@@ -20,9 +20,7 @@ secrecy = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# Encode/decode hex for the BIP-39 seed and intermediate-key assertions.
 hex = { workspace = true }
-# Re-derive the m/44'/148' intermediate key in the test helper.
 hmac = { workspace = true }
 sha2 = { workspace = true }
 

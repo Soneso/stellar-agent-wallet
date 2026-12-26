@@ -1,268 +1,36 @@
-//! `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge`: close a
-//! submission record after reconciling it against the chain.
+//! `tx receipt clear`: closes a submission record on the operator's decision.
 //!
-//! `--acknowledge` records the operator's decision; clearing establishes no
-//! chain outcome. A reported failure or missing transaction does not release
-//! possible spending.
+//! The wallet cannot establish what became of such a transaction. The operator judges it from a
+//! block explorer or a second endpoint, and `--acknowledge` records that judgment. A clear
+//! establishes no chain outcome.
 //!
-//! An authenticated hold without a time bound can apply for as long as its
-//! sequence stays unconsumed, so no endpoint or oracle report settles it. On
-//! every network it stays clearable with both `--acknowledge` and
-//! `--acknowledge-unbounded`, whatever its receipt records and whatever the
-//! endpoint or the oracle reported before or during the clear. The clear row
-//! records possible execution after unlinked untimed window entries stop counting.
-//! It is written before capacity changes. A receipt
-//! that records an outcome keeps it through the reconciliation; an
-//! endpoint answer the reconciliation did not record on it, a `SUCCESS` or a
-//! `NOT_FOUND` below the retention floor, is the clear row's `evidence`.
+//! # Order of the steps
 //!
-//! # When this is needed
+//! 1. Select the target from local state: the receipt, the authenticated hold and the linked
+//!    operation. No endpoint is asked before the target and its protection are known.
+//! 2. Leave the normal path when the opening protection is unknown, see
+//!    [`resolve_ambiguous_exposure`]. Require a verified enablement for a protected exposure.
+//! 3. Finish a clear that an earlier run left incomplete, from its audit row.
+//! 4. Refuse on the receipt's own state, then on the answer of the primary and of the oracle.
+//! 5. Without `--acknowledge`, stop with `submission.acknowledgement_required`. No record changes.
+//! 6. Acquire the audit writer, restore an orphan's receipt, reconcile, read the records again, and
+//!    decide in [`clear_decision`].
+//! 7. Write the audit row, the accounting transition, the receipt mark and the cancellation of the
+//!    operation, in this order. See [`record_and_mark_clear_with`].
 //!
-//! A submission whose outcome never came back leaves a receipt behind and,
-//! under a policy with a stateful criterion, a spending-window reservation
-//! that counts against the operator's caps. `tx status` reconciles the
-//! submission; a negative answer keeps its receipt and exposure. This verb
-//! closes a record the operator has decided
-//! about, and it reconciles first, so it decides on the chain's latest answer
-//! rather than on the record as it was left.
+//! # What a clear leaves in place
 //!
-//! An absent receipt can be recovered from its authenticated reservation. A
-//! reservation with a time bound is recovered only when the endpoint reports
-//! `NOT_FOUND` and its submission ledger is below retention; an untimed one
-//! is recovered on its hold. The recovered receipt records its provenance and
-//! carries no approval metadata.
-//!
-//! # The decision
-//!
-//! The clear first selects its target from local state: the receipt, the
-//! authenticated hold, and on either network the operation in
-//! `sent_outcome_unknown` that the authenticated transaction lookup
-//! identifies. That operation is the clear's target only when its
-//! authenticated classic exposure names the envelope of the receipt being
-//! cleared; the receipt's transaction hash alone selects nothing, and another
-//! envelope's operation stays untouched. A receipt that disagrees with the
-//! transaction recorded by its hold, accounting expiry or classic attempt
-//! refuses with `submission.record_unavailable`.
-//! An unreadable window refuses with its typed code. With `--acknowledge`,
-//! the operation's cancellation preflight runs before audit writer
-//! acquisition, including on interrupted-clear resumes.
-//! A refused preflight leaves the audit log, queued rows, receipt and window
-//! unchanged. A retained clear row and a cleared receipt allow cancellation
-//! to resume without reconciliation only once the attempt's bound has passed
-//! or the operator acknowledges an untimed attempt. A resumed cancellation
-//! reports `reservation_released: false`.
-//!
-//! The selected exposure's opening protection then decides the rest, from
-//! the selection `tx status` uses: the stored provenance of an operation
-//! whose attempt exposed the transaction and names the envelope; mainnet for
-//! any other mainnet exposure; and for any other testnet exposure, standard
-//! only when nothing shows protection. Evidence of protection is a protected
-//! current profile or stored profile file, an operation record, tombstone or
-//! approval with protected provenance in the window, an authorization record
-//! without an operation link, a stored recovery subject of the transaction, or
-//! a witness anchor on the hold. Such an unlinked testnet exposure is
-//! ambiguous and refused with `submission.not_clearable` before the
-//! enablement check, any client and any request, whatever acknowledgements the
-//! call carries, and nothing changes; a re-run under `--acknowledge` whose authenticated audit history
-//! holds this envelope's clear row finishes that clear. The current profile
-//! setting and the receipt never lower the selected protection.
-//!
-//! Under an untimed authenticated hold, a receipt already cleared by an
-//! operator is otherwise refused with `submission.not_clearable`; every other receipt
-//! state and every endpoint or oracle report go on to reconciliation, and the
-//! clear needs `--acknowledge-unbounded` as well.
-//!
-//! Outside that resume, the record's own state comes first: a receipt recorded as
-//! `success`, `reorged` or `cleared_by_operator`, or as `failed` under a held
-//! reservation, is refused with `submission.not_clearable`.
-//! With `--acknowledge`, a `cleared_by_operator` receipt, or an unheld
-//! `success` or `reorged` receipt, linked to a `sent_outcome_unknown` operation
-//! whose attempt's time bound is open refuses first with
-//! `submission.still_pending`.
-//! With `--acknowledge`, an unheld terminal receipt passes any operation preflight
-//! before acquiring the writer to find an interrupted clear. Acquisition can drain queued
-//! rows or return an audit error. Without a matching row a `success` or
-//! `reorged` receipt is refused without reconciliation, release or marking,
-//! and a `failed` one goes on to the endpoint. Then the chain: an endpoint
-//! that reports `SUCCESS`, or `FAILED` for a held reservation, is refused the
-//! same way and left for `tx status`, and so is an endpoint that cannot
-//! answer, except that an HTTP 401 or 403 answer keeps
-//! `network.rpc_credential_refused`. A protected exposure, every mainnet one and a protected testnet
-//! one, first requires a verified enablement once its target is selected:
-//! without one it refuses with `profile.protections_enablement_invalid` before
-//! any client is built, and nothing is reconciled, released or written. A
-//! profile whose current requirements are not protected cannot pass that
-//! check, so it cannot clear a protected exposure. The enablement binds the
-//! primary and oracle hosts, so the oracle it binds is asked as well and
-//! refuses the clear the same way. Its `SUCCESS` refuses, and so does
-//! its `FAILED` for a held reservation. So do an oracle that cannot answer
-//! and one that does not report the exposure's chain, or under protection an
-//! unsupported protocol, or whose identity cannot be read. An oracle client
-//! that cannot be built refuses with its own error. A credential refusal
-//! keeps its code, such as `network.rpc_credential_refused`, and any other
-//! construction failure is `network.witness_unavailable`. Every oracle
-//! precheck read ends by one deadline: the profile's submit timeout, counted
-//! from before the clear's first endpoint request. A timeout no deadline can
-//! represent refuses with `validation.config_invalid` before the receipt store
-//! is opened, the audit writer is acquired or a request is sent.
-//!
-//! Without `--acknowledge` nothing is reconciled or written: the verb exits 1
-//! with `submission.acknowledgement_required`, and the message names the next
-//! step by the rules below. A hold, the latest accounting expiry or an exposed
-//! classic attempt sets the time bound, in that order. Each counts as sent
-//! regardless of the receipt's submitted mark or the operation's state. Only
-//! when the window records none of them do the receipt's bound and submitted
-//! mark decide. An untimed exposure recorded in the window needs both
-//! acknowledgements on either network. A protected exposure also needs both
-//! for an untimed sent receipt when the window records nothing. Any submission
-//! with an open bound waits for the bound to pass or goes to `tx status`, also
-//! an `ambiguous` or `failed` one and a hold without a receipt. Every other
-//! record needs `--acknowledge`. So does an `ambiguous` receipt that carries
-//! the accounting expiry of the verified window state and has no hold: it
-//! clears without a wait.
-//!
-//! With `--acknowledge`, after any operation preflight, the verb acquires the audit writer, restores an
-//! orphan's receipt from its reservation, reconciles the submission with the
-//! pass `tx status` runs, re-reads the receipt and the reservation, and then:
-//!
-//! - **Receipt write failed.** Refused with `submission.record_unavailable`,
-//!   naming the receipt-store error; run `tx status` again.
-//! - **Receipt disagrees with reconciliation.** Refused with
-//!   `submission.record_unavailable`; run `tx status` again.
-//! - **Audit history lookup fails.** Refused with the verifier's code, such as
-//!   `audit.chain_broken` for a broken chain, where the profile has an audit
-//!   writer. The receipt remains clearable for a retry.
-//! - **Endpoint failure.** A reconciliation read of the primary for an ordinary testnet exposure failed, and the reservation stood. Refused with
-//!   `network.rpc_unreachable`, or `network.rpc_credential_refused` for an
-//!   HTTP 401 or 403 answer, the codes `tx status` reports when the
-//!   endpoint cannot be asked; nothing more changes. The legacy reconciliation pass sends no chain request for a protected exposure and keeps unexpired reservations pending.
-//! - **Untimed hold.** Without `--acknowledge-unbounded`, refused with
-//!   `submission.unbounded_exposure`. With it, the receipt is cleared and the
-//!   hold's entries marked cleared whatever the receipt records; the clear row
-//!   records the unbounded exposure. It records `reservation_released: true`
-//!   only when an unlinked untimed window entry stops counting. Receipt
-//!   bookkeeping linked to a bound signed intent carries no charge. The
-//!   signed intent's charges and total-budget debits remain, so a hold of
-//!   linked bookkeeping or total-budget rows alone records
-//!   `reservation_released: false`. So does a hold accounting expiry ends
-//!   during the clear's reconciliation.
-//! - **Accounting disposition.** The verified spending window holds an
-//!   accounting-expiry decision for the submission and no reservation for
-//!   it, and the `ambiguous` receipt carries that decision's projection: its
-//!   decision identifier and `release_code` `submission.accounting_expired`.
-//!   The clear row records the code as `evidence`; it is an observation, not
-//!   a chain outcome. A `release_code` on the receipt alone is display data,
-//!   and such a receipt is decided by the rows below, as an unknown outcome.
-//! - **Still able to apply.** A sent transaction whose bound remains open
-//!   on this host's clock, with a `pending` or `ambiguous` receipt or an
-//!   unheld `failed` receipt. Refused with `submission.still_pending`, naming
-//!   the time bound. Nothing changes. If the window records the transaction
-//!   while the clear runs, the clear refuses with the same code.
-//! - **Outcome unknown.** `ambiguous` without evidence (retention window
-//!   closed), `ambiguous` with a `release_code` the spending window does not
-//!   bear out, `pending` or unheld `failed` with a passed time bound or none,
-//!   or `pending` or `failed`, never sent and with no window record, each with
-//!   the required acknowledgement flags. The receipt is cleared. A bounded
-//!   hold keeps counting through its accounting horizon, so the output and
-//!   the row carry `reservation_released: false`.
-//!
-//! During reconciliation, a `SUCCESS` on a bounded hold refuses the clear
-//! with `submission.not_clearable`. A `FAILED` retains exposure; clearing
-//! after the execution bound preserves its accounting horizon.
-//!
-//! # Why the acknowledgement is required
-//!
-//! The wallet cannot establish what became of the transaction: clearing is
-//! the operator's judgement, made from a block explorer or a second endpoint,
-//! and `--acknowledge` records that decision. An untimed transaction cleared
-//! this way can still apply. Unlinked untimed window entries stop counting.
-//! Bound signed-intent window legs keep their charge while the signed
-//! envelope can still be submitted.
-//!
-//! # What it leaves behind
-//!
-//! The receipt is marked `cleared_by_operator`, not removed, so the envelope
-//! keeps its idempotency anchor: a byte-identical resubmission of those exact
-//! bytes is still recognised. That costs nothing in practice, because a
-//! follow-up runs a fresh simulate whose fee moves the bytes. An audit row
-//! names the state the clear replaced and any authenticated accounting
-//! disposition. Clearing leaves any pending value-action row owed and keeps
-//! spent approvals and total-budget debits. It establishes no chain outcome.
-//! Unlinked untimed window entries stop counting. Bounded entries keep their horizon.
-//! Classified bound signed-intent window legs still require witnessed ledger
-//! expiry plus their admitted window, and a timelock schedule also requires its
-//! terminal witness. Intents without an authenticated purpose or execution
-//! bound never close and count indefinitely.
-//! A `sent_outcome_unknown` operation bound to the receipt's envelope
-//! becomes `cancelled` after the receipt mark, on either network. That commit records the last exposed attempt's `unknown`
-//! native release: `CloseTime(max_time * 1000)` when timed, `Always` when untimed.
-//! The operation record remains; clearing grants no retry under its business id.
-//!
-//! The row is written first, then the accounting transition, then the mark.
-//! Operation cancellation follows the mark. A rerun after its write fails
-//! performs no second accounting release or `submission_receipt_cleared` append.
-//! A failed window generation commit can leave an `operation_transition` row.
-//! A retry uses a fresh `CommitId`; the uncommitted row establishes no cancellation
-//! or release. A clear of an
-//! untimed hold stopped after its accounting transition leaves no hold: the
-//! re-run, with both acknowledgements, finds the latest row with the unbounded
-//! acknowledgement in the authenticated audit history and finishes the mark,
-//! reporting the `reservation_released` value that row records. It needs no
-//! window entry, so pruning does not strand it. A `success`, `failed` or
-//! `reorged` receipt resumes before reconciliation.
-//! For an exposure with established opening protection (a linked operation,
-//! Mainnet, or ordinary Testnet), a `pending` or `ambiguous` receipt re-run first
-//! passes endpoint and orphan-retention checks. Protected exposures also require
-//! the oracle check; any of these checks can refuse the re-run.
-//! A recovered receipt that records `success` resumes its interrupted clear
-//! without them.
-//!
-//! An unlinked Testnet exposure whose origin is ambiguous follows a separate
-//! resume path under `--acknowledge`.
-//! After target selection, it finishes a clear whose row the authenticated
-//! audit history holds for this envelope, before the enablement check, client
-//! construction, or any endpoint or oracle request.
-//! The operation preflight and audit-history read precede completion and can
-//! refuse it. A recorded unbounded clear also requires `--acknowledge-unbounded`;
-//! without a matching clear row, the call refuses with `submission.not_clearable`.
+//! - The receipt is marked, not removed, so a byte-identical resubmission is still recognized.
+//! - The operation record stays as `cancelled`, so its business id is not free for a retry.
+//! - Only unlinked untimed window entries stop counting. A bounded hold counts through its
+//!   accounting horizon, and total-budget debits stay. See
+//!   [`PersistedWindowStore::operator_clear_decision`].
+//! - A pending value-action row stays owed, and a spent approval stays spent.
 //!
 //! # Concurrency
 //!
-//! Writing the audit rows needs the audit writer's exclusive lock. If an MCP
-//! server holds that profile's writer, stop it, clear, and start it again.
-//! The server acquires its writer when needed, including for V1 reservation
-//! reconciliation during simulation. The registry normally retains it until
-//! exit. A replaced-file refusal during acquisition marks it for eviction.
-//! A later acquisition drops it once callers release it.
-//!
-//! # Output
-//!
-//! With `--output json` (the default): a JSON envelope wrapping `ClearData`.
-//! With `--output table`: one `name: value` line per field of `ClearData`, or
-//! the shared error line.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 without `--acknowledge`, on every refusal above, and on any failure,
-//!   also when a completed clear cannot be printed.
-//!
-//! # Where each refusal comes from
-//!
-//! `submission.not_clearable`, `submission.still_pending` and
-//! `submission.unbounded_exposure` are this verb's own: the record state the
-//! local rule refuses, the chain answer that contradicts the operator, a
-//! transaction that can still apply, and an untimed hold without the second
-//! acknowledgement. The receipt store applies the local rule again when it is
-//! asked to mark the receipt, but by then the verb has already passed it, so
-//! a refusal from the store can only mean the record changed between the two
-//! checks. That is a store condition rather than an operator one, and it is
-//! reported as `submission.record_unavailable`, as are receipt writes and
-//! operation state-transition refusals. Other window failures keep their submission codes.
-//! An operation transition audit append failure keeps `audit.append_failed`.
-//! Cancellation reports `audit.chain_key_unavailable` for a missing or poisoned writer.
-//! Clearing an older attempt of a currently unknown operation fails preflight
-//! with `submission.record_unavailable`. Cancellation requires the current attempt.
+//! The audit row needs the writer's exclusive lock. While an MCP server holds the writer of a
+//! persisted profile, `--acknowledge` refuses: stop the server first.
 
 use std::num::NonZeroU64;
 
@@ -344,7 +112,6 @@ pub(crate) struct ClearArgs {
 }
 
 impl ReceiptArgs {
-    /// The profile name this invocation operates on.
     pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             ReceiptSubcommand::Clear(a) => a.profile.as_deref(),
@@ -352,20 +119,17 @@ impl ReceiptArgs {
     }
 }
 
-/// Success payload of `tx receipt clear`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct ClearData {
-    /// The envelope hash that was cleared.
     envelope_hash: String,
-    /// The transaction hash the cleared submission carried, redacted
-    /// first-8-last-8.
     tx_hash_redacted: String,
-    /// The receipt status the clear replaced.
+    /// The receipt status before this run. It is `cleared_by_operator` when only the cancellation
+    /// of the operation was left to finish.
     cleared_from: String,
-    /// Whether a spending-window reservation was released.
+    /// Whether the clear stopped counting a window entry. `false` when only the cancellation of the
+    /// operation was left to finish.
     reservation_released: bool,
-    /// Complete payment provenance carried by the receipt.
     #[serde(flatten)]
     destinations: stellar_agent_core::profile::receipt::DestinationFields,
 }
@@ -389,7 +153,6 @@ impl ClearData {
     }
 }
 
-/// Non-empty target pair of an existing receipt and/or authenticated hold.
 enum ClearTarget<'a> {
     ReceiptOnly(&'a SubmissionReceipt),
     HoldOnly(&'a SubmissionHold),
@@ -412,7 +175,6 @@ impl<'a> ClearTarget<'a> {
     }
 }
 
-/// Runs the `tx receipt` subcommand group.
 pub(crate) async fn run(args: &ReceiptArgs) -> i32 {
     match &args.subcommand {
         ReceiptSubcommand::Clear(a) => run_clear(a).await,
@@ -432,9 +194,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     }
 
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // Uses the same profile-loading origin rule as the value verbs so a
-    // submission recorded on a synthesized testnet profile can be settled on
-    // that profile.
+    // The origin rule of the value verbs: a submission recorded on a synthesized testnet profile
+    // must be clearable on that profile.
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -529,9 +290,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
                 1
             })
     };
-    // The accounting decision comes from the verified window state, never from
-    // the receipt's release code. The preview and the clear each read it: the
-    // reconciliation between them can commit one.
+    // Read from the verified window, never from the receipt's release code. The preview and the
+    // clear each read it, because the reconciliation between them can commit a decision.
     let verified_expiry = || {
         window
             .accounting_expiry_for(&profile, &args.envelope_hash)
@@ -546,7 +306,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
                 1
             })
     };
-    // Keep the selected bound through reconciliation even if it closes the hold.
+    // The bound selected here stays valid when reconciliation closes the hold.
     let (tx_hash, recorded_max_time) = match target {
         ClearTarget::ReceiptOnly(record) => match recorded_transaction() {
             Ok(Some(tx)) => (tx.tx_hash, Some(tx.max_time)),
@@ -581,11 +341,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // An authenticated hold without an execution bound stays clearable with
-    // both acknowledgements whatever its receipt records and whatever an
-    // endpoint or oracle reports: its bytes can apply for as long as their
-    // sequence stays unconsumed, so no report settles the exposure, and the
-    // unauthenticated receipt cannot narrow the operator's decision.
+    // An untimed hold stays clearable with both acknowledgements, whatever outcome a receipt or an
+    // endpoint reports. Its bytes can apply while their sequence is unconsumed, so no report
+    // settles it, and the unauthenticated receipt must not narrow the operator's decision.
     let unbounded_hold = held.as_ref().is_some_and(|hold| hold.max_time == 0);
     let op_clear = match pending_operation_clear(&window, &profile, &tx_hash, &args.envelope_hash) {
         Ok(clear) => clear,
@@ -600,10 +358,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         tx_hash: &tx_hash,
         clear,
     };
-    // The selected exposure's opening requirements, from the shared
-    // selection status uses: a linked operation's stored provenance, mainnet,
-    // or standard testnet without protection evidence. The current profile
-    // setting and the receipt never lower them.
+    // The protection under which the exposure opened. The current profile setting and the receipt
+    // never lower it.
     let requirements = match stellar_agent_network::submission_flow::clear_requirements(
         &profile,
         &window,
@@ -637,11 +393,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // A clear of a protected exposure is an operator decision the endpoints'
-    // answers gate, so it runs only on a verified enablement, whose record
-    // binds the primary and oracle hosts the clients below are built from. A
-    // profile that cannot pass the check, such as one switched to standard
-    // after the exposure opened protected, cannot clear it.
+    // The endpoints' answers gate this clear, so their hosts must be the ones a verified enablement
+    // binds. A profile switched to standard after the exposure opened protected cannot pass the
+    // check and cannot clear it.
     if requirements.is_protected() {
         let refusal = match crate::commands::policy_engine::settlement_enablement(
             "tx receipt clear",
@@ -696,19 +450,11 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     }
 
-    // A clear of an untimed hold writes its row, marks the hold's entries
-    // cleared, then marks the receipt. Interrupted after the transition, it
-    // leaves an unmarked receipt and no hold. The row is the durable decision:
-    // where the authenticated audit history holds this envelope's row with the
-    // unbounded acknowledgement, the re-run finishes the mark on it with the
-    // row's recorded release, reconciles nothing and writes no second
-    // submission_receipt_cleared row.
-    // An operation target passes its preflight before writer acquisition and
-    // finishes cancellation after the mark. A receipt that records an
-    // outcome is otherwise refused by the local rule below, so for it
-    // the audit writer is acquired here, under `--acknowledge`, to look for
-    // that row; a `pending` or `ambiguous` receipt is looked up once the
-    // audit writer is acquired below.
+    // An earlier run can stop after the accounting transition: no hold, and an unmarked receipt.
+    // Its audit row is the durable decision, so the re-run finishes from that row without
+    // reconciling. The local rule below refuses a receipt that records an outcome, so such a
+    // receipt is looked up here. A `pending` or `ambiguous` one is looked up below, once the writer
+    // is acquired.
     if args.acknowledge
         && held.is_none()
         && let Some(record) = &existing
@@ -747,13 +493,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     }
 
-    // The local rule, before anything is reconciled, released or marked.
-    // With `--acknowledge`, an unheld terminal receipt passes any operation
-    // preflight before acquiring the writer to find an interrupted clear. The
-    // acquisition can drain queued rows or return an audit error. A `failed`
-    // receipt without a hold proceeds to the endpoint check. Any other
-    // receipt this rule refuses writes no clear row: a completed clear,
-    // or a bounded receipt that records an outcome.
+    // The receipt's own state, before anything is reconciled, released or marked.
     if let Some(existing) = &existing
         && !clearable(&existing.status, held.as_ref())
     {
@@ -775,15 +515,11 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // Then the chain. A bounded hold's chain answer is reconciliation's:
-    // `tx status` reconciles the submission, and a negative answer keeps its
-    // receipt and exposure. The endpoint is the only thing that can contradict
-    // the operator. An endpoint that cannot answer is not a license to clear: a
-    // transaction in flight is exactly the case in which the operator's
-    // decision can be wrong.
-    // One deadline bounds the oracle's identity and transaction precheck
-    // reads by the profile's submit timeout, counted from before the first
-    // endpoint request.
+    // The endpoint is the only party that can contradict the operator. One that cannot answer is no
+    // license to clear: a transaction in flight is the case in which the operator's decision can be
+    // wrong.
+    //
+    // The deadline starts before the first endpoint request and bounds both oracle reads.
     let oracle_deadline = match oracle_deadline() {
         Ok(deadline) => deadline,
         Err(code) => return code,
@@ -796,9 +532,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // For a protected exposure the primary endpoint's answer is not the only
-    // one that counts: the oracle the verified enablement binds is asked the
-    // same question below, on the exposure's actual chain.
+    // One endpoint alone does not decide about a protected exposure: the oracle that the enablement
+    // binds gets the same question.
     let oracle = if protected {
         match context.oracle_client(&profile) {
             Ok(oracle) => oracle,
@@ -824,10 +559,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // The endpoint and oracle are refused on the same terms. A FAILED for a
-    // submission without a held reservation is an unauthenticated report
-    // reconciliation records nothing on; it goes on to the acknowledged
-    // unknown outcome and its time-bound guard rather than being refused here.
+    // Without a hold, `FAILED` is an unauthenticated report that settles nothing. The
+    // acknowledgement and the time bound decide then.
     let veto = if unbounded_hold {
         OracleVeto::Nothing
     } else if target.hold().is_none() {
@@ -848,9 +581,6 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // Only an oracle that reports the exposure's chain under its protocol rule
-    // answers at all. The legacy reconciliation pass below sends no chain
-    // request for a protected exposure.
     if let Some(oracle) = &oracle
         && let Err(refusal) = oracle_precheck(
             oracle,
@@ -866,9 +596,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // A bounded orphan is recovered only where the endpoint cannot answer
-    // for it; an untimed one is the operator's to clear on its
-    // authenticated hold.
+    // A bounded orphan is recovered only where the endpoint can no longer know the transaction. An
+    // untimed one is cleared on its authenticated hold.
     if recovered_identity && !unbounded_hold {
         let floor = match client.get_health().await {
             Ok(health) => health.oldest_ledger,
@@ -951,11 +680,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // Prove the audit writer is acquirable before the record is changed or
-    // reconciled: the clear is only recorded if the rows that name it can be
-    // written for a persisted profile. A synthesized profile attempts a keyed
-    // open and can continue without a writer when the key or writer is
-    // unavailable; a changed audit binding refuses before mutation.
+    // Acquired before anything changes, so a persisted profile never clears without an audit row. A
+    // synthesized profile goes on without a writer when none opens, but a changed audit binding
+    // refuses for it too.
     let audit_writer = match stellar_agent_network::audit_acquisition::for_origin(
         &profile,
         &resolved.name,
@@ -983,10 +710,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return code;
     }
 
-    // An orphan's receipt is restored before the reconciliation runs. The
-    // restored receipt is the durable checkpoint a re-run resumes from, and it
-    // is what reconciliation records a retention-window answer on, so no
-    // marker write on the window file is needed for it.
+    // Restored before the reconciliation, which records its answer on this receipt. A re-run
+    // resumes from it.
     if let ClearTarget::HoldOnly(held) = target {
         match receipts.recover_from_reservation(
             &held.id,
@@ -1021,11 +746,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     }
 
-    // Reconcile with the legacy pass `tx status` runs, which applies accounting
-    // expiry before it considers any chain request.
-    // For a mainnet exposure and a testnet one the exposure classification
-    // keeps, the pass sends no chain request and keeps unexpired reservations
-    // pending.
+    // The pass applies accounting expiry before it considers a chain request. For a protected
+    // exposure it sends none.
     let report = match window
         .reconcile_one(
             &profile,
@@ -1075,8 +797,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         Ok(held) => held,
         Err(code) => return code,
     };
-    // A submitter can expose the transaction before we acquire the audit
-    // writer. A fresh clear must select its protection and operation again.
+    // A submitter can expose the transaction before this run holds the audit writer. A new run must
+    // select its protection and operation again.
     if recorded_max_time.is_none() {
         match recorded_transaction() {
             Ok(Some(tx)) => {
@@ -1098,8 +820,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             Err(code) => return code,
         }
     }
-    // The receipt can change while the endpoints answer. Bind this read
-    // to the transaction selected before the first request.
+    // The receipt can change while the endpoints answer, so it is checked against the selected
+    // transaction again.
     if let Err(refusal) = check_receipt_transaction(&receipt, &tx_hash) {
         print_error(&refusal, args.output);
         return 1;
@@ -1147,9 +869,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     )
 }
 
-/// Computes any held accounting decision, records the clear row, applies the
-/// decision, marks the receipt, cancels any linked operation, and renders the
-/// result envelope.
+/// Writes a decided clear to the audit log, the window, the receipt and the operation, and prints
+/// the result.
 #[allow(
     clippy::too_many_arguments,
     reason = "commits a decided clear across window, receipt, audit, and operation stores"
@@ -1190,12 +911,8 @@ fn commit_operator_clear(
     } else {
         None
     };
-    // Only the checked operator decision releases capacity, when it marks a
-    // counted untimed window entry cleared. A bounded hold stays counted until
-    // its accounting horizon, receipt bookkeeping linked to a bound signed
-    // intent carries no charge while the signed intent's charges and
-    // total-budget debits remain, and a hold accounting expiry ended during
-    // reconciliation was not released by it.
+    // Only a counted untimed window entry that this decision marks as cleared frees capacity. An
+    // expiry during the reconciliation is not a release by the operator.
     let reservation_released = decision
         .as_ref()
         .is_some_and(AccountingDecision::releases_capacity);
@@ -1240,45 +957,27 @@ fn commit_operator_clear(
     )
 }
 
-/// Records the clear, applies its checked accounting transition, and marks
-/// the receipt `cleared_by_operator`, in that order.
+/// Writes the audit row, applies the accounting transition and marks the receipt, in this order.
 ///
-/// 1. **Clear row.** Where the profile has an audit writer, the
-///    `submission_receipt_cleared` row is appended unless retained history
-///    already carries one for this submission. It records `evidence`,
-///    whether capacity is released, and the unbounded acknowledgement, so the
-///    operator's decision is durable before capacity changes. A failed append
-///    or an unreadable history refuses, and nothing else changes.
-/// 2. **Checked transition.** `apply` applies the accounting decision the
-///    store checked against the authenticated hold. A refusal leaves the clear
-///    row in place and the receipt clearable.
-/// 3. **Mark.** The receipt is marked `cleared_by_operator` under the rule
-///    `mark` names: under an untimed authenticated hold every state but an
-///    earlier clear, without a hold also `Failed`, and otherwise only
-///    a state the operator may clear. A failed mark leaves the receipt
-///    clearable.
+/// The row comes first, so the operator's decision is durable before capacity changes. `apply` then
+/// makes the transition that the store checked against the authenticated hold. The mark comes last.
+/// A failure leaves the receipt clearable, and a re-run finds the row, writes no second one and
+/// finishes the rest.
 ///
-/// A re-run after a failure part-way finds the clear row already written and
-/// writes none again. After a failed transition the hold stands and the
-/// re-run applies it; after a failed mark of an untimed hold the hold is
-/// released and the re-run finishes the mark on the row alone.
-///
-/// The history lookup and the row run under one guard of `audit_writer`, the
-/// writer the caller acquired under the audit binding check of the profile's
-/// origin. The lookup reads up to the writer's verified tip, so a clear row
-/// appended to the file outside the writer does not stand in for the one this
+/// The history lookup and the append share one guard of `audit_writer`. The lookup reads up to the
+/// writer's verified tip, so a row that was added outside the writer does not replace the one this
 /// clear writes.
 ///
-/// `audit_writer` is `None` only for a synthesized profile whose writer could
-/// not be acquired; nothing is recorded for it, no history is read, and the
-/// receipt is marked.
+/// `audit_writer` is `None` only for a synthesized profile without a writer. The receipt is then
+/// marked without a row.
 ///
 /// # Errors
 ///
-/// The refusal envelope: the audit error of a row that could not be written,
-/// the verifier's `audit.*` code and message for a history that could not be
-/// read, the store's refusal of the transition, or
-/// `submission.record_unavailable` for a receipt that could not be marked.
+/// - The audit error when the row is not written, or the verifier's `audit.*` code when the history
+///   does not verify. Nothing has changed.
+/// - The store's refusal of the transition. The row stays.
+/// - `submission.record_unavailable` when the receipt is not marked. The callers checked the same
+///   rule before, so the record changed in between or could not be written.
 #[allow(
     clippy::too_many_arguments,
     reason = "the clear binds its audit row, receipt, and checked accounting transition"
@@ -1358,20 +1057,12 @@ fn record_and_mark_clear_with(
     ))
 }
 
-/// Finishes the clear of an untimed hold that a run interrupted after its
-/// accounting transition, and returns the exit code; `None` when the retained
-/// history holds no such clear for `record`.
+/// Finishes the clear of an untimed hold that stopped after its accounting transition.
 ///
-/// The decision is the envelope's latest clear row with the unbounded
-/// acknowledgement, read through `audit_writer`; the output reports the
-/// `reservation_released` value that row records. It needs no window entry,
-/// so it holds after pruning removes the entries the clear marked. The
-/// receipt is marked under the untimed rule, no second clear row is written,
-/// and the second acknowledgement is required as on the run that wrote the
-/// row. A synthesized profile without a writer records no row, so nothing is
-/// finished on it.
-/// An operation target passes its cancellation preflight before the mark and
-/// completes cancellation after it; transition failures remain retryable.
+/// Returns the exit code, or `None` when the verified history holds no such clear and the caller
+/// must go on. The decision is the envelope's latest clear row with the unbounded acknowledgement,
+/// so it stands after pruning removes the window entries. The second acknowledgement is required
+/// again. The output repeats the `reservation_released` value of the row.
 fn finish_recorded_unbounded_clear(
     args: &ClearArgs,
     resolved: &ResolvedProfileName,
@@ -1444,8 +1135,6 @@ fn finish_recorded_unbounded_clear(
     ))
 }
 
-/// Prints the refusal of a clear whose exposure opened under unknown
-/// protection, and returns exit code 1.
 fn ambiguous_origin_refusal(output: OutputFormat) -> i32 {
     print_error(
         &Envelope::err_raw(
@@ -1459,17 +1148,13 @@ fn ambiguous_origin_refusal(output: OutputFormat) -> i32 {
     1
 }
 
-/// Resolves an ambiguous testnet exposure immediately after target selection,
-/// before any enablement check, client construction, or fresh endpoint query.
+/// Refuses a testnet exposure whose opening protection is unknown, or finishes its recorded clear.
 ///
-/// No operation links the exposure, and its profile, stored profile file,
-/// window or witness anchor shows protection, so its opening setting is
-/// unknown and no acknowledgement makes a new clear the operator's to take.
-/// The exception is a re-run under `--acknowledge` whose authenticated audit
-/// history already holds this envelope's clear row: that decision already
-/// committed, so this function finishes marking its receipt (and any recorded
-/// hold release or operation transition) without consulting the endpoint.
-/// Without an audit log no such row exists, so no writer is acquired.
+/// No operation links the exposure, but something shows protection, so no acknowledgement makes a
+/// new clear the operator's to take. A clear row in the verified audit history is an earlier
+/// decision that already counts. With `--acknowledge` it is finished here, before an enablement
+/// check and without asking an endpoint. Without an audit log no such row exists, so no writer is
+/// acquired.
 #[allow(
     clippy::too_many_arguments,
     reason = "resuming a recorded clear needs the selected exposure stores and target"
@@ -1509,8 +1194,6 @@ fn resolve_ambiguous_exposure(
     )
 }
 
-/// Completes or refuses an ambiguous exposure once the keyed audit writer is
-/// held, consulting verified audit history before touching any endpoint.
 #[allow(
     clippy::too_many_arguments,
     reason = "resuming a recorded clear needs the selected exposure stores and writer"
@@ -1614,7 +1297,7 @@ fn resolve_ambiguous_with_writer(
     )
 }
 
-/// Authenticated `SentOutcomeUnknown` operation target for an operator clear.
+/// The current attempt of an operation in `SentOutcomeUnknown`, which the clear cancels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OperationClear {
     operation_id: OperationId,
@@ -1631,7 +1314,6 @@ impl OperationClear {
     }
 }
 
-/// Authenticated window context for checking and applying an operation clear.
 #[derive(Clone, Copy)]
 struct OperationClearContext<'a> {
     window: &'a PersistedWindowStore,
@@ -1655,10 +1337,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Resolves the `SentOutcomeUnknown` operation for the transaction the window
-/// records, or the receipt's transaction when the window records none.
-/// The authenticated classic exposure must also name `envelope_hash`.
-/// An unreadable window refuses with its typed code.
+/// Finds the operation in `SentOutcomeUnknown` that this clear cancels.
+///
+/// Its authenticated exposure must name `envelope_hash` too. The transaction hash alone selects
+/// nothing, so the operation of another envelope stays untouched.
 fn pending_operation_clear(
     window: &PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -1688,8 +1370,8 @@ fn pending_operation_clear(
         }))
 }
 
-/// Maps an operation clear error to the refusal envelope, reporting state
-/// refusals as `submission.record_unavailable`.
+/// A state refusal means that the operation changed or its current attempt is another one, so it
+/// becomes `submission.record_unavailable`. Other errors keep their code.
 fn operation_clear_error(
     error: &stellar_agent_network::policy_state::WindowStoreError,
 ) -> Envelope<()> {
@@ -1701,8 +1383,9 @@ fn operation_clear_error(
     }
 }
 
-/// Checks, without writing, that any time bound of the attempt has passed and that the transition
-/// of the target operation to `Cancelled` would be accepted.
+/// Checks without writing that the attempt's time bound has passed and that the operation can
+/// become `Cancelled`. A caller runs it before it writes the clear, so a refusal leaves no
+/// half-finished one.
 fn check_operation_clear(
     resolved: &ResolvedProfileName,
     ctx: OperationClearContext<'_>,
@@ -1724,7 +1407,11 @@ fn check_operation_clear(
         .map_err(|error| operation_clear_error(&error))
 }
 
-/// Transitions the target operation to `Cancelled` through `OperationRecorder::transition`.
+/// Moves the operation to `Cancelled`. Call it only after the receipt is marked: the re-run after a
+/// failure finds the row and the mark, and repeats this step alone.
+///
+/// A failed window commit can leave an `operation_transition` row. That row establishes no
+/// cancellation and no release, and the retry writes its own under a fresh commit ID.
 fn apply_operation_clear(
     profile_name: &str,
     audit_writer: Option<
@@ -1754,12 +1441,11 @@ fn apply_operation_clear(
         .map_err(|error| operation_clear_error(&error))
 }
 
-/// Finishes cancelling a `SentOutcomeUnknown` operation whose receipt clear
-/// row and mark already committed, and returns the exit code; `None` without a
-/// writer or a clear row in its history.
+/// Cancels the operation of a clear whose row and receipt mark are already committed.
 ///
-/// Cancellation permanently ends the business operation. Its authenticated unknown exposure
-/// remains eligible for checked status recovery, and clear alone never releases its pair.
+/// Returns the exit code, or `None` without a writer or a clear row, and the caller must go on.
+/// Cancellation ends the business operation, but does not free its source and sequence for another
+/// payment. Checked recovery can still settle its exposure.
 fn finish_recorded_operation_clear(
     args: &ClearArgs,
     profile_name: &str,
@@ -1811,7 +1497,6 @@ fn finish_recorded_operation_clear(
     ))
 }
 
-/// Locks `audit_writer` and maps mutex poisoning to the audit open refusal envelope.
 fn lock_audit_writer<'a>(
     profile_name: &str,
     audit_writer: &'a std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
@@ -1823,8 +1508,8 @@ fn lock_audit_writer<'a>(
     })
 }
 
-/// Runs a verified audit-history lookup under the lock of `audit_writer` and
-/// passes the guard and the result to `after`.
+/// Runs `lookup` on the verified history and `after` under one lock of the writer, so no other
+/// thread appends in between.
 fn with_guarded_clear_history<T, R>(
     profile_name: &str,
     audit_writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
@@ -1839,7 +1524,6 @@ fn with_guarded_clear_history<T, R>(
     after(&mut guard, found)
 }
 
-/// Checks whether the retained audit history holds a clear row for `envelope_hash`.
 fn clear_row_recorded(
     profile_name: &str,
     audit_writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
@@ -1858,7 +1542,6 @@ fn clear_row_recorded(
     )
 }
 
-/// Builds the refusal envelope for an untimed exposure without `--acknowledge-unbounded`.
 fn unbounded_exposure_refusal(receipt: &SubmissionReceipt) -> Envelope<()> {
     Envelope::<()>::err_raw(
         "submission.unbounded_exposure",
@@ -1873,14 +1556,8 @@ fn unbounded_exposure_refusal(receipt: &SubmissionReceipt) -> Envelope<()> {
     )
 }
 
-/// The `reservation_released` value of this envelope's latest clear row with
-/// the unbounded acknowledgement, or `None` without one, read under one guard
-/// of `audit_writer` up to its verified tip.
-///
-/// # Errors
-///
-/// The refusal envelope for a writer that cannot be locked, and the
-/// verifier's `audit.*` code and message for a history that cannot be read.
+/// The `reservation_released` value of the envelope's latest clear row with the unbounded
+/// acknowledgement, or `None` without one.
 fn unbounded_clear_recorded(
     profile_name: &str,
     audit_writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
@@ -1899,8 +1576,8 @@ fn unbounded_clear_recorded(
     )
 }
 
-/// Reads the reservation the window file holds pending for `envelope_hash`,
-/// or prints the read failure in `output` and returns the exit code.
+/// The hold that the window records for `envelope_hash`. Prints a read failure and returns the exit
+/// code.
 fn open_reservation(
     window: &PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -1922,8 +1599,9 @@ fn open_reservation(
     }
 }
 
-/// Refuses a receipt that names another transaction than `tx_hash`, the one
-/// the window records for its envelope.
+/// Refuses a receipt that names another transaction than the window records for its envelope.
+///
+/// The receipt is not authenticated, so it must not redirect the clear.
 fn check_receipt_transaction(
     receipt: &SubmissionReceipt,
     tx_hash: &str,
@@ -1942,19 +1620,17 @@ fn check_receipt_transaction(
     Ok(())
 }
 
-/// What the clear row records as `evidence`. Neither kind establishes a
-/// chain outcome.
+/// What the clear row records as `evidence`. Neither kind establishes a chain outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClearEvidence {
     /// The accounting disposition the verified window state committed.
     Disposition(ReleaseEvidence),
-    /// The endpoint's answer this run's reconciliation did not record, because
-    /// the receipt of an untimed hold keeps its recorded outcome.
+    /// The endpoint's answer that reconciliation did not record, because the receipt of an untimed
+    /// hold keeps its outcome.
     Answer(ReportedAnswer),
 }
 
 impl ClearEvidence {
-    /// The wire code the clear row carries.
     fn code(self) -> &'static str {
         match self {
             Self::Disposition(evidence) => evidence.code(),
@@ -1963,40 +1639,32 @@ impl ClearEvidence {
     }
 }
 
-/// What the clear does with a reconciled submission.
 #[derive(Debug)]
 enum ClearDecision {
-    /// Clear the receipt. `evidence` describes its accounting disposition or
-    /// the endpoint's unrecorded answer; neither an observation nor
-    /// accounting expiry establishes chain failure.
+    /// Clear the receipt.
     Clear {
-        /// What the clear row records as `evidence`.
+        /// Goes into the clear row. It is an observation, not proof that the transaction failed.
         evidence: Option<ClearEvidence>,
-        /// Whether the operator acknowledged that the untimed bytes can still
-        /// apply after unlinked untimed window entries stop counting.
+        /// The operator accepted that the untimed bytes can still apply after their window entries
+        /// stop counting.
         unbounded_exposure: bool,
     },
-    /// Refuse with this envelope; nothing more changes.
+    /// Refuse with this envelope. Nothing more changes.
     Refuse(Envelope<()>),
 }
 
-/// Which receipt rule marks a clear, by the authenticated hold the clear
-/// acts on.
+/// The receipt states that a clear accepts, chosen by the authenticated hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClearMark {
-    /// An untimed hold: every state but an earlier clear.
+    /// Every state except an earlier clear.
     UntimedHold,
-    /// A bounded hold: the states [`ReceiptStatus::is_operator_clearable`]
-    /// names.
+    /// The states of [`ReceiptStatus::is_operator_clearable`].
     BoundedHold,
-    /// No hold: the states
-    /// [`ReceiptStatus::is_operator_clearable_without_hold`] names.
+    /// The states of [`ReceiptStatus::is_operator_clearable_without_hold`].
     Unheld,
 }
 
 impl ClearMark {
-    /// The rule for a clear of a submission whose authenticated hold is
-    /// `held`.
     fn for_hold(held: Option<&SubmissionHold>) -> Self {
         match held {
             Some(hold) if hold.max_time == 0 => Self::UntimedHold,
@@ -2006,12 +1674,11 @@ impl ClearMark {
     }
 }
 
-/// Whether the operator may clear a receipt in `status` whose authenticated
-/// hold is `held`: any state but an earlier clear under an untimed hold, the
-/// states [`ReceiptStatus::is_operator_clearable`] names under a bounded hold,
-/// and also `Failed` without a hold. A `Failed` status settles nothing on its
-/// own: it can record an unauthenticated endpoint report or an attempt that
-/// was never sent. Without a hold the clear releases no counted exposure.
+/// Whether the operator may clear a receipt in `status`.
+///
+/// `Failed` is clearable without a hold and under an untimed one, but not under a bounded hold.
+/// Without a hold it can record an unauthenticated report or an attempt that was never sent, so it
+/// settles nothing, and no counted exposure is released.
 fn clearable(status: &ReceiptStatus, held: Option<&SubmissionHold>) -> bool {
     match ClearMark::for_hold(held) {
         ClearMark::UntimedHold => status.is_clearable_with_unbounded_hold(),
@@ -2029,15 +1696,12 @@ enum OpenBound {
     Until(NonZeroU64),
 }
 
-/// The open bound of a submission at `now_ms`; `None` for an unsent one, after
-/// the bound, and for an untimed receipt of an unprotected exposure that the
-/// window does not record.
+/// The open bound of a submission, or `None` when no bound holds the clear back.
 ///
-/// The bound of the hold comes first, then `recorded_max_time`, the one the
-/// window recorded when the transaction was selected. Both count as sent even
-/// if the receipt lacks the mark, and a zero needs the second flag on every
-/// network. Only without them do the bound and the sent mark of the receipt
-/// decide.
+/// The bound of the hold decides, then `recorded_max_time`. A submission with one of them counts as
+/// sent, even when its receipt lacks the mark, and a zero needs the second flag on every network.
+/// Only without them does a receipt with the sent mark decide, and its zero counts for a protected
+/// exposure only.
 fn open_bound(
     receipt: Option<&SubmissionReceipt>,
     held: Option<&SubmissionHold>,
@@ -2086,13 +1750,12 @@ fn ended_by_accounting_expiry(
         && verified_decision.is_some_and(|decision_id| carries_projection(receipt, decision_id))
 }
 
-/// Whether a transaction with the bound `max_time`, in Unix seconds, can still
-/// apply at `now_ms`. The bound itself is included.
+/// Whether a transaction bounded by `max_time`, in Unix seconds, can still apply. The bound itself
+/// is included.
 fn bound_is_open(max_time: NonZeroU64, now_ms: u64) -> bool {
     now_ms / 1_000 <= max_time.get()
 }
 
-/// The refusal for a transaction whose time bound is open.
 fn open_bound_refusal(
     resolved: &ResolvedProfileName,
     tx_hash: &str,
@@ -2111,7 +1774,6 @@ fn open_bound_refusal(
     )
 }
 
-/// Refuses a second clear on a submission already cleared by an operator.
 fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
     Envelope::<()>::err_raw(
         "submission.not_clearable",
@@ -2122,27 +1784,16 @@ fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
     )
 }
 
-/// Applies the decision table to the receipt as reconciliation left it.
+/// Decides about the clear from the records as reconciliation left them.
 ///
-/// `held_now` is the reservation the window holds for the submission after
-/// reconciliation, and `now_ms` the host clock.
+/// No reported answer closes the exposure of an untimed hold. Once the endpoint has answered and
+/// the receipt agrees with the reconciliation, `acknowledge_unbounded` decides.
 ///
-/// An untimed held reservation is decided on the operator's acknowledgements
-/// alone once the receipt and its reconciliation agree: a reported success or
-/// failure, an accounting observation, and a missing transaction all leave its
-/// exposure open. A receipt that keeps its recorded outcome carries
-/// the endpoint's unrecorded answer into the clear row as `evidence`.
+/// `verified_decision` is the accounting-expiry decision in the verified window. Only that decision
+/// makes `submission.accounting_expired` the evidence of the clear row. A release code on the
+/// receipt alone is display data.
 ///
-/// An orphan's receipt restored under the retention rule is `Ambiguous`
-/// without evidence, so it is cleared with an unknown outcome.
-///
-/// `verified_decision` is the accounting-expiry decision the verified window
-/// state holds for the submission. Only that decision, projected onto the
-/// receipt, makes the clear row's evidence `submission.accounting_expired`; a
-/// release code on the receipt alone is display data and no evidence.
-///
-/// [`open_bound`] selects the time bound from the hold, the bound recorded when
-/// the transaction was selected, and the receipt.
+/// The bound comes from [`open_bound`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the decision reads the receipt, its reconciliation, and the authenticated records"
@@ -2158,8 +1809,6 @@ fn clear_decision(
     recorded_max_time: Option<u64>,
     acknowledge_unbounded: bool,
 ) -> ClearDecision {
-    // A terminal receipt report is not operator-clearable under a bounded hold,
-    // and a receipt already cleared by an operator is never clearable again.
     if !clearable(&receipt.status, held_now) {
         return ClearDecision::Refuse(
             if matches!(receipt.status, ReceiptStatus::ClearedByOperator) {
@@ -2184,8 +1833,8 @@ fn clear_decision(
             ),
         ));
     }
-    // The receipt must carry the projection of every authenticated decision:
-    // the one this run committed and the one the verified window state holds.
+    // The receipt must carry the accounting decision that this run committed and the one that the
+    // window holds.
     if report.settled.iter().any(|settled| {
         settled.envelope_hash == receipt.envelope_hash
             && (!carries_projection(receipt, &settled.decision_id)
@@ -2205,8 +1854,7 @@ fn clear_decision(
             ),
         ));
     }
-    // The clear row records an accounting expiry as the disposition; it creates
-    // no definitive chain outcome row.
+    // An accounting expiry is a disposition, not a chain outcome.
     if ended_by_accounting_expiry(receipt, held_now, verified_decision) {
         return ClearDecision::Clear {
             evidence: Some(ClearEvidence::Disposition(
@@ -2215,8 +1863,7 @@ fn clear_decision(
             unbounded_exposure: false,
         };
     }
-    // A reservation the endpoint could not answer for stood: nothing about
-    // the transaction was established, so nothing is cleared on it.
+    // The endpoint did not answer and the submission stayed pending, so nothing was established.
     if report.kept_pending > 0
         && let Some(failure) = &report.endpoint_failure
     {
@@ -2245,8 +1892,7 @@ fn clear_decision(
         Some(OpenBound::Until(max_time)) => {
             ClearDecision::Refuse(open_bound_refusal(resolved, &receipt.tx_hash, max_time))
         }
-        // The outcome is unknown and nothing more can establish it: the
-        // operator's acknowledgement decides.
+        // The outcome stays unknown, so the operator's acknowledgement decides.
         None => ClearDecision::Clear {
             evidence: None,
             unbounded_exposure: false,
@@ -2254,22 +1900,19 @@ fn clear_decision(
     }
 }
 
-/// The oracle reports that refuse a clear, by the submission's
-/// authenticated hold. The endpoint's own answer is refused on the same
-/// terms.
+/// The reported answers that refuse a clear, chosen by the authenticated hold. The primary and the
+/// oracle are held to the same rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OracleVeto {
-    /// An untimed hold: no report settles its exposure.
+    /// Untimed hold: no report settles its exposure.
     Nothing,
-    /// No hold: a `FAILED` report is unauthenticated and settles nothing,
-    /// so only `SUCCESS` refuses.
+    /// No hold: `FAILED` is unauthenticated and settles nothing.
     Success,
-    /// A bounded hold: `SUCCESS` and `FAILED` both refuse the clear.
+    /// Bounded hold: reconciliation owns both answers.
     SuccessAndFailure,
 }
 
 impl OracleVeto {
-    /// Whether the oracle's `status` refuses the clear.
     fn refuses(self, status: &str) -> bool {
         match self {
             Self::Nothing => false,
@@ -2279,22 +1922,15 @@ impl OracleVeto {
     }
 }
 
-/// Checks that the oracle serves the actual chain of the selected exposure's
-/// `requirements` under their protocol rule, and asks it what became of
-/// `tx_hash`, both reads bounded by `deadline`. Only this check asks the
-/// oracle: the legacy reconciliation pass that follows sends no chain request
-/// for a protected exposure.
+/// Checks that the oracle serves the exposure's chain, then asks it about `tx_hash`.
+///
+/// `NOT_FOUND` refuses nothing.
 ///
 /// # Errors
 ///
-/// The refusal of the clear. An oracle identity that is read and names
-/// another network or an unsupported protocol gives evidence against the
-/// clear: `submission.not_clearable`. So does a transaction status `veto`
-/// refuses. An identity or transaction read that fails in transport or does
-/// not answer by `deadline` is an unreachable endpoint and keeps its cause:
-/// `network.rpc_unreachable`. An HTTP 401 or 403 answer to either read keeps
-/// `network.rpc_credential_refused`. A `NOT_FOUND` from the oracle refuses
-/// nothing: the acknowledgement and reconciliation decide.
+/// - `submission.not_clearable` when the oracle names another network or an unsupported protocol,
+///   or gives an answer that `veto` refuses.
+/// - The network code of a read that fails, or `network.rpc_unreachable` when `deadline` passes.
 async fn oracle_precheck(
     oracle: &stellar_agent_network::StellarRpcClient,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -2374,11 +2010,8 @@ async fn oracle_precheck(
     Ok(())
 }
 
-/// The refusal of a clear whose read of the primary endpoint failed.
-///
-/// A refused credential keeps `network.rpc_credential_refused`, as
-/// [`oracle_precheck`] reports it. Every other failure is
-/// `submission.not_clearable`, with `failure` before the cause.
+/// The refusal of a clear whose read of the primary endpoint failed. A refused credential keeps its
+/// own code, as in [`oracle_precheck`].
 fn primary_read_refusal(
     failure: &str,
     error: &stellar_agent_core::error::WalletError,
@@ -2390,9 +2023,7 @@ fn primary_read_refusal(
     }
 }
 
-/// The refusal for a submission the chain answered for, as `source` (the
-/// endpoint, the oracle, or the reconciliation that recorded the answer)
-/// reported it.
+/// The refusal when `source` (the endpoint, the oracle or the reconciliation) knows the outcome.
 fn settled_by_reconciliation(
     source: &str,
     answer: &str,
@@ -2409,21 +2040,11 @@ fn settled_by_reconciliation(
     )
 }
 
-/// The refusal without `--acknowledge`, naming the next step computed from
-/// the record without reconciling.
+/// The refusal without `--acknowledge`, which names the next step.
 ///
-/// [`open_bound`] and [`ended_by_accounting_expiry`] select the step, as they
-/// do in [`clear_decision`]. An untimed exposure needs both acknowledgement
-/// flags. A submission whose time bound is open on the host clock waits or goes
-/// to `tx status`, whatever its receipt records and also without a receipt.
-/// Every other record needs `--acknowledge`, and so does one whose hold a
-/// verified accounting expiry ended. `verified_decision` is the accounting
-/// expiry the verified window state holds. `releases` states whether
-/// the clear would stop counting at least one window entry. An untimed
-/// hold whose clear releases nothing, such as one of bound signed-intent
-/// bookkeeping or total-budget rows alone, leaves retained charges: the
-/// linked bookkeeping carries no charge, and the signed intent's charges and
-/// total-budget debits remain.
+/// This is a preview: it uses the bound rule of [`clear_decision`] on the records before the
+/// reconciliation. The clear checks the bound again on the reconciled records, and that check
+/// decides. `releases` says whether the clear would stop counting at least one window entry.
 #[allow(
     clippy::too_many_arguments,
     reason = "the next step reads the receipt, the hold, and the authenticated records"

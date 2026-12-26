@@ -35,21 +35,13 @@ sha2 = { workspace = true, optional = true }
 stellar-baselib = { workspace = true, optional = true }
 stellar-rpc-client = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
-
-# In-memory mock keyring store; full rationale in `src/keyring_mock.rs`.
 keyring-core = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# The error code of an unsupported address family, which tells the loopback
-# forwarder that the host has no IPv6 loopback, and the flag and error code of
-# a FIFO open that does not wait.
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Serialises tests that touch process-global state (the keyring default store
-# and the tracing subscriber).
 serial_test = { workspace = true }
-# Drives the wiremock responder self-test over HTTP (rustls/ring; no OpenSSL).
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net", "time", "test-util"] }
 

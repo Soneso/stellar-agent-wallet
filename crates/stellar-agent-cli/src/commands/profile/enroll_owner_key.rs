@@ -1,47 +1,12 @@
-//! `stellar-agent profile enroll-owner-key`: enroll the policy-file owner
-//! ed25519 PUBLIC key into the profile's owner keyring entry.
+//! `profile enroll-owner-key`: stores the public key that policy files are
+//! verified against.
 //!
-//! The V1 policy engine verifies every policy file against the owner public key
-//! it reads from the keyring entry `stellar-agent-owner-<profile>` / `"default"`
-//! (see `fetch_owner_pubkey_from_keyring` in `stellar-agent-mcp` and
-//! `build_v1_policy_engine` in this crate).  The stored value is the public
-//! key's G-strkey. A G-strkey decodes as URL-safe base64 to 42 bytes, so no
-//! 32-byte symmetric-key loader accepts it. Owner readers refuse older base64
-//! entries until the owner public key is enrolled again.
+//! Whoever can sign a policy can authorize every action that a policy can
+//! allow. The wallet therefore stores the public key only, and the owner keeps
+//! the secret key elsewhere. `profile sign-policy` reads it for one signature.
 //!
-//! # Why the online agent holds only the public key
-//!
-//! The owner key is the root of trust for policy: a party that can sign a
-//! policy file can authorise any action the policy permits.  The always-online
-//! agent therefore holds ONLY the public key (enough to verify), never the
-//! seed.  The operator keeps the seed offline and signs policy files with
-//! `stellar-agent profile sign-policy`, which reads the seed from an
-//! environment variable at sign time and never persists it.
-//!
-//! This command reads the operator's owner `S...` strkey from a named
-//! environment variable through the shared mlock-protected ceremony, derives
-//! the public address, and stores the PUBLIC key at the profile's owner
-//! coordinate.  The seed is never printed, logged, returned, or written to the
-//! keyring.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "enrolled": true,
-//!     "owner_address": "G...",
-//!     "keyring_service": "stellar-agent-owner-default",
-//!     "keyring_account": "default",
-//!     "replaced": false
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
+//! The stored form is a G-strkey. It decodes as base64 to 42 bytes, so no
+//! loader of a 32-byte HMAC key accepts this public value as a secret.
 
 use clap::Args;
 use serde::Serialize;
@@ -70,7 +35,6 @@ use crate::common::{render, resolve_profile_name};
 use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::{check_expected_address, probe_keyring_entry};
 
-/// Arguments for `stellar-agent profile enroll-owner-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct EnrollOwnerKeyArgs {
@@ -87,26 +51,18 @@ pub(crate) struct EnrollOwnerKeyArgs {
     pub(crate) force: bool,
 }
 
-/// Success payload for the `enroll-owner-key` envelope.
 #[derive(Debug, Serialize)]
 struct EnrollOwnerKeyData {
-    /// Name of the profile whose owner key was enrolled.
     profile: String,
-    /// Always `true` on success.
     enrolled: bool,
-    /// The G-strkey the enrolled owner key derives to.
     owner_address: String,
-    /// Keyring service coordinate the public key was written to.
     keyring_service: String,
-    /// Keyring account coordinate the public key was written to (the literal
-    /// `"default"`; the owner coordinate is not account-as-identity).
     keyring_account: String,
-    /// `true` when an existing owner key was replaced (`--force`).
+    /// Whether an earlier entry was replaced.
     ///
-    /// The replaced value is deliberately NOT decoded or reported: the legacy
-    /// `rotate-owner-key` stored the owner SEED at this coordinate in the same
-    /// base64 encoding, so rendering the stored bytes as an address could print
-    /// the private key. `replaced` alone conveys that a prior entry existed.
+    /// The earlier value is not decoded or reported. Older versions stored the
+    /// owner's seed at this coordinate in base64, so an address made from those
+    /// bytes could print the secret key.
     replaced: bool,
 }
 
@@ -118,23 +74,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `stellar-agent profile enroll-owner-key`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(crate) async fn run(args: &EnrollOwnerKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Testable core of [`run`] with the profile loader and platform-keyring
-/// initialiser injected.
+/// Stores the public key of the owner's seed.
 ///
-/// Production callers use [`run`]; tests substitute an in-memory profile and a
-/// spy initialiser so the enrollment path can be exercised against a mock
-/// keyring store without touching the OS keychain.
+/// The seed is never printed, logged, returned or written to the keyring.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &EnrollOwnerKeyArgs,
     load_profile: LoadProfile,
@@ -144,14 +90,11 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved.name.clone();
 
-    // Load and reconcile before deriving the candidate or initializing storage.
-    // Reconciled in the CALLER of the injected loader: several test closures
-    // ignore the name they are handed, so a check placed inside one would be
-    // bypassed by every test that supplies it.
+    // The check stands here and not in the injected loader, because a test
+    // loader that ignores the name would skip it.
     let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -161,12 +104,8 @@ where
         }
     };
 
-    // Reconciliation binds this name to the owner's canonical service.
     let owner_coord = KeyringEntryRef::default_owner_key(&profile_name);
 
-    // ── Derive the owner public key from the env S-strkey ─────────────────────
-    // Reuses the shared mlock-protected env-seed ceremony; the seed never leaves
-    // the ceremony's Zeroizing wrappers and only the derived public key is kept.
     let owner_pubkey = match resolve_software_signer_from_env(
         &args.secret_env,
         "profile-enroll-owner-key",
@@ -182,7 +121,6 @@ where
     };
     let owner_address = owner_pubkey.to_string().to_string();
 
-    // ── Optional --expected-address guard (no write on mismatch) ──────────────
     if let Err(envelope) = check_expected_address(
         "enroll_owner_key",
         args.expected_address.as_deref(),
@@ -198,13 +136,9 @@ where
         return 1;
     }
 
-    // ── Overwrite protection ──────────────────────────────────────────────────
-    // Probe for existence only. The stored value is NOT decoded or rendered:
-    // the legacy rotate-owner-key wrote the owner SEED here in the same
-    // base64 encoding, and a curve-point check cannot distinguish a seed
-    // from a public key (~half of random seeds are valid points), so
-    // decoding could leak the private key. `--force` gating needs only the
-    // boolean.
+    // Test for presence only. The entry can hold a seed that an older version
+    // stored in base64. A curve check does not tell a seed from a public key,
+    // because about half of all seeds pass it.
     let (entry, existing_present) = match probe_keyring_entry(
         &owner_coord,
         |existing| drop(Zeroizing::new(DiscardedOwnerValue(existing))),
@@ -230,8 +164,8 @@ where
         return 1;
     }
 
-    // Hold every pin lock through the owner write so a concurrent load cannot
-    // change the owner that authorizes this enrollment.
+    // Hold every pin lock across the write, so that no policy load changes the
+    // owner who authorizes this enrollment.
     let rotation_locks = match authorize_owner_write(&profile, &profile_name, &owner_pubkey.0) {
         Ok(locks) => locks,
         Err(refusal) => {
@@ -240,10 +174,6 @@ where
         }
     };
 
-    // ── Write the PUBLIC key to the owner coordinate as its G-strkey ──────────
-    // A G-strkey decodes as URL-safe base64 to 42 bytes, so no 32-byte
-    // symmetric-key loader accepts this entry. Every owner reader decodes it.
-    // Wrap in Zeroizing for uniformity though the public key is non-secret.
     let encoded: Zeroizing<String> = Zeroizing::new(
         stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_pubkey.0),
     );
@@ -253,9 +183,6 @@ where
     }
     if let Err(e) = entry.set_password(&encoded) {
         tracing::debug!("enroll-owner-key: set_password failed");
-        // Classify the write failure: a non-interactive Windows session must
-        // surface as auth.keyring_interactive_session_required, not "not
-        // found".
         render::render_json(&Envelope::<()>::err(
             &stellar_agent_network::keyring::map_keyring_operation_error(
                 &e,
@@ -279,8 +206,8 @@ where
         &request_id,
     );
 
-    // Info-level log omits the address and coordinate to avoid leaking operator
-    // topology; the JSON envelope carries the full detail.
+    // The log line names no address and no coordinate, so that a log does not
+    // show how the operator arranges the keys. The envelope names both.
     tracing::info!("owner key enrolled for profile '{profile_name}'");
     render::render_json(&Envelope::ok(EnrollOwnerKeyData {
         profile: profile_name.clone(),
@@ -293,33 +220,29 @@ where
     0
 }
 
-/// Authorizes the owner entry write of an installation that holds owner
-/// continuity records and returns every pin lock to hold across it. An
-/// installation without continuity records returns an empty vector.
+/// Decides whether `new_owner` may become the owner, and returns the locks to
+/// hold until the entry is written.
 ///
-/// The records are the enablement nonce and the policy pin. The profile's
-/// configured window-state entry is checked when it holds either one. Its
-/// default entry `stellar-agent-policy-window-<profile>` / `default`, when it
-/// differs, is checked when it holds a nonce, whatever chain the profile file
-/// names: a nonce exists only after `profile enable-protections` (alias
-/// `enable-mainnet`), and a protected profile cannot move its window-state
-/// entry, so an edit of the chain or of the window-state entry in the profile
-/// file does not hide the records of an enabled installation. A pin alone at
-/// that default entry is left to the pin rule of the next load there. Each
-/// checked coordinate must hold a present pin. The pinned owner may always be
-/// written back; any other key needs the installed policy signed by that key
-/// with a valid statement from the pinned owner. A missing owner entry is no
-/// exception.
+/// A policy pin or an enablement nonce shows that an owner is established. That
+/// owner may be written back. Another key needs the installed policy, signed by
+/// that key, with a valid statement of the pinned owner. A missing owner entry
+/// is no exception: a deleted entry would otherwise open the way for a new
+/// owner.
+///
+/// The records are looked up at the window-state coordinate of the profile, and
+/// a nonce also at the default coordinate. An edit of the chain or of that
+/// coordinate in the profile file therefore does not hide an enabled
+/// installation.
+///
+/// A profile without such records gets an empty vector and may enroll any key.
 ///
 /// # Errors
 ///
-/// The refusal envelope: `enroll_owner_key.rotation_statement_required` for
-/// an absent or invalid statement or a policy the key does not sign,
-/// `policy.pin_absent` naming a missing lock file or a missing pin, and the
-/// own code of every other cause, such as `policy.state_lock_busy`,
-/// `policy.state_lock_io`, `policy.pin_unusable`,
-/// `profile.protections_enablement_invalid` for an unreadable nonce entry, or
-/// `policy.sequence_rollback`.
+/// - `enroll_owner_key.rotation_statement_required` when the statement or the
+///   signature of the new owner is missing or invalid.
+/// - `policy.pin_absent` when the pin or its lock file is missing.
+/// - The code of the cause for a busy lock, an unreadable record or a policy
+///   that does not load.
 fn authorize_owner_write(
     profile: &Profile,
     profile_name: &str,
@@ -342,9 +265,8 @@ fn authorize_owner_write(
         scoped.policy_window_state_key_id = coordinate;
         let nonce = has_enablement_nonce(&scoped)
             .map_err(|error| Envelope::<()>::err(&WalletError::from(error)))?;
-        // A pin alone selects only the configured coordinate: the pin rule
-        // guards it on the next load there. At a distinct default coordinate
-        // only a nonce selects, and its pin entry is read only then.
+        // A pin alone at the default coordinate is left to the next policy load
+        // there, which checks it.
         let pin = if is_configured || nonce {
             pin::entry_present(&scoped.policy_window_state_key_id)
                 .map_err(|e| policy_refusal(PolicyError::from(e)))?
@@ -352,9 +274,8 @@ fn authorize_owner_write(
             false
         };
         if nonce || pin {
-            // Each entry has its own lock and the owner write runs under every guard.
-            // Two spellings of one entry answer one lock file, and the guard is not
-            // reentrant, so the later acquisition replaces the earlier guard.
+            // Two spellings of one entry share a lock file, and the lock is not
+            // reentrant. Release the earlier guard first.
             let lock = window_lock_path(&window, &scoped.policy_window_state_key_id);
             held.retain(|guard: &WindowStoreLock| guard.path() != lock);
             held.push(authorize_at(&scoped, profile_name, new_owner, nonce, pin)?);
@@ -363,10 +284,8 @@ fn authorize_owner_write(
     Ok(held)
 }
 
-/// The refusal envelope of a policy error in [`authorize_owner_write`]: the
-/// statement and signature causes as
-/// `enroll_owner_key.rotation_statement_required`, every other cause with its
-/// own code.
+/// Builds the refusal of [`authorize_owner_write`]. The causes that a policy
+/// with an owner statement repairs share one code.
 fn policy_refusal(error: stellar_agent_core::policy::PolicyError) -> Envelope<()> {
     use stellar_agent_core::policy::PolicyError;
     match error {
@@ -386,9 +305,10 @@ fn policy_refusal(error: stellar_agent_core::policy::PolicyError) -> Envelope<()
     }
 }
 
-/// Applies the enabled-installation rules at the window-state coordinate of
-/// `scoped`, which holds an enablement nonce (`nonce`) or a pin entry
-/// (`pin`), and returns the lock the pin was read under.
+/// Applies the owner rules at the window-state coordinate of `scoped` and
+/// returns the lock under which the pin was read.
+///
+/// `nonce` and `pin` tell which record exists there. One of them must be true.
 fn authorize_at(
     scoped: &Profile,
     profile_name: &str,
@@ -477,7 +397,8 @@ fn authorize_at(
     Ok(lock)
 }
 
-/// Clears historical owner bytes, including spare capacity, before release.
+/// An earlier owner entry, which can be a seed. Clearing covers the spare
+/// capacity of the string as well.
 struct DiscardedOwnerValue(String);
 
 impl zeroize::Zeroize for DiscardedOwnerValue {
@@ -495,10 +416,6 @@ impl zeroize::Zeroize for DiscardedOwnerValue {
 thread_local! {
     static OWNER_VALUE_ZEROIZED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

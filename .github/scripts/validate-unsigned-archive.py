@@ -8,8 +8,8 @@ content is untrusted. The archive must be an uncompressed tar holding exactly
 two regular-file members named ``stellar-agent`` and ``stellar-agent-mcp``.
 Each member must be a thin 64-bit Mach-O executable for ``<arch>``
 (``arm64`` or ``x86_64``), and the two complete members must hold equal bytes,
-because the build copies one executable to the second name. The script
-refuses a fat binary, and it refuses a damaged tar before it writes anything. It writes the members into
+because the build copies one executable to the second name. The script checks
+the archive before it writes anything. It writes the members into
 ``<out-dir>``, which must not exist yet, with mode 0755. It executes nothing
 and does not use tarfile's own extraction, so member paths, links, and owners
 never reach the file system.

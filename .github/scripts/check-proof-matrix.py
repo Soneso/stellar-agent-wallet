@@ -5,35 +5,20 @@ Usage: check-proof-matrix.py --configuration feature-off|feature-on
            [--workspace] [--complete] [--listing-file F]
 
 The matrix is proof-matrix.toml beside this script. It names the value tools
-of MCP and the CLI as rows, the testnet-only value tools as excluded entries
-with their mainnet refusal tests, the claims the release proves, the changes
-that deliver a pending claim, and one cell per claim and set of rows.
-
-The check reads the test executables of the build, each with its package,
-target kind and target name, from ``cargo --color never test <selection>
-<features> --lib --bins --tests --no-run --message-format json``, and runs
-each executable with ``--list --format terse``, then again with
-``--ignored``, under the dynamic library search path cargo gives a test it
-runs. The selection is ``--workspace`` with that flag, else one
-``-p`` per package the refs name, with the features those packages declare.
-The features of each configuration equal the shard test steps of the CI
-workflow, so the build compiles nothing the test step did not.
+as rows, the claims the release proves, and the tests of each cell. The check
+builds the test executables with cargo and reads their test lists, of the
+whole workspace with ``--workspace`` and else of the packages the refs name.
 ``--listing-file`` names a JSON listing instead: an array of objects with
 ``package``, ``kind`` (the target kinds cargo reports), ``name``, ``list`` and
-``ignored`` (the output of the two runs).
-
-A ref's target resolves within its package: ``lib`` is the package's library
-target, ``bin:<name>`` a binary target and ``test:<name>`` an integration
-test target. A ``-`` in a package or target name reads ``_``.
+``ignored`` (the output of the two list runs).
 
 The check refuses:
 - missing or empty row, claim, or cell arrays, and a requested configuration
   without an applicable claim/row pair; optional arrays may be empty;
 - an empty package reference set before Cargo listing unless --workspace or
   --listing-file was supplied;
-- a listing without an executable or without a test, an entry that is not
-  an object of strings, and an executable whose target kind is neither a
-  library, a binary nor a test;
+- a listing without an executable or without a test, an entry with a missing
+  or mistyped field, and an executable that is no library, binary or test;
 - a ref of this build whose package has no such target, a target listed more
   than once, a target that does not hold the test, and a ref of this build
   the ignored list holds;

@@ -1,13 +1,18 @@
-//! Marked directories for isolated wallet storage.
+//! Marked directories that a test build of the wallet accepts as storage.
+//!
+//! With its `test-helpers` feature, `stellar-agent-core` uses a directory as
+//! wallet storage only when it holds the file [`MARKER`]. A test that forgets its
+//! sandbox therefore fails and does not reach the real wallet folder.
 
 use std::path::Path;
 
-/// Failure to prepare isolated fixture storage.
+/// The reason why a directory was not marked.
 #[derive(Debug)]
 pub enum SandboxError {
-    /// The requested directory is outside the permitted fixture roots.
+    /// The path is relative, resolves to a place outside the allowed roots, or
+    /// has a marker that is a symbolic link.
     OutsideAllowedRoot,
-    /// The fixture directory or marker could not be prepared.
+    /// A file system operation failed.
     Io(std::io::Error),
 }
 
@@ -36,7 +41,8 @@ impl From<SandboxError> for std::io::Error {
     }
 }
 
-// Resolve existing ancestors before creating anything, including links and `..`.
+// Resolves the existing part of `path` first, so that `mark_sandbox` checks the
+// real destination before it creates anything.
 fn resolved_destination(path: &Path) -> std::io::Result<std::path::PathBuf> {
     match path.canonicalize() {
         Ok(path) => Ok(path),
@@ -51,24 +57,36 @@ fn resolved_destination(path: &Path) -> std::io::Result<std::path::PathBuf> {
     }
 }
 
-/// The metadata file that identifies an isolated fixture directory.
+/// The name of the empty file that marks a directory as test storage.
 pub const MARKER: &str = ".stellar-agent-test-sandbox";
 
-/// The documented Linux wallet suffix, for assertions about displayed paths.
+/// The Linux wallet folder as the documentation writes it, below the home
+/// directory and with a line break at the end.
 pub const LINUX_WALLET_SUFFIX: &str = include_str!("../docs/linux-wallet-suffix.txt");
 
-/// The documented macOS wallet suffix, for assertions about displayed paths.
+/// The name of the macOS wallet folder as the documentation writes it, with a
+/// line break at the end.
 pub const MACOS_WALLET_SUFFIX: &str = include_str!("../docs/macos-wallet-suffix.txt");
 
-/// The documented wallet directory component, for assertions about displayed paths.
+/// The text that both folder names contain, with a line break at the end.
 pub const WALLET_DIRECTORY_COMPONENT: &str = include_str!("../docs/wallet-directory-component.txt");
 
-/// Marks a fixture directory as isolated wallet storage.
+/// Marks a directory as wallet storage for tests, and creates it if it is absent.
+///
+/// Other files in an existing directory stay. Allowed are places below the
+/// system's temporary directory and below the `target` directory of the
+/// workspace. Symbolic links are resolved first, so none leads outside.
+///
+/// The temporary directory does not count when it is the root of the file system
+/// or contains `HOME`. Otherwise `TMPDIR` could allow a mark on the real wallet
+/// folder.
 ///
 /// # Errors
-/// Returns [`SandboxError::OutsideAllowedRoot`] outside the system temporary
-/// directory or workspace target directory, or an I/O error during setup.
-/// A temporary root at the filesystem root or containing HOME is not permitted.
+///
+/// - [`SandboxError::OutsideAllowedRoot`] when the path is not allowed. Nothing is
+///   created then.
+/// - [`SandboxError::Io`] when a path cannot be resolved or the marker cannot be
+///   written.
 pub fn mark_sandbox(path: &Path) -> Result<(), SandboxError> {
     mark_sandbox_with_target(
         path,
@@ -105,10 +123,15 @@ fn mark_sandbox_with_target(path: &Path, target: &Path) -> Result<(), SandboxErr
     Ok(std::fs::write(marker, b"")?)
 }
 
-/// Refuses an executable without the storage isolation marker.
+/// Refuses an executable that lacks the text of the isolation refusals.
+///
+/// Call it before a test starts a wallet binary: a normally built one ignores
+/// `STELLAR_AGENT_HOME` and writes to the real wallet folder. See
+/// [`isolated_executable`] for the limit of this check.
 ///
 /// # Errors
-/// Returns an I/O error when the executable is unreadable or lacks isolation.
+///
+/// Returns an error when the file cannot be read or lacks that text.
 pub fn require_isolated_executable(path: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     if isolated_executable(&bytes) {
@@ -120,33 +143,47 @@ pub fn require_isolated_executable(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Reports whether executable bytes contain the storage isolation marker.
+/// Whether the bytes of an executable contain the text of the isolation
+/// refusals.
+///
+/// `stellar-agent-core` and `stellar-agent-network` compile that text in only
+/// with `test-helpers`. This crate contains it too, so a binary that links this
+/// crate can pass without an isolated core. A build with `live-platform-keyring`
+/// passes as well, and it can open the real keyring when a test asks for it.
 #[must_use]
 pub fn isolated_executable(bytes: &[u8]) -> bool {
     const MARKER: &[u8] = b"STELLAR_AGENT_TEST_STORAGE_ISOLATED";
     bytes.windows(MARKER.len()).any(|window| window == MARKER)
 }
 
-/// A marked directory retained for the lifetime of its owner.
+/// A marked temporary directory that is deleted when it drops.
+///
+/// Drop every [`StellarAgentHomeGuard`](crate::env_guard::StellarAgentHomeGuard)
+/// on it and end every child process that uses it before that.
 #[cfg(feature = "test-helpers")]
 pub struct StateSandbox(tempfile::TempDir);
 
 #[cfg(feature = "test-helpers")]
 impl StateSandbox {
-    /// Creates a marked canonical temporary directory independently of the compile host.
+    /// Creates the directory in the system's temporary directory.
+    ///
+    /// Use it in a test that can run on a machine without the workspace.
     ///
     /// # Errors
-    /// Returns an I/O error when the directory or marker cannot be created.
+    ///
+    /// Returns an error when the directory or its marker cannot be created.
     pub fn temporary() -> std::io::Result<Self> {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
         mark_sandbox(dir.path())?;
         Ok(Self(dir))
     }
 
-    /// Creates a marked directory below the workspace target directory.
+    /// Creates the directory in the `target` directory of the workspace, at the
+    /// path that was known when this crate was compiled.
     ///
     /// # Errors
-    /// Returns an I/O error when the directory or marker cannot be created.
+    ///
+    /// Returns an error when the directory or its marker cannot be created.
     pub fn new() -> std::io::Result<Self> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/test-sandboxes");
         std::fs::create_dir_all(&root)?;
@@ -155,7 +192,7 @@ impl StateSandbox {
         Ok(Self(dir))
     }
 
-    /// Returns the fixture directory.
+    /// The canonical path of the directory.
     #[must_use]
     pub fn path(&self) -> &Path {
         self.0.path()
@@ -374,7 +411,8 @@ mod tests {
             .canonicalize()
             .unwrap();
         let temporary = tempfile::tempdir_in(target).unwrap();
-        // Distinguish the target allowance even when TMPDIR is below target.
+        // `TMPDIR` can lie below `target`, so the test moves it elsewhere to
+        // check the `target` root alone.
         let system = tempfile::tempdir().unwrap();
         let _tmp = crate::env_guard::ScopedEnvVar::new("TMPDIR", Some(system.path().as_os_str()));
         mark_sandbox(temporary.path()).unwrap();

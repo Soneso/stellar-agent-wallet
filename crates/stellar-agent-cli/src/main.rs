@@ -1,16 +1,7 @@
-//! CLI binary for the Stellar agent wallet.
+//! The `stellar-agent` binary: the CLI of the Stellar agent wallet and, in the server role, its MCP
+//! server.
 //!
-//! Installed as `stellar-agent` on PATH; discovered as `stellar agent ...` by
-//! the incumbent `stellar-cli` via the external-binary plugin convention.
-//!
-//! # Subcommands
-//!
-//! Run `stellar-agent --help` for the current authoritative subcommand list.
-//!
-//! # Non-goals
-//!
-//! - Command-line parsing internals: see `crate::commands` submodules.
-//! - Rendering internals: see `crate::render` submodules.
+//! `stellar-cli` finds the binary on `PATH` and offers it as `stellar agent`.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -39,9 +30,9 @@ use stellar_agent_core::observability;
 
 use crate::common::resolve_profile_name;
 
-/// Version value clap prints after the binary name: the package version, then
-/// core's build-state marker on its own line. Built once at runtime because
-/// clap takes a `&'static str` and `concat!` accepts only literals.
+/// The package version, then core's mainnet-write marker on its own line.
+///
+/// Built at run time because `concat!` accepts only literals.
 static VERSION: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{}\n{}",
@@ -238,19 +229,12 @@ enum Commands {
 }
 
 impl Commands {
-    /// The profile name the selected subcommand operates on, before the
-    /// environment-variable and `"default"` fall-through.
+    /// The profile name given to the subcommand: `--profile` or a positional name.
     ///
-    /// `Some(name)` is a name the subcommand itself will use: an explicit
-    /// `--profile` or a positional `<NAME>`. `None` means the subcommand
-    /// supplied nothing, so [`resolve_profile_name`] falls through as the
-    /// subcommand does. `balances` and `fees stats` stop before `"default"` and
-    /// load no profile then, and `friendbot` never loads one; the advisory
-    /// still looks for `"default"`.
-    ///
-    /// Feeding this to [`resolve_profile_name`] is what makes the startup
-    /// advisory's profile equal the one the command loads: both sides consume
-    /// the same parsed value through the same resolver.
+    /// The startup advisory resolves this value with [`resolve_profile_name`], as a command with a
+    /// profile does. On `None` it falls back to the environment variable, then to `"default"`. It
+    /// does so also for `balances` and `fees stats`, whose reads never fall back to `"default"`, and
+    /// for `friendbot`, which uses no profile.
     fn profile_flag(&self) -> Option<&str> {
         match self {
             Self::Mcp(_) => None,
@@ -272,23 +256,17 @@ impl Commands {
             Self::Toolsets(a) => a.profile_flag(),
             Self::SmartAccount(a) => a.profile_flag(),
             Self::Balances(a) => a.profile.as_deref(),
-            // No profile selector: `friendbot` funds an account through a
-            // funding endpoint.
             Self::Friendbot(_) => None,
         }
     }
 }
 
-/// Stack size of the thread that runs the body of either role.
+/// Stack size in bytes of the thread that runs the body of either role.
 ///
-/// The main thread's stack is set by the platform: 1 MiB on Windows, 8 MiB on
-/// Linux and macOS. Parsing the command line and polling the command futures
-/// take more than 1 MiB in a debug build, whose frames and future state
-/// machines are not compacted. Each role therefore runs on a thread with this
-/// stack, the size the Linux and macOS main thread provides, so every
-/// platform and build profile runs the body with the same stack. A unit test
-/// whose command body needs more than the test thread's stack runs it on a
-/// thread of this size through `test_rpc::on_body_stack`.
+/// The main thread has 1 MiB on Windows and 8 MiB by default on Linux and macOS. In a debug build,
+/// parsing the command line and polling the command futures take more than 1 MiB. One fixed size
+/// gives every platform and build profile the same stack. A unit test that needs more than a test
+/// thread has runs its body on this size through `test_rpc::on_body_stack`.
 pub(crate) const BODY_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Opens native storage only for the explicit live acceptance entry point.
@@ -329,13 +307,12 @@ fn live_acceptance_entry(explicit: bool) -> Result<(), stellar_agent_core::error
     .map_err(refusal)?
 }
 
-/// Selects the process role before either role initializes its runtime.
+/// Selects the process role, hardens the process, and runs the role's body on its own thread.
 ///
-/// Both roles harden on the initial thread before spawning any other thread.
-/// Both set non-dumpable and exit with code 1 when that fails. The server role
-/// also sets no-new-privs, whose failure is a warning, so every server thread
-/// inherits both.
-/// Each role's body then runs on a thread of [`BODY_STACK_SIZE`] bytes.
+/// Both roles harden on the initial thread before another thread exists, because later threads
+/// inherit no-new-privs from the thread that starts them. On Linux, both roles set non-dumpable and
+/// exit with code 1 when that fails, and the server role also sets no-new-privs and starts with a
+/// warning when that fails.
 fn main() {
     #[allow(unused_mut)]
     let mut args = std::env::args_os().collect::<Vec<_>>();
@@ -391,18 +368,15 @@ fn main() {
     }
 }
 
-/// Runs `body` on a thread with a [`BODY_STACK_SIZE`] stack and returns its
-/// result once the thread ends.
+/// Runs `body` on a thread with a [`BODY_STACK_SIZE`] stack and returns its result.
 ///
-/// The thread is named `main`, so a panic or stack-overflow report names the
-/// thread as it would on the main thread. A panic in `body` resumes on the
-/// calling thread without a second report, and the process ends with the
-/// panic exit code. A `std::process::exit` inside `body` ends the process
-/// directly.
+/// The thread is named `main`, so a panic or stack-overflow report reads as on the main thread. A
+/// panic in `body` resumes on the calling thread without a second report, and the process ends with
+/// the panic exit code.
 ///
 /// # Errors
 ///
-/// The operating system's error when the thread cannot be created.
+/// The operating system's error when the thread cannot be created. `body` did not run then.
 fn on_body_thread<T: Send + 'static>(
     body: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<T> {
@@ -415,8 +389,6 @@ fn on_body_thread<T: Send + 'static>(
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
 }
 
-/// Renders the refusal for a command whose runtime could not be started and
-/// returns the exit code `1`.
 fn render_runtime_unavailable(err: &dyn std::fmt::Display) -> i32 {
     common::render::render_json(&stellar_agent_core::envelope::Envelope::<()>::err_raw(
         "wallet.runtime_unavailable",
@@ -425,11 +397,10 @@ fn render_runtime_unavailable(err: &dyn std::fmt::Display) -> i32 {
     1
 }
 
-/// Builds the multi-thread runtime and runs [`async_main`] on it, returning
-/// the command's exit code.
+/// Runs [`async_main`] on a multi-thread runtime and returns its exit code.
 ///
-/// The runtime is shut down without waiting for its remaining tasks, so a
-/// task still blocked on a terminal or socket read does not hold the exit.
+/// The runtime shuts down without waiting for its remaining tasks, so a task still blocked on a
+/// terminal or socket read does not hold the exit.
 fn run(args: Vec<std::ffi::OsString>) -> i32 {
     stellar_agent_core::test_trace::record("runtime");
     match tokio::runtime::Builder::new_multi_thread()
@@ -445,17 +416,13 @@ fn run(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
-/// Runs the parsed command and returns its exit code.
 async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
-    // Install the subscriber first so any subsequent `tracing::*` call
-    // participates in the redaction pipeline.
+    // First, so that later `tracing` events pass the redaction layer. When this fails, this call
+    // did not install that layer.
     let init_result = observability::init_subscriber(None);
 
     if let Err(err) = &init_result {
-        // Subscriber install failed; emit a plain fallback to stderr, then
-        // parse and run the command without logs. Using `eprintln!` here
-        // rather than `tracing::error!` is deliberate: without an installed
-        // subscriber, `tracing::error!` would silently drop the event.
+        // Without a subscriber, `tracing::error!` would drop this event.
         #[allow(clippy::print_stderr)]
         {
             eprintln!("stellar-agent: subscriber init failed ({err}); continuing without logs");
@@ -467,24 +434,7 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
         Err(error) => return report_parse_error(&error),
     };
 
-    // ── Startup advisory ────────────────────────────────────────────────────
-    //
-    // Scans the local audit log for context rules referencing revoked or retired
-    // verifier wasm hashes (VERIFIER_ALLOWLIST). Non-fatal: errors are logged
-    // at warn level; CLI startup is never aborted.
-    //
-    // Profile name: the name the parsed subcommand itself operates on, run
-    // through the same resolver the subcommand uses. The advisory therefore
-    // scans the audit log of the profile the command uses.
-    //
-    // `profile init`, `profile enable-protections` (alias `enable-mainnet`)
-    // and the `profile policy` verbs skip the scan (see
-    // `defers_startup_advisory`). Each shows its spending preview on stderr
-    // before its first write. The scan may append an audit row and write to
-    // stderr ahead of that preview.
-    //
-    // `run_startup_advisory` accepts no `StellarRpcClient`: the advisory scan is
-    // strictly local and issues no network calls.
+    // A failed scan never stops the command.
     let _ = startup_advisory_for(&cli.command, |path, open_writer| {
         advisory::run_startup_advisory(path, open_writer)
     });
@@ -519,13 +469,12 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
-/// Reports an argument-parsing outcome that ends the process and returns the
-/// exit code.
+/// Reports an argument-parsing outcome and returns the exit code.
 ///
-/// `--help` and `--version` print their text to stdout through clap and exit
-/// `0`. Every other parse failure prints one `validation.usage_error` error
-/// envelope on stdout and exits `1`, the code of every other error, so a
-/// script sees one envelope for every invocation and nothing on stderr.
+/// `--help` and `--version` print to stdout and exit `0` here. Every other outcome is one
+/// `validation.usage_error` envelope on stdout and exit code `1`, so a script reads a usage refusal
+/// like every other refusal. `mcp serve` does not come here: the server role parses its own
+/// arguments.
 fn report_parse_error(error: &clap::Error) -> i32 {
     use clap::error::ErrorKind;
     match error.kind() {
@@ -537,14 +486,16 @@ fn report_parse_error(error: &clap::Error) -> i32 {
     }
 }
 
-/// Builds a usage refusal from the error class and schema-defined argument names.
-/// Parser renderings and rejected values never enter the envelope.
+/// Builds a usage refusal from the error class and the argument names of the schema.
+///
+/// The parser's own text and rejected values never enter the envelope, because a mistyped command
+/// line can hold a secret.
 fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::Envelope<()> {
     use clap::CommandFactory;
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 
-    // Match the parser's argument context against the schema before using it.
-    // Unknown flags and subcommands are caller input, even in this context.
+    // Even in the argument context, an unknown flag or subcommand is caller input. Only a name that
+    // the schema defines passes.
     let reported = match error.get(ContextKind::InvalidArg) {
         Some(ContextValue::String(name)) => vec![name.as_str()],
         Some(ContextValue::Strings(names)) => names.iter().map(String::as_str).collect(),
@@ -579,7 +530,7 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
     stellar_agent_core::envelope::Envelope::<()>::err_raw("validation.usage_error", message)
 }
 
-/// Returns only a name defined by the command schema, never the supplied text.
+/// Returns the schema's own name for `reported`, never the supplied text.
 fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<String> {
     for argument in command.get_arguments() {
         if reported == argument.to_string()
@@ -598,13 +549,10 @@ fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<Strin
         .find_map(|subcommand| schema_argument_name(subcommand, reported))
 }
 
-/// Loads the selected profile locally before scanning its configured audit log.
+/// Loads the profile and passes its audit log path, with an opener for its writer, to `scan`.
 ///
-/// A profile-load failure skips the advisory silently: subcommand dispatch
-/// owns every refusal, and the commands that need no profile (`profile init`
-/// on a fresh installation, the vault verbs) run without a profile on disk.
-/// The skip is recorded at `debug!` only, so stderr carries one report per
-/// failure and none for a profile that does not exist yet.
+/// A profile that does not load skips the advisory with a `debug!` event only. The subcommand owns
+/// the refusal, and some commands run without a profile file.
 fn run_profile_startup_advisory(
     profile_flag: Option<&str>,
     scan: impl FnOnce(
@@ -638,9 +586,9 @@ fn run_profile_startup_advisory(
 
 /// Whether `command` skips the startup advisory.
 ///
-/// `profile init`, `profile enable-protections` (alias `enable-mainnet`), and policy verbs
-/// show a spending preview before writing. `profile delete` confirms before any write.
-/// These commands defer the advisory because it can write audit rows and stderr text.
+/// `profile init`, `profile enable-protections` and `profile policy` show a preview before their
+/// first write, and `profile delete` asks for a confirmation. The advisory can append an audit row
+/// and write to stderr, so it would come before that preview or question.
 fn defers_startup_advisory(command: &Commands) -> bool {
     matches!(
         command,
@@ -655,9 +603,6 @@ fn defers_startup_advisory(command: &Commands) -> bool {
     )
 }
 
-/// Runs the startup advisory for `command`: nothing for a command that
-/// defers it (see [`defers_startup_advisory`]), and otherwise the scan of the
-/// audit log of the profile the command operates on.
 fn startup_advisory_for(
     command: &Commands,
     scan: impl FnOnce(
@@ -955,8 +900,8 @@ mod tests {
         );
     }
 
-    /// `balances` reports the profile whose endpoint it reads, or none: its
-    /// read without a profile is no literal `"default"`.
+    /// `balances` reports its flag. Without the flag it reports nothing, because
+    /// its read never falls back to `"default"`.
     #[test]
     fn balances_reports_its_flag_or_nothing() {
         let argv = [

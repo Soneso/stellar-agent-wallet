@@ -1,18 +1,5 @@
-//! `stellar-agent counterparty refresh <home-domain> [--profile <name>]`:
-//! force-refresh the cached `stellar.toml` binding for a home domain.
-//!
-//! Instantiates a [`StellarTomlResolver`](stellar_agent_network::StellarTomlResolver) for the profile's cache directory,
-//! calls `CounterpartyResolver::refresh`, and emits a structured JSON
-//! envelope.
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded, the cache
-//! directory cannot be created, the keyring store cannot open (its `auth.*`
-//! code), the network fetch fails, or the TOML is structurally invalid.
-//!
-//! Provides the CLI refresh surface for the counterparty cache, backing the
-//! counterparty allowlist policy.
+//! `counterparty refresh`: fetches the `stellar.toml` of one domain and stores
+//! it in the counterparty cache.
 
 use clap::Args;
 use serde::Serialize;
@@ -25,7 +12,6 @@ use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty refresh`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct RefreshArgs {
@@ -36,36 +22,27 @@ pub(super) struct RefreshArgs {
     pub(super) profile: Option<String>,
 }
 
-/// Success payload for the `counterparty refresh` envelope.
 #[derive(Debug, Serialize)]
 struct RefreshData {
-    /// Profile name whose cache was updated.
     profile: String,
-    /// Home domain that was refreshed.
     home_domain: String,
-    /// RFC 3339 UTC timestamp when the new binding was established.
     fetched_at: String,
-    /// RFC 3339 UTC timestamp when the new binding expires.
     expires_at: String,
-    /// Always `true` on success.
+    /// Always `true`. A failed refresh prints an error envelope without this
+    /// data.
     cached: bool,
 }
 
-/// Runs `stellar-agent counterparty refresh <home-domain> [--profile <name>]`.
+/// Runs the subcommand.
 ///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Exit code `1` covers a refused profile, an invalid domain, a failed fetch and
+/// an invalid `stellar.toml`. It also covers a cache directory, keyring store or
+/// cache key that cannot be used, and a cache that another process is writing.
+/// An entry that was cached before stays in place then.
 pub(super) async fn run(args: &RefreshArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // ── Step 1: load profile (fails fast on nonexistent profile).
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -75,8 +52,6 @@ pub(super) async fn run(args: &RefreshArgs) -> i32 {
         }
     };
 
-    // ── Step 2: prepare the cache directory and construct the resolver.
-    // The hooks log under this module's target.
     let resolver = match super::prepare_resolver(
         &profile_name,
         &profile,
@@ -95,7 +70,6 @@ pub(super) async fn run(args: &RefreshArgs) -> i32 {
         }
     };
 
-    // ── Step 3: force-refresh the binding.
     match resolver.refresh(&args.home_domain).await {
         Ok(binding) => {
             tracing::info!(
@@ -123,10 +97,6 @@ pub(super) async fn run(args: &RefreshArgs) -> i32 {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

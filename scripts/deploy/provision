@@ -5,22 +5,8 @@
 # The operator calls it through sudo:
 #   sudo -n -u @ACCOUNT@ @PREFIX@/provision <form>
 #
-# Forms (tier, eligibility; S marks a secret prompt):
-#   profile init --network mainnet --rpc-url <url>   B, exempt
-#   profile rotate-audit-key                         P, Y
-#   profile enroll-owner-key                         P, Y, S
-#   profile enroll-signer                            P, N, S
-#   profile bind-signer                              P, N, S
-#   profile rotate-nonce-key                         P, Y
-#   profile rotate-attestation-key                   P, Y
-#   providers                                        P, N
-#   provider-credential --role <role>                P, Y
-#   remote-config --bind <addr> --rp-id <host>       P, Y
-#   remote-cert                                      P, Y
-#   remote-key                                       P, Y, S
-#   policy-install                                   P, Y
-#   profile sign-policy                              P, Y, S
-#   profile enable-mainnet                           P, N
+# docs/dedicated-user.md lists the forms. providers prompts once for each
+# credential role of the resulting profile.
 #
 # profile init creates the wallet's own keys. At a terminal it asks for the
 # signer's secret key without echo, and an empty answer leaves the signer to
@@ -55,11 +41,13 @@ WRAPPER=provision
 PREFIX='@PREFIX@'
 
 # --- shared wrapper checks: begin ---
-# The text up to the end marker is identical in the three wrappers.
+# Keep the text up to the end marker identical in the three wrappers;
+# test-deploy.sh compares it.
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment.
+# runs itself again under an empty environment, so no variable of the caller
+# reaches the checks or the wallet.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
@@ -141,10 +129,8 @@ owner_and_mode() {
 . "${BASH_SOURCE[0]%/*}/acl-check.sh"
 # acl-check: end
 
-# Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no access control entry that grants access. A
-# path whose access control list cannot be read refuses. $3 names it in
-# the refusal.
+# Refuses unless $1 exists, is no symlink, belongs to the wallet account, has
+# mode $2, and passes acl_state. $3 names it in the refusal.
 require_private() {
   local facts rc=0
   if [ -L "$1" ]; then
@@ -168,10 +154,9 @@ require_private() {
   esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent, and
-# a present profile meets the checks of P and R; P and R require it
-# account-owned with mode 0600. A symlink at the profile, also a dangling
-# one, is a present profile.
+# Runs the ownership checks of tier $1. B accepts an absent profile; P and R
+# require one. A symlink at the profile, also a dangling one, counts as
+# present.
 require_tier() {
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
@@ -228,10 +213,10 @@ refuse_while_running() {
   esac
 }
 
-# Reads one line from the operator's terminal without echo into SECRET.
-# $1 is the prompt, which names no caller token. The prompt and the line
-# break after the answer go to the terminal, so standard error carries no
-# more than the one refusal line.
+# Reads one line from the operator's terminal without echo into SECRET. $1 is
+# the prompt; of the caller's arguments it holds at most a validated role. The
+# prompt and the line break after the answer go to the terminal, so standard
+# error carries no more than the one refusal line.
 prompt_secret() {
   if [ ! -e "$TTY" ] || ! { : <"$TTY" && : >>"$TTY"; } 2>/dev/null; then
     refuse 65 "no terminal is available for the prompt"
@@ -278,8 +263,8 @@ prepare_account() {
 # --- shared wrapper checks: end ---
 
 # The one variable that carries a prompted secret to a native verb. The
-# shell exports it after the clean start, so the value never becomes a
-# process argument.
+# value travels in the environment, so it never becomes a process argument.
+# The export comes after the clean start, which empties the environment.
 SECRET_VARIABLE=STELLAR_AGENT_PROVISION_SECRET
 REMOTE_DIR="$DATA_ROOT/remote"
 POLICY_DIR="$DATA_ROOT/policies"
@@ -429,8 +414,9 @@ install_staged() {
   STAGED=""
 }
 
-# Sets OPEN to the delimiter of a multi-line string that TOML line $1
-# opens and leaves open, or to nothing. A comment line opens none.
+# Sets OPEN to the multi-line delimiter that occurs an odd number of times in
+# TOML line $1, or to nothing. Delimiters in a trailing comment count too. A
+# comment line opens none.
 multiline_opened() {
   local delimiter rest count
   local comment='^[[:space:]]*#'
@@ -452,14 +438,13 @@ multiline_opened() {
   done
 }
 
-# Refuses unless TOML fragment $1 sets the top-level key
-# oracle_provider_url to an https URL. The accepted value is one line: a
-# basic string in double quotes without a backslash, or a literal string
-# in single quotes, optionally followed by a comment. The key is bare or
-# quoted. A multi-line string and an escape sequence refuse with their own
-# reasons, since only the one-line form shows the scheme as written. The
-# top level ends at the first table header; lines inside a multi-line
-# string of another key are no keys.
+# Checks the lines of TOML fragment $1 that look like an assignment of
+# oracle_provider_url, up to the first recognized table header. Refuses when
+# there is none, or when one does not hold a value that starts with https://
+# on one line. The scan is lexical and can mistake text inside a string for
+# the key; the native loader validates the URL. A multi-line string and an
+# escape sequence refuse with their own reasons, since only the one-line form
+# shows the scheme as written.
 require_https_oracle() {
   local line rest found=0 OPEN=""
   local header='^[[:space:]]*\[\[?[[:space:]]*[A-Za-z0-9_"'"'"'-][^][]*\]\]?[[:space:]]*(#.*)?$'
@@ -499,9 +484,11 @@ require_https_oracle() {
   fi
 }
 
-# Hands fragment $1 to native apply-fragment on standard input and reads
-# only its last standard error line; its other output stays with the
-# wrapper. Sets ROLES to the credential roles of an applied fragment.
+# Hands fragment $1 to native apply-fragment on standard input and uses only
+# the last line of its standard error. The operator sees none of its output.
+# Sets ROLES to the credential roles of the resulting profile. The profile is
+# written before the credential prompts: a later refusal leaves it changed,
+# and provider-credential enrolls a missing credential.
 apply_fragment() {
   local output rc=0 last
   local applied='^credential-roles:(( (primary|secondary|oracle))*)$'
@@ -521,8 +508,8 @@ apply_fragment() {
 
 # Prompts for the credential of role $1 and enrolls it through native
 # enroll-rpc-credential, which reads it on standard input. With $2 set to
-# last, the wrapper becomes the native verb; an earlier call keeps its
-# output, so a failure shows only the refusal line.
+# last, the wrapper becomes the native verb. An earlier call drops its output,
+# so a failure shows only the refusal line.
 enroll_credential() {
   local rc=0
   prompt_secret "RPC credential for the $1 provider"

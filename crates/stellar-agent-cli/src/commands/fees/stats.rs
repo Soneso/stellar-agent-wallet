@@ -1,4 +1,4 @@
-//! `stellar-agent fees stats` subcommand.
+//! `fees stats`: shows the recent fees of a network.
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
@@ -12,7 +12,6 @@ use crate::common::network::{EndpointUrlFlag, read_endpoint};
 use crate::common::render::{exit_code_after_output, render_json, write_table_error};
 use crate::render::table::render_fee_stats_table;
 
-/// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
 pub(super) struct FeesStatsArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_OF_READ)]
@@ -25,7 +24,6 @@ pub(super) struct FeesStatsArgs {
     output: OutputFormat,
 }
 
-/// Runs `stellar-agent fees stats`.
 pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
         Ok(endpoint) => endpoint,
@@ -43,8 +41,7 @@ pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
-/// Selects the endpoint with [`read_endpoint`] and requires HTTPS for one that
-/// comes from no profile.
+/// Selects the endpoint with [`read_endpoint`]. One that comes without a profile must use HTTPS.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
     let endpoint = read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref())?;
     if let ReadEndpoint::Standalone(url) = &endpoint {
@@ -53,8 +50,8 @@ fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, Wallet
     Ok(endpoint)
 }
 
-/// Refuses an `--rpc-url` without a profile that breaks the HTTPS-without-
-/// credentials rule, naming the failed rule and never the URL.
+/// Checks the URL of an endpoint that comes without a profile. The error names the broken rule and
+/// never the URL.
 fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     validate_rpc_url(url).map_err(|err| {
         WalletError::Validation(ValidationError::ConfigInvalid {

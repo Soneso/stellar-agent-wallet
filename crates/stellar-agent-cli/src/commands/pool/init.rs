@@ -1,15 +1,19 @@
-//! Sponsored channel creation with a durable seed and public recovery checkpoints.
+//! `pool init`: creates the channel accounts of a pool in one sponsored transaction.
 //!
-//! The profile records channel identities before the keyring seed is written.
-//! The seed is durable before the submission can leave. A pending lifecycle
-//! excludes replacement; `pool init --resume` completes it using the same keys.
-//! A sent attempt is retried only after an operator acknowledges it through
-//! `tx receipt clear --acknowledge`, whose clear row the verified audit
-//! history holds. An endpoint failure report is not that acknowledgement.
-//! An unsent attempt, proved by the durable send barrier, is retired with one
-//! `submission.not_transmitted` row when its pending row is still open.
-//! Only the pool keys in the stored profile are patched, so runtime environment
-//! overlays remain transient. The profile contains no signing material.
+//! A crash must neither lose the seed of accounts that exist nor create them twice. So the profile
+//! first records the public keys of the channels, then the keyring stores the seed, and only then
+//! can the transaction leave. Once the checkpoint marks the seed as stored, nothing replaces it,
+//! and `pool init --resume` continues with the same keys. Before that mark nothing was sent, so a
+//! resume may create a new seed.
+//!
+//! An attempt that may have been sent is repeated only after the operator ran
+//! `tx receipt clear --acknowledge`. The row of that clear in the verified audit log counts. A
+//! failure that the endpoint reports is not enough, because nothing authenticates it. An attempt
+//! that was never sent is repeated without that command. If its audit row is still open, the resume
+//! closes it first.
+//!
+//! The command writes only the pool fields of the stored profile, so overrides from the environment
+//! are never saved. The profile holds no secret.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Args;
@@ -65,16 +69,12 @@ use crate::common::profile_access::{ensure_cli_write_supported, load_profile_rec
 use crate::common::render::{print_success, render_field_lines};
 use crate::common::resolve_profile_name;
 
-/// Default deadline for the endpoint check and for confirming the creation
-/// transaction, in seconds.
+/// In seconds. It applies to the endpoint check and again to the confirmation.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Length of a BIP-39 master seed in bytes (BIP-39 "From mnemonic to seed",
-/// 512-bit PBKDF2-HMAC-SHA512 output; matches
-/// `Sep5Wallet::from_bip39_seed_zeroizing` and `stellar-agent-pool`).
+/// The length of a BIP-39 master seed in bytes.
 const BIP39_SEED_LEN: usize = 64;
 
-/// Arguments for sponsored pool creation and recovery.
 #[derive(Debug, Args)]
 pub(super) struct PoolInitArgs {
     /// Number of accounts, 1 to 19. Required, except with `--resume`.
@@ -101,34 +101,27 @@ pub(super) struct PoolInitArgs {
     output: OutputFormat,
 }
 
-/// The `note` of every successful `pool init`. The creation transaction gives each
-/// channel a balance of zero, and a channel pays the fee of what it sends.
+/// The creation transaction gives each channel a balance of zero, and a channel pays the fee of
+/// what it sends.
 const CHANNEL_FEE_NOTE: &str = "each channel starts without XLM and cannot pay a transaction fee \
      until someone sends XLM to it";
 
-/// Completed sponsored pool creation. Secret material is never returned.
+/// The payload of a finished creation. It holds no secret, only where the keyring keeps the seed.
 #[derive(Debug, serde::Serialize)]
 struct PoolInitResult {
-    /// Profile containing the completed pool.
     profile: String,
-    /// Number of channels in the pool.
     channel_count: usize,
-    /// Recorded transaction hash, redacted for display when available.
+    /// Absent when the channels exist but no attempt was recorded.
     tx_hash_redacted: Option<String>,
-    /// Ledger establishing that the channels exist.
+    /// A ledger at which the channels exist.
     ledger: u32,
-    /// Public channel identities and derivation indices.
     channels: Vec<PoolChannelRecord>,
-    /// Redacted sponsor identity.
     funder_redacted: String,
-    /// Keyring service containing the pool seed.
     pool_master_keyring_service: String,
-    /// Keyring account containing the pool seed.
     pool_master_keyring_account: String,
-    /// Witness outcome when this invocation sends the initialization transaction.
+    /// Present only when this run sent the transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     cross_check: Option<CrossCheckView>,
-    /// [`CHANNEL_FEE_NOTE`].
     note: &'static str,
 }
 
@@ -160,8 +153,8 @@ async fn probe_pool_channels(
     Ok((client, present, absent_channels))
 }
 
-/// It gives no advice to resume: [`init_error_envelope`] knows whether a
-/// checkpoint is stored, and `--resume` refuses without one.
+/// Without advice to resume: [`init_error_envelope`] adds it when the profile holds a pending
+/// creation.
 const SAVE_OPERATION: &str = "pool state could not be saved";
 
 fn persist(
@@ -174,13 +167,12 @@ fn persist(
         .map_err(|error| error.to_wallet_error(SAVE_OPERATION))
 }
 
-/// Serializes seed replacement, recovery and completion across processes.
+/// Keeps a second process from replacing the seed or resuming at the same time.
 fn lifecycle_lock(name: &str) -> Result<HeldFileLock, WalletError> {
     let dir = loader::default_profile_dir().map_err(|error| unavailable(error.to_string()))?;
     lifecycle_lock_in_dir(name, &dir)
 }
 
-/// Takes the `<name>.pool-init.lock` file lock in `dir` for [`lifecycle_lock`] and the tests.
 fn lifecycle_lock_in_dir(name: &str, dir: &Path) -> Result<HeldFileLock, WalletError> {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(false);
@@ -221,8 +213,11 @@ pub(super) fn channels(
         .collect()
 }
 
-/// An incomplete seed write can be retried only while the checkpoint proves
-/// that no submission has started. A ready seed must match every stored key.
+/// Loads the seed of the checkpoint, or creates and stores it.
+///
+/// A new seed is allowed only while no attempt is recorded. The new public keys go into the profile
+/// before the keyring write, so a crash between them leaves a checkpoint that can be repeated. A
+/// seed that is marked ready must derive every recorded channel.
 fn prepare_seed(
     name: &str,
     master: &KeyringEntryRef,
@@ -276,8 +271,10 @@ fn prepare_seed(
     Ok(seed)
 }
 
-/// The send barrier is written only after the normal wallet recorder succeeds.
-/// A false barrier on restart proves that an interrupted attempt was unsent.
+/// Records in the profile whether the transaction can have left.
+///
+/// `send_started` is stored as `false` before the wallet writes its own records and as `true` after
+/// them, right before the send. A `false` after a restart thus proves that nothing was sent.
 struct InitRecorder<'a> {
     inner: WalletSubmissionRecorder<'a>,
     name: &'a str,
@@ -317,7 +314,6 @@ impl SubmissionRecorder for InitRecorder<'_> {
     }
 }
 
-/// The command that completes a pending initialization of the pool of `name`.
 pub(super) fn resume_command(name: &str) -> String {
     format!(
         "stellar-agent pool init --resume --profile {}",
@@ -325,7 +321,6 @@ pub(super) fn resume_command(name: &str) -> String {
     )
 }
 
-/// The result of a pending initialization of the pool of `name`.
 fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     serde_json::json!({
         "initialised": false, "pending": true,
@@ -334,8 +329,8 @@ fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     })
 }
 
-/// Runs pool initialization or recovery. Errors leave the durable checkpoint
-/// available to the completion command. Returns zero when the request succeeds.
+/// Runs `pool init` and returns the exit code. An error keeps the checkpoint for `--resume`. The
+/// code is also 0 for a run that ends with the creation still pending.
 pub(super) async fn run(args: &PoolInitArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -344,12 +339,8 @@ pub(super) async fn run(args: &PoolInitArgs) -> i32 {
     .await
 }
 
-/// Testable core of [`run`] with the platform-keyring initialiser injected.
-///
-/// Production callers use [`run`], which supplies
-/// [`stellar_agent_network::keyring::init_platform_keyring_store`]. Tests
-/// substitute an initialiser that panics, so a refusal ahead of it is shown to
-/// leave the keyring untouched.
+/// [`run`] with the keyring start injected. A test passes one that panics, to show that a refusal
+/// leaves the keyring alone.
 pub(super) async fn run_with_dependencies<InitKeyring>(
     args: &PoolInitArgs,
     init_keyring: InitKeyring,
@@ -372,10 +363,10 @@ where
     }
 }
 
-/// The error envelope of a failed run. It names [`resume_command`] in the details
-/// while the stored profile holds a pending initialization. The message names it
-/// too when another command then holds the profile file or the file cannot be
-/// saved, and always when a signed request left the wallet.
+/// The error envelope of a failed run. Its details name [`resume_command`] while the stored profile
+/// holds a pending creation. The message names it too after a signed request left the wallet. During
+/// a pending creation it also does when another command holds the profile file or the file cannot be
+/// saved.
 fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let resume = resume_command(&resolved.name);
@@ -419,8 +410,8 @@ where
     {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
-    // Refused here, before the lock, the checkpoint and the seed. The endpoint
-    // check computes its deadline again when its time starts.
+    // Refused before the lock, the checkpoint and the seed. The endpoint check computes its deadline
+    // again when its time starts.
     checked_timeout_deadline(Duration::from_secs(args.timeout_seconds), TIMEOUT_FLAG)?;
     let resolved = resolve_profile_name(args.profile.as_deref());
     let mut sent = None;
@@ -440,7 +431,7 @@ where
             ensure_cli_write_supported(&profile, &resolved.name)?;
             Ok(profile)
         };
-        // Refuse before creating the sidecar, then recheck in case the profile changed.
+        // Before the lock file is created, and again under the lock in case the profile changed.
         load_supported()?;
         let _lock = lifecycle_lock(&resolved.name)?;
         let profile = load_supported()?;
@@ -552,8 +543,7 @@ async fn initialize(
     if let Some(ledger) = pending.completion_ledger {
         return complete(&profile, name, &master, &pending, ledger, &audit, None);
     }
-    // The endpoint check precedes the channel observations and runs on the
-    // client that later sends, under its own budget of `--timeout-seconds`.
+    // Before the channels are read, and on the client that later sends.
     let (client, present, absent_channels) = probe_pool_channels(
         &context,
         &profile,
@@ -567,9 +557,8 @@ async fn initialize(
         if ledger == 0 {
             return Err(unavailable("the channel observation has no ledger"));
         }
-        // The endpoint's answer is recorded on the receipt for display;
-        // account existence finishes configuration, also when the transaction
-        // is outside RPC retention. Neither writes a transaction outcome row.
+        // The existing accounts prove the creation, even when the endpoint no longer keeps the
+        // transaction. The answer only updates the receipt for display.
         if let Some(submission) = &pending.submission {
             settle_record(&client, &receipts, submission).await?;
         }
@@ -582,16 +571,14 @@ async fn initialize(
     }
     if let Some(submission) = &pending.submission {
         if submission.send_started {
-            // No channel account exists, so a fresh envelope cannot create one
-            // twice. Retry requires the operator's verified clear row. The
-            // endpoint must not report success. An endpoint failure report, an
-            // unknown outcome and a receipt status each hold the checkpoint.
+            // The old transaction can still land, and nothing here can rule that out. The operator's
+            // clear row records that the operator accepts this.
             settle_record(&client, &receipts, submission).await?;
             if !operator_clear_recorded(name, &audit, submission)? {
                 return Ok(pending_data(name, &pending));
             }
         } else {
-            // The durable barrier proves that no bytes left for this attempt.
+            // Nothing was sent, so a receipt that reports success contradicts the checkpoint.
             if let Some(receipt) = receipts
                 .get(&submission.envelope_hash)
                 .map_err(|error| unavailable(error.to_string()))?
@@ -600,7 +587,7 @@ async fn initialize(
                 return Err(unavailable("an unsent checkpoint has a successful receipt"));
             }
             write_not_transmitted_row(name, &audit, submission)?;
-            // The receipt is display data; it follows the audit decision.
+            // Only for display, so it follows the audit row.
             if receipts
                 .get(&submission.envelope_hash)
                 .map_err(|error| unavailable(error.to_string()))?
@@ -753,11 +740,11 @@ fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), 
     Ok(())
 }
 
-/// Maps a pool error to a wallet error. When `resume` holds a profile name, every
-/// message except the one of a fee overflow names [`resume_command`].
+/// When `resume` holds a profile name, every message except the one of a fee overflow names
+/// [`resume_command`].
 fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     match error {
-        // Nothing was built, signed, or sent: the operator lowers the fee.
+        // Nothing was sent. The operator can lower the fee.
         PoolError::FeeOverflow { op_count } => {
             WalletError::Validation(ValidationError::FeeTotalOverflow { op_count })
         }
@@ -772,25 +759,19 @@ fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     }
 }
 
-/// The failure code of an attempt the send barrier proves was never sent.
 const NOT_TRANSMITTED_CODE: &str = "submission.not_transmitted";
 
-/// The audit tool name of the pool initialization's pending row.
+/// Also the tool name in the pending row, which [`write_not_transmitted_row`] compares.
 const POOL_INIT_TOOL: &str = "pool init";
 
-/// Records the endpoint's answer for a sent attempt on its receipt, for
-/// display.
+/// Updates the receipt of a sent attempt with the answer of the endpoint, for display only.
 ///
-/// `SUCCESS` records success. `FAILED` moves only a `Pending` receipt, to
-/// `Ambiguous` without evidence: an endpoint failure report is
-/// unauthenticated and authorizes neither a failure row nor a retry. A receipt
-/// already `Ambiguous`, `Failed` or `ClearedByOperator` keeps its status. The
-/// checkpoint stays in every case.
+/// A reported failure turns a pending receipt into an ambiguous one, because nothing authenticates
+/// the report. It allows no new attempt. Other receipt states stay.
 ///
 /// # Errors
 ///
-/// `submission.record_unavailable` for a missing or unreadable receipt, and
-/// the endpoint's error for an answer it could not give.
+/// Refuses when the receipt is missing or unreadable, or when the endpoint gives no answer.
 async fn settle_record(
     client: &StellarRpcClient,
     receipts: &ReceiptStore,
@@ -821,7 +802,7 @@ async fn settle_record(
     Ok(())
 }
 
-/// Takes the writer guard and verifies its tip anchor and retained history.
+/// Locks the audit writer and verifies the tip anchor and the retained history.
 fn verified_guard<'a>(
     profile_name: &str,
     audit: &'a stellar_agent_network::submission_record::AuditWriterHandle,
@@ -835,16 +816,8 @@ fn verified_guard<'a>(
     Ok(guard)
 }
 
-/// Whether the verified audit history holds an operator's
-/// `submission_receipt_cleared` row for the attempt.
-///
-/// The row is read under the writer guard, up to the writer's verified tip.
-/// The receipt's own `cleared_by_operator` status authorizes nothing.
-///
-/// # Errors
-///
-/// The writer's refusal of its tip anchor or retained history, and
-/// `audit.chain_key_unavailable` for a history the lookup cannot read.
+/// Whether the verified audit log holds the operator's clear row for this attempt. The status of
+/// the receipt does not count, because the receipt file is not authenticated.
 fn operator_clear_recorded(
     profile_name: &str,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
@@ -858,32 +831,16 @@ fn operator_clear_recorded(
     .map_err(|error| audit_history_refusal(profile_name, &error))
 }
 
-/// Settles the audit record of an attempt the durable send barrier proves
-/// was never sent, before the attempt is retired.
+/// Closes the audit record of an attempt that was never sent. Call it only when the stored
+/// checkpoint says `send_started == false`, and before the attempt is dropped.
 ///
-/// `submission` is the durable checkpoint's attempt; it must record
-/// `send_started == false`.
-///
-/// The writer guard spans the verification, the lookup and the append. The
-/// lookup reads the verified history for the checkpoint's envelope hash:
-///
-/// - an open pending row written by `pool init` takes one
-///   `value_action_failed` row with the fixed code
-///   `submission.not_transmitted`, carrying that pending row's legs, nonce,
-///   policy decision and approval nonce;
-/// - a latest `value_action_failed` row, or no row at all, means no pending
-///   row is open, and nothing is appended;
-/// - an open pending row of another tool, or a latest
-///   `value_action_submitted` row, refuses with
-///   `submission.record_unavailable` and keeps the checkpoint.
-///
-/// No receipt status or receipt code takes part.
+/// An open pending row of `pool init` gets one `value_action_failed` row with its own values. If no
+/// row is open, nothing is written. The writer stays locked from the check to the append.
 ///
 /// # Errors
 ///
-/// The refusals above, the writer's refusal of its tip anchor, retained
-/// history or append, and `audit.chain_key_unavailable` for a history the
-/// lookup cannot read.
+/// Refuses, and the checkpoint stays, when the open row belongs to another tool or the log says
+/// that the attempt was submitted.
 fn write_not_transmitted_row(
     profile_name: &str,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
@@ -931,6 +888,11 @@ fn write_not_transmitted_row(
     stellar_agent_network::audit_acquisition::append_strict(&mut guard, profile_name, entry)
 }
 
+/// Stores the finished pool, appends its audit row and removes the checkpoint, in this order.
+///
+/// The checkpoint stays until the row is in the log. After a crash or a failed append, `--resume`
+/// therefore comes back here. The row carries the ID of the creation, so a repeated run finds it
+/// and does not append a second one.
 fn complete(
     profile: &Profile,
     name: &str,
@@ -989,27 +951,17 @@ fn complete(
     })
     .map_err(|error| unavailable(error.to_string()))
 }
-// ── Keyring existence probe ───────────────────────────────────────────────────
 
-/// The result of probing whether a keyring entry exists.
-///
-/// Distinguishes "definitely absent" (NoEntry) from "backend error"
-/// (ambiguous; cannot determine whether a key exists).
+/// Whether the keyring holds an entry. A failure must not count as absent, or a new seed could
+/// replace one that exists.
 enum KeyringProbe {
-    /// The entry exists and its password is readable.
     Present,
-    /// The entry does not exist (`keyring_core::Error::NoEntry`).
+    /// The read returned `NoEntry`.
     Absent,
-    /// Construction or a read failed, so existence is unknown. Construction
-    /// failures include `NoEntry`; only a missing read proves absence.
+    /// It is unknown whether the entry exists. `NoEntry` from the construction counts here too.
     BackendError(keyring_core::Error, KeyringOperation),
 }
 
-/// Probes whether a keyring entry exists, distinguishing `NoEntry` from backend
-/// errors.
-///
-/// Only a read returning `keyring_core::Error::NoEntry` proves absence.
-/// Construction failures and other read errors retain their operation.
 fn probe_keyring_entry(service: &str, account: &str) -> KeyringProbe {
     let entry = match KeyringEntry::new(service, account) {
         Ok(e) => e,
@@ -1030,8 +982,7 @@ fn probe_keyring_entry(service: &str, account: &str) -> KeyringProbe {
 const PROBE_ERROR_SUFFIX: &str = "cannot determine existence";
 const SEED_WRITE_ERROR_SUFFIX: &str = "seed persistence pending; re-run with --resume";
 
-/// Classifies a keyring operation failure and appends `platform_suffix` to
-/// `KeyringPlatformError` details.
+/// Maps a keyring failure and appends `platform_suffix` to the detail of a platform error.
 fn classify_pool_keyring_error(
     e: &keyring_core::Error,
     operation: KeyringOperation,
@@ -1052,7 +1003,6 @@ fn classify_pool_keyring_error(
     }
 }
 
-/// Writes the seed with the operation that failed and the resume instruction.
 fn write_pool_seed(master: &KeyringEntryRef, encoded: &str) -> Result<(), WalletError> {
     let entry = KeyringEntry::new(&master.service, &master.account).map_err(|error| {
         classify_pool_keyring_error(
@@ -1241,8 +1191,8 @@ mod tests {
         }
     }
 
-    /// Only a stored checkpoint can be resumed, so the message and the details of
-    /// a failed save name the resume command only then.
+    /// A save that fails before a signed request names the resume command only when a pending
+    /// creation is stored: without one there is nothing to resume.
     #[test]
     #[serial]
     fn a_failed_pool_save_names_the_resume_only_for_a_stored_checkpoint() {

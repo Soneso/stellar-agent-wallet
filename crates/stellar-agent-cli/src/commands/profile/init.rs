@@ -1,229 +1,25 @@
-//! `stellar-agent profile init`: create a profile, the keys only the wallet
-//! uses, and, with a secret key at hand, its signer.
+//! `profile init`: creates a profile file, the keys that only the wallet uses,
+//! and, when a secret key is given, the signer.
 //!
-//! Docs and the MCP server's first-run guidance reference this command as the
-//! way to move past the in-memory testnet fallback (see
-//! [`stellar_agent_core::profile::loader::load_default_or_testnet_fallback`]).
-//! It builds a version-2 profile (or version-3 for a protected testnet profile
-//! created with `--protections mainnet-equivalent`) with the
-//! per-profile-derived keyring entry references
-//! [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]
-//! produce, then writes it to `<profile_dir>/<name>.toml`.
+//! A protected profile with V1 rules also gets an unsigned policy file, made
+//! from a spending preset, for the owner to review and sign.
 //!
-//! # Keyring references
-//!
-//! The signer and nonce coordinates come from
-//! [`KeyringEntryRef::default_signer`] / [`KeyringEntryRef::default_nonce`]
-//! (`stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`), the same
-//! derivations `load_default_or_testnet_fallback`'s in-memory fallback
-//! profile uses. Both accounts are seeded with the placeholder `"default"`:
-//! the signer's G-strkey identity is not known until a seed is enrolled (see
-//! "Account-as-identity" in `enroll_signer.rs`'s module documentation for how
-//! an enrollment pins it). The five security-substrate references
-//! (`audit_log_hash_chain_key_id`, `policy_owner_key_id`, `attestation_key_id`,
-//! `counterparty_cache_key_id`, `policy_window_state_key_id`) are derived from
-//! the profile name by [`Profile::builder_testnet_named`] /
-//! [`Profile::builder_mainnet_named`].
-//!
-//! # Keys
-//!
-//! After the profile file is written, `init` creates the audit key, the
-//! commit-nonce key and the attestation key, in this order and on every engine.
-//! No signing verb proceeds without the audit key, MCP payment simulation needs
-//! the nonce key, and an approval needs the attestation key. The audit key
-//! comes first, so the `keyring_key_written` rows of the others have a keyed
-//! log. Every row `init` writes names `profile_init`.
-//!
-//! A key that exists stays: a new audit key would need a rekey of its log, and
-//! a new nonce or attestation key would void what the old one signed. One that
-//! exists and cannot be used refuses. `init` works on the profile it built and
-//! never loads it again, so neither a changed file nor an environment variable
-//! can send a key to another coordinate.
-//!
-//! The owner key is not created here: its secret does not belong on the
+//! The owner key is not created here, because its secret does not belong on the
 //! machine of the agent.
-//!
-//! # Signer
-//!
-//! `--secret-env <VAR>` names the variable that holds the signer's secret key.
-//! Without the flag, and with a terminal on stdin and stderr, `init` asks for
-//! it without echo; an empty answer or the end of input leaves the enrollment
-//! to `enroll-signer`. Without a terminal nothing is asked. The secret is
-//! checked before the first write and enrolled after the keys, by the
-//! enrollment of [`super::enroll_signer`]. An enrolled key is never replaced.
-//!
-//! # Engine default
-//!
-//! `--engine` defaults to `v1`; [`PolicyEngineKind::default`] is `V1`.
-//! V1 setup requires an enrolled owner key and an existing policy file signed
-//! with `sign-policy`. For a standard testnet profile the operator writes a
-//! version 1 file; for a protected profile `init` generates a version 2 file to
-//! review. The CLI reference's `profile init` entry links the complete setup
-//! sequence. A standard testnet `--engine noop` profile serves reads and
-//! payment simulation at once, and signs once its signer is enrolled. The Noop
-//! engine restricts a protected profile to non-destructive calls.
-//! `smart-account multicall` requires `v1` and refuses a Noop profile with
-//! `policy.engine_required`.
-//!
-//! # Endpoint rule
-//!
-//! Mainnet has no default endpoint, so `init` refuses `--network mainnet`
-//! without `--rpc-url`. Testnet does not require the flag: an omitted
-//! `--rpc-url` takes the built-in testnet endpoint.
-//!
-//! The resolved `rpc_url` must pass the endpoint rule the profile loader
-//! applies ([`stellar_agent_core::profile::schema::check_endpoint_url_for_requirements`]): an
-//! `http` or `https` URL on every chain, and on protected profiles an `https` URL with no
-//! username or password. `init` therefore never writes a file the loader
-//! would refuse.
-//!
-//! # Fee cap
-//!
-//! Mainnet profiles and protected testnet V1 profiles store
-//! `classic_max_fee_per_op_stroops = 10000`. This provisioning cap does not
-//! change transaction fee defaults or grant verified consent.
-//!
-//! # Protected presets
-//!
-//! For a protected V1 profile, `init` also writes the unsigned
-//! `version = 2` policy body of a spending preset to
-//! `<policy_dir>/<name>.toml`. `--preset` names it (default `api-day`),
-//! `--asset` picks USDC or XLM, and XLM takes `--tolerated-loss` and
-//! `--typical-payment`. `--unlisted-budget` chooses one budget for
-//! unlisted recipients, shared by every payment tool, and `--total-budget`
-//! a non-renewing total for the signed policy's digest (see
-//! `stellar_agent_core::policy::v1::presets::TOTAL_BUDGET_ALLOCATION_RULE`).
-//! These flags and `--output` apply to protected V1 profiles only.
-//! USDC uses the repository pin for the actual chain; XLM keeps its amount inputs.
-//!
-//! At a terminal (stdin and stderr), `init` asks for a missing XLM amount,
-//! for a missing unlisted choice of an api preset, and for a missing total
-//! budget choice. Without a terminal the total budget is chosen, and any
-//! other missing input refuses with `profile.preset_input_required`.
-//!
-//! Before any write, `init` writes the spending preview to stderr. It holds
-//! the summary of the body, with `authority_status = "draft"`, and the
-//! funding plan, as one JSON line or, with `--output table`, a table. The policy
-//! file follows, then the profile, the keys and the signer, then the envelope,
-//! whose `data` carries `spending_summary` and `plan`. The policy file is
-//! written without replacing a file: an existing file of equal bytes is kept,
-//! so a rerun continues, and other content refuses. Every refusal after the
-//! preview carries it at `error.details.preview`.
-//!
-//! # Refusal order
-//!
-//! The flag parser refuses a malformed `--rpc-url`, and one that carries
-//! userinfo, before the command runs: exit code `1` with one
-//! `validation.usage_error` envelope on stdout, whose message never repeats
-//! the rejected value. After the arguments parse, `init` refuses in this
-//! order: an unsafe profile name, a pending deletion record,
-//! `--network mainnet --protections standard`,
-//! mainnet without `--rpc-url`, a name whose keys would sit at the place of an
-//! owner key, a destination that holds anything but the file this run would
-//! write, a new name whose state files another profile uses, and an endpoint
-//! that breaks the endpoint rule. Then
-//! come a spending flag outside protected V1, the variable of `--secret-env`, a
-//! refused preset input, a generated body that does not load, the answer to the
-//! signer prompt, and an unwritable preview. Nothing is written before these.
-//! The policy file, the profile write, the keys and the enrollment follow.
 //!
 //! # Second run
 //!
-//! `init` keeps an existing `<name>.toml` whose bytes equal the file it would
-//! write and continues with the keys that are missing, so the same command
-//! finishes an interrupted setup. Other content refuses, and the refusal names
-//! none of it. A profile with an enrolled signer always differs, because the
-//! enrollment pins the address in the file. The write goes through
-//! [`stellar_agent_core::profile::loader::save_new_or_equal_to_dir`], which
-//! never replaces a file: one that appears between the check and the write gets
-//! the same comparison.
+//! The same command finishes a setup that stopped before the enrollment. A
+//! profile file or a policy file with the same bytes is kept, and so is every
+//! key that exists. A file with other content is refused and never replaced.
 //!
-//! A refusal after the profile write says what exists and what to run next,
-//! unless it names its own remedy or a rerun would meet it again.
+//! The enrollment first writes the signer's address into the profile file, which
+//! then differs from the file that `init` would write. A setup that stopped
+//! after this step continues with `profile enroll-signer`.
 //!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "path": "/home/user/.local/share/stellar-agent/profiles/default.toml",
-//!     "chain_id": "stellar:testnet",
-//!     "protections": "standard",
-//!     "rpc_url": "https://soroban-testnet.stellar.org",
-//!     "engine": "v1",
-//!     "next_steps": [
-//!       "Run `stellar-agent profile enroll-signer --profile default --secret-env SIGNER_SEED` to register the MCP signer seed.",
-//!       "Run `stellar-agent profile enroll-owner-key --profile default --secret-env OWNER_SEED` to enroll the policy-file owner key.",
-//!       "Create the V1 policy file `policies/default.toml` in the wallet's state directory, with `version = 1` and `scope = \"profile:default\"` (see \"Create the V1 policy file\" in the getting-started guide).",
-//!       "Run `stellar-agent profile sign-policy --profile default --secret-env OWNER_SEED` to sign `policies/default.toml`."
-//!     ]
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! After an enrollment `data` carries `signer_address`, and `next_steps` no
-//! longer names `enroll-signer`.
-//!
-//! # Errors
-//!
-//! Returns exit code `1`, with these refusals in this order:
-//!
-//! - `io.profile_save` when no profile directory can be determined.
-//! - `validation.config_invalid` when the profile name is not a safe path
-//!   component.
-//! - `profile.deletion_pending` when a deletion record of the name exists.
-//! - `validation.config_invalid` when `--network mainnet` is combined with
-//!   `--protections standard`.
-//! - `validation.mainnet_rpc_url_required` when `--network mainnet` is
-//!   selected without `--rpc-url`.
-//! - `validation.key_matches_owner_public_key` when a later part of the name
-//!   starts with `stellar-agent-owner-`, as in `a.stellar-agent-owner-b`: the
-//!   keys of such a profile would sit at the place of an owner key.
-//! - `validation.profile_already_exists` when the file of `--profile <NAME>`
-//!   exists with other content or is no regular file.
-//! - `validation.profile_state_name_taken` when the profile is new and another
-//!   profile uses the state files of its name: `a.b` and `a_b` share them.
-//!   `profile.deletion_pending` when an unfinished deletion still holds them.
-//! - `validation.config_invalid` when the profiles directory cannot be read.
-//! - `validation.config_invalid` when the resolved `rpc_url` breaks the
-//!   endpoint rule.
-//! - `validation.usage_error` when a spending flag or `--output` is given
-//!   outside protected V1 initialization. The message names the flags,
-//!   never their values.
-//! - `validation.secret_env_not_set` and `validation.secret_env_invalid` for
-//!   the variable of `--secret-env`.
-//! - `profile.preset_invalid` for an unknown preset, a malformed amount, or
-//!   an amount flag on a USDC preset. It also covers `--unlisted-budget yes`
-//!   on a preset other than api, a derived limit of zero, and an answer that
-//!   is not yes or no.
-//! - `profile.preset_input_required` for a missing XLM amount or a missing
-//!   unlisted choice of an api preset that no terminal can supply.
-//! - `internal.unexpected_state` when the generated policy body does not
-//!   load.
-//! - `profile.signer_prompt_unreadable` when the terminal cannot be written or
-//!   read, and `profile.signer_secret_invalid` for an answer that is no secret
-//!   key.
-//! - `profile.spending_preview_unwritable` when the preview cannot be
-//!   written to stderr; nothing is written.
-//! - `profile.policy_already_exists` when the policy file holds other
-//!   content, and `profile.preset_write_failed` when it cannot be written;
-//!   the profile is not written.
-//! - `validation.profile_already_exists` when a profile file with other content
-//!   appears before the no-clobber write, `validation.profile_state_name_taken`
-//!   when a profile that shares the state files appears before it, and
-//!   `profile.busy` while another command holds the profile lock.
-//! - `io.profile_save` when the profile write itself fails (I/O error,
-//!   unwritable directory). When only the last flush of the directory failed,
-//!   the profile file is in place, and a second run keeps it.
-//! - The refusals of the key writes and of the enrollment, under the codes of
-//!   `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key` and
-//!   `enroll-signer`; `nonce.*` and `approval.*` for an existing key that
-//!   cannot be used.
+//! A save that reports `io.profile_save` can still have replaced the profile
+//! file, when only the last flush of its directory failed. A second run keeps
+//! that file.
 
 use std::env::VarError;
 use std::future::Future;
@@ -283,37 +79,36 @@ use crate::common::tty::{
 };
 use crate::common::{render, resolve_profile_name, validate_path_component_ascii_safe};
 
-/// The name every audit row of `init` carries, also the rows of the key writes
-/// and the enrollment it shares with other commands. The warning about a refused
-/// memory lock for the signer's secret key names it too.
+/// The name of this command in every audit row that it causes, also through the
+/// functions of other commands, and in the memory-lock warning.
 const INIT_TOOL: &str = "profile_init";
 
-/// The prompt for the signer's secret key, written to stderr.
 const SIGNER_PROMPT: &str = "Secret key of the account that signs payments (S..., not shown). \
                              Press Enter to enroll it later: ";
 
-/// What a refusal of a missing key adds when a rerun creates that key. The rerun
-/// keeps the equal profile file and the keys that exist.
+/// The remedy of a refusal that a second run cures. Add it only where that is
+/// true.
 const MISSING_KEYS_REMEDY: &str =
     "The profile is written. Run the same command again to create the missing keys.";
 
-/// The remedy for a profile name that puts the derived keys at the place of an
-/// owner key. `init` takes every coordinate from the name, so the operator
-/// cannot point the field elsewhere, as the refusal itself suggests.
+/// The remedy for a profile name that puts a key at the place of an owner key.
+///
+/// The refusal itself suggests to point the field at another entry. `init` has
+/// no field to change, because it takes each coordinate from the name.
 const RESERVED_NAME_REMEDY: &str =
     "`profile init` derives that entry from the profile name, so choose another name.";
 
-/// The sub-code that leads the detail of a log that shows entry tags or other
-/// keyed history while the store holds no audit key. The unusable-log error has
-/// one wire code for every condition, so only its detail tells them apart.
+/// Starts the detail of the unusable-log error when a log needs an audit key
+/// that is lost. That error has one code for all its causes, so the detail is
+/// the only way to tell this one.
 const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
 
 /// The operation that a failed write of the profile file names. It holds no
 /// profile name, because the refusal must not repeat a name that was typed.
 const WRITE_OPERATION: &str = "failed to write the profile";
 
-/// The enrollment refusals that name their own remedy, or that every
-/// enrollment of this signer meets again.
+/// The enrollment refusals that get no further advice: they name their own
+/// remedy, or each further enrollment meets them again.
 const FINAL_ENROLLMENT_REFUSALS: [&str; 4] = [
     IDENTITY_INCOMPLETE,
     ENTRY_EXISTS,
@@ -321,7 +116,6 @@ const FINAL_ENROLLMENT_REFUSALS: [&str; 4] = [
     PROFILE_SIGNER_ALREADY_PINNED,
 ];
 
-/// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum PresetAssetArg {
     /// USDC of the issuer that the wallet knows for the network.
@@ -333,7 +127,6 @@ enum PresetAssetArg {
 }
 
 impl PresetAssetArg {
-    /// The code the prompts name.
     const fn code(self) -> &'static str {
         match self {
             Self::Usdc => "USDC",
@@ -342,14 +135,12 @@ impl PresetAssetArg {
     }
 }
 
-/// The answer of `--unlisted-budget` and `--total-budget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum YesNo {
     Yes,
     No,
 }
 
-/// Arguments for `stellar-agent profile init`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct InitArgs {
@@ -420,42 +211,29 @@ pub(crate) struct InitArgs {
     output: Option<OutputFormat>,
 }
 
-/// Success payload for the `profile init` envelope.
 #[derive(Debug, Serialize)]
 struct InitData {
-    /// Name of the profile that was created.
     profile: String,
-    /// Path the profile TOML was written to.
     path: String,
-    /// CAIP-2 chain id (`"stellar:testnet"` or `"stellar:mainnet"`).
     chain_id: String,
-    /// Effective protection level (`"standard"` or `"mainnet-equivalent"`).
     protections: String,
-    /// Resolved Soroban RPC endpoint as scheme, host, and port only.
+    /// Scheme, host and port only, because a path or a query can hold a
+    /// provider key.
     rpc_url: String,
-    /// Selected policy engine (`"v1"` or `"noop"`).
     engine: String,
-    /// The address of the signer this run enrolled.
+    /// The address of the signer. It is absent when this run enrolled none.
     #[serde(skip_serializing_if = "Option::is_none")]
     signer_address: Option<String>,
-    /// Operator-facing guidance: the steps left before the profile can sign,
-    /// in order. See [`next_steps_for_requirements`].
+    /// What is left to do before the profile can sign, in order.
     next_steps: Vec<String>,
-    /// The bounds of the generated policy body, on protected V1 profiles.
+    /// The limits of the generated policy. Only a protected V1 profile has
+    /// them.
     #[serde(skip_serializing_if = "Option::is_none")]
     spending_summary: Option<SpendingSummary>,
-    /// The funding plan of the preset, on protected V1 profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<PresetPlan>,
 }
 
-/// Runs `stellar-agent profile init`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) async fn run(args: &InitArgs) -> i32 {
     let profile_dir = match loader::default_profile_dir() {
         Ok(dir) => dir,
@@ -493,51 +271,40 @@ pub(super) async fn run(args: &InitArgs) -> i32 {
     .await
 }
 
-/// The directories, streams, readers and stores of [`run_with_dependencies`].
+/// The effects of the command, so that tests touch neither the real wallet
+/// folder nor the keyring of the machine.
 struct Dependencies<'a, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner> {
-    /// The directory of the profile file.
     profile_dir: &'a Path,
-    /// The directory of the policy file.
     policy_dir: &'a Path,
-    /// The stream of the prompts and the spending preview.
+    /// Gets the prompts and the preview, because standard output holds the
+    /// envelope only.
     stderr: &'a mut dyn Write,
-    /// Reads the answer to a preset question.
     read_line: ReadLine,
-    /// Writes the signer prompt and reads the answer without echo.
+    /// Must not echo what the operator types.
     read_hidden: ReadHidden,
-    /// Reads the variable of `--secret-env`.
     read_secret: ReadSecret,
-    /// Initializes the platform keyring store.
     init_keyring: InitKeyring,
-    /// Pins the signer's address in the profile file.
     pin_signer: PinSigner,
 }
 
-/// Network target validated by [`validate_init`]: mainnet always carries its
-/// explicit RPC endpoint.
+/// The checked network choice. Mainnet always carries an endpoint, because no
+/// public default exists for it.
 #[derive(Debug, Clone, Copy)]
 enum ValidatedInitNetwork<'a> {
     Testnet { rpc_url: Option<&'a str> },
     Mainnet { rpc_url: &'a str },
 }
 
-/// First-stage typed refusals, evaluated before any build or write work.
+/// Checks the name, a pending deletion, the protections and the endpoint
+/// choice.
 ///
-/// Pinned by unit tests via the wire codes, in this order:
-/// `validation.config_invalid` (unsafe profile name),
-/// `profile.deletion_pending` (deletion record present),
-/// `validation.config_invalid` (`--network mainnet --protections standard`),
-/// and `validation.mainnet_rpc_url_required` (mainnet without `--rpc-url`).
-/// [`prepare_profile`] continues with the refusals that need the built profile.
+/// Nothing is built or written before this passes.
 fn validate_init<'a>(
     args: &'a InitArgs,
     profile_name: &str,
     profile_dir: &Path,
 ) -> Result<ValidatedInitNetwork<'a>, WalletError> {
-    // The name becomes a path component (`<profile_dir>/<name>.toml`);
-    // reject path traversal / control characters before any filesystem access.
-    // `ConfigInvalid` is the profile-resolution validation code `profile show`
-    // reports for the same input class.
+    // The name becomes a file name, so it is checked before any file access.
     if let Err(reason) = validate_path_component_ascii_safe(profile_name) {
         return Err(WalletError::Validation(ValidationError::ConfigInvalid {
             component: "profile",
@@ -569,24 +336,22 @@ fn validate_init<'a>(
     Ok(network)
 }
 
-/// Builds the profile `init` writes, after every refusal that needs no input
-/// from the operator.
+/// Builds the profile and checks it and its destination. The spending flags and
+/// the signer's secret key are checked later.
 ///
 /// # Errors
 ///
-/// The refusals of [`validate_init`], then:
-///
+/// - The refusals of [`validate_init`].
 /// - The refusal of [`refuse_reserved_key_coordinate`] when the name puts a key
-///   that [`create_missing_keys`] creates at a reserved place.
+///   of [`create_missing_keys`] at a reserved place.
 /// - `validation.profile_already_exists` when the destination holds anything
-///   but the file this run would write.
+///   but the file that this run would write.
 /// - `validation.profile_state_name_taken` when the profile is new and another
-///   profile uses the state files of its name, `profile.deletion_pending` when
-///   an unfinished deletion holds them, and `validation.config_invalid` when
-///   the profiles directory cannot be read.
-/// - `validation.config_invalid` for the `rpc_url` component when the URL
-///   breaks the endpoint rule. The message names the field and the rule,
-///   never the URL.
+///   profile uses the state files of its name: `a.b` and `a_b` share them.
+/// - `profile.deletion_pending` when an unfinished deletion still holds them.
+/// - `validation.config_invalid` when the profiles directory cannot be read, or
+///   when the endpoint breaks the rule of the loader. The message does not
+///   repeat the URL, which can hold a provider key.
 fn prepare_profile(
     args: &InitArgs,
     profile_name: &str,
@@ -604,8 +369,8 @@ fn prepare_profile(
     loader::check_new_or_equal_in_dir(profile_name, &profile, profile_dir)
         .and_then(|()| loader::check_state_name_in_dir(profile_name, profile_dir))
         .map_err(|error| error.to_wallet_error(WRITE_OPERATION))?;
-    // The same rule the loader applies at load time, so `init` never persists
-    // a file the loader would then refuse.
+    // The loader applies this rule too. Without it, `init` could write a file
+    // that no command loads.
     profile.validate_endpoint_urls().map_err(|e| {
         WalletError::Validation(ValidationError::ConfigInvalid {
             component: "rpc_url",
@@ -615,13 +380,8 @@ fn prepare_profile(
     Ok(profile)
 }
 
-/// Builds the profile `init` writes.
-///
-/// Signer and nonce references come from the shared
-/// [`KeyringEntryRef::default_signer`] / [`KeyringEntryRef::default_nonce`]
-/// derivations. These are the helpers the loader's synthesized first-run
-/// fallback uses, with the placeholder `"default"` account; the named builders
-/// derive the five security-substrate references from `profile_name`.
+/// Builds the profile without any check. The key coordinates follow from the
+/// name alone, as in the profile that the loader uses when no file exists.
 fn build_profile(
     args: &InitArgs,
     network: ValidatedInitNetwork<'_>,
@@ -667,7 +427,6 @@ fn build_profile(
     builder.build()
 }
 
-/// The spending flags given in `args`, in help order.
 fn spending_flags(args: &InitArgs) -> Vec<&'static str> {
     [
         ("--preset", args.preset.is_some()),
@@ -683,9 +442,8 @@ fn spending_flags(args: &InitArgs) -> Vec<&'static str> {
     .collect()
 }
 
-/// Refuses spending flags outside protected V1 initialization, where
-/// no policy body is generated. The message names the flags, never their
-/// values.
+/// Refuses spending flags when no policy is generated, because they would have
+/// no effect. The message names the flags and not their values.
 fn spending_flag_refusal(args: &InitArgs) -> Option<Envelope<()>> {
     let flags = spending_flags(args);
     (!flags.is_empty()).then(|| {
@@ -699,8 +457,8 @@ fn spending_flag_refusal(args: &InitArgs) -> Option<Envelope<()>> {
     })
 }
 
-/// The envelope of a refused preset input. An input that a terminal could
-/// supply names its flag and the prompt.
+/// Builds the refusal for a preset input. A missing input names the flag that
+/// supplies it.
 fn preset_refusal(error: &PresetError) -> Envelope<()> {
     let message = match error {
         PresetError::InputRequired(name) => format!(
@@ -712,14 +470,14 @@ fn preset_refusal(error: &PresetError) -> Envelope<()> {
     Envelope::err_raw(error.code(), message)
 }
 
-/// The envelope of an internal failure.
 fn internal_refusal(detail: String) -> Envelope<()> {
     Envelope::err(&WalletError::Internal(InternalError::UnexpectedState {
         detail,
     }))
 }
 
-/// Asks the operator at a terminal, or refuses without one.
+/// Asks the operator. Without a terminal, the question becomes a refusal that
+/// names the missing input, so that a script never waits.
 struct Prompter<'a, F> {
     terminal: bool,
     stderr: &'a mut dyn Write,
@@ -731,16 +489,12 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = io::Result<Option<String>>>,
 {
-    /// Writes `prompt` to stderr, flushes, and reads one answer.
-    ///
-    /// The answer loses its line ending, `\r\n` from a Windows terminal
-    /// included, and then its surrounding spaces.
+    /// Asks one question and returns the trimmed answer.
     ///
     /// # Errors
     ///
-    /// [`PresetError::InputRequired`] naming `input` without a terminal, and
-    /// when the prompt cannot be written or the answer cannot be read, end
-    /// of input included.
+    /// [`PresetError::InputRequired`] without a terminal, on a failed prompt or
+    /// read, and at the end of the input.
     async fn ask(&mut self, prompt: &str, input: &'static str) -> Result<String, PresetError> {
         let required = || PresetError::InputRequired(input);
         if !self.terminal {
@@ -760,7 +514,6 @@ where
     }
 }
 
-/// Builds the `total_budget` question of `profile init`.
 fn total_budget_prompt(loss_stroops: i128, code: &str) -> String {
     format!(
         "Limit total spending to {} {code} for this policy? {} [Y/n]: ",
@@ -769,15 +522,15 @@ fn total_budget_prompt(loss_stroops: i128, code: &str) -> String {
     )
 }
 
-/// Resolves the preset inputs from the flags and, at a terminal, the
-/// prompts, and derives the limits.
+/// Collects the preset inputs and derives the limits.
 ///
-/// The flags are checked before any prompt: an input [`presets::derive`]
-/// refuses as invalid never reaches a prompt. The prompts then ask for a
-/// missing XLM tolerated loss and typical payment, in that order. A missing
-/// unlisted choice of an api preset follows, then a missing total budget
-/// choice. Without a terminal the total budget is chosen and every
-/// other missing input refuses.
+/// The flags are checked before the first question, so that the operator does
+/// not answer questions for a run that refuses anyway. The questions cover only
+/// what the flags leave open.
+///
+/// Without a terminal, a missing total-budget choice means a total budget,
+/// which is the tighter one. Each other missing input is refused, because the
+/// wallet must not choose it for the operator.
 async fn preset_spending<F, Fut>(
     args: &InitArgs,
     stderr: &mut dyn Write,
@@ -868,14 +621,14 @@ where
     presets::derive(&input)
 }
 
-/// The generated policy body of a protected V1 profile with its preview.
 struct GeneratedPolicy {
     body: String,
     summary: SpendingSummary,
     plan: PresetPlan,
 }
 
-/// Derives the preset, writes its body, and checks that the body loads.
+/// Generates the policy text and proves that the wallet can load it, before the
+/// operator is asked to sign it.
 async fn generate_policy<F, Fut>(
     args: &InitArgs,
     profile_name: &str,
@@ -907,18 +660,18 @@ where
     })
 }
 
-/// Writes the generated body to `{policy_dir}/{profile_name}.toml` without
-/// replacing a file.
+/// Writes the policy file and never replaces one.
 ///
-/// The body goes to a temporary file in the directory, is synced, and is
-/// then persisted only where no file exists. An existing file of equal
-/// bytes is kept, so a rerun after a failed profile write continues.
+/// A file with the same bytes counts as written, so that a second run
+/// continues. The temporary file is synced before it gets its name, so a crash
+/// leaves no partial policy.
 ///
 /// # Errors
 ///
-/// `profile.policy_already_exists` for an existing file of other or
-/// unreadable content, and `profile.preset_write_failed` for any other I/O
-/// failure. Neither writes the profile.
+/// `profile.policy_already_exists` for a file with other content or one that
+/// cannot be read, and `profile.preset_write_failed` for any other failure.
+/// Both messages say that no profile was written, so call this before the
+/// profile write.
 fn write_policy_file(
     policy_dir: &Path,
     profile_name: &str,
@@ -956,14 +709,11 @@ fn write_policy_file(
     }
 }
 
-/// Asks for the signer's secret key and checks the answer. An empty answer and
-/// the end of input leave the enrollment to `enroll-signer`.
+/// Asks for the signer's secret key and checks the answer.
 ///
-/// # Errors
-///
-/// `profile.signer_prompt_unreadable` when the terminal cannot be written or
-/// read, `profile.signer_secret_invalid` for an answer that is no secret key,
-/// and the refusals of the wallet unlock. Nothing is written before them.
+/// An empty answer and the end of the input give `None`, and the operator
+/// enrolls the signer later. The messages say that nothing was written, so call
+/// this before the first write.
 async fn prompted_signer(
     profile: &Profile,
     stderr: &mut dyn Write,
@@ -993,7 +743,6 @@ async fn prompted_signer(
         })
 }
 
-/// `refusal` with `remedy` as the last sentence of its message.
 fn with_remedy(mut refusal: Envelope<()>, remedy: &str) -> Envelope<()> {
     if let Some(error) = refusal.error.as_mut() {
         error.message = format!("{}. {remedy}", error.message.trim_end_matches('.'));
@@ -1001,15 +750,15 @@ fn with_remedy(mut refusal: Envelope<()>, remedy: &str) -> Envelope<()> {
     refusal
 }
 
-/// The envelope of a refused audit key write, with the remedy that fits it.
+/// Adds the remedy that fits a refused audit key write.
 ///
-/// - The key store refused: [`write_audit_key`] reports a store error only from
-///   before the key write, so the key is still missing and a rerun creates it.
-/// - A log that takes rows only under the key that is lost: a rerun meets the
-///   refusal again until that key is back or the log is moved aside.
-/// - Every other refusal stays as it is. It names its own remedy, or a rerun
-///   does not cure it. After `audit.resign_incomplete` the new key exists, so a
-///   rerun would keep it and succeed without the repair.
+/// - A keyring error comes only from before the key write, see
+///   [`write_audit_key`]. A second run creates the key.
+/// - A log that takes rows only under a lost key refuses each run until that
+///   key is back or the log is moved aside.
+/// - Every other refusal stays as it is. After `audit.resign_incomplete` the
+///   new key exists. A second `init` would keep it and report success without
+///   the repair, so the message must not suggest one.
 fn audit_key_refusal(refusal: &RotateRefusal) -> Envelope<()> {
     let envelope = refusal_envelope(refusal);
     match refusal {
@@ -1029,21 +778,22 @@ fn audit_key_refusal(refusal: &RotateRefusal) -> Envelope<()> {
     }
 }
 
-/// Creates the audit, commit-nonce and attestation keys that the store does not
-/// hold yet, in this order.
+/// Creates the audit, nonce and attestation keys that are missing.
 ///
-/// The audit key comes first: its write must open the first audit writer of the
-/// process, and the rows of the other two keys are written under it. A key that
-/// exists stays, because a replacement would void what it signed. `profile`
-/// comes from [`prepare_profile`], which refuses the reserved key places.
+/// The order matters. The write of the audit key must be the first use of an
+/// audit writer in the process, and the rows of the other two keys need a log
+/// that has its key. An existing key stays, because a new one would void what
+/// it signed.
+///
+/// `profile` must come from [`prepare_profile`], which refuses the reserved key
+/// places. The file is not loaded again, so neither a changed file nor an
+/// environment variable sends a key elsewhere.
 ///
 /// # Errors
 ///
-/// An existing key that cannot be used refuses as it is, and so does a changed
-/// audit binding: a rerun would meet both again. A failed store operation on
-/// the read of the audit key names its own remedy, which [`existing_audit_key`]
-/// adds. A refused audit key write ends as [`audit_key_refusal`] decides, and
-/// every other refusal ends with [`MISSING_KEYS_REMEDY`].
+/// A refusal gets [`MISSING_KEYS_REMEDY`] only when a second run can cure it.
+/// An existing key that cannot be used and a changed audit binding stay without
+/// it.
 fn create_missing_keys(
     profile: &Profile,
     profile_name: &str,
@@ -1064,7 +814,7 @@ fn create_missing_keys(
     )?;
     if existing_audit_key(profile, profile_name)
         .map_err(|error| match error {
-            // Its message holds the remedy of `existing_audit_key` already.
+            // This message carries the remedy of `existing_audit_key` already.
             WalletError::Auth(AuthError::KeyringPlatformError { .. }) => final_refusal(error),
             WalletError::Auth(_) => retry(error),
             error => final_refusal(error),
@@ -1096,14 +846,15 @@ fn create_missing_keys(
     }
 }
 
-/// Enrolls `signer` in the profile this run wrote and returns its address.
+/// Enrolls the signer in the profile that this run wrote and returns its
+/// address.
 ///
 /// # Errors
 ///
-/// The refusals of [`enroll`], and `internal.unexpected_state` when the file no
-/// longer holds the signer reference this run wrote: an enrollment would then
-/// go to a coordinate that `init` did not build. Every refusal outside
-/// [`FINAL_ENROLLMENT_REFUSALS`] ends with the command that enrolls the signer.
+/// The refusals of [`enroll`]. A file that no longer holds the signer reference
+/// of this run is refused, because the key would go to a coordinate that `init`
+/// did not choose. A refusal outside [`FINAL_ENROLLMENT_REFUSALS`] names the
+/// command that enrolls the signer.
 async fn enroll_new_signer(
     profile: &Profile,
     profile_name: &str,
@@ -1149,12 +900,6 @@ async fn enroll_new_signer(
         })
 }
 
-/// Testable core of [`run`] with its [`Dependencies`] injected.
-///
-/// Production callers use [`run`], which resolves the real OS-conventional
-/// directories, the terminal, the environment and the platform keyring. Tests
-/// inject temporary directories and a mock store, so unit tests never read or
-/// write the canonical data root or the keyring of the machine.
 async fn run_with_dependencies<ReadLine, Line, ReadHidden, ReadSecret, InitKeyring, PinSigner>(
     args: &InitArgs,
     dependencies: Dependencies<'_, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner>,
@@ -1182,10 +927,12 @@ where
 /// Sets up the profile and returns the payload or the refusal to print.
 ///
 /// Every question and every check of an answer comes before the first write.
-/// The writes follow in this order: on a protected V1 profile the generated
-/// policy file, then the profile, the keys, and the signer. The preview of the
-/// policy reaches stderr before them, and every refusal after it carries it at
-/// `error.details.preview`.
+/// The policy file comes before the profile, so that a refused policy file
+/// leaves no profile that needs it. The keys come before the signer, whose
+/// audit rows need them.
+///
+/// The preview of the policy is shown before the first write. Every refusal
+/// after it carries the preview again, so that a script still gets it.
 async fn initialize<ReadLine, Line, ReadHidden, ReadSecret, InitKeyring, PinSigner>(
     args: &InitArgs,
     dependencies: Dependencies<'_, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner>,
@@ -1208,7 +955,6 @@ where
         init_keyring,
         pin_signer,
     } = dependencies;
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let profile_name = resolve_profile_name(args.profile.as_deref()).name;
     let profile = prepare_profile(args, &profile_name, profile_dir).map_err(|error| {
         let refusal = Envelope::<()>::err(&error);
@@ -1301,7 +1047,8 @@ where
     })
 }
 
-/// Names a dedicated profile when the default cannot be enabled.
+/// Lists the next steps. The profile `default` cannot switch protections on, so
+/// its steps start with a new profile under another name.
 fn next_steps_for_requirements(
     profile_name: &str,
     engine: PolicyEngineKind,
@@ -1312,7 +1059,8 @@ fn next_steps_for_requirements(
     let mut steps = Vec::new();
     if protected && profile_name == "default" {
         steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace NAME below with that profile's name. The default profile cannot be enabled.".into());
-        // The dedicated profile has no signer yet, whatever this run enrolled.
+        // The dedicated profile has no signer yet, even when this run enrolled
+        // one for `default`.
         steps.extend(next_steps("NAME", engine, protected, false));
     } else {
         steps.extend(next_steps(profile_name, engine, protected, signer_enrolled));
@@ -1320,14 +1068,8 @@ fn next_steps_for_requirements(
     steps
 }
 
-/// The steps `init` leaves to the operator, in the order they must run.
-///
-/// Both engines list `enroll-signer` when this run enrolled no signer. The V1
-/// list then names owner enrollment, the policy file `sign-policy` reads, and
-/// policy signing, in that order. On standard testnet the operator
-/// creates a version 1 policy file; for protected profiles `init` generates a version 2
-/// body to review. Protected V1 guidance adds signer binding, providers,
-/// credential enrollment, signing, enablement, re-signing, check and consent.
+/// Lists the steps that `init` leaves to the operator, in the order in which
+/// they must run.
 fn next_steps(
     profile_name: &str,
     engine: PolicyEngineKind,
@@ -1386,10 +1128,6 @@ fn next_steps(
     }
     steps
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(super) mod tests {

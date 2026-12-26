@@ -1,30 +1,17 @@
-// Stellar Agent Wallet, remote-approval post-authentication browser glue.
+// Page script of the remote approval server: the inbox and the passkey
+// ceremony of each decision. The server sends it only to a live session.
 //
-// Same-origin, no build step. Served behind the session cookie at
-// GET /static/app.js, and loaded AFTER /static/app-shared.js, which carries the
-// rendering and base64url helpers both approval surfaces share; this file holds
-// only what is specific to the remote server: its CSRF header and the
-// per-action passkey ceremony.
-// Loaded on both the inbox shell and the per-approval detail page; detects
-// which page it is on by the presence of the corresponding JSON data island
-// (#pending-data or #approval-data).
+// /static/app-shared.js must load first; it publishes the helpers this file
+// uses. The JSON data island of the page selects the part that runs:
+// #pending-data the inbox, #approval-data the detail page.
 //
-// Inbox: reads #pending-data and hands it to the shared startInbox with this
-// server's poll address.
-//
-// Detail: reads #approval-data (nonce, CSRF value and view digest) and wires
-// the Approve / Reject buttons to the full per-action ceremony: mint a
-// challenge bound to THIS approval (POST /approval/<nonce>/challenge; an
+// Every approve and every reject needs a fresh passkey assertion over a
+// challenge minted for this approval; the login assertion is not enough. An
 // approve sends the view digest the page rendered, so the challenge binds the
-// terms shown here), run navigator.credentials.get over it, then POST the
-// resulting assertion to /approval/<nonce>/decision. A fresh passkey assertion
-// is required for every approve or reject, not just for login.
+// terms shown here.
 //
-// # DOM discipline
-//
-// Every node is built with createElement and filled with textContent. Nothing
-// here assigns innerHTML or inserts markup, so no server-supplied value can
-// become an element regardless of what it contains.
+// Server values reach the page as textContent. Nothing here assigns innerHTML
+// or inserts markup, so no server value can become an element.
 
 (function () {
   "use strict";
@@ -45,13 +32,11 @@
     };
   }
 
-  // ── Detail / per-action ceremony ──────────────────────────────────────
-
-  // Mints a challenge bound to THIS approval, signs it with the operator's
+  // Mints a challenge bound to this approval, signs it with the operator's
   // passkey, then posts the decision. A failed challenge request skips the
-  // passkey prompt. A failed decision request follows signing. Both HTTP errors
-  // render as refusals, so the operator cannot read them as success. A decision
-  // whose answer is lost may be recorded, and its text says so.
+  // passkey prompt. Both HTTP errors render as refusals, so the operator
+  // cannot read them as success. A decision whose answer is lost may be
+  // recorded, and its text says so.
   function decide(nonce, csrf, decision, viewDigest, result) {
     result.className = "result";
     result.textContent = "Requesting challenge…";

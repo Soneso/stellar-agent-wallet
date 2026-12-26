@@ -1,4 +1,10 @@
-//! One policy file has one authoring lock across its read and replacement.
+//! The lock and the checked reads that the commands which write a policy file
+//! share.
+//!
+//! A writer reads the file under the lock and holds the lock until it has
+//! replaced the file. Without that, two writers could sign the same sequence
+//! number or drop each other's change. A command that shows a preview before it
+//! takes the lock compares the file again under the lock.
 
 use std::{fs::OpenOptions, path::Path};
 use stellar_agent_core::{
@@ -14,26 +20,24 @@ use stellar_agent_core::{
 
 type Failure = (&'static str, String);
 
-/// Owner-only read/write permissions for the private policy authoring lock file.
 #[cfg(unix)]
 const AUTHORING_LOCK_FILE_MODE: u32 = 0o600;
 
+/// The held authoring lock. Bind it to a name that lives until the policy file
+/// is replaced: dropping it releases the lock.
 pub(super) struct AuthoringGuard {
     _lock: HeldFileLock,
 }
 
-/// How the policy file path was chosen, so unreadable-file refusals name
-/// `--file` only when the caller passed it.
+/// Where the policy path came from, so that a refusal names `--file` only when
+/// the operator passed it.
 #[derive(Clone, Copy)]
 pub(super) enum PolicyPathSource {
-    /// The profile's default policy path in the state directory.
     ProfileDefault,
-    /// An explicit path supplied through `--file`.
     ExplicitFile,
 }
 
-/// Renders `sign_policy.policy_file_unreadable`, naming `--file` only when the
-/// caller passed it.
+/// Builds the refusal for a policy file that cannot be read.
 pub(super) fn unreadable_policy_file(source: PolicyPathSource, error: &std::io::Error) -> Failure {
     let subject = match source {
         PolicyPathSource::ProfileDefault => "the profile's policy file",
@@ -45,13 +49,22 @@ pub(super) fn unreadable_policy_file(source: PolicyPathSource, error: &std::io::
     )
 }
 
-/// Holds the profile policy's sibling lock until the author returns.
+/// Takes the authoring lock for the policy file of the profile. See
+/// [`acquire_for`].
 pub(super) fn acquire(policy_path: &Path) -> Result<AuthoringGuard, Failure> {
     acquire_for(policy_path, PolicyPathSource::ProfileDefault)
 }
 
-/// Holds the policy's sibling lock until the author returns, attributing a
-/// missing parent directory to `source`.
+/// Takes the authoring lock that lies beside `policy_path`.
+///
+/// The lock file stays on disk after the release. Another writer could
+/// otherwise lock a file that is already unlinked.
+///
+/// # Errors
+///
+/// A lock that stays held for [`LOCK_ATTEMPTS`] attempts refuses with
+/// `sign_policy.authoring_lock_busy`. A missing directory refuses as an
+/// unreadable policy file, under the name that `source` gives.
 pub(super) fn acquire_for(
     policy_path: &Path,
     source: PolicyPathSource,
@@ -92,7 +105,12 @@ pub(super) fn acquire_for(
     ))
 }
 
-/// Reads a pin without allowing a missing lock file to hide its entry.
+/// Reads the policy pin of the profile without creating its lock file.
+///
+/// [`read_pin_without_creating`] reports a missing lock file as an absent pin.
+/// This function looks at the keyring entry as well and refuses when a pin
+/// exists. A writer would otherwise take a pinned profile for a new one and
+/// sign a sequence number that the pin rejects.
 pub(super) fn read_pin_checked(
     name: &str,
     profile: &Profile,
@@ -112,7 +130,7 @@ pub(super) fn read_pin_checked(
     Ok(state)
 }
 
-/// The cause and recovery when a pin entry exists without its lock file.
+/// Explains how to recover when a pin exists and its lock file does not.
 pub(super) fn missing_pin_lock_detail(name: &str) -> String {
     format!(
         "the policy-state lock file of profile '{name}' is missing, so its policy pin \
@@ -121,7 +139,10 @@ pub(super) fn missing_pin_lock_detail(name: &str) -> String {
     )
 }
 
-/// An unusable pin names its recovery; other failures keep their messages.
+/// Turns a failed pin read into a refusal.
+///
+/// An unusable pin gets its own advice: a replacement could lower the recorded
+/// sequence and let an older policy pass.
 pub(super) fn pin_read_failure(name: &str, error: PolicyError) -> Failure {
     let code = error.wire_code();
     match error {

@@ -1,61 +1,35 @@
-//! `stellar-agent approve serve`: local web UI for the pending-approval queue.
+//! `approve serve`: shows the pending approvals in a browser and answers them there.
 //!
-//! Starts a loopback HTTP server (crate `stellar-agent-approval-ui`) that lets
-//! the operator review and approve/reject pending approvals in a browser
-//! instead of running `approve --id <nonce> --profile <name>` per entry on a terminal. The server
-//! drives the exact same wallet-controlled attest/reject spine as the CLI, with
-//! `Surface::Serve`.
+//! The pages are in `stellar-agent-approval-ui` and, with `--remote`, in
+//! `stellar-agent-approval-remote`. This module loads the profile, connects the inbox with the
+//! durable approval records, and owns the handoff of the URL.
 //!
-//! # Flow
+//! # Local
 //!
-//! The following bootstrap flow applies to local serving.
-//! Signed-origin remote mode loads the verified policy and explicit TLS paths.
-//! It requires exposure consent, prints the signed origin, and uses no browser opener.
-//! Redundant `--no-open` is accepted for signed-origin remote serving.
+//! The server binds loopback addresses only. Use an SSH tunnel for a remote host. The bootstrap URL
+//! carries a single-use token. On standard testnet it is printed. On a protected profile it is
+//! printed only with `--open-by-operator`. The browser launcher never receives it; see
+//! [`private_open`].
 //!
-//! On start the server mints a single-use bootstrap token. The bootstrap URL is
-//! `http://127.0.0.1:<port>/bootstrap/<token>` for a standard profile and
-//! `http://localhost:<port>/bootstrap/<token>` for a protected one.
-//! A protected inbox binds `127.0.0.1` and `[::1]` on the port before it
-//! creates the token, because a browser may reach either address for
-//! `localhost`, and does not start when either cannot be held. Opening the
-//! URL exchanges the token for an `HttpOnly` session cookie and a session proof
-//! the page keeps in the tab, then shows the inbox; every other route requires
-//! the cookie, and approve and reject also require the proof. The session ends
-//! after 15 minutes without operator activity or 8 hours after the exchange;
-//! restart the command for a new one. The server runs until Ctrl-C.
+//! A protected inbox must hold both `127.0.0.1` and `[::1]` on its port, because a browser can
+//! reach either address for `localhost`. Otherwise another process could take the other one and
+//! receive the token. [`start_serve`] binds both before it creates the token.
 //!
-//! The browser is opened through a private redirect file (see
-//! `crate::common::private_open`): the launcher receives only the file's URL,
-//! never the bootstrap URL. The file stays until the server stops. A standard
-//! profile always prints the URL, which is the handoff under `--no-open` or
-//! when the browser cannot be opened. A protected profile prints the URL only
-//! under `--open-by-operator`, which opens no browser; without that option it
-//! prints the port, and a browser that cannot be opened stops the start.
+//! Opening the URL gives the browser a session cookie and the tab a session proof. A decision needs
+//! both, because a browser sends a cookie to every port of the host.
 //!
-//! While a local server runs, the command prints `approvals pending: N` on
-//! stderr when more approvals wait than before, with the terminal bell under
-//! `--bell`. `--include-expired` makes the page list expired approvals too.
+//! # Remote
 //!
-//! # Security notes
+//! `--remote` needs an enabled `[remote_approval]` table and `--confirm-remote-exposure`, so the
+//! profile file alone never exposes the inbox. A protected profile also needs an approval origin in
+//! its signed policy.
 //!
-//! - Local serving binds loopback only and is never reachable off-host. For a
-//!   remote host, forward the port over SSH (`ssh -L`) or use `--remote`, which
-//!   serves other devices over TLS after a separate consent flag.
-//! - The attestation key is read from the platform keyring only inside the
-//!   decision seam; it never passes through the HTTP layer.
-//! - The server must run as the same OS user as the wallet's MCP server
-//!   process: the attestation binds that user's id, so a different user cannot
-//!   attest.
+//! # Identity
 //!
-//! # Exit codes
+//! Run the command as the user of the MCP server. The attestation binds that user, so an approval
+//! by another user is refused.
 //!
-//! - `0`: a clean shutdown after Ctrl-C.
-//! - `1`: failure to start (profile not found, keyring init, port in use), or an
-//!   unclean shutdown: the wait for Ctrl-C fails, the server does not stop
-//!   within its deadline, or the redirect file cannot be removed. Stderr then
-//!   holds `approve serve: <cause>`; under `--open-by-operator` the JSON
-//!   envelope holds the cause instead.
+//! The attestation key is read only inside the decision and never passes through the HTTP layer.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -82,7 +56,6 @@ use crate::common::resolve_profile_name;
 use crate::common::served_pages::page_identity_for;
 use stellar_agent_loopback_http::brand::PageIdentity;
 
-/// Whether the server attempts a best-effort OS toast when the queue grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum NotifyMode {
     /// Show them.
@@ -91,7 +64,6 @@ enum NotifyMode {
     Off,
 }
 
-/// Arguments for `stellar-agent approve serve`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ServeArgs {
@@ -133,23 +105,16 @@ pub(super) struct ServeArgs {
     confirm_remote_exposure: bool,
 }
 
-/// Runs `stellar-agent approve serve`.
+/// Runs `approve serve` until Ctrl-C.
 ///
-/// Returns `1` on any failure to start. Once the server is running it awaits
-/// Ctrl-C and returns the code of [`shutdown_code`]: `0` after a clean
-/// shutdown of the local or the remote inbox, `1` otherwise.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns `1` when the inbox does not start, and also when it does not stop cleanly; see
+/// [`shutdown_code`].
 pub(super) async fn run(args: ServeArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Resolve the profile for the attestation-key reference.
-    // Reconciled: the attestation-key reference and the approval-store path
-    // below both come from this file, so a file that names another profile is
-    // refused here rather than used to serve approvals under this name.
+    // Reconciled, because the attestation key and the approval store come from this file. A file
+    // that names another profile must not serve approvals under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -185,7 +150,6 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
         }
     };
 
-    // One-time keyring bootstrap for the whole server run.
     if let Err(e) = init_platform_keyring_store() {
         render_json(&Envelope::<()>::err(&e));
         return 1;
@@ -195,8 +159,8 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
         let (profile, name) = (profile.clone(), profile_name.clone());
         Arc::new(move || acquire_operator_row_sink(&profile, &name, WriterHold::Decision))
     };
-    // A log that no decision could write to stops the start, not the first
-    // decision. The sink goes at once: the inbox holds none while it waits.
+    // A log that no decision could write to must stop the start, not the first decision. The sink
+    // is dropped at once, so another process can write while the inbox waits.
     if let Err(e) = row_sink() {
         render_json(&Envelope::<()>::err(&e));
         return 1;
@@ -267,8 +231,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
     let bootstrap_url = handle.bootstrap_url();
     let port = handle.local_addr().port();
 
-    // CLI-side notice printer of both local servers: reads the watcher's
-    // count-increase events until the server stops.
+    // Both local servers send their counts here until they stop.
     let bell = args.bell;
     let notice_task = tokio::spawn(async move {
         while let Some(count) = rx.recv().await {
@@ -305,9 +268,10 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
     code
 }
 
-/// Installs the profile's durable approval records on the one context that
-/// the loopback inbox and the signed-origin listener serve: revocation, and
-/// the consent of protected value approvals.
+/// Connects `context` with the profile's durable approval records.
+///
+/// Every listener must get a context that passed through here. Without the consent recording, a
+/// protected value approval is refused.
 pub(super) fn install_durable_access(
     context: DecisionContext,
     name: &str,
@@ -339,12 +303,11 @@ fn protected_browser_refusal(
     }
 }
 
-/// Runs the started inbox server of a protected profile until `interrupt`
-/// resolves (Ctrl-C), and returns the exit code.
+/// Serves a protected profile until `interrupt` resolves.
 ///
-/// [`OpenMode::Operator`] prints the bootstrap URL and one JSON envelope at the
-/// end. The other mode opens the browser through `opener`; a failed open stops
-/// the server with `approval.presence_browser_required`.
+/// [`OpenMode::Operator`] prints one JSON envelope at the end, for a script that started the
+/// command. In the other mode a browser that does not open stops the server, because the URL is not
+/// printed.
 async fn serve_protected(
     handle: ServeHandle,
     url: &str,
@@ -363,7 +326,7 @@ async fn serve_protected(
             return 1;
         }
     };
-    // The signal handler is installed before the listening notice.
+    // Before the notice, so that a Ctrl-C right after it still stops the server cleanly.
     let interrupt = register_interrupt(interrupt).await;
     #[allow(
         clippy::print_stderr,
@@ -393,18 +356,14 @@ async fn serve_protected(
     code
 }
 
-/// Removes the redirect file of `handoff`, if the browser was opened through
-/// one.
 fn close_handoff(handoff: Option<private_open::PrivateOpen>) -> io::Result<()> {
     handoff.map_or(Ok(()), private_open::PrivateOpen::close)
 }
 
-/// The exit code of an inbox after its wait for Ctrl-C, the shutdown of its
-/// server and the removal of its redirect file: `0` when all three succeeded.
-/// Otherwise `report` receives every cause on one line, and the code is `1`.
+/// Returns `0` when the wait for Ctrl-C, the shutdown of the server and the removal of the redirect
+/// file all succeeded. Otherwise `report` receives every cause on one line, and the code is `1`.
 ///
-/// A redirect file that stays is named by its error kind, because the whole
-/// error can hold a path.
+/// The redirect file is reported by its error kind only, because the whole error can hold its path.
 fn shutdown_code(
     waited: io::Result<()>,
     stopped: Result<(), impl std::fmt::Display>,
@@ -432,7 +391,6 @@ fn shutdown_code(
     1
 }
 
-/// Reports an unclean shutdown on stderr.
 #[allow(
     clippy::print_stderr,
     reason = "CLI binary intentional user output: unclean shutdown"
@@ -441,14 +399,10 @@ fn print_shutdown_failure(cause: &str) {
     eprintln!("approve serve: {cause}");
 }
 
-/// Runs the started inbox server until `shutdown_signal` resolves (Ctrl-C), and
-/// returns the exit code.
+/// Opens the browser when asked to and serves until `shutdown_signal` resolves.
 ///
-/// When `open_browser` is set, opens the bootstrap URL through a private
-/// redirect file first; `opener` receives only the file's URL. The file stays
-/// while the server runs. After the signal the server stops and the file and
-/// its directory are removed. When the open fails, the URL printed at startup
-/// is the handoff.
+/// The private redirect file stays while the server runs. When the open fails, the URL that was
+/// printed at startup is the handoff.
 async fn serve_until_shutdown(
     handle: ServeHandle,
     bootstrap_url: &str,
@@ -476,21 +430,10 @@ async fn serve_until_shutdown(
     )
 }
 
-/// Runs `stellar-agent approve serve --remote`.
+/// Runs `approve serve --remote`.
 ///
-/// Refuses to start (exit `1`) unless BOTH the profile carries a
-/// `[remote_approval]` block with `enabled = true` AND
-/// `--confirm-remote-exposure` was passed: the profile block alone can
-/// never silently turn on network exposure. Validates `bind` and `rp_id`
-/// fail-closed before touching TLS or the network: `rp_id` must be a DNS
-/// hostname, never an IP literal; `bind` must parse as a `SocketAddr`.
-///
-/// Serves until `interrupt` resolves (Ctrl-C) and returns the exit code of the
-/// shutdown.
-///
-/// # Panics
-///
-/// Never panics.
+/// Every refusal comes before the listener binds. The enabled table and the confirmation option are
+/// two separate consents, and one without the other refuses.
 async fn run_remote(
     args: &ServeArgs,
     profile_name: &str,
@@ -535,8 +478,8 @@ async fn run_remote(
 
     let signed = context.context.requirements().is_protected();
 
-    // Standard profiles read the live allowlist and enrollment from this authority.
-    // Signed mode uses the operator store only for policy credential counters.
+    // A standard profile reads its allowlist and enrollments from here at each check. A protected
+    // one uses the store only for the use counters of the policy's credentials.
     let authority =
         match stellar_agent_core::approval::RemoteApprovalAuthority::for_profile(profile_name) {
             Ok(authority) => authority,
@@ -574,7 +517,7 @@ async fn run_remote(
         }
     };
 
-    // The signal handler is installed before the inbox announces itself.
+    // Before the notice, so that a Ctrl-C right after it still stops the server cleanly.
     let interrupt = register_interrupt(interrupt).await;
     #[cfg(any(test, feature = "test-helpers"))]
     crate::common::presence::remote_test_ready(&handle).await;
@@ -600,9 +543,7 @@ fn print_signed_remote_startup(origin: &str) {
     println!("Remote approval inbox: {origin}/");
 }
 
-/// Prints the remote-approval startup banner: the HTTPS URL and the
-/// certificate fingerprint for out-of-band verification on the approving
-/// device.
+/// Prints the URL and the certificate fingerprint, which the operator compares on the other device.
 fn print_remote_startup(rp_id: &str, port: u16, fingerprint_sha256_hex: &str) {
     #[allow(
         clippy::print_stdout,
@@ -620,12 +561,10 @@ fn print_remote_startup(rp_id: &str, port: u16, fingerprint_sha256_hex: &str) {
     }
 }
 
-/// Maps a [`ServeStartError`] to a wallet error for the JSON envelope.
+/// Maps a failed start to a wallet error.
 ///
-/// A protected presence refusal keeps its approval code and fixed message. A
-/// protected inbox that cannot hold both loopback addresses reports
-/// `internal.unexpected_state` with `approve.serve_bind` and the pair refusal
-/// in the message, and logs the family and error kind at `debug`.
+/// A presence refusal keeps its approval code. A port that is in use, or a loopback pair that
+/// cannot be held, reports `approve.serve_bind` in the message.
 fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
     if let Some(failure) = e.presence_failure() {
         return WalletError::Approval(failure);
@@ -638,13 +577,11 @@ fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
             crate::common::log_pair_refusal("approval inbox", pair);
             format!("approve.serve_bind: {e}")
         }
-        // Every other start failure maps to the generic serve-start code.
         _ => format!("approve.serve_start: {e}"),
     };
     WalletError::Internal(InternalError::UnexpectedState { detail })
 }
 
-/// Prints the bootstrap URL plus at most two lines of startup guidance.
 fn print_startup(bootstrap_url: &str, port: u16, port_was_explicit: bool) {
     #[allow(
         clippy::print_stdout,
@@ -662,8 +599,7 @@ fn print_startup(bootstrap_url: &str, port: u16, port_was_explicit: bool) {
     }
 }
 
-/// Prints the count of waiting approvals, and nothing about them, to stderr,
-/// with the terminal bell before it when `bell` is set.
+/// Prints only the number, never what waits.
 fn print_pending_notice(count: usize, bell: bool) {
     #[allow(
         clippy::print_stderr,

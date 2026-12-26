@@ -1,18 +1,15 @@
 name: Testnet acceptance
 
-# The live acceptance leg: serialized transaction suites use public Stellar
-# Testnet RPC and Friendbot-funded ephemeral keypairs. Provider preflight uses
-# three configured endpoints. Provider authentication runs in a separate
-# credentialed job using a prebuilt executable. Protected provisioning and
-# protected browser-origin acceptance each have a separate prebuilt platform
-# session that proves current installation readiness and browser-origin consent
-# delivery with a virtual authenticator. The browser session then makes one
-# payment from its protected testnet profile. This does NOT run per
-# push: a full leg takes hours of live round-trips and hammering Friendbot on
-# every commit would rate-limit itself into flakiness. It runs on manual
-# dispatch (pre-release validation, or after changing any *_testnet_acceptance
-# test) and on a weekly schedule (drift detection: testnet protocol upgrades,
-# RPC behaviour changes, third-party contract redeployments).
+# Runs the acceptance suites against the public Stellar testnet with keypairs
+# that Friendbot funds.
+# A full leg takes hours, and a run per push would exceed Friendbot's rate
+# limits. Dispatch it before a release and after changing a
+# *_testnet_acceptance test. The weekly run finds drift: protocol upgrades,
+# changed RPC behavior, and redeployed third-party contracts.
+#
+# The jobs that hold provider credentials compile nothing. When the filter
+# selects its suite, each runs an executable that a job without credentials
+# built from the same commit.
 
 on:
   workflow_dispatch:
@@ -46,9 +43,9 @@ on:
     # Weekly, Monday 05:00 UTC.
     - cron: '0 5 * * 1'
 
-# Never run two legs at once: they would compete for Friendbot funding and
-# trip its rate limits. Queued rather than cancelled so a dispatched run is
-# never silently dropped.
+# Two legs at once would compete for Friendbot funding and exceed its rate
+# limits. A new run waits for the running leg. GitHub keeps one waiting run per
+# group, so a third run cancels the one that waits.
 concurrency:
   group: testnet-acceptance
   cancel-in-progress: false
@@ -60,6 +57,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Setting the repository variable TESTNET_SCHEDULE to "off" stops the weekly
+  # run without a commit. A manual dispatch ignores it.
   config:
     runs-on: ubuntu-24.04
     if: github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')
@@ -70,6 +69,14 @@ jobs:
       secondary_secret_ref: ${{ steps.mode.outputs.secondary_secret_ref }}
       oracle_secret_ref: ${{ steps.mode.outputs.oracle_secret_ref }}
     steps:
+      # The repository variables name the environment and the secrets that the
+      # execution jobs read. The step refuses the names of the signing
+      # environment and its secrets, so a variable cannot hand them to a test.
+      # The execution jobs refuse a secret variable that changed since this step.
+      #
+      # Scheduled runs alternate mainnet-write by week. The offset of 345600
+      # seconds starts each week on a Monday, because the Unix epoch was a
+      # Thursday.
       - name: Select feature state
         id: mode
         env:
@@ -119,8 +126,6 @@ jobs:
     name: testnet acceptance (share 1/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    # Setting the repository variable TESTNET_SCHEDULE to "off" disables the
-    # weekly run without a commit; manual dispatch bypasses this switch.
     if: github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -133,8 +138,7 @@ jobs:
         env:
           EXPECTED_REVISION: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-      # The smart-account dependency closure plus every compiled test binary is
-      # large; reclaim space the build does not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -145,42 +149,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
-      # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
-      # enumeration. The runner ships pkg-config but not the libudev headers.
-      # The HTTPS browser suites trust a test authority that the driver
-      # installs into private NSS databases with certutil; this installs the
-      # tool, not a trust anchor.
-      # Platform selection requires a functioning Secret Service. The private
-      # D-Bus session keeps the store and all acceptance children on one bus.
+      # stellar-ledger pulls hidapi, which links libudev on Linux.
+      # libnss3-tools supplies certutil: the driver adds a test authority to
+      # private NSS databases for the HTTPS browser suites.
+      # The platform keyring tests need a Secret Service, which gnome-keyring
+      # supplies on a private D-Bus session.
       - name: Install libudev (Linux hidapi)
         timeout-minutes: 5
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config libnss3-tools gnome-keyring dbus
-      # The WebAuthn suite launches a headless Chromium for the CDP
-      # virtual-authenticator ceremony (with --no-sandbox, so no userns
-      # provisioning is needed on the runner). Explicit major-version tag (not
-      # "stable") so the binary is deterministic across runs. Re-pin trigger:
-      # Chromium stable major-version bump. Current pin: Chrome 150 (stable as
-      # of 2026-07-02).
+      # The WebAuthn suite drives this browser's virtual authenticator. The pin
+      # fixes the major version only; raise it when stable moves to a new one.
       - name: Setup Chromium (WebAuthn suite)
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: 150
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The testnet feature set builds a different dependency graph from
-          # the offline jobs; keep it in its own cache.
+          # The testnet features build other artifacts than the offline jobs, so
+          # they have their own cache.
           prefix-key: testnet
           shared-key: testnet-${{ needs.config.outputs.feature_state }}
-      # The MPP and SEP-43 released-SDK interop suites assert the frozen Node
-      # version they were validated against; the runner image's default Node
-      # drifts, so the workflow pins it explicitly.
+      # The SDK interop suites require this Node version.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.5.0"
-      # Serialization, inter-suite pacing, one-retry-with-cooldown, the
-      # zero-tests-executed guard, and the per-suite durations all live in the
-      # driver script so the same entrypoint runs locally and in CI. A
-      # scheduled run uses the Monday-based state from config.
+      # The driver script owns pacing, retries, and the check that a suite ran
+      # tests, so a local run behaves as this one.
       - name: Run testnet acceptance suites
         env:
           SHARE: 1/2
@@ -217,8 +211,6 @@ jobs:
     name: testnet acceptance (share 2/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    # Setting the repository variable TESTNET_SCHEDULE to "off" disables the
-    # weekly run without a commit; manual dispatch bypasses this switch.
     if: ${{ !cancelled() && needs.config.result == 'success' && (github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')) && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -231,8 +223,7 @@ jobs:
         env:
           EXPECTED_REVISION: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-      # The smart-account dependency closure plus every compiled test binary is
-      # large; reclaim space the build does not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -243,42 +234,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
-      # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
-      # enumeration. The runner ships pkg-config but not the libudev headers.
-      # The HTTPS browser suites trust a test authority that the driver
-      # installs into private NSS databases with certutil; this installs the
-      # tool, not a trust anchor.
-      # Platform selection requires a functioning Secret Service. The private
-      # D-Bus session keeps the store and all acceptance children on one bus.
+      # The packages of the first install step above, for the same suites.
       - name: Install libudev (Linux hidapi)
         timeout-minutes: 5
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config libnss3-tools gnome-keyring dbus
-      # The WebAuthn suite launches a headless Chromium for the CDP
-      # virtual-authenticator ceremony (with --no-sandbox, so no userns
-      # provisioning is needed on the runner). Explicit major-version tag (not
-      # "stable") so the binary is deterministic across runs. Re-pin trigger:
-      # Chromium stable major-version bump. Current pin: Chrome 150 (stable as
-      # of 2026-07-02).
+      # The WebAuthn suite drives this browser's virtual authenticator. The pin
+      # fixes the major version only; raise it when stable moves to a new one.
       - name: Setup Chromium (WebAuthn suite)
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: 150
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The testnet feature set builds a different dependency graph from
-          # the offline jobs; keep it in its own cache.
+          # The testnet features build other artifacts than the offline jobs, so
+          # they have their own cache.
           prefix-key: testnet
           shared-key: testnet-${{ needs.config.outputs.feature_state }}
-      # The MPP and SEP-43 released-SDK interop suites assert the frozen Node
-      # version they were validated against; the runner image's default Node
-      # drifts, so the workflow pins it explicitly.
+      # The SDK interop suites require this Node version.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.5.0"
-      # Serialization, inter-suite pacing, one-retry-with-cooldown, the
-      # zero-tests-executed guard, and the per-suite durations all live in the
-      # driver script so the same entrypoint runs locally and in CI. A
-      # scheduled run uses the Monday-based state from config.
+      # The driver script owns pacing, retries, and the check that a suite ran
+      # tests, so a local run behaves as this one.
       - name: Run testnet acceptance suites
         env:
           SHARE: 2/2
@@ -391,6 +368,10 @@ jobs:
         with:
           name: provider-share-2-${{ github.sha }}
           path: ${{ runner.temp }}/provider-preflight
+      # An artifact download drops the executable bit, so the script below
+      # sets it. It ignores a failed chmod, because a filter can leave the
+      # test out of the artifact. The driver refuses a missing or not
+      # executable binary when the suite is selected.
       - name: Execute provider preflight
         env:
           EXPECTED_REVISION: ${{ github.sha }}
@@ -526,7 +507,8 @@ jobs:
           MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           SHARE: 1/2
           FILTER: ${{ inputs.filter }}
-          # Protected provisioning always uses its own ephemeral platform session.
+          # Protected provisioning ignores the keyring input: it always runs
+          # in its own ephemeral session of the platform store.
           STELLAR_AGENT_TEST_KEYRING: platform
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
           STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
@@ -551,6 +533,8 @@ jobs:
           [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
           bash .github/scripts/run-testnet-attempt.sh --platform-prebuilt
+      # The sa-att-* directories hold the wallet homes of the attempts, so they
+      # stay out of the artifact.
       - name: Retain platform attempts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -618,7 +602,8 @@ jobs:
           MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           SHARE: 2/2
           FILTER: ${{ inputs.filter }}
-          # Protected browser-origin acceptance always uses its own ephemeral platform session.
+          # Protected browser-origin acceptance ignores the keyring input: it
+          # always runs in its own ephemeral session of the platform store.
           STELLAR_AGENT_TEST_KEYRING: platform
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
           STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
@@ -643,6 +628,7 @@ jobs:
           [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
           bash .github/scripts/run-testnet-attempt.sh --browser-prebuilt
+      # The sa-att-* directories hold wallet homes, as in platform-execution.
       - name: Retain browser attempts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,25 +1,21 @@
 name: Install surface
 
-# Checks the documented install commands, the secret-seed procedures, and the
-# binstall metadata (.github/scripts/check-install-surface.py). Checks the gate
-# tool versions of docs/maintainers/building.md, the other workflows, and the
-# composite actions against each tool's reference workflow pin
-# (.github/scripts/check-gate-tool-versions.sh). Checks the writing style of
-# the Markdown files (.github/scripts/check-docs-style.py) and the syntax of
+# Checks the install documentation, the gate tool versions, the writing style
+# of the Markdown files, the contributor preflight, and the syntax of
 # every workflow (actionlint). On next, runs self-tests when their inputs
-# change; on every other event and uncertain diffs, runs them all. The Python ones run on
-# 3.13 and 3.11. Also selects the self-test of the contributor preflight
-# (.github/scripts/test-preflight.sh) and shellchecks the preflight and its
-# self-test. It has no paths filter, so every pull request runs it, including
-# one that touches only Markdown.
+# change; an uncertain diff and every other event run them all.
+# The Python self-tests run on 3.13 and on 3.11, the oldest version the scripts
+# support.
+# The workflow has no paths filter, so a pull request that changes only Markdown
+# also runs it.
 
 on:
   pull_request:
   push:
     branches: [main]
 
-# Pull request runs cancel their predecessor. Push, schedule, and dispatch
-# runs each have their own group and never cancel one another.
+# A pull request run cancels its predecessor. Each push run has a group of its
+# own and cancels no other run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

@@ -16,11 +16,13 @@ WRAPPER=mcp-launch
 PREFIX='@PREFIX@'
 
 # --- shared wrapper checks: begin ---
-# The text up to the end marker is identical in the three wrappers.
+# Keep the text up to the end marker identical in the three wrappers;
+# test-deploy.sh compares it.
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment.
+# runs itself again under an empty environment, so no variable of the caller
+# reaches the checks or the wallet.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
@@ -102,10 +104,8 @@ owner_and_mode() {
 . "${BASH_SOURCE[0]%/*}/acl-check.sh"
 # acl-check: end
 
-# Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no access control entry that grants access. A
-# path whose access control list cannot be read refuses. $3 names it in
-# the refusal.
+# Refuses unless $1 exists, is no symlink, belongs to the wallet account, has
+# mode $2, and passes acl_state. $3 names it in the refusal.
 require_private() {
   local facts rc=0
   if [ -L "$1" ]; then
@@ -129,10 +129,9 @@ require_private() {
   esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent, and
-# a present profile meets the checks of P and R; P and R require it
-# account-owned with mode 0600. A symlink at the profile, also a dangling
-# one, is a present profile.
+# Runs the ownership checks of tier $1. B accepts an absent profile; P and R
+# require one. A symlink at the profile, also a dangling one, counts as
+# present.
 require_tier() {
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
@@ -189,10 +188,10 @@ refuse_while_running() {
   esac
 }
 
-# Reads one line from the operator's terminal without echo into SECRET.
-# $1 is the prompt, which names no caller token. The prompt and the line
-# break after the answer go to the terminal, so standard error carries no
-# more than the one refusal line.
+# Reads one line from the operator's terminal without echo into SECRET. $1 is
+# the prompt; of the caller's arguments it holds at most a validated role. The
+# prompt and the line break after the answer go to the terminal, so standard
+# error carries no more than the one refusal line.
 prompt_secret() {
   if [ ! -e "$TTY" ] || ! { : <"$TTY" && : >>"$TTY"; } 2>/dev/null; then
     refuse 65 "no terminal is available for the prompt"
@@ -261,18 +260,15 @@ name_problem() {
   fi
 }
 
-# Refuses a pair that is unequal at the moment of this check. Both names
-# must be regular files that are no links, with equal bytes.
-# The check runs under a shared lock on the bootstrap lock file, held on
-# descriptor 8 until the exec of the server. So it never reads a pair that a
-# bootstrap run is replacing.
-# The server runs one installed name, and bootstrap replaces each name by an
-# atomic rename. So a started server always runs one complete version.
-# A server that passed the check keeps running the file it started from.
-# A bootstrap run after the check proceeds, as for a server started earlier.
-# While a bootstrap run holds the lock, the check waits up to five seconds,
-# then refuses as busy with 66.
-# Its cost is one comparison of two files of the executable's size.
+# Refuses unless both installed names are regular files that are no links and
+# hold equal bytes.
+# The check holds a shared lock on the bootstrap lock file through descriptor
+# 8, so it never reads a pair that a bootstrap run is replacing. The wrapper
+# closes the descriptor just before the server starts. While a bootstrap run
+# holds the lock, the check waits up to five seconds, then refuses as busy
+# with 66.
+# A bootstrap run after the check replaces each name by an atomic rename. So
+# a started server always runs one complete version, the file it started from.
 require_equal_pair() {
   local rc=0 problem name
   command -v perl >/dev/null 2>&1 || refuse_pair "perl is not available"

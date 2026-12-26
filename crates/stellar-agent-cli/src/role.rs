@@ -1,9 +1,10 @@
-//! Selects the process role from the invocation before any initialization.
+//! Selects the process role from the arguments, before anything else runs.
 
 use std::ffi::OsString;
 
 use stellar_agent_mcp::entry::{INVOKED_NAME_ROUTE, SUBCOMMAND_ROUTE};
 
+/// What this process runs as. `skip` counts the leading arguments that are not server arguments.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Server {
@@ -13,9 +14,11 @@ pub(crate) enum Role {
     Tool,
 }
 
+/// Selects the server role for the server's executable name, or for `mcp serve` as the first two
+/// arguments. A directory of that name in the path does not select it.
 pub(crate) fn select(args: &[OsString], windows: bool) -> Role {
     let server_name = args.first().is_some_and(|name| {
-        // Encoded bytes preserve exact matching even with a non-Unicode parent.
+        // Encoded bytes compare exactly even when a parent directory is not Unicode.
         let name = name.as_encoded_bytes();
         let component = name
             .rsplit(|byte| *byte == b'/' || (windows && *byte == b'\\'))

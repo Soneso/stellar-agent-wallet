@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Check test serial keys per binary: keyring > clock > default.
 
-Every test body naming the ClassicRun token holds clock. Comments,
-literals and non-test helpers create no such obligation. Other keys must have
-a consistent order within each binary. Module, path and include edges retain
-the owning binary, including inline tests and macro-generated functions.
+Every test body naming the ClassicRun token holds clock. Comments, literals
+and non-test helpers create no such obligation. The other keys keep one order
+within each binary.
 """
 
 import argparse
@@ -16,6 +15,8 @@ import tomllib
 HERE = pathlib.Path(__file__).resolve().parent
 RUST = runpy.run_path(str(HERE / 'check-consolidation.py'))
 ORDER = ('keyring', 'clock', 'default')
+# Mint tests that move the shared clock through a fixture. Their bodies do not
+# name ClassicRun, so the check requires clock for them by name.
 MINT_PATH = 'crates/stellar-agent-network/src/policy_state/approvals/mint_tests.rs'
 MINT_NAMES = {'mint_caps_at_the_record_execution_expiry', 'consent_keeps_waiting_until_first_mint'}
 TOKEN = re.compile(r'"[^"]*"|\' +\'|(?:r#)?[A-Za-z_]\w*|::|\S')

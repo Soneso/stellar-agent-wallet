@@ -1,22 +1,13 @@
 name: Release rehearsal
 
-# Rehearses the build legs of release.yml on a branch, by dispatch only:
+# Rehearses the build legs of release.yml and the packaging of publish.yml on a
+# branch:
 #
 #   gh workflow run release-rehearsal.yml --ref <branch>
 #
-# Each leg builds one release target on the runner the release uses, with the
-# release's setup steps and its build command through the scripts under
-# .github/scripts/release/. The version is the stellar-agent-cli version of
-# the checkout, so the run needs no tag. Each leg packs the archive the
-# release packs, unsigned on the macOS legs, and uploads it as the artifact
-# rehearsal-<target> for 7 days. Nothing is signed, notarized, hashed,
-# attested, or published.
-#
-# Each verify-packaged leg unpacks one archive on a runner of its target,
-# the Intel macOS archive under Rosetta 2, and checks each name, version,
-# and mainnet-write marker. The verify-crates job packages every workspace
-# crate with RELEASE_TOOLCHAIN, the toolchain publish.yml packages with, and
-# checks the resulting binaries' names, workspace versions, and markers.
+# The version is the stellar-agent-cli version of the checkout, so the run
+# needs no tag. The archives have the release layout. Nothing is signed,
+# notarized, attested, or published.
 #
 # The workflow holds no credential: every job's token reads the repository
 # contents and nothing else, and no job uses an environment, a secret, or the
@@ -31,7 +22,6 @@ permissions:
   contents: read
 
 env:
-  # The expected mainnet-write state is on.
   EXPECTED_MAINNET_WRITE: "on"
   # The toolchain publish.yml packages with.
   RELEASE_TOOLCHAIN: "1.100.0"
@@ -69,17 +59,14 @@ jobs:
           toolchain: ${{ env.RELEASE_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      # The release and rehearsal restore and save no cache. Both build cold
-      # from the locked sources with the pinned toolchain.
+      # RUSTUP_TOOLCHAIN overrides the checkout's rust-toolchain.toml. Like the
+      # release, the job uses no cache.
       - name: Pin the build toolchain
         shell: bash
         run: echo "RUSTUP_TOOLCHAIN=$RELEASE_TOOLCHAIN" >> "$GITHUB_ENV"
 
-      # stellar-agent-network depends on stellar-ledger, which pulls hidapi;
-      # hidapi links libudev on Linux for HID device enumeration. Only the
-      # native x86_64 build compiles directly on this runner and needs the
-      # host's libudev headers. The aarch64 leg builds inside the cross Docker
-      # image, which carries its own cross-compiled libudev.
+      # stellar-ledger pulls hidapi, which links libudev on Linux. The aarch64
+      # leg builds in the cross image, which carries its own libudev.
       - name: Install libudev (Linux hidapi)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         timeout-minutes: 5
@@ -136,8 +123,8 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Rehearsing version: $VERSION"
 
-      # The packing script of the signing action, run on the unsigned
-      # binaries: the archive has the layout of the signed release archive.
+      # The signing action packs with the same script, so the archive has the
+      # layout of the signed one.
       - name: Pack the unsigned archive (macOS)
         id: pack-macos
         if: contains(matrix.target, 'apple-darwin')

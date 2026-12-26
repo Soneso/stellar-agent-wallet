@@ -14,16 +14,11 @@ categories = ["command-line-utilities", "cryptography::cryptocurrencies"]
 name = "stellar-agent"
 path = "src/main.rs"
 
-# `cargo binstall stellar-agent-cli` support. The CLI and MCP binaries share a
-# single release archive; `{ bin }` resolves to `stellar-agent` here via the
-# `[[bin]]` declaration above. binstall installs this repository's release
-# archive for the host's target, or for a compatible target the host runs, such
-# as the x86_64 Windows archive under emulation. `disabled-strategies`, read by
-# cargo-binstall 1.8.0 and later, turns off the third-party binary host and the
-# source build, so binstall fails when no such archive exists; `cargo install
-# --locked` or a source build applies there. binstall checks the download over
-# TLS only, with no signature; docs/verifying-releases.md covers
-# signature and provenance checks.
+# `cargo binstall` installs the release archive that holds both binaries.
+# `disabled-strategies`, read by cargo-binstall 1.8.0 and later, turns off the
+# third-party binary host and the source build, so an install without a matching
+# archive fails. binstall checks no signature: the download has TLS only.
+# docs/verifying-releases.md shows the signature and provenance checks.
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/stellar-agent-{ version }-{ target }.tar.xz"
 pkg-fmt = "txz"
@@ -39,191 +34,102 @@ stellar-agent-core = { workspace = true }
 stellar-agent-mcp = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-mpp = { workspace = true }
-# DeFindex vault adapter — `vault` subcommand.
 stellar-agent-defindex = { workspace = true }
-# Soroswap DEX swap adapter — `trade` subcommand.
 stellar-agent-dex = { workspace = true }
 stellar-agent-defi = { workspace = true }
-# Stablecoin substrate — `trustline` subcommand.
 stellar-agent-stablecoin = { workspace = true }
-# Claimable-balance substrate — `claim` subcommand.
 stellar-agent-claimable = { workspace = true }
-# Channel-account pool subcommands (pool init / list / status).
 stellar-agent-pool = { workspace = true }
-# SEP-5 HD-path derivation for pool channel keypairs.
 stellar-agent-sep5 = { workspace = true }
-# Toolset install/uninstall with cryptographic provenance.
 stellar-agent-toolsets-install = { workspace = true }
-# Capability-to-tool matrix + enforcement for toolsets.
 stellar-agent-toolsets-runtime = { workspace = true }
-# Smart-account deployment + deterministic address derivation.
 stellar-agent-smart-account = { workspace = true, features = ["deploy-cli"] }
-# Nonce-key rotation subcommand.
 stellar-agent-nonce = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync"] }
 tracing = { workspace = true }
-# Localhost approval-inbox web UI for `approve serve`.
 stellar-agent-approval-ui = { workspace = true }
-# PageIdentity: the served-page identity every HTTP listener this binary starts
-# renders, resolved from the profile's `[served_pages]` block.
 stellar-agent-loopback-http = { workspace = true }
-# TLS-protected, passkey-authenticated remote approval for `approve serve --remote`.
 stellar-agent-approval-remote = { workspace = true }
-# Secret-key parsing from --secret-env (pay.rs).
 stellar-strkey = { workspace = true }
-# XDR envelope signing — TransactionEnvelope, SEP-23 payload (pay.rs).
 stellar-xdr = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
-# SHA-256 of the SEP-23 signing payload (pay.rs).
 sha2 = { workspace = true }
-# Zeroizing<[u8; 32]> when constructing SoftwareSigningKey (pay.rs).
 zeroize = { workspace = true }
-# Structured Serialize/Deserialize on PayResult (pay.rs).
 serde = { workspace = true }
-# In-process keypair generation for --generate (accounts/create.rs).
 ed25519-dalek = { workspace = true }
-# OsRng fills the --generate seed for SigningKey::from_bytes (accounts/create.rs).
 rand_core = { workspace = true }
-# Entry::new / set_password / get_password (key_ops.rs).
 keyring-core = { workspace = true }
-# Read-only HOME_DOMAIN allowlist extraction from owner-signed policy TOML
-# (counterparty/warm_up.rs).
 toml_edit = { workspace = true }
-# request_id generation in error envelopes (counterparty/{list,refresh}.rs).
 uuid = { workspace = true }
-# URL-safe encoding of generated keys (key_ops.rs).
 base64 = { workspace = true }
-# hex decode for --signer-key-data (smart-account signers --signer-external path).
 hex = { workspace = true }
-# Browser launch for the loopback handoffs, through the private redirect file
-# of common/private_open.rs.
 webbrowser = { workspace = true }
-# WebAuthn bridge for the passkey-registration ceremony.
 stellar-agent-webauthn-bridge = { workspace = true }
-# JSON output for credentials subcommand envelopes.
 serde_json = { workspace = true }
-# URL host extraction for the timelock degraded-defence INFO log (logs host
-# only at INFO; full URL at DEBUG).
 url = { workspace = true }
-# Atomic temp-file + fsync + rename when writing the signed policy file
-# (profile/sign_policy.rs); also used by profile/{show,migrate}.rs tests.
 tempfile = { workspace = true }
-# Hidden terminal input of seeds and RPC credentials (common/tty.rs).
 rpassword = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# The current-user-only directory that holds the private browser redirect file
-# (common/private_open.rs).
 stellar-agent-windows-identity = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-# Native child cleanup sends SIGINT on Unix.
 libc = { workspace = true }
 
 [dev-dependencies]
 stellar-agent-webauthn-bridge = { workspace = true, features = ["test-helpers"] }
-# Independent TLS fixtures for signed-origin binary ceremonies.
 stellar-agent-approval-remote = { path = "../stellar-agent-approval-remote", features = ["test-helpers"] }
-# test-helpers exposes the enrollment test support: a software registrar and
-# a loopback client that drives the interactive enrollment server.
 stellar-agent-approval-ui = { path = "../stellar-agent-approval-ui", features = ["test-helpers"] }
-# WalletServer::call_stellar_pay for the CLI and MCP policy parity test.
 stellar-agent-mcp = { path = "../stellar-agent-mcp", default-features = false, features = ["test-helpers"] }
-# Authenticate a raw policy window-state body in the reset refusal test.
 hmac = { workspace = true }
-# Build signed toolset .tar.gz fixtures in the install tests.
 flate2 = { workspace = true }
 tar = { workspace = true }
-# Friendbot HTTP funding in the claim testnet-acceptance test.
 reqwest = { workspace = true }
-# #[tokio::test] async runtime for the claim testnet-acceptance test (the
-# production [dependencies] entry only enables rt-multi-thread).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-# parse_capability_value_pub + CapabilitySet in tests.
 stellar-agent-toolsets = { path = "../stellar-agent-toolsets", features = ["test-helpers"] }
-# build_attestation_preimage in the install tests; test-helpers adds
-# write_toolset_for_test for the uninstall tests.
 stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
-# test-helpers enables the STELLAR_AGENT_HOME override on default_passkeys_dir()
-# in test builds.
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
-# test-helpers enables VerifierAllowlistEntry::new_for_test in advisory tests;
-# the production [dependencies] entry uses deploy-cli only.
 stellar-agent-smart-account = { path = "../stellar-agent-smart-account", features = ["deploy-cli", "test-helpers"] }
-# test-hooks counts StellarRpcClient constructions, so the command tests can
-# show that one client carries a command's reads and its send; test-helpers
-# lets the counterparty integration test point the resolver at a loopback server.
+# test-hooks counts StellarRpcClient constructions, so the command tests show
+# that one client carries the reads and the send of a command. test-helpers lets
+# the counterparty test use a loopback server.
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers", "test-hooks"] }
-# Deterministic mocked RPC responses in pay.rs / accounts/create.rs tests.
 wiremock = { workspace = true }
-# wiremock::Respond impls in command-module unit tests.
-# process-global keyring store serialisation (key_ops.rs tests).
 serial_test = { workspace = true }
-# keyring_mock::install for the mock store setup (key_ops.rs tests);
-# test-helpers adds the signed-envelope and JSON-RPC body fixtures the staged
-# submit tests mock the endpoint-identity probe with.
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
-# test-helpers enables the STELLAR_AGENT_HOME override on the headless store's
-# file path. The profile and MPP process suites force the headless backend on
-# their children so no run can reach the OS login keychain; without this feature
-# those children would still resolve the store file under the operator's REAL
-# data root, and a child that writes a key would land there. Also lets a test
-# seed a credential the child then reads, by constructing the same store over
-# the same temp path.
+# test-helpers lets STELLAR_AGENT_HOME move the store file. Without it, the child
+# processes that the tests start with the headless backend would read and write
+# the store under the operator's real data root.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
-# Temp audit-log path in the value-audit end-to-end emission test.
 tempfile = { workspace = true }
-# request_id generation in audit/verify.rs tests.
 uuid = { workspace = true }
-# Assert on structured tracing events captured via CaptureWriter.
 tracing-subscriber = { workspace = true }
-# Construct a real SaError::NetworksTomlParse (carries toml::de::Error) for the
-# $HOME-path-redaction regression test (wallet/common.rs).
 toml = { workspace = true }
-# Parse Rust source via AST and walk the advisory module's `use` graph in
-# tests/cli/advisory_no_network_deps.rs (the `visit` feature provides syn::visit::Visit).
 syn = { workspace = true, features = ["visit"] }
-# Real Chromium CDP virtual-authenticator driver for gated browser-origin acceptance.
 chromiumoxide = { workspace = true }
-# Stream polling for the chromiumoxide CDP handler task.
 futures = { workspace = true }
 
 [features]
 # On by default, so release, cargo install and source builds carry it, and
 # --version reports its state. --no-default-features builds without it.
 default = ["mainnet-write"]
-# Enables mainnet-write in core, network, and the server.
 mainnet-write = ["stellar-agent-core/mainnet-write", "stellar-agent-network/mainnet-write", "stellar-agent-mcp/mainnet-write"]
 
-# Exposes test-only helpers (e.g. run_startup_advisory_with_allowlist) under a
-# feature gate. Enabled in the [dev-dependencies] of consumers that need the
-# injection API.
+# Lets environment variables set the wallet home, the owner public key and
+# further test inputs. Never enable in a release build.
 test-helpers = ["stellar-agent-mcp/test-helpers", "stellar-agent-core/test-helpers"]
 live-platform-keyring = ["test-helpers", "stellar-agent-network/live-platform-keyring"]
-# Enables the `accounts create --fund-with-friendbot` loopback test hook
-# (`stellar-agent-network/test-loopback`). The hook activates only when this
-# feature is enabled and `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1` is set.
-# No product feature enables this feature.
+# Lets `accounts create --fund-with-friendbot` use a loopback server when
+# `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1` is also set. Never enable in a
+# release build.
 test-loopback = ["stellar-agent-network/test-loopback"]
-# Gate end-to-end testnet acceptance tests that require a live Friendbot + RPC.
-# These tests are NOT run under default `cargo test`; invoke with:
-#   cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance \
-#     --test claim_testnet_acceptance
-# D13 in check-feature-discipline.py keeps this CI/dev-only feature out of
-# every product feature set.
-#
-# Forwards `test-helpers` (this crate's own gate on
-# `commands::policy_engine::owner_pubkey_raw`'s file-based owner-PUBLIC-key
-# override) and `stellar-agent-core/test-helpers` (core's
-# `STELLAR_AGENT_HOME` override on `default_profile_dir` / `default_policy_dir`)
-# so the acceptance tests' spawned `stellar-agent` binary — built with
-# `#[cfg(test)]` inactive — still has both overrides compiled in. Because both
-# overrides additionally require the matching env var to be set, this feature
-# never widens what a plain `--features testnet-acceptance` release build would
-# accept unless that env var is also present; no release-artefact build ever
-# enables this feature.
+# Builds the live suites, which need Friendbot and a testnet RPC. The suites
+# start the `stellar-agent` binary without `cfg(test)`, so the feature forwards
+# the test helpers that honor STELLAR_AGENT_HOME and the owner public key file.
+# Never enable in a release build: D13 of check-feature-discipline.py keeps every
+# test feature out of the product features.
 testnet-acceptance = [
     "test-helpers",
     "stellar-agent-core/test-helpers",

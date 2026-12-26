@@ -72,7 +72,7 @@ pub enum Sep7Error {
 
     /// The `stellar.toml` of the `origin_domain` could not be fetched or parsed.
     ///
-    /// Neither field holds the fetched URL, a redirect target or a query.
+    /// The reason contains no URL, also not the target of a redirect.
     #[error("SEP-7 stellar.toml fetch failed for origin_domain: {authority_hint}: {reason}")]
     TomlFetchFailed {
         /// The domain and the fixed path, `<domain>/.well-known/stellar.toml`.

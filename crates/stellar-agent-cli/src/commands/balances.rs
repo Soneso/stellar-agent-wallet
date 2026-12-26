@@ -1,27 +1,7 @@
-//! `stellar-agent balances` subcommand.
+//! `stellar-agent balances`: shows the XLM balance and the requested trustlines of an account.
 //!
-//! Displays the native XLM balance and trustlines for a Stellar account. Uses
-//! the Stellar RPC `getLedgerEntries` via `stellar_agent_network::read_balances`.
-//! Read-only: it signs nothing and reads no signing key.
-//!
-//! The endpoint is that of the profile that `--profile` or
-//! `STELLAR_AGENT_PROFILE` names, whose client can read the key of the endpoint
-//! from the keyring. `--rpc-url` replaces the endpoint of a standard testnet
-//! profile, and a protected profile refuses it. Without a name the endpoint is
-//! `--rpc-url`, else public testnet, and no credential is sent.
-//!
-//! # Output
-//!
-//! With `--output json` (default): the JSON envelope wrapping an [`AccountView`].
-//! With `--output table`: a stable-column-order text table.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 on any [`WalletError`]; the envelope's `error.code` is the diagnostic.
-//! - 1 with `validation.usage_error` when `--account` is omitted: the flag is
-//!   required by the argument parser, and no profile supplies a fallback.
-//! - 1 when the output cannot be written.
+//! It reads one RPC endpoint, which [`read_endpoint`] selects, and uses no signing key. The client
+//! of a named profile can read the key of that endpoint from the keyring.
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
@@ -35,7 +15,6 @@ use crate::common::network::{EndpointUrlFlag, read_endpoint};
 use crate::common::render::{exit_code_after_output, write_envelope, write_table_error};
 use crate::render::table::render_balances_table;
 
-/// Arguments for the `balances` subcommand.
 #[derive(Debug, Args)]
 pub(crate) struct BalancesArgs {
     /// G or M address to look up; for an M address, its G account.
@@ -56,16 +35,7 @@ pub(crate) struct BalancesArgs {
     assets: Vec<String>,
 }
 
-/// Runs the `balances` subcommand.
-///
-/// Selects the endpoint, fetches the account state from it, and writes the
-/// result to stdout in the format of `args.output`. Returns an exit code: `0`
-/// on success, `1` on any error.
-///
-/// # Panics
-///
-/// Only if the operating system supplies no randomness for the request ID of
-/// the envelope.
+/// Runs `balances` and returns the exit code.
 pub(crate) async fn run(args: &BalancesArgs) -> i32 {
     let endpoint = match read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref()) {
         Ok(endpoint) => endpoint,
@@ -98,7 +68,6 @@ pub(crate) async fn run(args: &BalancesArgs) -> i32 {
     }
 }
 
-/// Writes the account view and returns its output-aware exit code.
 fn print_success(view: &AccountView, format: OutputFormat) -> i32 {
     print_success_to(&mut std::io::stdout().lock(), view, format)
 }
@@ -113,7 +82,6 @@ fn print_success_to(out: &mut dyn std::io::Write, view: &AccountView, format: Ou
     }
 }
 
-/// Writes `error` and returns exit code 1.
 fn print_error(error: &WalletError, format: OutputFormat) -> i32 {
     print_error_to(&mut std::io::stdout().lock(), error, format)
 }

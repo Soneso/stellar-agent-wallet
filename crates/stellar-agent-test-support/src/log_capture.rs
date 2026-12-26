@@ -1,22 +1,14 @@
-//! In-memory log capture for test-time subscriber output.
+//! Capture of the log output of a test.
 //!
-//! Provides [`CaptureWriter`], a `MakeWriter` implementation backed by a
-//! shared `Arc<Mutex<Vec<u8>>>` buffer that collects every byte written by a
-//! `tracing_subscriber` fmt layer. The buffer is cheaply `Clone`d so that the
-//! same `CaptureWriter` instance can be passed to both the subscriber
-//! constructor and the assertion side of a test.
+//! [`with_captured_logs`] returns the output of a closure as text.
+//! [`RedactionStrictSubscriber`] asserts that chosen values are absent from it,
+//! and [`WarningCapture`] records the fields of each warning.
 //!
-//! After the test runs, call [`CaptureWriter::captured`] (or
-//! [`CaptureWriter::captured_str`]) and pass the result to
-//! [`crate::assert_no_secret_bytes`] to assert that no secret material
-//! reached the writer.
-//!
-//! [`WarningCapture`] records the fields of each warning on the test thread.
+//! Every capture belongs to the thread that installs it. An event that another
+//! thread emits is missing, so an absence check on it proves nothing.
 
-// The `expect` calls in this module are on `std::sync::Mutex::lock()` results.
-// A mutex can only be poisoned if a thread panicked while holding the lock.
-// In single-threaded tests (the only context this crate targets) that cannot
-// happen; the `expect` is therefore provably infallible.
+// A poisoned mutex means that another thread of the test panicked while it held
+// the lock, so the `expect` calls only repeat a failure.
 #![allow(clippy::expect_used)]
 
 use std::{
@@ -24,34 +16,35 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The wallet's subscriber keeps every target with this prefix off at every level.
-/// The strict harness applies the same rule.
+/// The target prefix of the RPC client's own events, which contain whole
+/// requests and responses.
+///
+/// The wallet's subscriber turns these targets off at every level, whatever the
+/// operator configures. [`RedactionStrictSubscriber`] leaves them out as well.
 pub const RAW_TRANSPORT_LOG_TARGET: &str = "jsonrpsee";
 
-/// Returns a dispatcher with no subscriber that keeps a log capture complete.
+/// Returns a dispatcher that keeps a log capture complete beside other tests.
 ///
-/// `tracing` caches each callsite's interest for the whole process. With one
-/// registered dispatcher, `tracing` computes a callsite's interest from the
-/// first thread that reaches it. A neighboring test without a subscriber can
-/// therefore cache a callsite as disabled while a capture is active on another
-/// thread. An inert dispatcher created before the capture's dispatcher and
-/// kept alive until the capture ends makes `tracing` consult every registered
-/// dispatcher, the capture's included. The rebuild through
-/// [`tracing::callsite::rebuild_interest_cache`] refreshes the callsites
-/// cached before the capture registered.
+/// `tracing` caches for the whole process whether a callsite is enabled. With
+/// one registered dispatcher, the first thread that reaches a callsite decides.
+/// A parallel test without a subscriber can therefore disable a callsite for a
+/// capture on another thread. With a second dispatcher, `tracing` asks all of them.
+///
+/// A capture of your own needs three steps. Create this dispatcher before the
+/// capture's, keep it until the capture ends, and call
+/// [`tracing::callsite::rebuild_interest_cache`] once the capture is installed.
+/// The last step refreshes the callsites that were cached before.
 #[must_use]
 pub fn inert_dispatcher() -> tracing::Dispatch {
     tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
 }
 
-/// A subscriber layer that records warning fields in emission order.
+/// A subscriber layer that records the fields of each `WARN` event, in order.
 #[derive(Clone)]
 pub struct WarningCapture {
     events: Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
     target_prefix: Option<&'static str>,
-    /// The inert dispatcher registered before the capture's. While the
-    /// capture lives, `tracing` computes callsite interest from every
-    /// registered dispatcher.
+    /// Keeps the capture complete; see [`inert_dispatcher`].
     _inert: tracing::Dispatch,
 }
 
@@ -65,7 +58,7 @@ impl Default for WarningCapture {
     }
 }
 
-/// The fields of one event, by name.
+/// The fields of one event, by name, each in its `Debug` form.
 #[derive(Default)]
 pub(crate) struct WarningFields(pub(crate) std::collections::BTreeMap<String, String>);
 
@@ -98,10 +91,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCapture {
 }
 
 impl WarningCapture {
-    /// Captures warnings on this thread until the returned guard drops.
+    /// Captures the warnings of this thread until the returned guard drops.
     ///
-    /// `target_prefix` restricts capture to matching targets when present.
-    /// Async callers use a current-thread runtime and keep the guard across awaits.
+    /// `target_prefix` restricts the capture to targets that start with it. An
+    /// async test needs a current-thread runtime and keeps the guard across its
+    /// awaits.
     #[must_use]
     pub fn capture(
         target_prefix: Option<&'static str>,
@@ -118,11 +112,14 @@ impl WarningCapture {
         (capture, guard)
     }
 
-    /// Returns the captured warning fields in emission order.
+    /// Returns the fields of each captured warning, in order.
+    ///
+    /// Each value is the `Debug` form of the field, so a string has quotes. The
+    /// text of the event is the field `message`, without quotes.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panics while holding the capture mutex.
+    /// Panics if another thread panicked while it recorded a warning.
     #[must_use]
     pub fn seen(&self) -> Vec<std::collections::BTreeMap<String, String>> {
         self.events
@@ -131,9 +128,8 @@ impl WarningCapture {
             .clone()
     }
 
-    /// Returns the fields of each warning of a refused authorization cleanup:
-    /// its `path` is `invalidate_unconsumed` or its message is the cleanup
-    /// refusal.
+    /// Returns the warnings that `invalidate_unconsumed` of
+    /// `stellar-agent-network` logs when it cannot release an authorization.
     #[must_use]
     pub fn cleanup_warnings(&self) -> Vec<std::collections::BTreeMap<String, String>> {
         let mut seen = self.seen();
@@ -146,8 +142,11 @@ impl WarningCapture {
         seen
     }
 
-    /// Asserts every field of the only cleanup warning: `precondition` refused
-    /// the invalidation at `stage`. Only a `not_open` record is settled.
+    /// Asserts that exactly one cleanup warning was logged, that `precondition`
+    /// refused it at `stage`, and that its other fields fit.
+    ///
+    /// The field `settled` must be true for the precondition `not_open` and false
+    /// for every other one.
     ///
     /// # Panics
     ///
@@ -173,55 +172,28 @@ impl WarningCapture {
     }
 }
 
-/// In-memory writer that accumulates bytes written by a `tracing_subscriber`
-/// fmt layer.
+/// A writer for a `tracing_subscriber` fmt layer that keeps the output in
+/// memory. All clones share one buffer.
 ///
-/// Each clone shares the same underlying buffer, so the subscriber and the
-/// assertion side of a test can hold independent handles that observe each
-/// other's writes.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_agent_test_support::{CaptureWriter, assert_no_secret_bytes};
-///
-/// let capture = CaptureWriter::new();
-/// let subscriber = tracing_subscriber::fmt()
-///     .with_writer(capture.clone())
-///     .finish();
-/// tracing::subscriber::with_default(subscriber, || {
-///     tracing::callsite::rebuild_interest_cache();
-///     tracing::info!(message = "hello");
-/// });
-/// assert_no_secret_bytes(&capture.captured());
-/// ```
+/// Use it directly only when a test has to build the subscriber itself. Such a
+/// test follows the steps of [`inert_dispatcher`] and calls `with_ansi(false)`:
+/// color codes separate a field name from its `=`, which hides a sensitive field
+/// from [`crate::assert_no_secret_bytes`].
 #[derive(Clone)]
 pub struct CaptureWriter {
     buf: Arc<Mutex<Vec<u8>>>,
 }
 
-/// Runs `f` under a scoped fmt subscriber writing into a fresh
-/// [`CaptureWriter`] and returns everything it captured, as a string.
+/// Runs `f` and returns what its thread logs at `INFO` and above.
 ///
-/// `tracing` caches each callsite's interest for the whole process, and a
-/// test on another thread can reach a callsite first. The helper creates an
-/// [`inert_dispatcher`] before it installs the subscriber with
-/// `tracing::subscriber::with_default` and keeps it alive until `f` returns,
-/// so `tracing` computes every interest from the registered dispatchers, the
-/// capture's included. It calls [`tracing::callsite::rebuild_interest_cache`]
-/// before running `f`, which refreshes the callsites cached before the
-/// capture registered. Together they keep the capture complete under a
-/// parallel test harness.
-///
-/// Prefer this over a hand-rolled `CaptureWriter` and `with_default` pair
-/// whenever a test asserts on captured log content. The hand-rolled form is
-/// for a test that must also drive the subscriber or the writer directly.
+/// `DEBUG` and `TRACE` events are missing. Use [`with_captured_trace_logs`] to
+/// assert that no event of any level holds a value. The capture is complete also
+/// beside parallel tests, by the steps of [`inert_dispatcher`].
 pub fn with_captured_logs<F: FnOnce()>(f: F) -> String {
     capture_at(tracing::Level::INFO, f)
 }
 
-/// [`with_captured_logs`] at the `TRACE` level, for an assertion on a
-/// `debug!` event.
+/// [`with_captured_logs`] for events of every level.
 pub fn with_captured_trace_logs<F: FnOnce()>(f: F) -> String {
     capture_at(tracing::Level::TRACE, f)
 }
@@ -243,7 +215,7 @@ fn capture_at<F: FnOnce()>(level: tracing::Level, f: F) -> String {
 }
 
 impl CaptureWriter {
-    /// Creates a new `CaptureWriter` with an empty buffer.
+    /// Creates a writer with an empty buffer.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -251,16 +223,11 @@ impl CaptureWriter {
         }
     }
 
-    /// Returns a clone of the current buffer contents.
-    ///
-    /// Takes the mutex lock for the duration of the copy. The returned
-    /// `Vec<u8>` is independent of the internal buffer.
+    /// Returns a copy of the bytes written so far.
     ///
     /// # Panics
     ///
-    /// Panics if the internal mutex is poisoned (only possible if a previous
-    /// writer thread panicked while holding the lock, which cannot happen in
-    /// single-threaded tests).
+    /// Panics if another thread panicked while it held the buffer.
     #[must_use]
     pub fn captured(&self) -> Vec<u8> {
         self.buf
@@ -269,28 +236,21 @@ impl CaptureWriter {
             .clone()
     }
 
-    /// Returns the captured bytes interpreted as a lossy UTF-8 string.
-    ///
-    /// Non-UTF-8 bytes are replaced with the Unicode replacement character.
-    /// In practice, the `tracing_subscriber` fmt layer always emits valid
-    /// UTF-8, so replacement is a safety net.
+    /// Returns the output so far as text; bytes that are not UTF-8 are replaced.
     ///
     /// # Panics
     ///
-    /// Panics if the internal mutex is poisoned (see [`Self::captured`]).
+    /// Panics as [`Self::captured`] does.
     #[must_use]
     pub fn captured_str(&self) -> String {
         String::from_utf8_lossy(&self.captured()).into_owned()
     }
 
-    /// Empties the buffer.
-    ///
-    /// Useful in multi-phase tests where each phase should be assessed
-    /// independently.
+    /// Empties the buffer, for a test that checks each of its phases alone.
     ///
     /// # Panics
     ///
-    /// Panics if the internal mutex is poisoned (see [`Self::captured`]).
+    /// Panics as [`Self::captured`] does.
     pub fn clear(&self) {
         self.buf
             .lock()
@@ -306,12 +266,6 @@ impl Default for CaptureWriter {
 }
 
 impl io::Write for CaptureWriter {
-    /// Appends `buf` to the internal byte buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the internal mutex is poisoned. In practice this
-    /// cannot happen in single-threaded tests.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.buf
             .lock()
@@ -320,7 +274,6 @@ impl io::Write for CaptureWriter {
         Ok(buf.len())
     }
 
-    /// Flush is a no-op; the buffer is held in memory.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -329,32 +282,25 @@ impl io::Write for CaptureWriter {
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
     type Writer = CaptureWriter;
 
-    /// Returns a clone of this `CaptureWriter`.
-    ///
-    /// Because all clones share the same `Arc<Mutex<Vec<u8>>>`, bytes written
-    /// through the returned clone are visible via any other clone.
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
 }
 
-/// Strict tracing-capture harness for asserting that selected plaintext values
-/// never reach subscriber output.
+/// Asserts that chosen plaintext values never reach the log output of a
+/// closure, at any level.
 ///
-/// The harness combines [`CaptureWriter`] with a `tracing_subscriber` fmt
-/// subscriber. Tests execute the code under test through [`Self::run`] so the
-/// subscriber is mounted only for the closure body, then call
-/// [`Self::assert_clean`] after capture has stopped.
-/// The harness excludes raw transport events and spans at every level, as the
-/// wallet's subscriber does.
+/// Run the code under test with [`Self::run`], then call [`Self::assert_clean`].
+/// The events of [`RAW_TRANSPORT_LOG_TARGET`] are left out, because the wallet
+/// does not write them either.
 pub struct RedactionStrictSubscriber {
     capture: CaptureWriter,
     forbidden: Vec<Vec<u8>>,
 }
 
 impl RedactionStrictSubscriber {
-    /// Creates a strict subscriber harness that rejects the supplied forbidden
-    /// plaintext needles.
+    /// Creates a harness that forbids each value of `forbidden`. An empty value
+    /// is ignored.
     #[must_use]
     pub fn new<I, S>(forbidden: I) -> Self
     where
@@ -383,14 +329,10 @@ impl RedactionStrictSubscriber {
             }))
     }
 
-    /// Executes `f` with the strict subscriber mounted as the default.
+    /// Runs `f` under the capture and returns its result.
     ///
-    /// The subscriber is unmounted before this method returns, so callers can
-    /// run the code under test inside the closure and then call
-    /// [`Self::assert_clean`] knowing that no later writes can be captured.
-    /// An [`inert_dispatcher`] lives for the whole call and the interest
-    /// cache is rebuilt before `f` runs, so every event the subscriber
-    /// accepts reaches the capture.
+    /// The capture ends with this call, and it is complete also beside parallel
+    /// tests, by the steps of [`inert_dispatcher`]. Further calls add to it.
     pub fn run<F, R>(&self, f: F) -> R
     where
         F: FnOnce() -> R,
@@ -404,11 +346,8 @@ impl RedactionStrictSubscriber {
         output
     }
 
-    /// Builds a `tracing` subscriber that writes every formatted event to the
-    /// harness capture buffer.
-    ///
-    /// Prefer [`Self::run`] for new tests so the subscriber lifetime is bounded
-    /// by the code under test.
+    /// Returns a subscriber that writes to the capture, without the steps of
+    /// [`inert_dispatcher`]; a parallel test can hide events from it.
     #[doc(hidden)]
     #[deprecated(note = "use RedactionStrictSubscriber::run to bound capture lifetime")]
     #[must_use]
@@ -416,20 +355,22 @@ impl RedactionStrictSubscriber {
         self.subscriber_guard()
     }
 
-    /// Returns captured subscriber output as lossy UTF-8.
+    /// Returns the captured output as text.
+    ///
+    /// An absence check also needs an assertion on text that must be there,
+    /// because a run that logs nothing is clean too.
     #[must_use]
     pub fn captured_str(&self) -> String {
         self.capture.captured_str()
     }
 
-    /// Panics if captured output contains any forbidden plaintext needle or a
-    /// generic secret pattern such as an S-strkey or sensitive field value.
+    /// Asserts that the captured output holds no forbidden value and nothing
+    /// that [`crate::assert_no_secret_bytes`] finds.
     ///
     /// # Panics
     ///
-    /// Panics on the first detected forbidden byte sequence or generic secret
-    /// pattern in the captured subscriber output. The message gives the byte
-    /// offset and repeats neither the needle nor the capture.
+    /// Panics on a find, with its byte offset. The message repeats neither the
+    /// forbidden value nor the capture.
     #[allow(clippy::panic, reason = "a leak fails the calling test")]
     pub fn assert_clean(&self) {
         let captured = self.capture.captured();
@@ -469,10 +410,8 @@ mod tests {
     #[test]
     fn make_writer_shares_buffer() {
         let capture = CaptureWriter::new();
-        // Obtain a writer instance through the MakeWriter trait.
         let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&capture);
         w.write_all(b"from make_writer").expect("write failed");
-        // The original capture sees the bytes.
         assert_eq!(capture.captured(), b"from make_writer");
     }
 
@@ -481,7 +420,6 @@ mod tests {
         let a = CaptureWriter::new();
         let mut b = a.clone();
         b.write_all(b"written via b").expect("write failed");
-        // `a` observes the write made through `b`.
         assert_eq!(a.captured(), b"written via b");
     }
 
@@ -563,14 +501,12 @@ mod tests {
 
     #[test]
     fn strict_subscriber_clean_output_passes_and_exposes_capture() {
-        // An empty needle in the forbidden set must be skipped, not matched.
+        // The empty value would match any output if it were not ignored.
         let strict = RedactionStrictSubscriber::new([Vec::new(), b"never-logged".to_vec()]);
         strict.run(|| {
             tracing::info!("ordinary message with no secrets");
         });
         assert!(strict.captured_str().contains("ordinary message"));
-        // Clean output: no forbidden needle and no secret pattern, so the
-        // generic secret scan at the end of assert_clean is reached and passes.
         strict.assert_clean();
     }
 }

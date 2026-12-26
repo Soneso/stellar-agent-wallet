@@ -12,7 +12,7 @@
 #                         bytes of --cli; it is compared and never installed
 #
 # Runs as root, once per host and again for an upgrade. It takes no secret
-# and executes no binary. Each step runs as root for a reason:
+# and executes no wallet binary. Each step runs as root for a reason:
 #
 #   R1  creates the non-admin account without a password argument, because
 #       only root writes the user database;
@@ -21,12 +21,10 @@
 #   R3  creates the home, <home>/run, <home>/tmp, the data root, and its
 #       parents, each account-owned with mode 0700, because handing a
 #       directory in a root-owned parent to another account needs root.
-#       It refuses a home, run, tmp, or data root that carries an access
-#       control entry that grants access, names the directory and the
-#       repair, and removes no entry itself: every wrapper refuses such a
-#       directory. A directory whose access control list cannot be read
-#       refuses too. Before any account or install step, a Linux host
-#       without getfacl refuses;
+#       It refuses a home, run, tmp, or data root with an access control
+#       list that acl-check.sh refuses, and it removes no entry itself:
+#       every wrapper refuses such a home or data root. A Linux host
+#       without getfacl refuses before any account or install step;
 #   R4  installs the wrappers and the executable under both names
 #       root-owned with mode 0755 under the prefix, so the wallet cannot
 #       write its own executables;
@@ -37,25 +35,23 @@
 # One run at a time holds the bootstrap lock beside the prefix; a second run
 # refuses while it is held. After the install, the two installed names must
 # hold equal bytes, or the run refuses and names both paths. A run that ends
-# between the two renames leaves a pair the next validation records as
-# failed; a rerun with the same --cli source installs both names again.
+# between the two renames can leave an unequal pair. mcp-launch refuses such
+# a pair, and the next validation records it as failed. A rerun with the same
+# --cli source installs both names again.
 #
 # A rerun converges (R7). It verifies that the existing account is a
 # non-admin account with the fixed home, then applies R2 to R6 again. R3
 # creates only missing directories and resets the owner and mode of the
 # directories it names. Nothing below the data root is read, written, moved,
-# or changed in mode. Bootstrap writes no profile, key, policy, or audit log;
-# every later step runs as the operator through the wrappers.
+# or changed in mode. Bootstrap writes no profile, key, policy, or audit log.
 #
 # The wrapper and sudoers sources beside this script are templates. The
 # installed files are self-contained: they source nothing and carry the
-# fixed paths and values below, and each wrapper carries the text of
-# acl-check.sh in place of its acl-check block. Bootstrap refuses before
-# any account or install step when acl-check.sh is missing or a wrapper
-# template does not hold exactly one such block.
+# fixed paths and values below.
 #
 # Exit codes: 0 when the host is set up, 64 for a usage error, and 65 when a
-# check refuses.
+# check refuses. A system command that fails outside a check ends the run
+# with its own exit code.
 set -euo pipefail
 umask 022
 shopt -u patsub_replacement 2>/dev/null || true
@@ -187,7 +183,8 @@ render() {
 
 # Refuses unless acl-check.sh beside this script is a regular file and each
 # wrapper template holds one acl-check begin line followed by one end line,
-# the block that render replaces.
+# the block that render replaces. main calls it before any account or install
+# step, so this refusal leaves the host unchanged.
 require_acl_helper() {
   local wrapper
   if [ -L "$ACL_HELPER" ] || [ ! -f "$ACL_HELPER" ]; then
@@ -385,10 +382,9 @@ enter_private_dir() {
   fi
 }
 
-# R3: the home, its run and tmp directories, and the data root with its
-# parents. Directories below the data root stay as they are. The home,
-# run, tmp, and the data root are inspected for access control entries;
-# the parents of the data root are reached only through the home.
+# R3: sets up the private directories. Only the named directories are
+# inspected for access control entries: the parents of the data root are
+# reached only through the home.
 create_directories() {
   local component
   say "R3 sets up the home and data root of $ACCOUNT"
@@ -405,10 +401,9 @@ create_directories() {
   )
 }
 
-# R4: the executable under both names and the rendered wrappers, root-owned
-# with mode 0755. The --cli source is staged and checked once; the second
-# staged file is a copy of that staged file, compared with it before either
-# name is installed.
+# R4: installs the executables and the rendered wrappers. The --cli source is
+# staged and checked once. The second staged file is a copy of that staged
+# file, compared with it before either name is installed.
 install_executables() {
   local directory wrapper canonical
   say "R4 installs the wrappers and binaries under $PREFIX"

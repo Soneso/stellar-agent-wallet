@@ -1,22 +1,17 @@
-//! Terminal requirements and the line readers for interactive operator
-//! prompts. The confirmation codes of operator enrollment, approval
-//! credential enrollment and passkey registration are read with echo; seeds
-//! and RPC credentials are read without. Mainnet consent reads no terminal.
+//! Terminal checks and line readers for the prompts to the operator.
 
 use std::future::Future;
 use std::io::{self, IsTerminal as _, Write};
 
 use zeroize::Zeroizing;
 
-/// Whether stdin and stderr are both terminals, the condition every
-/// interactive operator prompt needs.
+/// Whether an operator can see a question on stderr and answer it on stdin. The y/n question of
+/// `approve` does not use this check and also reads piped input.
 pub(crate) fn stdin_and_stderr_are_terminals() -> bool {
     let (stdin, stderr) = terminal_streams();
     stdin && stderr
 }
 
-/// Whether stdin and stderr are terminals, as the process sees them or as a
-/// test reports them.
 fn terminal_streams() -> (bool, bool) {
     #[cfg(test)]
     if let Some(streams) = tests::TEST_TTY.get() {
@@ -29,11 +24,10 @@ fn terminal_streams() -> (bool, bool) {
     )
 }
 
-/// Reads one line from the process's stdin on a detached thread named
-/// `thread_name`; `Ok(None)` at end of input.
+/// Reads one line from stdin on its own thread. Returns `None` at end of input.
 ///
-/// A blocking read cannot be canceled, so the thread is not joined: when
-/// the caller stops waiting, the line it may read later goes nowhere.
+/// A blocking read cannot be canceled, so the thread is never joined. If the caller stops waiting,
+/// a line that arrives later is dropped.
 pub(crate) fn read_line_from_terminal(
     thread_name: &'static str,
 ) -> impl Future<Output = io::Result<Option<String>>> {
@@ -57,20 +51,17 @@ pub(crate) fn read_line_from_terminal(
     }
 }
 
-/// The outcome of a hidden read: the line, or `None` at end of input.
+/// The line, or `None` at end of input.
 pub(crate) type HiddenLine = io::Result<Option<Zeroizing<String>>>;
 
-/// Writes `prompt` to `out` and reads one line from the terminal without echo;
-/// `Ok(None)` at end of input.
+/// Writes `prompt` and reads one line without echo. Returns `None` at end of input.
 ///
-/// Only the line ending is cut. A terminal that is closed while the line is
-/// read yields what was typed so far, which can be the empty line.
+/// A terminal that closes during the read yields what was typed so far, which can be an empty line.
 pub(crate) fn read_hidden_line(prompt: &str, out: &mut dyn Write) -> HiddenLine {
     read_hidden_line_with(prompt, out, rpassword::read_password)
 }
 
-/// [`read_hidden_line`] with the terminal read injected, so a test answers the
-/// prompt without a terminal.
+/// [`read_hidden_line`] with an injected read, so that a test needs no terminal.
 pub(crate) fn read_hidden_line_with(
     prompt: &str,
     out: &mut dyn Write,

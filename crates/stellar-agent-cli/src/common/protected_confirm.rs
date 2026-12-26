@@ -1,12 +1,11 @@
-//! Presence-gated consent for one decoded transaction of a protected profile.
+//! The passkey ceremony that approves one write on a protected profile.
 //!
-//! [`confirm_protected_write`] renders the authoritative summary of the
-//! stored intent or envelope, parks its pending entry, releases the pending store and awaits
-//! the verified WebAuthn presence of an approval credential in the
-//! owner-signed policy. It then loads the attestation key, reopens the store and records the version 5 or 6
-//! consent; the core attester checks the parked snapshot, the current policy
-//! and both challenge deadlines again under the store lock. No terminal input
-//! is consent.
+//! Only the verified presence of an approval credential from the owner-signed
+//! policy is consent. Terminal input never is, because an agent can type.
+//!
+//! The approval store is closed while the operator decides, so other commands
+//! can use it. After the wait the core attester checks the entry, the current
+//! policy and both deadlines again under the store lock.
 
 use super::business_entry::approval_step;
 use super::consent::{WriterHold, acquire_operator_row_sink, consent_outbox};
@@ -67,21 +66,16 @@ use stellar_agent_network::{
     CheckedChain, CheckedWriteContext, checked::CheckedConsumer, operational::OperationalReport,
 };
 
-/// The four classic CLI consumers admitted to checked confirmation and writes.
+/// The classic verbs that write on a protected profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClassicCliConsumer {
-    /// Classic `pay`.
     Pay,
-    /// Sponsored `accounts create`.
     CreateAccount,
-    /// Classic `trustline`.
     Trustline,
-    /// Classic `claim`.
     Claim,
 }
 
 impl ClassicCliConsumer {
-    /// Maps this CLI consumer to the shared network-layer consumer enum.
     pub(crate) const fn checked_consumer(self) -> CheckedConsumer {
         match self {
             Self::Pay => CheckedConsumer::CliPay,
@@ -126,26 +120,24 @@ impl ClassicCliConsumer {
     }
 }
 
-/// Refusal produced by the CLI protected policy evaluator or authority wrapper.
+/// Why a protected write got no authority.
 #[derive(Debug)]
 pub(crate) enum CliAuthorityRefusal {
-    /// Gate or ceremony refusal carrying a typed wallet error.
     Gate(WalletError),
-    /// Protected policy refusal (denial, engine error, or clock error).
+    /// The policy denied the write, or could not be evaluated.
     Refusal(ProtectedRefusal),
-    /// Unexpected internal authority error.
     Internal(AuthorityError),
 }
 
-/// The last line of the rendered summary: what records consent to it.
-/// [`SIGNED_CONSENT_LINE`] takes its place under a signed approval origin.
+/// The last line of the summary for a local browser approval.
 pub(crate) const CONSENT_LINE: &str =
     "Review this transaction in the local browser and approve with a pinned passkey.";
-/// [`CONSENT_LINE`] for a policy that names a signed approval origin, whose page
-/// is not in the local browser.
+/// The last line of the summary when the policy signs an approval origin.
 pub(crate) const SIGNED_CONSENT_LINE: &str =
     "Review this transaction at the signed approval origin and approve with a policy passkey.";
 
+/// What the operator sees and approves. It is decoded from the envelope, never
+/// taken from the command's arguments.
 pub(crate) struct ProtectedWriteSummary {
     envelope: String,
     policy_tool: &'static str,
@@ -154,23 +146,18 @@ pub(crate) struct ProtectedWriteSummary {
     classic: ClassicSummary,
     fee_cap: u32,
     memo: String,
-    /// The context that proves a payment to a contract address.
+    /// Present for a payment to a contract address.
     contract: Option<SacPaymentContext>,
-    /// The endpoint's latest ledger as the operational check observed it.
-    /// The summary shows it; the pending entry, the digest and the
-    /// attestation do not include it.
+    /// For the display only: the approval does not cover it.
     ledger: Option<OperationalReport>,
 }
 
-/// `approval.wrong_kind`: the consumer has no approval kind this
-/// confirmation writes.
 fn wrong_kind(detail: &str) -> WalletError {
     WalletError::Approval(ApprovalFailure::WrongKind {
         detail: detail.to_owned(),
     })
 }
-/// `protocol.xdr_codec_failed`: the envelope or a value decoded from it is
-/// unusable, the code every CLI verb gives an undecodable envelope.
+/// Uses the code that each CLI verb gives an envelope it cannot decode.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Result::map_err supplies owned errors"
@@ -189,9 +176,11 @@ fn store_error(error: ApprovalError) -> WalletError {
 }
 
 impl ProtectedWriteSummary {
-    /// Summarizes an envelope for confirmation. A payment to a contract
-    /// address needs the `contract` context that proves it, and `fee_cap` then
-    /// limits its total fee. Without that context a contract call refuses.
+    /// Decodes an envelope for the confirmation.
+    ///
+    /// `fee_cap` limits each operation, or the total fee of a contract payment.
+    /// A contract call without the `contract` context is refused, because
+    /// nothing proves what it moves.
     pub(crate) fn from_envelope(
         envelope_xdr: &str,
         consumer: ClassicCliConsumer,
@@ -224,8 +213,6 @@ impl ProtectedWriteSummary {
         })
     }
 
-    /// The summary with the ledger the endpoint's operational check
-    /// observed, which the rendered summary names after the fee lines.
     pub(super) fn with_ledger(mut self, report: OperationalReport) -> Self {
         self.ledger = Some(report);
         self
@@ -389,13 +376,10 @@ impl ProtectedWriteSummary {
     }
 }
 
-/// Selects the authority the governing decision grants.
-/// An approval rule runs the passkey ceremony and stores its witness in the
-/// caller's `witness` slot.
+/// Returns the authority for a write that the policy did not deny.
 ///
-/// # Errors
-///
-/// Ceremony refusals retain their gate errors. Factory errors remain internal.
+/// A rule that requires approval runs the ceremony first. Its witness is stored
+/// in `witness`, which must live as long as the authority.
 #[allow(
     clippy::result_large_err,
     clippy::too_many_arguments,
@@ -435,7 +419,6 @@ pub(crate) async fn cli_protected_authority<'w>(
     }
 }
 
-/// Converts a typed authority refusal at the CLI boundary.
 pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal) -> Envelope<()> {
     match refusal {
         CliAuthorityRefusal::Gate(e) => Envelope::<()>::err(&e),
@@ -459,43 +442,33 @@ pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal)
     }
 }
 
-/// Records the operator's presence-gated consent to the protected write that
-/// `summary` decodes, and returns its witness under `policy`.
+/// Obtains the operator's passkey approval for `summary` and returns its
+/// witness.
 ///
-/// The summary goes to stderr for orientation. The pending entry is parked in
-/// the store at `store_path` and the store is released before the presence
-/// wait, so other handles can use it meanwhile.
+/// The approval belongs to `operation`, whose durable record decides how a run
+/// starts. A record with an unattested entry repeats the ceremony on that
+/// entry. A record with an attested entry only completes the consent, so a
+/// crash after the approval asks for no second one. A refusal during the
+/// ceremony keeps both.
 ///
-/// The durable approval record of `operation` governs.
-/// A record that links an unattested entry runs the ceremony on that entry,
-/// and one that links an attested entry completes its consent without a
-/// ceremony. Without a record, only authenticated disposable orphans are removed,
-/// the new entry is parked, and the record opens with `prepared` before the
-/// presence wait. Later ceremony refusals keep entry and record, and the
-/// witness returns only after the record's consent commits and the committed
-/// record verifies the presented proof again, as [`verify_committed`] states.
-/// A canonical intent consent verifies under `governing`, the fresh decision.
-///
-/// A kind the shared capability integrates runs in a different order: the
-/// record opens with the held writer, its evidence is reserved, and the writer
-/// is released before inbox insertion and the summary. A contended writer reacquires
-/// an existing record's slot through the keyed outbox instead. Attestation and
-/// proof verification load the policy under the held admission, which drops
-/// with the inbox and writer before the publication commit.
+/// `ttl_ms` is the lifetime that the governing rule gives the approval.
+/// `prepared` is the decision for the audit row that opens the record.
+/// `governing` is the fresh decision that a stored intent is verified under.
 ///
 /// # Errors
 ///
-/// `internal.unexpected_state` for an operation outside `Prepared` without a
-/// record; `approval.attestation_invalid` in either start for a linked entry
-/// whose signed facts differ from the record; for an integrated kind,
-/// `audit.outbox_evidence_unusable` for an unready scope, uninitialized
-/// evidence or an unresolved migration pin, and `approval.evidence_capacity`
-/// for a full scope; `approval.presence_unavailable` when the summary cannot be
-/// shown; the summary's, the attestation key's and the consent sink's refusals
-/// before anything is parked; the store refusals of the record's read, open and
-/// consent; the presence refusals of [`acquire_presence`]; the
-/// attester's, the store's and the witness's refusals; and the refusals of
-/// [`verify_committed`].
+/// - The refusals of the summary, the attestation key and the audit sink. They
+///   come before anything is parked.
+/// - `approval.presence_unavailable` when the summary cannot be shown. A kind
+///   with reserved evidence has parked its entry by then, so a later run can
+///   continue a request that nobody has seen.
+/// - `internal.unexpected_state` when an operation without a record is no
+///   longer `Prepared`.
+/// - `approval.attestation_invalid` when an entry does not match its record.
+/// - `approval.evidence_capacity` or `audit.outbox_evidence_unusable` when the
+///   evidence of the consent cannot be reserved.
+/// - The refusals of [`acquire_presence`], of the store and attester, and of
+///   [`verify_committed`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the ceremony takes each input explicitly"
@@ -548,13 +521,12 @@ pub(crate) async fn confirm_protected_write(
     if intent.is_some()
         && let ApprovalKind::PaymentSimulated { summary_memo, .. } = &mut entry.kind
     {
-        // This legacy ASCII text field cannot represent typed or Unicode memos.
-        // Canonical views read the authenticated intent and retained XDR.
+        // The field holds ASCII text only. A canonical record shows its
+        // memo from the authenticated intent.
         *summary_memo = None;
     }
-    // The key and the sink are checked before the entry is parked, so a
-    // profile that cannot record consent parks nothing; both are acquired
-    // again after the wait.
+    // A profile that cannot record a consent parks nothing and asks nobody.
+    // Both are acquired again after the wait.
     load_attestation_key(
         &profile.attestation_key_id,
         &OwnerKeyContext::for_profile(name, profile),
@@ -624,16 +596,24 @@ pub(crate) async fn confirm_protected_write(
     )
 }
 
-/// How a ceremony under an operation proceeds after reading its record.
+/// What is left to do for the approval of an operation.
 enum DurableStart {
-    /// Run the ceremony on this entry, which the record names.
+    /// The operator must still decide on this entry.
     Ceremony(Box<PendingApproval>),
-    /// The record names this attested entry: complete its consent.
+    /// The entry with this nonce is attested. Only its commit is missing.
     Recover(String),
 }
 
-/// Selects and reserves under the producer guard, releasing the audit writer
-/// before opening the inbox. A missing winner refuses unless this call owns its facts.
+/// Opens the approval of a kind whose consent row needs reserved evidence.
+///
+/// The record and the reservation come before the entry, and the writer's guard
+/// is released before the entry is parked. When another process holds the audit
+/// log, only an existing record can continue: its slot is reserved through the
+/// outbox.
+///
+/// A record whose entry is missing gets this run's entry only when the facts of
+/// both are equal and no consent was recorded. Otherwise the run is refused, so
+/// one run cannot supply the entry of another.
 fn start_integrated(
     context: &CheckedWriteContext<impl CheckedChain>,
     store_path: &Path,
@@ -746,11 +726,11 @@ fn start_integrated(
     Ok((start, reservation))
 }
 
-/// Reads the durable record of `handle`'s operation and, without one, parks
-/// `entry` and opens the record with `facts` and `prepared`.
+/// Opens the approval of a kind without reserved evidence: the entry first,
+/// then its record.
 ///
-/// A refused open removes only an authenticated disposable orphan, preserving
-/// bindings, attestations and every durable nonce reference.
+/// When the record does not open, the parked entry is removed only if nothing
+/// refers to it and it carries no attestation.
 fn start_durable(
     context: &CheckedWriteContext<impl CheckedChain>,
     store_path: &Path,
@@ -823,7 +803,7 @@ fn start_durable(
     winner
 }
 
-/// Maps shared validation to CLI refusals and missing-payload guidance.
+/// Checks the stored entry against its record and tells what is left to do.
 fn linked_durable_start(
     pending: &mut PendingApprovalStore,
     context: &CheckedWriteContext<impl CheckedChain>,
@@ -879,7 +859,13 @@ fn cli_winner_refusal(error: ApprovalWinnerError) -> WalletError {
     }
 }
 
-/// Delegates classification under the guard with this caller's kind and convention.
+/// Removes parked entries of this operation that nothing needs any more. An
+/// `only_nonce` limits it to that entry.
+///
+/// A missing record is not enough to remove an entry. One that is attested or
+/// bound to a recovery can carry the owner's consent, and a duplicate nonce does
+/// not tell which entry is meant. These stay. A current or historical reference
+/// also keeps the entry.
 #[allow(
     clippy::too_many_arguments,
     reason = "caller facts and cleanup scope are explicit"
@@ -913,22 +899,20 @@ fn remove_orphans(
     )
 }
 
-/// What a committed consent must approve, taken from the request and its
-/// admitted operation, never from the durable record.
+/// What a committed consent must approve. It comes from this run's request, so
+/// a durable record cannot vouch for itself.
 struct CommitCheck<'a> {
-    /// The operation this command admitted.
     operation: &'a OperationHandle,
-    /// The requested kind and envelope subject.
     expected: ApprovalExpectation,
-    /// The operation's canonical intent and the fresh decision governing it.
+    /// The stored intent of a canonical record, with the fresh decision.
     intent: Option<(&'a ClassicIntent, &'a ProtectedDecision)>,
 }
 
-/// Captures the attestation of `nonce` in `pending`, verifies the attested
-/// entry against its durable record, releases the inbox, commits the consent
-/// and returns the witness of [`verify_committed`]. `row` states where the
-/// consent row went; `published` selects the verified publication handoff of
-/// an integrated consent.
+/// Commits the attested consent to its durable record and returns the witness.
+///
+/// The attestation is captured before the approval store closes, so a changed
+/// or removed entry cannot replace it. `published` selects the completion of a
+/// kind with reserved evidence.
 #[allow(
     clippy::too_many_arguments,
     reason = "completion retains its policy admission and delivery choice"
@@ -976,33 +960,27 @@ fn commit_durable(
     verify_committed(context, policy, nonce, &presented, check)
 }
 
-/// Verifies `presented`, the attestation captured for `nonce` before the
-/// inbox was released, against the committed durable record, and returns the
-/// witness that grants authority. The inbox is not read, so collecting or
-/// locking it after the commit changes nothing.
+/// Verifies the captured attestation against the committed record. Only the
+/// returned witness grants authority.
 ///
-/// The run reads the approval record by operation when it opens or resumes
-/// the approval, and [`commit_durable`] commits the consent before it calls
-/// this. The receipt check below therefore runs after that commit and
-/// before the read by nonce that verifies the proof.
+/// The approval store is not read here, so a change to it after the commit has
+/// no effect. A submission receipt that names the approval counts as a use,
+/// also while the approval's own tombstone is still missing.
 ///
-/// The verification time is the wall clock, raised to the consent evidence
-/// floor when the requested kind enforces delivery.
+/// The time is the wall clock, raised to the evidence floor for a kind with
+/// reserved evidence. A clock that was set back cannot revive an expired
+/// approval below that floor.
 ///
 /// # Errors
 ///
-/// In the order the check runs: `submission.record_unavailable` when the
-/// receipt store cannot be read, and `approval.consumed` when a submission
-/// receipt names the nonce and its attempt is no checked non-inclusion of the
-/// admitted canonical operation, both before this function reads the record
-/// (a checked non-inclusion of an admitted envelope operation still refuses
-/// as consumed); the store refusals of the record's read by nonce;
-/// `approval.clock_error` when the wall clock cannot be read; `audit.*` when
-/// the evidence floor cannot be read; the refusals of
-/// [`verify_durable_approval`] or
-/// [`verify_durable_intent_approval`], including `approval.not_found`,
-/// `approval.revoked`, `approval.expired` and `approval.attestation_invalid`;
-/// and `approval.consumed` when the record belongs to another operation.
+/// - `submission.record_unavailable` when the receipts cannot be read.
+/// - `approval.consumed` when a receipt names the approval, or the record
+///   belongs to another operation. A checked non-inclusion of the same
+///   canonical operation does not count as a use.
+/// - `approval.clock_error` or an `audit.*` code when the time cannot be
+///   established.
+/// - The refusals of the record's read, of [`verify_durable_approval`] and of
+///   [`verify_durable_intent_approval`].
 fn verify_committed(
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
@@ -1090,7 +1068,6 @@ pub(crate) mod commit_test {
     }
 }
 
-/// The wall clock in Unix milliseconds, refused as `approval.clock_error`.
 fn clock_now() -> Result<u64, WalletError> {
     stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
         WalletError::Approval(ApprovalFailure::ClockError {
@@ -1099,13 +1076,12 @@ fn clock_now() -> Result<u64, WalletError> {
     })
 }
 
-/// Writes the rendered summary, or a consent line, to stderr.
+/// Shows text of the ceremony on stderr, so stdout carries the result alone.
 ///
 /// # Errors
 ///
-/// The I/O error when stderr does not take it, such as a broken pipe. A caller
-/// that waits for the owner next refuses with it, because the owner did not see
-/// what they consent to.
+/// The I/O error when stderr does not take the text. A caller that waits for
+/// the owner next must refuse, because the owner did not see what they approve.
 #[cfg(not(test))]
 pub(crate) fn show_summary(rendered: &[u8]) -> std::io::Result<()> {
     let mut stderr = std::io::stderr();
@@ -1179,13 +1155,10 @@ fn open_store(store_path: &Path) -> Result<PendingApprovalStore, WalletError> {
         .map_err(|error| crate::commands::approve::approval_store_open_error(&error))
 }
 
-/// Attests `entry` under `presence`, commits the consent to the operation's
-/// durable record, and returns the witness only after that commit and the
-/// durable check succeed.
+/// Attests the entry after the presence and commits the consent.
 ///
-/// The attestation key loads before any lock is taken. The entry and its
-/// durable record are then read and checked again, so an entry that changed or
-/// was revoked during the ceremony or the key load refuses before the row.
+/// The admission, the store, the key and the sink are acquired again, because
+/// each can have changed while the operator decided.
 #[allow(
     clippy::too_many_arguments,
     reason = "the ceremony's inputs and its durable check are each explicit"

@@ -1,28 +1,4 @@
-//! SEP-10 v3.4.1 challenge transaction parsing and 13-point validation.
-//!
-//! The [`Challenge`] type holds the fully-validated result of a SEP-10
-//! challenge transaction. [`Challenge::parse_and_validate`] performs all 13
-//! validation steps from SEP-10 v3.4.1.
-//!
-//! # Validation steps
-//!
-//! 1. Base64-decode + XDR-decode to `TransactionEnvelope` (reject `TxV0` and `TxFeeBump`).
-//! 2. Extract `Transaction` from the `Tx` (V1) envelope.
-//! 3. Verify sequence number = 0. Critical replay defence: a non-zero sequence
-//!    number would allow the challenge to be submitted to the network as a live
-//!    transaction.
-//! 4. Verify time bounds set + `min <= now < max`.
-//! 5. Verify source account = expected server signing key.
-//! 6. Verify at least 1 operation present.
-//! 7. Verify first op = `ManageData` with source = client account (non-null).
-//! 8. Verify first op key = `"<home_domain> auth"` (≤ 64 chars).
-//! 9. Verify first op value = exactly 64 bytes (base64 of a 48-byte random nonce).
-//! 10. Scan subsequent ops to locate the `web_auth_domain` ManageData op (required v3.4.1).
-//! 11. If `client_domain` op present, validate source ≠ Server Account.
-//! 12. All other subsequent ops must have source = Server Account.
-//! 13. Verify ≥ 1 signature present and a free place for the client's;
-//!     cryptographically verify Server signature against
-//!     `TransactionSignaturePayload` hash.
+//! Parser and validator for SEP-10 challenge transactions.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
@@ -36,28 +12,21 @@ use stellar_xdr::{
 
 use crate::error::Sep10Error;
 
-/// Maximum byte length of a Stellar `ManageData` key (`String64` in
-/// `Stellar-ledger-entries.x`).
+/// Size in bytes of the XDR type `String64`.
 const MAX_MANAGE_DATA_KEY_LEN: usize = 64;
 
-/// Encoded byte length of a SEP-10 v3.4.1 challenge nonce (standard base64 of
-/// [`NONCE_RAW_LEN`] random bytes).
+/// Length in bytes of the base64 form of a nonce.
 const NONCE_ENCODED_LEN: usize = 64;
 
-/// Raw random byte length of a SEP-10 v3.4.1 challenge nonce before base64
-/// encoding.
+/// Length in bytes of a nonce.
 const NONCE_RAW_LEN: usize = 48;
 
-/// Failure modes of [`decode_v1_challenge_envelope`].
 pub(crate) enum ChallengeEnvelopeDecodeError {
-    /// Base64 or XDR decode failed.
     Xdr(stellar_xdr::Error),
-    /// The decoded envelope was not `TransactionEnvelope::Tx` (V1).
     NotV1(&'static str),
 }
 
-/// Decodes a base64-encoded `TransactionEnvelope` using untrusted XDR limits
-/// and extracts its V1 (`Tx`) envelope.
+/// Decodes the envelope of a challenge under the limits for untrusted XDR.
 pub(crate) fn decode_v1_challenge_envelope(
     xdr_b64: &str,
 ) -> Result<TransactionV1Envelope, ChallengeEnvelopeDecodeError> {
@@ -74,14 +43,12 @@ pub(crate) fn decode_v1_challenge_envelope(
     }
 }
 
-/// The SHA-256 of a network passphrase: the network id a signature payload
-/// names.
+/// Returns the network ID, the SHA-256 of the passphrase.
 pub(crate) fn network_id(network_passphrase: &str) -> [u8; 32] {
     Sha256::digest(network_passphrase.as_bytes()).into()
 }
 
-/// Computes the SHA-256 of the `TransactionSignaturePayload` XDR of `tx` under
-/// `network_passphrase`.
+/// Returns the hash that a signature of `tx` covers on the given network.
 pub(crate) fn signature_payload_hash(
     tx: &Transaction,
     network_passphrase: &str,
@@ -96,115 +63,75 @@ pub(crate) fn signature_payload_hash(
     Ok(Sha256::digest(&payload_bytes).into())
 }
 
-/// A fully-validated SEP-10 v3.4.1 challenge transaction.
+/// A SEP-10 challenge that passed [`Challenge::parse_and_validate`].
 ///
-/// Constructed exclusively via [`Challenge::parse_and_validate`], which
-/// performs all 13 validation steps before returning. Every field reflects
-/// the validated, canonical state. Only the time bounds can stop holding later;
-/// [`Challenge::check_time`] checks them again.
+/// The account and the memo are not compared with a request here.
+/// [`Sep10Client::fetch_challenge`](crate::Sep10Client::fetch_challenge) does that.
+///
+/// The time bounds can run out after the validation. [`Challenge::check_time`]
+/// checks them again.
 #[derive(Debug, Clone)]
 pub struct Challenge {
-    /// The raw XDR base64 of the validated challenge envelope.
-    ///
-    /// Retained so the client can attach its own signature and resubmit.
+    /// The validated envelope as base64 XDR, as the server sent it. The login signs
+    /// the transaction in it, so it must not be changed after validation.
     pub envelope_xdr: String,
 
-    /// The server account (SIGNING_KEY) that issued the challenge.
-    ///
-    /// Validated to match `expected_server_signing_key` and confirmed to have
-    /// signed the `TransactionSignaturePayload` in step 13.
+    /// The server key, whose signature was verified.
     pub(super) server_account: stellar_strkey::ed25519::PublicKey,
 
-    /// The server's web auth domain (from the `web_auth_domain` ManageData op).
-    ///
-    /// Validated to match `expected_web_auth_domain` in step 10.
     pub(super) web_auth_domain: String,
 
-    /// The client account (source of the first ManageData operation).
-    ///
-    /// May be a plain G-key or muxed M-key stored as the raw strkey string.
+    /// Source account of the first operation, a G-strkey or an M-strkey.
     pub(super) client_account: String,
 
-    /// The memo of the challenge transaction, as the server set it.
     pub(super) memo: stellar_xdr::Memo,
 
-    /// The first second at which the challenge is valid (Unix seconds).
+    /// First second at which the challenge is valid, in Unix seconds.
     pub(super) min_time: u64,
 
-    /// The second from which the challenge is expired (Unix seconds).
+    /// First second at which the challenge is expired, in Unix seconds.
     pub(super) max_time: u64,
 }
 
 impl Challenge {
-    /// Parses and validates a SEP-10 v3.4.1 challenge transaction.
+    /// Parses a challenge and checks that signing it is safe.
     ///
-    /// Performs the full 13-point validation per SEP-10 v3.4.1. Any failure
-    /// returns a typed [`Sep10Error`] variant; the function is fail-closed
-    /// (no partial success).
+    /// The checks and their reasons:
     ///
-    /// # Parameters
+    /// - Sequence number zero: the signed transaction can never run on the ledger.
+    /// - Server key as source, with a valid signature: the holder of that key
+    ///   issued the challenge.
+    /// - Home domain and web auth domain as expected: a server cannot pass on the
+    ///   challenge of another service.
+    /// - Time bounds around `now_unix`: the server refuses an expired challenge. A
+    ///   caller that signs later calls [`Challenge::check_time`] first.
+    /// - `ManageData` operations only: the transaction would move no funds.
+    /// - A 48-byte nonce, the size that SEP-10 requires.
     ///
-    /// - `xdr_b64`: the base64-encoded `TransactionEnvelope` XDR returned by
-    ///   the server's challenge endpoint.
-    /// - `network_passphrase`: the Stellar network passphrase used to compute
-    ///   the `TransactionSignaturePayload` hash for server signature verification.
-    /// - `expected_home_domain`: the Home Domain whose `"<home_domain> auth"`
-    ///   ManageData key the first operation must carry.
-    /// - `expected_web_auth_domain`: the server's web auth domain; must match
-    ///   the `web_auth_domain` ManageData op value.
-    /// - `expected_server_signing_key`: the `SIGNING_KEY` strkey from the
-    ///   server's `stellar.toml`; must match both the transaction source account
-    ///   and a valid signature over the payload.
-    /// - `now_unix`: current time as Unix seconds (injected for deterministic
-    ///   testing; callers pass `SystemTime::now()` in production).
+    /// The caller must compare the account and the memo with its request.
+    ///
+    /// `expected_server_signing_key` is the `SIGNING_KEY` from the `stellar.toml` of
+    /// the home domain. It must not come from the answer that carries the challenge.
+    /// `now_unix` is in Unix seconds and must be below the upper time bound.
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::XdrDecodeError`]: base64 or XDR decode failure, an
-    ///   envelope other than V1, or no free place for the client's signature.
-    /// - [`Sep10Error::InvalidSequenceNumber`]: sequence number is not 0.
-    /// - [`Sep10Error::InvalidTimeBounds`]: time bounds absent or malformed.
-    /// - [`Sep10Error::ChallengeExpired`]: `now_unix >= max_time`.
-    /// - [`Sep10Error::ChallengeNotYetValid`]: `now_unix < min_time`.
-    /// - [`Sep10Error::InvalidSourceAccount`]: tx source ≠ server signing key.
-    /// - [`Sep10Error::MissingOperations`]: no operations in transaction.
-    /// - [`Sep10Error::InvalidFirstOperation`]: first op not ManageData or missing source.
-    /// - [`Sep10Error::InvalidManageDataKey`]: first op key ≠ `"<home_domain> auth"`.
-    /// - [`Sep10Error::InvalidNonceLength`]: nonce value is not 64 bytes.
-    /// - [`Sep10Error::InvalidNonceFormat`]: nonce value is not valid base64.
-    /// - [`Sep10Error::MissingWebAuthDomainOp`]: no `web_auth_domain` op found.
-    /// - [`Sep10Error::WebAuthDomainMismatch`]: `web_auth_domain` value mismatch.
-    /// - [`Sep10Error::InvalidClientDomainOp`]: `client_domain` op invalid.
-    /// - [`Sep10Error::UnexpectedOperationSource`]: extra op has wrong source.
-    /// - [`Sep10Error::MissingServerSignature`]: transaction has no signatures.
-    /// - [`Sep10Error::InvalidServerSignature`]: server signature fails to verify.
+    /// Returns the first failed check, in this order:
     ///
-    /// # Time-bound semantics
-    ///
-    /// This implementation enforces a half-open interval `[min_time, max_time)`:
-    /// the check `now_unix >= max_time` treats `max_time` as exclusive. This is
-    /// intentionally stricter than some reference implementations, because a challenge
-    /// valid exactly at `max_time` on a slow network path could arrive at a
-    /// downstream validator after the boundary has passed, causing a race.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// // Typically obtained from a GET to `WEB_AUTH_ENDPOINT?account=G...`:
-    /// let xdr_b64 = "<base64 challenge from server>";
-    /// let result = stellar_agent_sep10::Challenge::parse_and_validate(
-    ///     xdr_b64,
-    ///     "Test SDF Network ; September 2015",
-    ///     "testanchor.stellar.org",
-    ///     "testanchor.stellar.org",
-    ///     "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR",
-    ///     1_717_000_000,
-    /// );
-    /// ```
+    /// - [`Sep10Error::XdrDecodeError`]
+    /// - [`Sep10Error::InvalidSequenceNumber`]
+    /// - [`Sep10Error::InvalidTimeBounds`], [`Sep10Error::ChallengeNotYetValid`], or
+    ///   [`Sep10Error::ChallengeExpired`]
+    /// - [`Sep10Error::InvalidSourceAccount`]
+    /// - [`Sep10Error::MissingOperations`] or [`Sep10Error::InvalidFirstOperation`]
+    /// - [`Sep10Error::InvalidManageDataKey`]
+    /// - [`Sep10Error::InvalidNonceLength`] or [`Sep10Error::InvalidNonceFormat`]
+    /// - [`Sep10Error::UnexpectedOperationSource`],
+    ///   [`Sep10Error::WebAuthDomainMismatch`], or
+    ///   [`Sep10Error::InvalidClientDomainOp`], in the order of the operations
+    /// - [`Sep10Error::MissingWebAuthDomainOp`]
+    /// - [`Sep10Error::MissingServerSignature`], [`Sep10Error::XdrDecodeError`] for a
+    ///   full signature list, or [`Sep10Error::InvalidServerSignature`]
     pub fn parse_and_validate(
         xdr_b64: &str,
         network_passphrase: &str,
@@ -213,11 +140,8 @@ impl Challenge {
         expected_server_signing_key: &str,
         now_unix: u64,
     ) -> Result<Self, Sep10Error> {
-        // Steps 1-2: base64-decode + XDR-decode to a V1 TransactionEnvelope;
-        // reject V0 and FeeBump. The challenge XDR comes from an untrusted
-        // anchor server, so bounded limits prevent a crafted deeply-nested
-        // `SorobanAuthorizedInvocation.sub_invocations` chain from exhausting
-        // the stack.
+        // The limits keep a crafted chain of nested `sub_invocations` from
+        // exhausting the stack.
         let v1_envelope = decode_v1_challenge_envelope(xdr_b64).map_err(|err| match err {
             ChallengeEnvelopeDecodeError::Xdr(e) => Sep10Error::XdrDecodeError {
                 detail: format!("TransactionEnvelope decode failed: {e}"),
@@ -230,21 +154,15 @@ impl Challenge {
         })?;
         let tx = &v1_envelope.tx;
 
-        // Step 3: Verify sequence number = 0.
-        // Replay defence: the challenge must have sequence number 0 so it
-        // cannot be submitted to the network as a live transaction.
+        // A transaction with sequence number zero can never run on the ledger.
         let seq_num: i64 = tx.seq_num.0;
         if seq_num != 0 {
             return Err(Sep10Error::InvalidSequenceNumber { found: seq_num });
         }
 
-        // Step 4: Verify time bounds set and `min_time <= now_unix < max_time`.
-        // SEP-10 recommends a 15-minute window.
         let (min_time, max_time) = extract_time_bounds(tx)?;
         check_time_bounds(min_time, max_time, now_unix)?;
 
-        // Step 5: Verify source account = expected_server_signing_key.
-        // The transaction source must be the Server Account.
         let server_pk = parse_server_signing_key(expected_server_signing_key)?;
         let tx_source_strkey = muxed_account_to_strkey(&tx.source_account);
         if tx_source_strkey != expected_server_signing_key {
@@ -257,15 +175,11 @@ impl Challenge {
             });
         }
 
-        // Step 6: Verify at least 1 operation present.
         let ops: &[Operation] = &tx.operations;
         if ops.is_empty() {
             return Err(Sep10Error::MissingOperations);
         }
 
-        // Step 7: Verify first op is ManageData with a present source account.
-        // Comparing the source against the expected client account belongs to
-        // the caller.
         let first_op = &ops[0];
         let manage_data_0 = match &first_op.body {
             OperationBody::ManageData(md) => md,
@@ -286,7 +200,6 @@ impl Challenge {
                 })?;
         let client_account_strkey = muxed_account_to_strkey(client_account_muxed);
 
-        // Step 8: Verify first op key = "<expected_home_domain> auth" (≤ 64 chars).
         let expected_key = format!("{expected_home_domain} auth");
         if expected_key.len() > MAX_MANAGE_DATA_KEY_LEN {
             return Err(Sep10Error::InvalidManageDataKey {
@@ -303,8 +216,6 @@ impl Challenge {
             });
         }
 
-        // Step 9: Verify first op value = exactly 64 bytes, base64-decodable to 48 bytes.
-        // The spec requires 64 bytes in the value field encoding 48 random bytes.
         let nonce_raw =
             manage_data_0
                 .data_value
@@ -320,7 +231,6 @@ impl Challenge {
                 expected: NONCE_ENCODED_LEN,
             });
         }
-        // Decode the 64 encoded bytes to verify the 48-byte random nonce.
         let nonce_decoded =
             BASE64_STANDARD
                 .decode(nonce_bytes)
@@ -336,16 +246,9 @@ impl Challenge {
             });
         }
 
-        // Steps 10-12: Scan subsequent operations.
-        // Required: one `web_auth_domain` op (source = Server Account).
-        // Optional: one `client_domain` op (source ≠ Server Account).
-        // All others: source must be Server Account.
         let web_auth_domain =
             scan_subsequent_ops(ops, expected_server_signing_key, expected_web_auth_domain)?;
 
-        // Step 13: Verify server signature.
-        // Construct TransactionSignaturePayload, hash with SHA-256, verify.
-        // The challenge must be signed by the Server Account.
         verify_server_signature(&v1_envelope, tx, network_passphrase, &server_pk)?;
 
         Ok(Self {
@@ -359,26 +262,21 @@ impl Challenge {
         })
     }
 
-    /// Checks the time bounds of the validated challenge again at `now_unix`.
+    /// Checks the time bounds again at `now_unix`, in Unix seconds.
     ///
-    /// A caller that waits between the fetch and the signature calls this
-    /// before it signs, because the server chooses how long the challenge
-    /// lives. The interval is the one [`Self::parse_and_validate`] enforces.
+    /// The server chooses how long the challenge lives. A caller that waits between
+    /// the validation and the signature calls this before it signs.
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::ChallengeExpired`]: `now_unix >= max_time`.
-    /// - [`Sep10Error::ChallengeNotYetValid`]: `now_unix < min_time`.
+    /// - [`Sep10Error::ChallengeExpired`] at or past the upper time bound.
+    /// - [`Sep10Error::ChallengeNotYetValid`] before the lower time bound.
     pub fn check_time(&self, now_unix: u64) -> Result<(), Sep10Error> {
         check_time_bounds(self.min_time, self.max_time, now_unix)
     }
 }
 
-// ── Internal helpers ─────────────────────────────────────────────────────────
-
-/// Extracts and validates time bounds from the transaction preconditions.
-///
-/// Returns `(min_time, max_time)` as Unix seconds.
+/// Returns the time bounds in Unix seconds, lower bound first.
 fn extract_time_bounds(tx: &stellar_xdr::Transaction) -> Result<(u64, u64), Sep10Error> {
     use stellar_xdr::Preconditions;
     match &tx.cond {
@@ -398,7 +296,6 @@ fn extract_time_bounds(tx: &stellar_xdr::Transaction) -> Result<(u64, u64), Sep1
     }
 }
 
-/// Refuses unless `min_time <= now_unix < max_time`.
 fn check_time_bounds(min_time: u64, max_time: u64, now_unix: u64) -> Result<(), Sep10Error> {
     if now_unix < min_time {
         return Err(Sep10Error::ChallengeNotYetValid {
@@ -406,6 +303,7 @@ fn check_time_bounds(min_time: u64, max_time: u64, now_unix: u64) -> Result<(), 
             now_unix,
         });
     }
+    // At the bound itself, the server could already refuse the answer.
     if now_unix >= max_time {
         return Err(Sep10Error::ChallengeExpired {
             exp_unix: max_time,
@@ -415,7 +313,6 @@ fn check_time_bounds(min_time: u64, max_time: u64, now_unix: u64) -> Result<(), 
     Ok(())
 }
 
-/// Parses the expected server signing key from a G-strkey string.
 fn parse_server_signing_key(
     strkey: &str,
 ) -> Result<stellar_strkey::ed25519::PublicKey, Sep10Error> {
@@ -426,16 +323,11 @@ fn parse_server_signing_key(
         })
 }
 
-/// Converts a `MuxedAccount` to its strkey string representation.
-///
-/// For `Ed25519` (plain G-key): returns the G-strkey.
-/// For `MuxedEd25519` (M-key): returns the M-strkey via stellar_strkey.
+/// Returns the G-strkey or M-strkey of an account.
 fn muxed_account_to_strkey(muxed: &MuxedAccount) -> String {
     match muxed {
         MuxedAccount::Ed25519(key_bytes) => {
             let pk = stellar_strkey::ed25519::PublicKey(key_bytes.0);
-            // stellar-strkey to_string() returns heapless::String<N>;
-            // convert to std::String via the Display trait.
             format!("{pk}")
         }
         MuxedAccount::MuxedEd25519(mux) => {
@@ -448,8 +340,11 @@ fn muxed_account_to_strkey(muxed: &MuxedAccount) -> String {
     }
 }
 
-/// Scans operations at index 1 and beyond, validating sources and returning
-/// the validated `web_auth_domain` value.
+/// Checks the operations after the first and returns the `web_auth_domain`.
+///
+/// All must be `ManageData`. The server must be the source of each one except
+/// `client_domain`, whose source must be another account. An operation can
+/// repeat, and each occurrence is checked.
 fn scan_subsequent_ops(
     ops: &[Operation],
     server_signing_key: &str,
@@ -461,7 +356,6 @@ fn scan_subsequent_ops(
         let md = match &op.body {
             OperationBody::ManageData(md) => md,
             other => {
-                // Extra ops that are not ManageData are unexpected per spec.
                 return Err(Sep10Error::UnexpectedOperationSource {
                     op_index: raw_idx,
                     detail: format!(
@@ -476,7 +370,6 @@ fn scan_subsequent_ops(
         let op_source_strkey = op.source_account.as_ref().map(muxed_account_to_strkey);
 
         if key == "web_auth_domain" {
-            // Step 10: web_auth_domain op (source must be Server Account).
             match &op_source_strkey {
                 Some(src) if src != server_signing_key => {
                     return Err(Sep10Error::UnexpectedOperationSource {
@@ -494,10 +387,9 @@ fn scan_subsequent_ops(
                         detail: "web_auth_domain op has no source account".to_owned(),
                     });
                 }
-                Some(_) => {} // source == server_signing_key; OK
+                Some(_) => {}
             }
 
-            // Validate value matches expected_web_auth_domain.
             let value_bytes =
                 md.data_value
                     .as_ref()
@@ -519,7 +411,6 @@ fn scan_subsequent_ops(
             }
             found_web_auth_domain = Some(value);
         } else if key == "client_domain" {
-            // Step 11: client_domain op (source must NOT be the Server Account).
             match &op_source_strkey {
                 Some(src) if src == server_signing_key => {
                     return Err(Sep10Error::InvalidClientDomainOp {
@@ -531,7 +422,7 @@ fn scan_subsequent_ops(
                         detail: "client_domain op has no source account".to_owned(),
                     });
                 }
-                Some(_) => {} // source ≠ server account; OK
+                Some(_) => {}
             }
 
             let value_bytes =
@@ -546,7 +437,6 @@ fn scan_subsequent_ops(
                 });
             }
         } else {
-            // Step 12: all other subsequent ops (source must be Server Account).
             match &op_source_strkey {
                 Some(src) if src != server_signing_key => {
                     return Err(Sep10Error::UnexpectedOperationSource {
@@ -567,22 +457,18 @@ fn scan_subsequent_ops(
                         ),
                     });
                 }
-                Some(_) => {} // source == server account; OK
+                Some(_) => {}
             }
         }
     }
 
-    // web_auth_domain is required in SEP-10 v3.4.1.
     found_web_auth_domain.ok_or(Sep10Error::MissingWebAuthDomainOp)
 }
 
-/// Verifies the server's ed25519 signature over the `TransactionSignaturePayload`.
+/// Requires a signature of the server over the transaction. Other signatures
+/// are ignored.
 ///
-/// Constructs the canonical signing payload
-/// (`SHA-256(network_id_bytes || TaggedTransaction_XDR)`) and verifies that at
-/// least one `DecoratedSignature` in the envelope matches the server public key.
-/// A full signature list is refused before any verification, because the client
-/// could not attach its own signature.
+/// A full signature list is refused, because the client could not add its own.
 fn verify_server_signature(
     envelope: &stellar_xdr::TransactionV1Envelope,
     tx: &stellar_xdr::Transaction,
@@ -609,24 +495,20 @@ fn verify_server_signature(
         }
     })?;
 
-    // Construct the ed25519-dalek VerifyingKey from the server's 32-byte pubkey.
     let verifying_key =
         VerifyingKey::from_bytes(&server_pk.0).map_err(|e| Sep10Error::InvalidServerSignature {
             detail: format!("server public key is not a valid ed25519 key: {e}"),
         })?;
 
-    // The server's signature hint is the last 4 bytes of its 32-byte public key.
+    // A signature hint is the last four bytes of the public key.
     let [.., h0, h1, h2, h3] = server_pk.0;
     let server_hint = [h0, h1, h2, h3];
 
-    // Scan all DecoratedSignatures for one matching the server hint + passing
-    // verify_strict. Ordering is not mandated by the spec.
     let mut found_server_sig = false;
     for dec_sig in sigs.iter() {
         if dec_sig.hint.0 != server_hint {
             continue;
         }
-        // Hint matches; attempt cryptographic verification.
         let Ok(sig_arr) = <[u8; 64]>::try_from(dec_sig.signature.as_slice()) else {
             continue;
         };
@@ -647,8 +529,6 @@ fn verify_server_signature(
 
     Ok(())
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

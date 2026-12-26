@@ -14,41 +14,32 @@ categories = ["cryptography::cryptocurrencies"]
 name = "stellar_agent_sep7"
 
 [dependencies]
-# Typed error derives.
 thiserror = { workspace = true }
-# Stellar strkey encode/decode for G-key validation.
 stellar-strkey = { workspace = true }
-# Stellar XDR decode to validate the `xdr` param is a well-formed envelope.
 stellar-xdr = { workspace = true }
-# XDR decode limits: depth + length bounds for the untrusted `xdr` URI param.
+# Bounds the decoding of untrusted XDR. Never decode it with `Limits::none()`.
 stellar-agent-xdr-limits = { workspace = true }
-# Base64url + standard base64 for the `xdr` and `signature` params.
 base64 = { workspace = true }
-# Structured logging.
 tracing = { workspace = true }
-# JSON output for the preview.
 serde_json = { workspace = true }
-# SEP-1 stellar.toml fetch for fresh URI_REQUEST_SIGNING_KEY resolution
-# (anti-phishing freshness requirement); reuses the counterparty fetch primitive.
+# Fetches stellar.toml anew for each URI_REQUEST_SIGNING_KEY check, so a revoked
+# signing key is not accepted from a cache.
 stellar-agent-network = { workspace = true }
-# The control and format characters a federation name must not hold.
 stellar-agent-core = { workspace = true }
-# Ed25519 signature verification for origin_domain signature checks.
 ed25519-dalek = { workspace = true }
-# URL validation for the callback SSRF surface.
 url = { workspace = true }
 
 [features]
-# Exposes test-helper constructors to integration tests.
+# Exposes the signature payload and a verification against a supplied
+# stellar.toml body to the integration tests.
 test-helpers = []
-# Gated live testnet acceptance tests against a real anchor.
+# Builds the live suites against a testnet anchor.
 testnet-acceptance = []
 
 [dev-dependencies]
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-# OS CSPRNG for generating ed25519 test keys in the adversarial suite.
 rand_core = { workspace = true }
 
 [[test]]

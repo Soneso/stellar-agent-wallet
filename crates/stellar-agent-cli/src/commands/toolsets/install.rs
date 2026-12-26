@@ -1,14 +1,8 @@
-//! `toolsets install` subcommand.
+//! `toolsets install`: installs a toolset from a signed package.
 //!
-//! Installs a toolset from a signed `.tar.gz` package file.  The attestation gate
-//! flags `--attestation-file`, `--auditor-trust-set`, and `--override-attestation`
-//! govern the auditor-attestation check for key-touching toolsets.
-//!
-//! The install runs under the toolsets directory lock and authenticates the
-//! install record under the installation's toolset pin key, which the first
-//! install mints in the platform keyring.  The publisher and auditor trust
-//! sets default to plain files in the toolsets directory; they are
-//! operator-held files read at install time only.
+//! The install record is authenticated with the pin key of this installation, which the first
+//! install creates in the keyring. The lists of trusted publishers and auditors are plain files of
+//! the operator.
 
 use std::path::PathBuf;
 
@@ -29,7 +23,6 @@ use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 use crate::common::help;
 use crate::common::render::render_json;
 
-/// Arguments for `toolsets install`.
 #[derive(Debug, Args)]
 pub(super) struct ToolsetInstallArgs {
     /// Name and version, for example `my-toolset@1.0.0`.
@@ -78,47 +71,25 @@ pub(super) struct ToolsetInstallArgs {
     #[arg(long, value_name = "PATH")]
     auditor_trust_set: Option<PathBuf>,
 
-    // The only sanctioned bypass of the attestation gate. The signing capability is inert in the
-    // pin, and the first-use and per-action approvals still apply.
+    // The only way around the attestation gate. The signing capability stays without effect in the
+    // install record, and the first-use approval and the policy still apply.
     /// Install a toolset that can sign without an attestation. Its first use still needs your
     /// approval.
     #[arg(long)]
     override_attestation: bool,
 }
 
-/// JSON success payload for `toolsets install`, carried under the envelope
-/// `data` field.
 #[derive(Debug, Serialize)]
 struct InstallResult {
-    /// Package name.
     package: String,
-    /// Installed version.
     version: String,
-    /// Attestation gate outcome.
-    ///
-    /// - `"attested"`: a valid attestation from a trusted auditor was verified.
-    /// - `"overridden"`: the gate was bypassed via `--override-attestation`
-    ///   (only set when the override actually suppressed a firing gate, i.e. the
-    ///   toolset is key-touching).
-    /// - `"not-required"`: the toolset has no key-touching capabilities (the gate
-    ///   never fired, regardless of flags).
-    ///
-    /// This field reflects the ACTUAL gate decision returned by
-    /// `install_toolset_from_path`, not an inference from CLI flags.
+    /// What the gate did: `attested`, `overridden` or `not-required`. It is `overridden` only when
+    /// the override suppressed a check that applied.
     attestation: &'static str,
 }
 
-/// Runs the `toolsets install` subcommand.
-///
-/// # Exit codes
-///
-/// - `0` on success (`{ ok: true, data: { package, version, attestation },
-///   request_id }`).
-/// - `1` on any error (`{ ok: false, error: { code, message }, request_id }`).
-///   `code` is `"toolsets.install_failed"` for every refusal reason (parse,
-///   attestation-gate, or install-library failure); the distinguishing detail
-///   is in `message`.  A keyring failure (store initialization, or reading or
-///   minting the toolset pin key) carries its own keyring error code.
+/// Runs `toolsets install` and returns the exit code. A keyring failure keeps its own code, and
+/// every other refusal is `toolsets.install_failed`.
 pub(super) async fn run(args: &ToolsetInstallArgs) -> i32 {
     if let Err(e) = init_platform_keyring_store() {
         render_json(&Envelope::err(&e));
@@ -153,21 +124,13 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         Some(p) => p.clone(),
         None => toolsets_root.join(PUBLISHER_TRUST_SET_FILE_NAME),
     };
-    // The auditor trust set is distinct from the publisher trust.txt.
     let auditor_trust_set_path = match &args.auditor_trust_set {
         Some(p) => p.clone(),
         None => toolsets_root.join(AUDITOR_TRUST_SET_FILE_NAME),
     };
 
-    // Load the ToolsetAttestation from a JSON file if provided.
-    //
-    // The auditor tool produces a JSON-serialised `ToolsetAttestation` that carries
-    // the full capability set the auditor signed over.  The gate's field cross-check
-    // compares att.capabilities against the signature-verified TOOLSET.md parse; a
-    // correctly-produced attestation file always passes for the artefact it covers.
-    //
-    // The file path is attacker-controllable, so only a regular file or a link
-    // to one is read, up to MAX_ATTESTATION_BYTES (16 KiB).
+    // The file can come from someone else. So it must be a regular file or a link to one, and its
+    // size is limited. The gate compares the capabilities in it with those of the signed package.
     let attestation_owned: Option<ToolsetAttestation> = match &args.attestation_file {
         Some(path) => {
             let content = read_regular_file(path, FinalLink::Follow, MAX_ATTESTATION_BYTES as u64)
@@ -197,10 +160,9 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         override_attestation: args.override_attestation,
     };
 
-    // Lock order: the toolsets-root lock first, then the installation pin-key
-    // lock. The latter serializes the read-or-mint across every toolsets root.
-    // The lock creates a file in the toolsets root, so a linked root refuses
-    // before it.
+    // The order of the locks: the toolsets folder, then the pin key. The second lock keeps two
+    // installs into different folders from creating two keys. The first one creates a file in the
+    // folder, so a linked folder is refused before it.
     check_not_symlink_leaf(&toolsets_root)?;
     let lock = lock_toolsets(&toolsets_root)?;
     let data_root = canonical_data_root()?;
@@ -211,9 +173,8 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         PinKey::from_bytes(load_or_mint_secret_32(&KeyringEntryRef::toolset_pin_key())?)
     };
 
-    // Use install_toolset_from_path so the streaming cap (MAX_PACKAGE_BYTES) is
-    // applied BEFORE materialising the buffer: a multi-GB source cannot OOM the
-    // process, and a FIFO is refused.
+    // This call limits the size before it loads the package, so a huge file cannot exhaust the
+    // memory, and it refuses a pipe.
     let outcome = install_toolset_from_path(
         &package,
         &version,
@@ -233,14 +194,10 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
     Ok(InstallResult {
         package,
         version,
-        // Report the ACTUAL gate decision returned by the library, not an inference
-        // from CLI flags.  --override-attestation on a non-key-touching toolset must
-        // report "not-required" (the gate never fires), not "overridden".
         attestation: outcome.as_str(),
     })
 }
 
-/// Parses `<name>@<version>` into `(name, version)`.
 fn parse_pkg_at_version(spec: &str) -> Result<(String, String), String> {
     let (name, version) = spec
         .split_once('@')
@@ -256,7 +213,6 @@ fn parse_pkg_at_version(spec: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), version.to_owned()))
 }
 
-/// Decodes a 128-char hex string into a 64-byte ed25519 publisher signature.
 fn decode_sig_hex(hex_str: &str) -> Result<[u8; 64], String> {
     if hex_str.len() != 128 {
         return Err(format!(
@@ -270,7 +226,6 @@ fn decode_sig_hex(hex_str: &str) -> Result<[u8; 64], String> {
     Ok(signature)
 }
 
-/// Decodes a Stellar G-strkey into 32 raw ed25519 public key bytes.
 fn decode_publisher_key(strkey: &str) -> Result<[u8; 32], String> {
     use stellar_strkey::ed25519::PublicKey;
     PublicKey::from_string(strkey)

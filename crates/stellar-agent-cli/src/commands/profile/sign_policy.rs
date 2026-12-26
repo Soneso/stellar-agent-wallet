@@ -1,110 +1,34 @@
 //! `stellar-agent profile sign-policy` signs a policy file with the owner key.
 //!
-//! The V1 engine loads `<state_dir>/policies/<profile>.toml`, recomputes the
-//! canonical form (the `[signature]` table excluded), and verifies the
-//! `[signature]` against the owner PUBLIC key enrolled in the keyring.  This
-//! command produces that `[signature]` table: it reads the owner seed from an
-//! environment variable, computes the same canonical digest the loader
-//! computes, signs it, and writes `owner_id` + `sig` back into the file.
-//! The authoring guard holds the sibling `.authoring.lock` file from read through replacement.
-//! The lock file persists after success or refusal and binds no earlier preview.
+//! The policy engine accepts a policy file only when its `[signature]` table
+//! verifies against the enrolled owner public key. This command writes that
+//! table. The signed bytes are `blake3(canonical_bytes(policy_toml))`, as
+//! defined in [`stellar_agent_core::policy::v1::canonical`] and
+//! [`stellar_agent_core::policy::v1::signature`].
 //!
-//! # Signing pre-image
+//! # Order
 //!
-//! The signed bytes are exactly what the loader verifies:
-//! `sig = ed25519_sign(seed, blake3(canonical_bytes(policy_toml)))`, where
-//! `canonical_bytes` excludes the `[signature]` table.  See
-//! `stellar_agent_core::policy::v1::{canonical, signature}`.
+//! 1. The authoring lock is taken before the policy file is read and is held
+//!    until the file is replaced, so no other policy command edits the file in
+//!    between. The lock does not cover a preview that an earlier command
+//!    showed.
+//! 2. [`prepare_policy`] refuses a body that the loader would refuse. This runs
+//!    before a seed is read, so a refused body never exposes the owner seed.
+//! 3. The seed is compared with the enrolled owner. A signature from another
+//!    seed would make a file that the engine rejects.
+//! 4. [`publish_signed_policy`] advances an existing policy pin and then
+//!    replaces the file. With a pin, a restored earlier file no longer loads,
+//!    and authorizations minted under the earlier sequence are refused.
 //!
-//! # Body checks
-//!
-//! The command validates unsigned content before signing. Before canonicalising,
-//! it refuses a key outside the policy schema
-//! (`sign_policy.canonicalization_failed`, naming the key's location and the
-//! accepted keys).
-//! It reads the installation's policy pin and assigns a version 2 body the
-//! next sequence. Without a pin entry in the keyring, the read creates no
-//! state file. With one, a missing window-state directory and lock file are
-//! created before the seed is read, also when the signing then refuses, so a
-//! moved directory cannot hide the pin. Before signing, it runs the
-//! loader's body checks for the engine's profile name and refuses a body the
-//! loader would refuse (`sign_policy.policy_body_invalid`, with the loader's
-//! detail). A criterion that no call can meet refuses with the same code.
-//! Both builds apply the minimum to a protected version 2 body with
-//! either table, then check the profile-dependent `[protections]` or `[mainnet]`
-//! table fields and signed `chain` rule. A protected testnet profile requires
-//! the table with `chain = "stellar:testnet"` (refusing absence or any other
-//! value with `policy.protections_chain_mismatch`), a mainnet profile accepts
-//! an absent `chain` or `chain = "stellar:mainnet"` and refuses other values
-//! with `policy.protections_chain_mismatch`, and a standard testnet profile
-//! refuses the table under either name with `policy.protections_table_on_standard`.
-//! All four installation binding fields may be absent together while the nonce is absent.
-//! A present nonce requires them. An unreadable nonce refuses before either seed is read.
-//! This admission grants no runtime authority. The existing
-//! `[signature]` table is not checked: signing replaces it whole, so a stale or
-//! malformed signature is repaired by signing again. The key and body
-//! refusals name the policy file and state that no file was written. A pin
-//! that cannot be read refuses with its state code: `policy.pin_unusable` for
-//! an unreadable or malformed pin entry, and `policy.state_lock_busy` or
-//! `policy.state_lock_io` for the state lock.
-//!
-//! # Publication
-//!
-//! Under the exclusive policy-state lock, the command advances an existing
-//! policy pin to the signed sequence and digest, then replaces the file
-//! atomically. A restored earlier file then refuses every load, and every
-//! authorization minted under the earlier sequence refuses at its claim and
-//! its consumption. A `--file` signature advances the pin too. Without a pin
-//! nothing is pinned; the first verified load establishes it. A pin advance
-//! refuses a rollback, a fork, or an owner change without a valid rotation
-//! statement, and writes no file.
-//!
-//! # Owner-key cross-check
-//!
-//! Before writing, the derived public key is compared against the owner public
-//! key enrolled at the profile's owner coordinate (the key the engine will
-//! verify against).  A seed that does not match the enrolled owner key would
-//! produce a file the engine rejects, so signing refuses on a mismatch and
-//! points the operator at `enroll-owner-key`.
+//! A signature written with `--file` advances the pin too. Without a pin,
+//! nothing is pinned here: the first verified load establishes the pin.
 //!
 //! # Owner rotation
 //!
-//! With `--previous-owner-secret-env`, the seed in `--secret-env` is the new
-//! owner's. The previous seed must derive to the owner the installation's
-//! policy pin names, or to the enrolled owner when no pin exists, because a
-//! verified load checks the statement against the pin. When the pin already
-//! names the new owner while another owner stays enrolled, as after a
-//! rotation whose file replacement failed, the previous seed must derive to
-//! the enrolled owner, so the same command completes it. That seed signs the
-//! `[owner_rotation]` statement for the new owner, and the new seed then
-//! signs the policy including the table. Both seeds go through the same
-//! mlock-protected ceremony.
-//!
-//! # Secret handling
-//!
-//! The owner seed is held only in `Zeroizing` wrappers and the
-//! `ed25519_dalek::SigningKey` (which zeroizes on drop).  It is never printed,
-//! logged, returned, or written to disk.  The policy digest and signature are
-//! derived from the non-secret policy document and are safe to report.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "signed": true,
-//!     "owner_address": "G...",
-//!     "policy_path": "/.../policies/default.toml",
-//!     "digest": "<hex>",
-//!     "replaced": false
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
+//! With `--previous-owner-secret-env`, the seed in `--secret-env` belongs to
+//! the new owner. The previous owner signs an `[owner_rotation]` statement for
+//! the new owner, and the new owner signs the policy with that statement in it.
+//! `PreviousOwner::expected` decides which owner counts as the previous one.
 
 use std::path::PathBuf;
 
@@ -142,7 +66,6 @@ use crate::common::profile_access::{
 };
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent profile sign-policy`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct SignPolicyArgs {
@@ -164,44 +87,32 @@ pub(crate) struct SignPolicyArgs {
     pub(crate) file: Option<PathBuf>,
 }
 
-/// Success payload for the `sign-policy` envelope.
 #[derive(Debug, Serialize)]
 struct SignPolicyData {
-    /// Name of the profile whose policy file was signed.
     profile: String,
-    /// Always `true` on success.
     signed: bool,
-    /// The G-strkey of the owner key that signs the policy.
     owner_address: String,
-    /// Absolute path of the signed policy file.
+    /// The `--file` path as given, or the absolute path of the profile's
+    /// policy.
     policy_path: String,
-    /// Hex-encoded BLAKE3 digest of the canonical policy bytes that was signed.
+    /// Hex BLAKE3 digest of the canonical policy bytes.
     digest: String,
-    /// Hex-encoded 64-byte ed25519 signature written to the `[signature]` table.
+    /// Hex ed25519 signature over the digest.
     signature: String,
-    /// `true` when an existing `[signature]` table was replaced (re-signing).
+    /// Whether the file held a `signature` key before, valid or not.
     replaced: bool,
-    /// The `owner_id` of the replaced `[signature]` table, when one existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_owner_id: Option<String>,
-    /// Assigned v2 sequence; absent for v1.
+    /// The sequence that signing assigned. A version 1 body has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     sequence: Option<i64>,
-    /// Maximum of the input sequence and the installed pin.
+    /// The larger of the file's earlier sequence and the pinned one.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_sequence: Option<i64>,
-    /// Actions needed before protected writes or the next policy load.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
 
-/// Runs `stellar-agent profile sign-policy`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(crate) async fn run(args: &SignPolicyArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -211,8 +122,6 @@ pub(crate) async fn run(args: &SignPolicyArgs) -> i32 {
     .await
 }
 
-/// Testable core of [`run`] with the profile loader and platform-keyring
-/// initialiser injected.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &SignPolicyArgs,
     load_profile: LoadProfile,
@@ -222,14 +131,11 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved.name.clone();
 
-    // ── Load profile first, then initialise the keyring store ─────────────────
-    // Reconciled in the CALLER of the injected loader: several test closures
-    // ignore the name they are handed, so a check placed inside one would be
-    // bypassed by every test that supplies it.
+    // The check runs on the result of the injected loader. Several test loaders
+    // ignore the name, so a check inside the loader would be skipped there.
     let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
         Ok(p) => p,
         Err(e) => {
@@ -250,7 +156,6 @@ where
         return 1;
     }
 
-    // ── Read the enrolled owner PUBLIC key (the engine's verification key) ────
     let enrolled_pubkey = match read_owner_pubkey(&profile_name) {
         Ok(pk) => pk,
         Err(error) => {
@@ -263,13 +168,8 @@ where
         }
     };
 
-    // ── Resolve the policy file path ──────────────────────────────────────────
-    // Binding: the default path mirrors the engine's own construction,
-    // `default_policy_dir().join("<profile>.toml")` in
-    // `commands::policy_engine::build_v1_policy_engine` and
-    // `stellar_agent_mcp::server::build_policy_engine`. Signing a non-default
-    // file still advances an existing policy pin and can make the installed
-    // policy refuse until the newly signed file replaces it.
+    // The default must be the path from which the policy engines of the CLI and
+    // the MCP server load. Another path would sign a file that no engine reads.
     let (policy_path, path_source) = match args.file.clone() {
         Some(p) => (p, super::policy_authoring::PolicyPathSource::ExplicitFile),
         None => match default_policy_dir() {
@@ -295,7 +195,6 @@ where
         }
     };
 
-    // ── Read the policy TOML ──────────────────────────────────────────────────
     let raw = match std::fs::read_to_string(&policy_path) {
         Ok(s) => s,
         Err(e) => {
@@ -317,13 +216,6 @@ where
     let raw = prepared.raw;
     let document = prepared.document;
 
-    // ── Sign the digest inside an mlock-protected window ──────────────────────
-    // The policy signature is a raw ed25519 signature over the BLAKE3 digest, a
-    // pre-image class distinct from every `Signer` trait method (Stellar tx/auth
-    // payloads, which MUST NOT be substituted). The owner seed is pinned via
-    // `Wallet::unlock` (matching `enroll-owner-key`'s mlock ceremony posture:
-    // `Wallet::unlock` emits the same `tracing::warn!` on degradation) and the
-    // dalek key is built from the pinned bytes only for this one signature.
     let (signed_document, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
         &args.secret_env,
         profile.wallet.mlock_required,
@@ -422,7 +314,6 @@ where
     let sig_hex = stellar_agent_core::hex::encode(&sig);
     let digest_hex = stellar_agent_core::hex::encode(&d);
 
-    // ── Render + atomically write the `[signature]` table ─────────────────────
     let (rendered, replaced, previous_owner_id) =
         render_with_signature(signed_document, &owner_address, &sig_hex);
     let load = PolicyLoad {
@@ -455,15 +346,15 @@ where
     0
 }
 
-/// Publishes the signed policy `rendered` at `load.path` with
-/// [`publish_signed_policy`]: the installation's pin advances to it under the
-/// policy-state lock, then the file is replaced atomically.
+/// Advances the pin to the signed policy and replaces the file, in the order
+/// that [`publish_signed_policy`] guarantees.
 ///
 /// # Errors
 ///
-/// The wire code and a message naming the policy file: the policy code of a
-/// lock, pin, or advance refusal, which writes nothing, or
-/// `sign_policy.policy_file_write_failed`.
+/// The code and a message that names the policy file. A lock, pin or advance
+/// refusal keeps its policy code and writes no file. A failed replacement
+/// reports `sign_policy.policy_file_write_failed`, and the pin may then already
+/// name the new body.
 fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, String)> {
     publish_signed_policy(load, rendered, atomic_write_string)
         .map(|_| ())
@@ -487,14 +378,14 @@ fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, S
 /// does not match the body its preview showed.
 pub(super) const POLICY_BODY_INVALID: &str = "sign_policy.policy_body_invalid";
 
-/// The recovery a failed `sign-policy` replacement names: the same command,
-/// with the same seeds.
 const SIGN_POLICY_RECOVERY: &str =
     "Once the file can be written, run this command again with all owner seeds it took.";
 
 /// The refusal of a signed policy file that could not be written.
-/// `pin_advanced` tells whether the pin already names the signed body; the
-/// refusal then names `recovery`, the command sequence that signs it again.
+///
+/// With `pin_advanced`, the pin already names the signed body, so the earlier
+/// file no longer loads. The message then ends with `recovery`, the commands
+/// that sign the policy again.
 pub(super) fn write_failure(
     path: &std::path::Path,
     error: &std::io::Error,
@@ -515,22 +406,22 @@ pub(super) fn write_failure(
     ("sign_policy.policy_file_write_failed", detail)
 }
 
-/// Why a version 2 body cannot take a signing sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SequenceRefusal {
-    /// The body's `sequence` is not an integer in `1..=i64::MAX`.
+    /// The `sequence` of the body is not an integer in `1..=i64::MAX`.
     Invalid,
-    /// The sequence cannot advance past `i64::MAX`.
+    /// The next sequence would exceed `i64::MAX`.
     Exhausted,
 }
 
-/// Assigns a version 2 body the sequence signing gives it: one past the
-/// larger of the body's own sequence and the installation's pinned
-/// sequence `pin`. Every signature thus advances past both. An absent body
-/// sequence counts as 0.
+/// Writes the next signing sequence into a version 2 body.
+///
+/// The sequence is one more than the larger of the body's own sequence and the
+/// pinned sequence `pin`. Once the pin has advanced to the new sequence, neither
+/// earlier file can be restored. A missing sequence counts as 0.
 ///
 /// Returns the assigned sequence and the one it advances past. A body of
-/// another version keeps its text and returns `None`.
+/// another version stays unchanged and returns `None`.
 pub(super) fn assign_signing_sequence(
     body: &mut toml_edit::DocumentMut,
     pin: Option<i64>,
@@ -551,26 +442,23 @@ pub(super) fn assign_signing_sequence(
     Ok(Some((sequence, previous)))
 }
 
-/// A policy body that passed every check signing applies, with its assigned
-/// sequence and canonical bytes.
+/// A policy body that passed the checks of [`prepare_policy`].
 pub(super) struct PreparedPolicy {
-    /// The body signing signs, `[signature]` aside.
+    /// The text to sign, with the assigned sequence. An old `[signature]` table
+    /// can still be in it, because the canonical bytes leave that table out.
     pub(super) raw: String,
-    /// The parsed document corresponding to `raw`.
     pub(super) document: toml_edit::DocumentMut,
-    /// The owner the installation's pin names, when a pin exists.
     pinned_owner: Option<[u8; 32]>,
     pub(super) sequence: Option<i64>,
     pub(super) previous_sequence: Option<i64>,
     pub(super) warnings: Vec<String>,
 }
 
-/// Refuses the policy `body` of the file at `policy_path` when it holds a
-/// criterion that no call can meet. The message ends with `next_step`, what the
-/// owner does after removing the criterion.
+/// Refuses a policy body with a criterion that no call can meet.
 ///
-/// The loader accepts such a body, so the message does not name the loader.
-/// Callers run this before they write anything.
+/// The loader accepts such a body, so the message does not name the loader. It
+/// says that no file was written, so call this before any write. `next_step`
+/// tells the owner what to do after removing the criterion.
 pub(super) fn refuse_unmeetable_policy(
     body: &toml_edit::DocumentMut,
     policy_path: &std::path::Path,
@@ -592,51 +480,46 @@ pub(super) fn refuse_unmeetable_policy(
     })
 }
 
-/// Checks the policy text at `policy_path` in the order the loader applies
-/// them and assigns a v2 sequence, so every refusal happens before the owner
+/// Checks the policy text and assigns its signing sequence, before any owner
 /// seed is read.
 ///
-/// The checks run in this order: a key outside the policy schema, the
-/// installation's pin, the v2 sequence, and canonicalization. The loader's
-/// body checks for the engine's profile `name` follow, then the refusal of a
-/// criterion that no call can meet, then the minimum protected policy in both
-/// builds when required, then the profile-dependent `[protections]` or
-/// `[mainnet]` fields and signed `chain` rule. A protected
-/// testnet profile requires the table with `chain = "stellar:testnet"`, a
-/// mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`,
-/// and a standard testnet profile refuses the table under either name. Nonce
-/// absence permits all four binding fields to be absent together.
-/// Partial bindings refuse before the nonce probe. Pin absence does not select admission.
-/// The `[signature]` table is not checked: signing
-/// replaces it whole.
+/// The body checks are those of the loader, so that the next load does not
+/// refuse the signed content. A criterion that no call can meet is refused as
+/// well, although the loader accepts it. A protected profile is also held to
+/// the minimum protected policy and to its protections table.
 ///
-/// The pin is never written here. A present lock file is read without
-/// creating anything. Without it, a pin entry in the keyring recreates the
-/// window-state directory and lock file so that the pin is read, as the
-/// publication does; without either, no pin exists.
+/// Success grants no runtime authority. The load of the signed file still
+/// checks the signature against the enrolled owner and the pin, and protected
+/// use needs the complete installation binding.
+///
+/// The `[signature]` table is not checked: signing replaces it, so a stale or
+/// malformed signature is repaired by signing again.
+///
+/// A body with a protections table may lack all four binding fields while the
+/// installation holds no enablement nonce, because `enable-protections` fills
+/// them later. A body with only some of the fields is refused in any case.
+///
+/// This function never writes the pin. When the keyring holds a pin but the
+/// window-state lock file is missing, the directory and the lock file are
+/// created again. A directory that was moved away therefore cannot hide the
+/// pin.
 ///
 /// # Errors
 ///
-/// Returns the wire code and a message naming the policy file:
+/// Returns the wire code and a message. No refusal writes the policy file.
 ///
-/// - A body that does not parse as TOML or cannot be canonicalized refuses
-///   with `sign_policy.canonicalization_failed`.
-/// - A key outside the schema, or both `[protections]` and `[mainnet]` in one
-///   file, refuses with `sign_policy.canonicalization_failed`.
-/// - A body the loader refuses, or one with a criterion that no call can meet,
-///   refuses with `sign_policy.policy_body_invalid`.
-/// - An exhausted sequence refuses with `sign_policy.sequence_exhausted`.
-/// - The minimum and the protections-table fields (including
-///   `policy.protections_chain_mismatch` and `policy.protections_table_on_standard`)
-///   keep their policy codes.
-/// - An unreadable nonce refuses with `profile.protections_enablement_invalid: nonce`.
-/// - A pin entry that cannot be read or is malformed refuses with
-///   `policy.pin_unusable`.
-/// - A state lock that cannot be taken refuses with `policy.state_lock_busy`
-///   or `policy.state_lock_io`.
-///
-/// Every refusal except the parse and canonicalization failures states that
-/// no file was written.
+/// - `sign_policy.canonicalization_failed`: the text is not TOML, has a key
+///   outside the schema or both protections tables, or has no canonical form.
+/// - `sign_policy.policy_body_invalid`: the loader refuses the body, a criterion
+///   can never be met, or the sequence is not in `1..=i64::MAX`.
+/// - `sign_policy.sequence_exhausted`: the sequence cannot advance.
+/// - `policy.sequence_rollback`: a version 1 body while a pin exists. It
+///   carries no sequence, so an earlier signed file could be restored.
+/// - `policy.pin_unusable`, `policy.state_lock_busy` or `policy.state_lock_io`:
+///   the pin cannot be read.
+/// - The policy code of the minimum protected policy or of the protections
+///   table, such as `policy.protections_chain_mismatch`.
+/// - `profile.protections_enablement_invalid`: the nonce cannot be read.
 pub(super) fn prepare_policy(
     raw: &str,
     profile: &Profile,
@@ -669,8 +552,8 @@ pub(super) fn prepare_policy(
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| not_canonical(PolicyError::toml_syntax(raw, &e)))?;
 
-    // The loader refuses a key outside the schema before it verifies the
-    // signature, so a file signed with one is never accepted.
+    // Checked before canonicalization so that the refusal names the key. The
+    // loader refuses such a key too, whatever the signature is.
     let mut unsigned = body.clone();
     unsigned.remove("signature");
     validate_policy_keys(&unsigned).map_err(|e| {
@@ -784,7 +667,7 @@ pub(super) fn prepare_policy(
     })
 }
 
-/// A value-free failure to read the enrolled owner.
+/// Why the enrolled owner key could not be read. It holds no keyring value.
 #[derive(Debug)]
 pub(super) enum OwnerReadError {
     OlderForm(String),
@@ -799,9 +682,12 @@ impl OwnerReadError {
     }
 }
 
-/// Reads the enrolled owner public key (32 bytes) of `profile_name` from the keyring.
+/// Reads the enrolled owner public key of `profile_name`.
 ///
-/// Accepts only the stored G-strkey; the older form requires enrollment again.
+/// # Errors
+///
+/// Refuses an absent, unreadable or malformed entry. An entry in the older
+/// base64 form is refused too and requires a new enrollment.
 pub(super) fn read_owner_pubkey(profile_name: &str) -> Result<[u8; 32], OwnerReadError> {
     let coord = KeyringEntryRef::default_owner_key(profile_name);
     read_enrolled_owner_pubkey(&coord).map_err(|error| match error {
@@ -836,25 +722,21 @@ pub(super) fn read_owner_pubkey(profile_name: &str) -> Result<[u8; 32], OwnerRea
     })
 }
 
-/// Failure modes of the owner signing ceremony.
+/// Why the owner signing failed.
 pub(super) enum OwnerSignError {
-    /// The policy cannot be canonicalized.
     Policy(stellar_agent_core::policy::PolicyError),
-    /// The env var is unset or does not hold a valid `S...` strkey.
+    /// The variable is not set or holds no valid `S...` seed.
     Env(String),
-    /// `Wallet::unlock` (mlock pinning) or seed access failed.
+    /// The seed could not be unlocked in memory.
     Unlock(String),
-    /// The seed derives to `derived`, which is not the enrolled owner key.
+    /// The seed belongs to an owner other than the enrolled one.
     Mismatch {
-        /// The public key the supplied seed derives to.
         derived: [u8; 32],
     },
-    /// The previous seed derives to `derived`, which is not the previous
-    /// owner the statement must name.
+    /// The previous seed belongs to an owner other than the one the rotation
+    /// statement must name.
     PreviousMismatch {
-        /// The public key the previous seed derives to.
         derived: [u8; 32],
-        /// The previous owner `PreviousOwner::expected` names.
         expected: [u8; 32],
     },
 }
@@ -862,8 +744,9 @@ pub(super) enum OwnerSignError {
 impl From<OwnerSeedError> for OwnerSignError {
     fn from(error: OwnerSeedError) -> Self {
         match error {
-            // The flag value names no set variable, so the text names the
-            // flags.
+            // The operator may have passed the seed itself instead of a
+            // variable name, so the message does not repeat the value of the
+            // flag.
             OwnerSeedError::NotSet => Self::Env(
                 "--secret-env or --previous-owner-secret-env names an environment variable \
                  that is not set"
@@ -879,27 +762,26 @@ impl From<OwnerSeedError> for OwnerSignError {
     }
 }
 
-/// The previous owner a rotation statement must name.
+/// The previous owner of a rotation: the variable with the seed, and the two
+/// owners that [`PreviousOwner::expected`] chooses from.
 #[derive(Clone, Copy)]
 struct PreviousOwner<'a> {
-    /// Environment variable holding the previous owner's seed.
     var_name: &'a str,
-    /// The owner the installation's pin names, when a pin exists.
     pinned: Option<[u8; 32]>,
-    /// The enrolled owner.
     enrolled: [u8; 32],
 }
 
 impl PreviousOwner<'_> {
-    /// The owner a rotation statement to `new_owner` names: the pin's owner,
-    /// or the enrolled owner when no pin exists.
+    /// The owner that signs the rotation statement to `new_owner`.
     ///
-    /// A pin that already names `new_owner` while another owner stays
-    /// enrolled comes from a rotation whose pin advanced and whose file
-    /// replacement failed. The statement then names the enrolled owner, as
-    /// that rotation's did, so the same command completes it. The new owner
-    /// is the pinned owner and signs the policy; the statement adds no
-    /// authority, and a load with the pinned owner does not check it.
+    /// A verified load checks the statement against the pin, so this is the
+    /// pinned owner, or the enrolled owner when no pin exists.
+    ///
+    /// The exception completes an interrupted rotation. There the pin already
+    /// names `new_owner`, but the file was not replaced and the earlier owner
+    /// is still enrolled. The enrolled owner then signs, so the same command
+    /// can run again. This adds no authority: the pinned owner signs the
+    /// policy, and a load under the pinned owner does not check the statement.
     fn expected(&self, new_owner: &[u8; 32]) -> [u8; 32] {
         match self.pinned {
             Some(pinned) if pinned == *new_owner && pinned != self.enrolled => self.enrolled,
@@ -909,14 +791,21 @@ impl PreviousOwner<'_> {
     }
 }
 
-/// Signs a policy with the seed in `var_name`.
+/// Signs the policy with the seed in `var_name`.
 ///
-/// Without `previous`, that seed must derive to `enrolled_pubkey`. With it,
-/// the previous seed must derive to the owner
-/// `PreviousOwner::expected` names for the new owner; it signs the
-/// `[owner_rotation]` statement for the new owner first, and the new seed
-/// then signs the policy including that table. Both seeds run through
-/// [`with_owner_seed`].
+/// Without `previous`, the seed must belong to the enrolled owner. With it, the
+/// new owner is not compared with the enrolled one. The rotation statement of
+/// the previous owner takes the place of that check. The statement is added
+/// before the policy is signed, so the policy signature covers it.
+///
+/// The signature is a raw ed25519 signature over the BLAKE3 digest of the
+/// canonical body. Never sign it through a method of the `Signer` trait: those
+/// sign Stellar transaction and authorization payloads, a different class of
+/// message.
+///
+/// The seeds are never printed, logged, returned or written to disk.
+///
+/// Returns the document, the public key, the signature and the digest.
 async fn sign_policy_with_owner_seeds(
     var_name: &str,
     mlock_required: MlockRequired,
@@ -975,17 +864,15 @@ async fn sign_policy_with_owner_seeds(
     .await
 }
 
-/// Failure modes of prompt-entered owner signing (never rotates an owner).
+/// Why signing with a prompted seed failed.
 pub(super) enum PromptSignError {
-    /// The policy cannot be canonicalized.
     Policy(stellar_agent_core::policy::PolicyError),
-    /// The entered text is not a valid `S...` strkey.
+    /// The entered text is not a valid `S...` seed.
     Env(String),
-    /// `Wallet::unlock` (mlock pinning) or seed access failed.
+    /// The seed could not be unlocked in memory.
     Unlock(String),
-    /// The seed derives to `derived`, which is not the enrolled owner key.
+    /// The seed belongs to an owner other than the enrolled one.
     Mismatch {
-        /// The public key the supplied seed derives to.
         derived: [u8; 32],
     },
 }
@@ -993,7 +880,7 @@ pub(super) enum PromptSignError {
 impl From<OwnerSeedError> for PromptSignError {
     fn from(error: OwnerSeedError) -> Self {
         match error {
-            // The text route never reports `NotSet`; both cases name the text.
+            // A prompted seed has no variable, so `NotSet` cannot occur here.
             OwnerSeedError::NotSet | OwnerSeedError::Invalid => {
                 Self::Env("the entered text is not a valid S-strkey".to_owned())
             }
@@ -1002,17 +889,11 @@ impl From<OwnerSeedError> for PromptSignError {
     }
 }
 
-/// Signs `raw` with the seed text an operator entered at a prompt.
+/// Signs `raw` with the seed that the operator entered at a prompt.
 ///
-/// The seed must derive to `enrolled_pubkey`. The body is returned unchanged
-/// with the derived key, the signature, and the digest of its canonical bytes.
-///
-/// # Errors
-///
-/// Returns [`PromptSignError::Env`] for text that is not an S-strkey,
-/// [`PromptSignError::Unlock`] when the locked page fails,
-/// [`PromptSignError::Mismatch`] for another owner, and
-/// [`PromptSignError::Policy`] when the body cannot be canonicalized.
+/// The seed must belong to the enrolled owner: this path never rotates an
+/// owner. Returns the body unchanged, the public key, the signature and the
+/// digest.
 pub(super) async fn sign_with_seed_text(
     seed: zeroize::Zeroizing<String>,
     mlock_required: MlockRequired,
@@ -1038,13 +919,11 @@ pub(super) async fn sign_with_seed_text(
     .await
 }
 
-/// Atomically writes `contents` to `path`: writes a temp file in the same
-/// directory, fsyncs it, then renames it over the target.
+/// Replaces the file at `path` atomically, through a synced temporary file in
+/// the same directory.
 ///
-/// The policy file is the root-of-trust document; a mid-write crash must not
-/// truncate or corrupt the operator's body. `rename(2)` is atomic on a single
-/// host, mirroring the profile writer's approach
-/// (`stellar_agent_core::profile::migrate`).
+/// A crash must not leave a truncated policy file, because the engine would
+/// then refuse every action of the profile.
 pub(super) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -1058,13 +937,11 @@ pub(super) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std
     Ok(())
 }
 
-/// Replaces (or inserts) the `[signature]` table in a validated `doc` with
-/// `owner_id` + `sig`, and returns `(rendered_toml, replaced, previous_owner_id)`.
+/// Writes the `[signature]` table into `doc` and leaves the body unchanged.
 ///
-/// The body (`version`, `scope`, `[[rules]]`) is preserved verbatim; only the
-/// `[signature]` table is written.  Because
-/// [`canonical_bytes`] excludes the `[signature]` table, replacing it never
-/// changes the signed pre-image.
+/// The canonical bytes leave this table out, so the write does not invalidate
+/// the signature. Returns the text, whether a table was replaced, and the
+/// `owner_id` of the replaced table.
 pub(super) fn render_with_signature(
     mut doc: toml_edit::DocumentMut,
     owner_id: &str,
@@ -1085,10 +962,6 @@ pub(super) fn render_with_signature(
 
     (doc.to_string(), replaced, previous_owner_id)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(super) mod tests {

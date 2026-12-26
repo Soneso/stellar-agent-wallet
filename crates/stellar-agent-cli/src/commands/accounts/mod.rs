@@ -1,33 +1,17 @@
-//! `stellar-agent accounts` subcommand group.
-//!
-//! Parent module for all account-management subcommands. Currently contains:
-//!
-//! - [`create`]: create a new Stellar account on-chain via sponsored
-//!   `CreateAccount` op or via Friendbot (standard testnet only).
-//! - [`deploy_c`]: deploy a new OpenZeppelin smart-account (C-account)
-//!   contract instance via Soroban `CreateContractV2`.
-//!
-//! # Dispatch
-//!
-//! [`AccountsArgs`] is a `clap` [`Args`] struct with a nested [`AccountsSubcommand`]
-//! enum. The top-level [`crate::async_main`] function routes `Commands::Accounts(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! `stellar-agent accounts`: creates accounts and deploys smart accounts.
 
 pub mod create;
 mod deploy_c;
 
 use clap::{Args, Subcommand};
 
-/// Arguments for the `accounts` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct AccountsArgs {
-    /// The accounts subcommand to run.
     #[command(subcommand)]
     subcommand: AccountsSubcommand,
 }
 
-/// Subcommands of `stellar-agent accounts`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum AccountsSubcommand {
@@ -56,15 +40,7 @@ enum AccountsSubcommand {
     DeployC(Box<deploy_c::DeployCArgs>),
 }
 
-/// Runs the `accounts` subcommand group.
-///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub(crate) async fn run(args: &AccountsArgs) -> i32 {
     match &args.subcommand {
         AccountsSubcommand::Create(create_args) => create::run(create_args).await,
@@ -73,14 +49,10 @@ pub(crate) async fn run(args: &AccountsArgs) -> i32 {
 }
 
 impl AccountsArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// The profile name that the selected subcommand was given. `None` leaves the
+    /// choice to [`resolve_profile_name`](crate::common::resolve_profile_name).
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// The startup advisory uses it to scan the audit log of the same profile.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             AccountsSubcommand::Create(a) => a.profile.as_deref(),

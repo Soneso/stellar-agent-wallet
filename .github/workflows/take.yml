@@ -4,17 +4,19 @@ name: Take
 # comment matches after trimming, in any case, with a straight or typographic
 # apostrophe and an optional final period. The issue must be open, carry
 # `good first issue` or `help wanted`, and have no assignee, and the commenter
-# must hold no other open assigned issue in the repository. When the issue
-# already has an assignee, or the commenter holds another issue, one comment
-# names that assignee or that issue. A claim without either label gets one
-# reply per issue and commenter pointing to labeled issues.
+# must hold no other open assigned issue in the repository. A claim on an
+# issue without either label gets one reply per issue and commenter pointing
+# to labeled issues. When a labeled issue already has an assignee, or the
+# commenter holds another issue, one comment names that assignee or that
+# issue.
 # A claim by an eligible issue's own assignee posts nothing.
 #
 # Two claims by one person on two issues can both pass the held-issue check.
 # After its own assignment, each run keeps the lowest-numbered issue the
 # commenter holds and releases every other one with the "already hold"
-# comment. Before each release it reads the issue again, so an assignment
-# already released gets no second comment.
+# comment. Before each release it reads the issue again, so an assignment that
+# is already gone gets no second comment. Two runs that read at the same time
+# can still both comment.
 # .github/scripts/test-take-workflow.py runs this script against a simulated
 # API.
 
@@ -162,8 +164,7 @@ jobs:
             exit 1
           fi
 
-          # Keep the lowest-numbered issue the commenter holds and release the
-          # others; the header comment states why.
+          # The header states why only the lowest-numbered issue stays assigned.
           listed=$(held_issues)
           keep=$(jq -r '. + [env.NUMBER | tonumber] | min' <<<"$listed")
           others=$(jq -r --argjson keep "$keep" \

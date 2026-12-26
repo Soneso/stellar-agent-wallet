@@ -1,14 +1,4 @@
-//! `stellar-agent pool list` subcommand.
-//!
-//! Lists all pool channels with BIP-44 index, G-strkey public key, and the
-//! current on-chain sequence number fetched via `fetch_account`.  Reads the
-//! pool configuration from the profile TOML (persisted by `pool init`).
-//!
-//! # Output
-//!
-//! A JSON envelope whose `data` holds `pool_size`, `channels` and `note`.
-//! `--output table` prints one line per channel under a header, then the pool
-//! size and the note. A sequence number that could not be read prints as `-`.
+//! `pool list`: shows the channels of the pool with their current sequence numbers.
 
 use std::io::Write;
 
@@ -25,7 +15,6 @@ use crate::common::profile_access::{load_profile_reconciled, profile_access_enve
 use crate::common::render::{escape_for_terminal, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `stellar-agent pool list`.
 #[derive(Debug, Args)]
 pub(super) struct PoolListArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE)]
@@ -35,30 +24,22 @@ pub(super) struct PoolListArgs {
     pub(super) output: OutputFormat,
 }
 
-/// Per-channel entry in the `pool list` output.
 #[derive(Debug, Serialize)]
 struct PoolChannelEntry {
-    /// BIP-44 derivation index (`m/44'/148'/index'`).
     index: u32,
-    /// `G...` Stellar strkey (public; no secret).
     public_key: String,
-    /// Current on-chain sequence number; absent when the RPC fetch failed.
+    /// Absent when the account could not be read. The command still succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     sequence_number: Option<i64>,
 }
 
-/// Result of `pool list`.
 #[derive(Debug, Serialize)]
 struct PoolListResult {
-    /// Total pool size.
     pool_size: usize,
-    /// Per-channel entries with live sequence numbers fetched from the network.
     channels: Vec<PoolChannelEntry>,
-    /// Says when the sequence numbers were read.
     note: &'static str,
 }
 
-/// Renders a header and one line per channel, then the pool size and the note.
 fn render_table(result: &PoolListResult) -> std::io::Result<String> {
     let mut lines = Vec::new();
     if result.channels.is_empty() {
@@ -84,27 +65,15 @@ fn render_table(result: &PoolListResult) -> std::io::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// Runs `stellar-agent pool list`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err`; errors are captured in the exit code.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs `pool list` and returns the exit code.
 pub(super) async fn run(args: &PoolListArgs) -> i32 {
     run_to(args, &mut std::io::stdout()).await
 }
 
-/// [`run`] with its output stream injected, so a test can read the output.
+/// [`run`] with its output injected, for the tests.
 pub(super) async fn run_to(args: &PoolListArgs, out: &mut (dyn Write + Send)) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    // Reconciled: a profile file whose owner-key coordinate names a different
-    // profile is refused rather than used under this name.
+    // Reconciled, so that a profile file copied from another name is refused.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {

@@ -1,84 +1,31 @@
-//! SEP-47 Contract Interface Discovery.
-//!
-//! # Overview
-//!
-//! SEP-47 ("Contract Interface Discovery") defines a way for contracts to claim
-//! which Stellar Ecosystem Proposals (SEPs) they implement. A contract stores a
-//! comma-separated list of SEP identifiers in the `sep` key of the SEP-46
-//! `Contract Meta` (`contractmetav0`) custom sections of its WASM file.
-//!
-//! This module provides a separate, lighter read path for discovering claimed
-//! SEPs from a contract's `contractmetav0` sections. It shares the WASM fetch
-//! with the spec-section parse but parses a different section, so callers that
-//! only need SEP-47 claim-discovery do not pay the cost of parsing the full
-//! `contractspecv0` section.
-//!
-//! # SEP-47 specification
-//!
-//! The SEP-47 specification §"Specification":
-//! - Meta entry key: `sep`.
-//! - Meta entry value: comma-separated SEP identifiers with leading zeros
-//!   stripped; e.g. `"41,40"`.
-//! - Multiple `sep` entries may exist; their values are joined with `,`.
-//!
-//! # KMP reference
-//!
-//! KMP Stellar SDK `SorobanContractParser.kt`: splits `metaEntries["sep"]` on
-//! `,`, trims, deduplicates. This module mirrors that logic.
-//!
-//! # Wasm fetch path
-//!
-//! [`discover_claimed_seps`] reads the claim from the code the contract runs
-//! now, through the same two crate-private steps as the SEP-48 spec path:
-//! `spec::resolve_wasm_hash` resolves the Wasm hash per call (through the
-//! owner's executable-tag entry for a CAP-85 external reference), and
-//! `spec::fetch_wasm_bytes_by_hash` fetches the code entry returned under that
-//! hash's key and verifies the bytes against the hash. Discovery keeps no
-//! cache: the SEP-48 spec cache holds parsed spec entries per Wasm hash, not
-//! Wasm bytes, so every discovery call fetches the code.
-//!
-//! # Unverified-claim notice
-//!
-//! Per SEP-47 semantics, the `sep` meta entry is an UNVERIFIED contract
-//! self-claim. A contract may list any SEP identifier without proof that it
-//! actually implements the SEP's interface. Callers MUST NOT trust the SEP
-//! list as a security gate without independent verification.
+//! SEP-47: the SEPs that a contract claims to implement.
 
 use stellar_agent_network::StellarRpcClient;
 
 use crate::error::Sep48Error;
 
-/// Discovers which SEPs a contract claims to implement.
+/// Returns the SEPs that a contract claims to implement.
 ///
-/// Resolves the Wasm the contract runs now, fetches it and reads the
-/// `sep` meta entries of its `contractmetav0` sections per SEP-47. The result is a sorted,
-/// deduplicated list of SEP identifier strings with leading zeros stripped.
+/// The claim is the contract's own and is not verified: any contract can list any
+/// SEP. A caller must not use it as a security gate.
 ///
-/// # Arguments
+/// The claim is read from the `sep` entries in the `contractmetav0` sections of the
+/// code that the contract runs now. Malformed input ends the read, and the entries
+/// before it count. The list is empty when there are none. Leading zeros are stripped,
+/// so `041` becomes `41`. Numbers that fit a `u32` come first, by value, then any other
+/// text. No entry is listed twice.
 ///
-/// * `client`: the RPC client to query; build it from the wallet profile, so it
-///   carries the profile's RPC credential.
-/// * `contract_strkey`: the C-strkey of the contract.
+/// Build `client` from the wallet profile, so that it carries the profile's RPC
+/// credential.
 ///
-/// # Returns
-///
-/// A sorted, deduplicated `Vec<String>` of SEP identifiers. Returns an empty
-/// Vec if the contract has no `sep` meta entry.
-///
-/// # UNVERIFIED SELF-CLAIM
-///
-/// The returned `supported_seps` list is an unverified contract self-claim per
-/// SEP-47 semantics. A contract may list any SEP identifier without proof that
-/// it actually implements the SEP's interface.
+/// Each call fetches the whole code once the contract resolves. The cache of
+/// [`crate::fetch_contract_spec`] holds parsed specs, which lack these sections.
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
-/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered a read with
-///   HTTP 401 or 403.
-/// - [`Sep48Error::RpcFetchFailure`]: the Wasm hash could not be resolved
-///   (absent contract, Stellar Asset Contract, external reference with no
-///   live tag entry, or a failed fetch) or the code fetch failed.
+/// - [`Sep48Error::InvalidContractAddress`]: `contract_strkey` is not a C-strkey.
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered with HTTP 401 or 403.
+/// - [`Sep48Error::RpcFetchFailure`]: the code could not be read for another reason.
 pub async fn discover_claimed_seps(
     client: &StellarRpcClient,
     contract_strkey: &str,
@@ -89,54 +36,21 @@ pub async fn discover_claimed_seps(
     Ok(seps)
 }
 
-/// Extracts the claimed SEP identifiers from every `contractmetav0` custom
-/// section of a WASM file.
+/// Reads the claimed SEPs from all `contractmetav0` sections, joined in file order.
 ///
-/// Uses `wasmparser` to iterate WASM payloads and find the `contractmetav0`
-/// custom sections. `wasmparser::Parser::parse_all` identifies only actual
-/// custom sections, so a section name marker planted in a data section or
-/// function body is not read.
+/// `wasmparser` reports real custom sections only, so the section name planted in
+/// data or in a function body has no effect.
 ///
-/// # SEP-47 parsing logic
-///
-/// 1. Iterate WASM payloads via `wasmparser::Parser::parse_all` and join the
-///    data of each custom section named `contractmetav0` in file order. A parse
-///    error ends the search and keeps the sections before it.
-/// 2. Decode the joined data as one stream of `SCMetaEntry` XDR values. The
-///    first malformed entry ends the reading and keeps the entries before it.
-/// 3. Collect all `key == "sep"` values.
-/// 4. Join with `,`, split on `,`, trim, strip leading zeros, deduplicate,
-///    sort numbers by value before every other identifier.
-///
-/// Returns an empty Vec if no `contractmetav0` section holds a `sep` entry.
-///
-/// # UNVERIFIED SELF-CLAIM
-///
-/// The returned SEP identifiers are unverified contract self-claims per SEP-47
-/// semantics.
-///
-/// # Why `soroban_spec_tools::contract::Spec::new` is NOT used here
-///
-/// `soroban_spec_tools::contract::Spec::new` is intentionally not reused for
-/// the meta sections. It limits the decode depth but not the length, also
-/// decodes the environment and spec sections, and fails on a malformed tail.
-/// This function applies `untrusted_decode_limits` to both and tolerates a
-/// malformed tail.
-///
-/// # KMP reference
-///
-/// KMP Stellar SDK `SorobanContractParser.kt`: iterates `SCMetaEntryXdr`
-/// from the `contractmetav0` section; `SorobanContractInfo.supportedSeps`
-/// splits and trims the `"sep"` value.
+/// `soroban_spec_tools::contract::Spec::new` joins the sections too, but it reads them
+/// without a length limit and fails on malformed input. This function bounds the
+/// length, and keeps the sections and entries before the malformed part.
 fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     use stellar_agent_xdr_limits::untrusted_decode_limits;
     use stellar_xdr::{ReadXdr, ScMetaEntry, ScMetaV0};
     use wasmparser::{Parser, Payload};
 
-    // ── 1. Join the contractmetav0 custom sections via wasmparser ────────────
     let mut meta_data: Vec<u8> = Vec::new();
     for payload in Parser::new(0).parse_all(wasm_bytes) {
-        // Malformed WASM ends the search; the sections before it stay.
         let Ok(payload) = payload else { break };
         if let Payload::CustomSection(section) = payload
             && section.name() == "contractmetav0"
@@ -145,21 +59,13 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
         }
     }
 
-    // ── 2. Decode SCMetaEntry XDR stream ─────────────────────────────────────
-    // The sections are one stream of XDR-encoded `SCMetaEntry` values appended
-    // with no frame, identical to the contractspecv0 section encoding per the
-    // SEP-48 specification §"XDR Encoding".
-    // The meta section bytes originate from the network (untrusted on-chain
-    // source); bounded depth+len limits prevent stack exhaustion and oversized
-    // allocations.
     let mut sep_values: Vec<String> = Vec::new();
     let mut cursor = std::io::Cursor::new(meta_data.as_slice());
     let mut limited =
         stellar_xdr::Limited::new(&mut cursor, untrusted_decode_limits(meta_data.len()));
 
-    // Iterate the XDR stream; stop on the first entry that does not decode, an
-    // unknown entry kind included. The entries have no frame, so nothing after
-    // it can be located. The entries before it stay.
+    // The entries have no frame, so nothing after one that does not decode can be
+    // located.
     while let Ok(ScMetaEntry::ScMetaV0(ScMetaV0 { key, val })) = ScMetaEntry::read_xdr(&mut limited)
     {
         if key.to_utf8_string_lossy() == "sep" {
@@ -171,15 +77,12 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
         return vec![];
     }
 
-    // ── 3. Join, split, trim, deduplicate, sort ───────────────────────────────
-    // Per SEP-47: multiple `sep` entries are joined.
+    // SEP-47 joins the values of several `sep` entries.
     let combined = sep_values.join(",");
     let mut seps: Vec<String> = combined
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        // Strip leading zeros per SEP-47 §"Meta Entry Value": identifiers
-        // should be included without leading zeros (e.g. `41,40`).
         .map(strip_leading_zeros)
         .collect();
 
@@ -188,11 +91,9 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     seps
 }
 
-/// Orders SEP identifiers: numbers first by value, then every other
-/// identifier as text.
+/// The sort key of a SEP identifier: numbers first by value, then other text.
 ///
-/// A number holds only digits and fits a `u32`; `parse` alone would also take
-/// `+1`.
+/// The digits are checked first because `parse` alone also takes `+1`.
 fn sep_order(sep: &str) -> (bool, Option<u32>, &str) {
     let number = if sep.bytes().all(|byte| byte.is_ascii_digit()) {
         sep.parse::<u32>().ok()
@@ -202,10 +103,6 @@ fn sep_order(sep: &str) -> (bool, Option<u32>, &str) {
     (number.is_none(), number, sep)
 }
 
-/// Strips leading zeros from a SEP identifier string.
-///
-/// Per the SEP-47 specification: identifiers are stored without leading zeros
-/// (e.g. `"41"` not `"041"`).
 fn strip_leading_zeros(s: &str) -> String {
     let stripped = s.trim_start_matches('0');
     if stripped.is_empty() {

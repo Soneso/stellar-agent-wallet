@@ -1,22 +1,15 @@
-//! `stellar-agent tx` subcommand group: reconciling and clearing recorded
-//! submissions.
+//! `stellar-agent tx`: finds out what became of a recorded submission, and closes its record.
 //!
-//! Every value-moving verb records its submission before the transaction is
-//! sent, so a submission whose outcome never came back leaves a receipt
-//! behind. It also leaves a spending-window reservation when the policy
-//! produced window entries for the submission. This group is how those are
-//! resolved:
-//!
-//! - [`status`] asks the chain what became of one transaction and reconciles
-//!   the submission; a negative answer keeps its receipt and exposure. This is the way out of `submission.tx_timeout`.
-//! - [`receipt`]: close a submission record after reconciling it against the chain.
+//! A value-moving verb records its submission before it sends. When the outcome never comes back, a
+//! receipt stays, and a spending-window reservation stays when the policy counted the payment.
+//! [`status`] reconciles both with the chain and is the way out of `submission.tx_timeout`.
+//! [`receipt`] closes a record that `status` cannot.
 
 pub(crate) mod receipt;
 pub(crate) mod status;
 
 use clap::{Args, Subcommand};
 
-/// Arguments for the `tx` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct TxArgs {
@@ -25,7 +18,6 @@ pub(crate) struct TxArgs {
     subcommand: TxSubcommand,
 }
 
-/// Subcommands of `stellar-agent tx`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum TxSubcommand {
@@ -45,9 +37,6 @@ enum TxSubcommand {
     Receipt(receipt::ReceiptArgs),
 }
 
-/// Runs the `tx` subcommand group.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
 pub(crate) async fn run(args: &TxArgs) -> i32 {
     match &args.subcommand {
         TxSubcommand::Status(a) => status::run(a).await,
@@ -56,8 +45,6 @@ pub(crate) async fn run(args: &TxArgs) -> i32 {
 }
 
 impl TxArgs {
-    /// The profile name this invocation operates on, as the selected
-    /// subcommand resolves it.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             TxSubcommand::Status(a) => a.profile.as_deref(),

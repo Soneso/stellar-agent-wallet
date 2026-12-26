@@ -1,4 +1,4 @@
-//! Shared durable orchestration used by the CLI and MCP host boundaries.
+//! Stores, approves and commits a charge for the CLI and the MCP server.
 
 use std::{fmt, path::PathBuf, sync::Mutex};
 
@@ -46,49 +46,48 @@ pub const PREPARE_TOOL: &str = "stellar_mpp_charge_prepare";
 /// attributes of the MCP server need the literal name.
 pub const COMMIT_TOOL: &str = "stellar_mpp_charge_commit";
 
-/// Policy result that controls whether a prepared authorization is immediately
-/// committable or must enter the wallet-owned approval spine.
+/// What the policy decided about a prepared charge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApprovalDisposition {
-    /// Policy allowed the exact validated value effect.
+    /// A commit may follow without an approval.
     Allow,
-    /// Policy requires explicit operator approval.
+    /// The operator must approve first.
     RequireApproval,
 }
 
-/// Prepare result shared by CLI and MCP.
+/// What a prepare returns to the caller.
 ///
-/// The serialized form carries the approval identifier, because the caller
-/// needs it. `Debug` hides it, because it can release the approved charge.
+/// `Debug` hides the approval identifier, because a commit of the approved charge
+/// can be started with it. The serialized form carries it for the caller.
 #[derive(Clone, Serialize)]
 pub struct AuthorizationPreview {
-    /// Opaque durable authorization identifier.
+    /// Identifier for the commit.
     pub authorization_id: String,
-    /// Current lifecycle status.
+    /// State of the authorization. A repeated prepare can find one that was used.
     pub status: AuthorizationStatus,
-    /// Authorization fingerprint in lowercase hex.
+    /// Fingerprint in lowercase hex.
     pub authorization_fingerprint: String,
-    /// Prepared artifact digest in lowercase hex.
+    /// Digest of the prepared charge in lowercase hex.
     pub prepared_artifact_hash: String,
-    /// Canonical positive token amount.
+    /// Amount in the smallest units of the token.
     pub amount: String,
-    /// Asset-contract C-strkey.
+    /// C-strkey of the token contract.
     pub currency: String,
-    /// Recipient G- or C-strkey.
+    /// G- or C-strkey of the recipient.
     pub recipient: String,
-    /// Payer G-strkey.
+    /// G-strkey of the payer.
     pub payer: String,
-    /// Bound transport name.
+    /// `http` or `mcp`.
     pub transport: String,
-    /// Bound authority shown to the operator.
+    /// Origin of the HTTP request, or identity of the MCP server.
     pub authority: String,
-    /// Bound target shown to the operator.
+    /// URL without its query, or target of the MCP call.
     pub target: String,
-    /// Effective challenge expiry as Unix seconds.
+    /// Expiry of the challenge in Unix seconds.
     pub expires_at_unix: i64,
-    /// Bounded total simulated fee in stroops.
+    /// Simulated fee in stroops.
     pub simulated_fee_stroops: u32,
-    /// Approval identifier when operator consent is required.
+    /// The approval that the operator must give, if one is needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
 }
@@ -118,72 +117,71 @@ impl fmt::Debug for AuthorizationPreview {
     }
 }
 
-/// Redacted durable status. It never exposes challenge, XDR, credential,
-/// receipt value, or transaction reference.
+/// The state of an authorization, without the challenge, the credential and the
+/// receipt.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuthorizationStatusView {
-    /// Opaque durable authorization identifier.
+    /// The authorization.
     pub authorization_id: String,
-    /// Lifecycle status at the time of the read. An expired charge shows the
-    /// status that closes it, also before a prune stores that.
+    /// The state. An expired charge shows the state that closes it, also before a
+    /// prune stores that.
     pub status: AuthorizationStatus,
-    /// Last state update as Unix seconds.
+    /// Time of the last stored change in Unix seconds.
     pub updated_at_unix: i64,
-    /// Effective challenge expiry as Unix seconds.
+    /// Expiry of the challenge in Unix seconds.
     pub expires_at_unix: i64,
-    /// Whether policy-window usage was durably accounted.
+    /// Whether the charge is known to be booked against the policy.
     pub policy_accounted: bool,
-    /// Whether an approval is attached, without exposing the approval value.
+    /// Whether the charge needs an approval.
     pub approval_required: bool,
-    /// Whether a credential was constructed, without exposing it.
+    /// Whether a built credential is recorded. It may have been withheld.
     pub credential_constructed: bool,
-    /// Whether the trusted host reported a receipt.
+    /// Whether the host reported a receipt.
     pub receipt_observed: bool,
-    /// Independently verified ledger outcome.
+    /// What the ledger showed about the reconciled transaction.
     pub ledger_outcome: crate::LedgerOutcome,
     /// Verified ledger failure that the settlement in `ledger_outcome` replaced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_failure: Option<crate::LedgerOutcome>,
 }
 
-/// Non-secret data passed to the mandatory pre-delivery audit gate.
+/// A built credential's charge, for the audit row that must come before release.
 pub struct AuthorizedCharge<'a> {
-    /// Durable authorization record at delivery-pending state.
+    /// The record in the state [`AuthorizationStatus::DeliveryPending`].
     pub record: &'a AuthorizationRecord,
-    /// Validated payer account.
+    /// G-strkey of the payer.
     pub payer: &'a str,
-    /// Exact value effects used at policy evaluation and accounting.
+    /// The value that was booked.
     pub value_effects: &'a ValueEffects,
 }
 
-/// Failure stage of a charge the wallet's policy refused.
+/// Failure stage of a charge that the policy refused.
 ///
-/// The withheld row records the policy's code for this stage and the next one,
-/// and `allow` for every other, so the commit and the row share the names.
+/// The audit row records a denial for this stage and for
+/// [`POLICY_REFUSAL_PERSIST_FAILED_STAGE`], and `allow` for every other.
 const POLICY_REFUSAL_STAGE: &str = "policy_refusal";
 
-/// Failure stage of a charge the wallet's policy refused when the refusal could
-/// not be stored in the authorization's record.
+/// Failure stage of a charge that the policy refused, when the store did not
+/// confirm that it saved the refusal.
 const POLICY_REFUSAL_PERSIST_FAILED_STAGE: &str = "policy_refusal_persist_failed";
 
-/// Non-secret context for a best-effort withheld-authorization audit event.
+/// A claimed charge that gave no credential to the caller.
 pub struct WithheldCharge<'a> {
-    /// Durable record after the safest available terminal transition, or the
-    /// last record the commit held when that transition fails.
+    /// The record in its last state, or as the commit last held it when that state
+    /// could not be stored.
     pub record: &'a AuthorizationRecord,
-    /// Closed, wallet-owned failure stage label.
+    /// The step that failed.
     ///
-    /// A failure inside the sponsored commit is `pre_signing` before the sign
-    /// call, `signing` from the sign call to just before the signed
-    /// re-simulation send, and `resimulation` at or after that send. The
-    /// other labels name the gate that refused: `approval_spend`, `policy_refusal`,
-    /// `policy_refusal_persist_failed`, `policy_accounting`, `policy_state`,
-    /// `credential_encoding`, `delivery_state`, `authorization_audit`, and
-    /// `final_state`.
+    /// `pre_signing`, `signing` and `resimulation` come from the signing itself.
+    /// With `resimulation`, the endpoint may have the signed entry. The others are
+    /// `approval_spend`, `policy_refusal`, `policy_refusal_persist_failed`,
+    /// `policy_accounting`, `policy_state`, `credential_encoding`,
+    /// `delivery_state`, `authorization_audit` and `final_state`.
     pub failure_stage: &'static str,
-    /// Whether secret-key access may have begun.
+    /// Whether the secret key may have been used.
     pub key_access_began: bool,
-    /// Whether policy budget is conservatively treated as consumed.
+    /// Whether the charge counts as booked. It is `true` also when that is not
+    /// certain.
     pub policy_budget_consumed: bool,
 }
 
@@ -198,20 +196,32 @@ impl std::fmt::Debug for AuthorizedCharge<'_> {
     }
 }
 
-/// Persists a successfully simulated sponsored charge and, when required,
-/// creates its dedicated approval entry.
+/// Stores a prepared charge and creates its approval if one is required.
 ///
-/// The caller must evaluate policy from [`crate::mpp_value_effects`] before
-/// invoking this function with a validated challenge.
+/// The caller must have evaluated the policy with
+/// [`crate::mpp_value_effects`]; `disposition` is the result. An approval needs
+/// `approval_store`.
+///
+/// When the store already has authorizations for the challenge, one of them is
+/// returned and the new simulation is dropped.
+/// [`MppAuthorizationStore::find_for_prepare`] selects it, and it can be used
+/// already. If an approval is now required and it has none, it gets one while it
+/// is ready, and otherwise the call fails.
+///
+/// An approval expires after five minutes or with the challenge, whichever comes
+/// first.
 ///
 /// The insert into `approval_store` also removes the expired spent approvals of
 /// charges that no commit can claim again.
 ///
 /// # Errors
 ///
-/// Returns `mpp.network_forbidden` for any passphrase other than testnet.
-/// Fails closed on approval validation/persistence or MPP state integrity and
-/// I/O errors.
+/// - `mpp.network_forbidden` for a network other than testnet, before the store
+///   is read
+/// - `mpp.challenge_expired` or `mpp.authorization_replayed` as
+///   [`MppAuthorizationStore::insert_prepared`] returns them
+/// - `mpp.state_unavailable` when the store or the approval store fails, or when
+///   the stored authorization can no longer get the required approval
 #[allow(
     clippy::too_many_arguments,
     reason = "the persistence boundary keeps each security-relevant input explicit"
@@ -325,13 +335,8 @@ fn insert_pending_approval(
     Ok(approval_nonce)
 }
 
-/// Builds the pending approval of `record`, with the digests that let every
-/// approval surface check its displayed terms against the record's
-/// fingerprint.
-///
-/// The chain id is the network `network_passphrase` names; a passphrase of no
-/// known network is a state error. The entry is checked before it is returned,
-/// so a prepared charge never yields an inconsistent entry.
+/// Builds the pending approval with the digests from which an approval surface
+/// can prove that the displayed terms are those of the fingerprint.
 fn new_pending_approval(
     record: &AuthorizationRecord,
     prepared: &PreparedSponsoredCharge,
@@ -348,7 +353,7 @@ fn new_pending_approval(
     let chain_id =
         Caip2::from_passphrase(network_passphrase).ok_or_else(MppError::state_unavailable)?;
     let (transport, authority, target) = context_terms(prepared.selected().context());
-    // The entry takes the expiry in seconds and compares it in milliseconds.
+    // The entry takes seconds and compares milliseconds.
     let challenge_expiry = unix_secs_to_ms(prepared.selected().effective_expires_at())? / 1_000;
     let mut entry = PendingApproval::new_mpp_charge_pending_at(
         *record.fingerprint(),
@@ -384,8 +389,8 @@ fn new_pending_approval(
     Ok(entry)
 }
 
-/// Checks the displayed request and simulated fee against the authenticated
-/// charge. The fingerprint covers the context by digest and omits the fee.
+/// Requires that the approval shows the request and the fee of the charge. The
+/// fingerprint holds the request only as a digest, and the fee not at all.
 fn require_displayed_context(
     approvals: &PendingApprovalStore,
     approval_nonce: &str,
@@ -413,15 +418,11 @@ fn require_displayed_context(
     Ok(())
 }
 
-/// Loads a redacted durable status view. Expiry is derived from the caller's
-/// captured clock without mutating state; only the explicit prune operation
-/// persists and removes expired replay markers.
+/// Returns the state of an authorization without changing the record.
 ///
 /// # Errors
 ///
-/// Returns `mpp.authorization_not_found` when the store holds no record under
-/// `authorization_id`, and `mpp.state_unavailable` when the identifier is
-/// malformed or the store cannot be read and verified.
+/// Returns the errors of [`MppAuthorizationStore::load`].
 pub fn authorization_status(
     state_store: &MppAuthorizationStore,
     authorization_id: &str,
@@ -445,21 +446,20 @@ pub fn authorization_status(
     })
 }
 
-/// Failure at the policy accounting gate before signing.
+/// Why a charge was not booked.
 #[derive(Debug)]
 pub enum BeforeSignError {
-    /// Policy refused admission and no window usage was written.
+    /// The policy refused, and nothing was booked.
     PolicyRefused(MppError),
-    /// Accounting failed and window usage may have been written.
+    /// The booking failed, and the charge may be booked.
     Accounting(MppError),
 }
 
-/// Retains a typed policy refusal, a denial or a total-budget epoch refusal,
-/// across the service's MPP error boundary.
+/// Sorts a booking error into the two cases of [`BeforeSignError`].
 ///
-/// A denial or an epoch refusal is stored in `refusal` and returns
-/// [`BeforeSignError::PolicyRefused`]; every other accounting failure returns
-/// [`BeforeSignError::Accounting`]. Both carry the uniform state refusal.
+/// A policy refusal is also put into `refusal`, because [`MppError`] cannot hold
+/// its code. The caller must return that error instead. When the lock is
+/// poisoned, `refusal` stays empty and only the general error is left.
 pub fn accounting_error(
     error: stellar_agent_network::policy_state::WindowStoreError,
     refusal: &std::sync::Mutex<Option<stellar_agent_core::error::WalletError>>,
@@ -495,8 +495,8 @@ pub type ApprovalStoreOpener<'a> =
 /// # Errors
 ///
 /// Returns `mpp.state_unavailable`, with a message of its own for a lock that
-/// is still held after the retries. A folder or a store that cannot be read is
-/// no invalid approval, because nobody could read the approval.
+/// is still held after the retries. It is not `mpp.approval_invalid`, because
+/// nobody could read the approval.
 pub fn open_mpp_approval_store(
     approval_dir: Result<PathBuf, StateDirError>,
     profile_name: &str,
@@ -547,38 +547,44 @@ pub fn open_and_verify_approval(
     )
 }
 
-/// Claims, accounts, signs, audits, and releases one credential.
+/// Claims a charge, books it, signs it and releases the credential once.
 ///
-/// `open_approvals` is `None` when the charge carries no approval. The approval
-/// is verified before the ledger read and again after it, together with the
-/// claim, so that a rejection or an expiry during the read wins. The approval
-/// is spent right after the claim, before `before_sign` runs.
+/// The caller must refuse a protected profile first, and must supply:
 ///
-/// The second check, the claim and the lifetime of the signature use the time
-/// after the ledger read: `now_unix` plus the seconds the read took. No other
-/// wait is counted, so the caller reads `now_unix` directly before the call.
+/// - `before_sign`, which books the value, and refuses when the policy does not
+///   admit it. It runs after the claim and before the signature.
+/// - `before_delivery`, which writes the audit row. When it fails, the credential
+///   is withheld.
+/// - `on_withheld`, which runs exactly once for each failure after a successful
+///   claim.
 ///
-/// `before_sign` must re-evaluate policy and durably record window usage for
-/// the supplied exact `ValueEffects`. `before_delivery` is the mandatory audit
-/// gate; its failure withholds the already-built credential. `on_withheld`
-/// runs exactly once for every failure after the claim.
+/// `open_approvals` is `None` when the charge has no approval. The approval is
+/// checked before the ledger read and again with the claim, so that a rejection or
+/// an expiry during the read counts. It is spent right after the claim.
 ///
-/// The caller refuses a protected profile before this call.
+/// The second check, the claim and the lifetime of the signature use `now_unix`
+/// plus the seconds of the ledger read. No other wait is counted, so read
+/// `now_unix` directly before the call.
+///
+/// A failure before the claim does not change the authorization. After the claim,
+/// the charge cannot be tried again, and a booked amount is not returned.
 ///
 /// # Errors
 ///
-/// Returns `mpp.network_forbidden` for any passphrase other than testnet.
-/// Returns the refusals of a challenge too close to its expiry and of a failed
-/// ledger read before the claim, which leaves the authorization usable. The
-/// error of `open_approvals` and an approval that became invalid during the
-/// ledger read also leave the charge unclaimed. An approval that cannot be
-/// saved as spent ends the charge as failed with `mpp.state_unavailable`.
-/// Fails closed on missing/invalid approval, replay, policy/accounting gate,
-/// signing/re-simulation, state persistence, or delivery-audit failure. The
-/// error is the one that stopped the commit: a transition that fails while
-/// that outcome is saved is logged and does not replace it. A verified ledger
-/// result that is stored while the commit runs closes the record: the commit
-/// then returns `mpp.authorization_replayed` and no credential.
+/// - `mpp.network_forbidden` for a network other than testnet, before the store
+///   is read
+/// - the errors of `open_approvals` and of [`verify_pending_approval`]
+/// - `mpp.challenge_expired` when too little time remains, and
+///   `mpp.simulation_failed` or `network.rpc_credential_refused` when the read of
+///   the latest ledger fails; each can come before the claim
+/// - `mpp.state_unavailable` when the record changed since it was checked, the
+///   approval cannot be saved as spent, or the store fails
+/// - `mpp.authorization_replayed` when another commit claimed the charge, or a
+///   ledger outcome is stored during the commit
+/// - the errors of the hooks and of [`crate::commit_sponsored`]
+///
+/// The error that stopped the commit is returned. A later failure to store the
+/// state is only logged.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates are explicit injected boundaries"
@@ -702,9 +708,6 @@ where
         }
     };
 
-    // The withheld row names the side of the signed re-simulation send the
-    // error came from. `pre_signing` is before the sign call, `signing` from
-    // the sign call to just before the send, and `resimulation` at or after it.
     let (credential, request) = match crate::sponsored::commit_sponsored_staged(
         prepared,
         read,
@@ -809,8 +812,7 @@ fn spend_approval(mut approvals: PendingApprovalStore, nonce: &str, subject: &[u
     }
 }
 
-/// Reports a withheld charge once, with the record its terminal `transition`
-/// returned. A failed transition is logged, and `held` is reported instead.
+/// Reports a withheld charge, also when its last state could not be stored.
 fn notify_withheld<OnWithheld>(
     held: &AuthorizationRecord,
     transition: Result<AuthorizationRecord, MppError>,
@@ -838,14 +840,13 @@ fn notify_withheld<OnWithheld>(
     });
 }
 
-/// Failure returned by [`commit_with_audit`].
+/// Why [`commit_with_audit`] returned no credential.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
-    /// Protected profile, policy accounting or audit refusal that keeps its
-    /// wallet code.
+    /// A refusal of the profile, the policy or the audit log, with its wallet code.
     #[error(transparent)]
     Wallet(WalletError),
-    /// MPP lifecycle, approval, signing, simulation, or state refusal.
+    /// Any other refusal.
     #[error(transparent)]
     Mpp(MppError),
 }
@@ -866,36 +867,30 @@ fn authorization_id_hash(authorization_id: &str) -> String {
     hex::encode(Sha256::digest(authorization_id.as_bytes()))
 }
 
-/// Claims, books policy usage, signs, audits, and releases one credential.
+/// Does what [`commit_authorization`] does, books the charge in the policy
+/// window and writes the audit rows.
 ///
-/// Wraps [`commit_authorization`] with policy-window booking, the mandatory
-/// pre-delivery authorization audit row, and the best-effort withheld audit
-/// row.
-///
-/// The caller is trusted to pair the arguments:
+/// The caller must make sure that:
 ///
 /// - `engine`, `state_store`, `binding`, `profile` and `profile_name` belong to
-///   one profile. The name selects the window file, so a wrong name books the
-///   charge into the window of another profile.
-/// - `descriptor` is the one of [`COMMIT_TOOL`], the tool the authorization row
-///   names.
-/// - `audit_binding` is [`BindingCheck::Enforce`] for a persisted profile and
+///   one profile. A wrong name books the charge for another profile.
+/// - `descriptor` is the one of [`COMMIT_TOOL`].
+/// - `audit_binding` is [`BindingCheck::Enforce`] for a stored profile and
 ///   [`BindingCheck::CheckOnly`] for a synthesized one.
-///
-/// The caller reads `now_unix` directly before the call, as
-/// [`commit_authorization`] requires.
-///
-/// The caller drains the audit outbox before the call, so that a queued consent
-/// row is in the log before the signing key is used, unless the drain defers
-/// the batch.
+/// - `now_unix` was read directly before the call, as in
+///   [`commit_authorization`].
+/// - The current policy was evaluated for this commit. This function only books
+///   the value. If the policy now requires an approval and the record has no
+///   approval nonce, the caller must refuse.
+/// - The audit log was opened after the approval was read. This writes the queued
+///   row of the approval before the use of the key, unless the drain of the
+///   outbox defers it.
 ///
 /// # Errors
 ///
-/// Returns [`CommitError::Wallet`] for a protected `profile` before any other
-/// check, with `network.mainnet_write_forbidden` on mainnet and
-/// `profile.protected_writes_unavailable` on testnet. It also returns it on a
-/// typed policy-accounting or audit-log refusal, and [`CommitError::Mpp`] on any
-/// other commit failure.
+/// Returns [`CommitError::Wallet`] for a protected profile, before any other
+/// check, and for a refusal of the policy or the audit log. Returns
+/// [`CommitError::Mpp`] for the other errors of [`commit_authorization`].
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates and audit context stay explicit at the commit boundary"
@@ -918,8 +913,7 @@ pub async fn commit_with_audit(
 ) -> Result<crate::CredentialOutput, CommitError> {
     refuse_unsupported_write(profile_name, profile.protection_requirements())
         .map_err(CommitError::Wallet)?;
-    // Policy and audit refusals retain their wallet code while the MPP
-    // service withholds the credential at its accounting or delivery gate.
+    // The hooks can return only an MPP error, so the wallet error travels here.
     let wallet_refusal: Mutex<Option<WalletError>> = Mutex::new(None);
     commit_authorization(
         state_store,
@@ -988,8 +982,7 @@ pub async fn commit_with_audit(
                 policy_decision,
                 uuid::Uuid::new_v4().to_string(),
             );
-            // The primary error is what the caller sees; a withheld row that
-            // cannot be written is logged and does not replace it.
+            // The caller gets the first error. A failure of this row is only logged.
             if let Err(error) =
                 audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
             {
@@ -1007,18 +1000,16 @@ pub async fn commit_with_audit(
     .map_err(|error| CommitError::from_service(error, wallet_refusal.into_inner().ok().flatten()))
 }
 
-/// Writes the strict `mpp_receipt_observed` audit row for a recorded receipt.
+/// Writes the audit row for a stored receipt.
 ///
-/// `receipt` is the result of [`crate::parse_receipt`] on the same `input`, and
-/// the caller has recorded it under `authorization_id` with
-/// [`MppAuthorizationStore::record_receipt`]. The row takes its transport from
-/// `input` and names `authorization_id` without a lookup. `profile`,
-/// `profile_name` and `audit_binding` pair as in [`commit_with_audit`].
+/// The caller must have stored `receipt`, which it parsed from `input`, under
+/// `authorization_id`. This is not checked. The profile arguments must belong
+/// together as in [`commit_with_audit`].
 ///
 /// # Errors
 ///
-/// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
-/// The receipt is stored by then: answer with [`stored_without_audit_row`].
+/// Returns the errors of [`audit_acquisition::write_strict`]. The receipt is
+/// already stored then: answer with [`stored_without_audit_row`].
 pub fn write_receipt_row(
     profile: &Profile,
     profile_name: &str,
@@ -1042,18 +1033,16 @@ pub fn write_receipt_row(
     audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
 }
 
-/// Writes the strict `mpp_settlement_reconciled` audit row for a verified
-/// ledger reconciliation result.
+/// Writes the audit row for a ledger outcome.
 ///
-/// `result` is the value [`crate::reconcile_transaction`] returned for this
-/// profile. Its fields are public, and this function does not prove them
-/// against the ledger or the store. `profile`, `profile_name` and
-/// `audit_binding` pair as in [`commit_with_audit`].
+/// `result` must come from [`crate::reconcile_transaction`] for this profile.
+/// This is not checked. The profile arguments must belong together as in
+/// [`commit_with_audit`].
 ///
 /// # Errors
 ///
-/// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
-/// The outcome is stored by then: answer with [`stored_without_audit_row`].
+/// Returns the errors of [`audit_acquisition::write_strict`]. The outcome is
+/// already stored then: answer with [`stored_without_audit_row`].
 pub fn write_settlement_row(
     profile: &Profile,
     profile_name: &str,
@@ -1118,14 +1107,21 @@ pub fn stored_without_audit_row(
     )
 }
 
-/// Returns the checked record without changing its state. Every commit checks
-/// the attestation, request context and simulated fee again, including retries
-/// of ready records with an approval nonce.
+/// Checks that a commit may use the authorization, and returns its record.
+///
+/// It changes nothing, so another process can still claim the record.
+/// [`commit_authorization`] checks again, and claims the record only if its
+/// approval nonce, fingerprint and charge are still the same.
+///
+/// `Ok` for a record without an approval nonce does not show that the policy
+/// allows it now. The caller must evaluate the policy.
 ///
 /// # Errors
 ///
-/// Returns `mpp.approval_invalid` for missing, expired or mismatched approval,
-/// or a replay or state error if the record cannot be used.
+/// - `mpp.approval_invalid` when the approval is missing, expired or for other
+///   terms, or the store or the key is not given
+/// - `mpp.authorization_replayed` when the authorization was used or is closed
+/// - the errors of [`MppAuthorizationStore::load`]
 pub fn verify_pending_approval(
     state_store: &MppAuthorizationStore,
     approval_store: Option<&PendingApprovalStore>,
@@ -1184,10 +1180,6 @@ fn preview(record: &AuthorizationRecord) -> Result<AuthorizationPreview, MppErro
 
 fn context_terms(context: &RequestContext) -> (String, String, String) {
     match context {
-        // The displayed target strips the query and fragment: query values may
-        // carry sensitive request data and must not reach approval summaries
-        // or previews. Replay binding is unaffected; the full canonical
-        // resource stays in the context digest and fingerprint.
         RequestContext::Http(http) => (
             "http".to_owned(),
             http.origin().to_owned(),

@@ -11,7 +11,7 @@ keywords = ["stellar", "stablecoin", "trustline", "clawback", "wallet"]
 categories = ["cryptography::cryptocurrencies"]
 
 [features]
-# Gated testnet acceptance tests.
+# Builds the live testnet suites.
 testnet-acceptance = ["stellar-agent-test-support/testnet-helpers"]
 
 [dependencies]

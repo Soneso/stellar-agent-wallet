@@ -1,20 +1,20 @@
-// Stellar Agent Wallet, remote-approval login-page browser glue.
+// Page script of the remote approval server's login page: the passkey login
+// ceremony, then the navigation to the inbox.
 //
-// Same-origin, no build step. Served ungated at GET /static/login.js and, on
-// a signed-origin listener, at GET /static/signed-login.js: the passkey login
-// ceremony IS the authentication step, so there is no session yet for this
-// script to run behind. Runs the WebAuthn login ceremony (mints a single-use
-// login challenge, invokes navigator.credentials.get, posts the resulting
-// assertion) and on success navigates to /inbox (the server has already set
-// the session cookie by the time the POST resolves). A signed-origin page
-// carries a #login-destination island: there the ceremony uses the relying
-// party the challenge names and navigates to the island's destination.
+// The page needs no session, because this ceremony creates it: the server sets
+// the session cookie in its answer to the assertion.
+//
+// The login page of a signed-origin listener carries a #login-destination
+// island. There the ceremony uses the relying party the challenge names, and
+// success leads to the destination of the island.
 
 (function () {
   "use strict";
 
-  // The WebAuthn ceremony timeout in milliseconds, and how often a busy
-  // server answer is retried.
+  // The WebAuthn ceremony timeout in milliseconds, and how many times a login
+  // starts again after the server answered that its store is busy. The server
+  // may have spent the challenge by then, so each retry needs a new challenge
+  // and another passkey prompt.
   var WEBAUTHN_TIMEOUT_MS = 60000;
   var MAX_BUSY_RETRIES = 3;
 
@@ -49,9 +49,10 @@
     };
   }
 
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face. Writes are textContent only.
+  // Sets the status line and the page's ceremony state, one of "busy", "ok",
+  // and "error". The text goes in as textContent, never as markup. The
+  // stylesheet turns the state into the pill's color and the brand mark's
+  // face.
   function setStatus(text, state) {
     var el = document.getElementById("status");
     if (el) {

@@ -16,8 +16,8 @@ pub enum Sep48Error {
 
     /// The code of the contract could not be read over RPC.
     ///
-    /// It covers a failed request, a contract without Wasm, and code that does not
-    /// match its hash.
+    /// It covers a request that failed otherwise than by a refused credential, a
+    /// contract without Wasm, and code that does not match its hash.
     #[error("RPC fetch failed: {reason}")]
     RpcFetchFailure {
         /// What failed, with endpoint URLs redacted.

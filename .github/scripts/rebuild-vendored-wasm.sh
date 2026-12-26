@@ -26,9 +26,8 @@
 #       Exits 0 only for a passing combination of the workflow's job results.
 #       Rebuild, portability, and both CLI jobs must succeed when a rebuild
 #       is needed and must be skipped otherwise. Every gate message names
-#       the portability result.
-#       <ref-type> is the run's github.ref_type: branch, tag,
-#       or empty. A tag run passes only with a rebuild, so it
+#       the portability result. <ref-type> is the run's github.ref_type:
+#       branch, tag, or empty. A tag run passes only with a rebuild, so it
 #       never publishes Wasm files that this run did not rebuild and compare.
 #   --exec --dir <dir> -- <command...>
 #       Applies the environment refusals for <dir>, then runs the command in
@@ -144,7 +143,7 @@ MODULE_GATES="\
 src/lib.rs|cap85_beacon|cfg(any(test,feature=\"test-helpers\"))"
 
 # Variables that reach builds and rustc --version, each when set. Proxy and
-# certificate settings reach only the network, never the compiler.
+# certificate settings are there because a build can fetch crates.
 PASS_VARS="PATH HOME TMPDIR CARGO_HOME RUSTUP_HOME DEVELOPER_DIR SDKROOT \
 HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
 SSL_CERT_FILE SSL_CERT_DIR CARGO_HTTP_CAINFO"
@@ -321,10 +320,6 @@ run_clean() {
   fi
   (cd "$dir" && exec env -i "${env_args[@]}" "$@")
 }
-
-# ---------------------------------------------------------------------------
-# Tree checks
-# ---------------------------------------------------------------------------
 
 # Records one tree check failure: check name, path, reason.
 tree_fail() {
@@ -1088,9 +1083,8 @@ check_vendored_file() {
   fi
 }
 
-# Runs every tree check on the repository $1. Failures go to
-# $TMP/tree-failures, and the per-file states the output table shows go to
-# $TMP/row-status.
+# Runs every tree check on the repository $1. Writes $TMP/tree-failures and,
+# for the output table, $TMP/row-status.
 check_tree() {
   local repo=$1
   local path magic dir base line vpath frozen flag pin
@@ -1327,10 +1321,6 @@ check_tree() {
 tree_failure_count() {
   awk 'END { print NR }' "$TMP/tree-failures"
 }
-
-# ---------------------------------------------------------------------------
-# Modes
-# ---------------------------------------------------------------------------
 
 mode_list_toolchains() {
   awk '{ print $4 " " $5 }' <<<"$MANIFEST" | LC_ALL=C sort -u

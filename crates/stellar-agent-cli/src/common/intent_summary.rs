@@ -1,4 +1,4 @@
-//! Terminal rendering of the same lasting facts shown by the consent page.
+//! Prints a stored intent in the terminal.
 
 use std::io::Write;
 use stellar_agent_core::approval::{
@@ -7,8 +7,7 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::envelope_decode::{ClassicOperation, ClassicSummary};
 
-/// The labeled fee parts of a contract payment `summary`: the total, the
-/// inclusion fee and the resource fee. Every other operation has none.
+/// The labeled fee parts of a contract payment. Every other operation has none.
 pub(crate) fn contract_fee_parts(summary: &ClassicSummary) -> Vec<(&'static str, String)> {
     let ClassicOperation::SacTransfer {
         inclusion_fee_stroops,
@@ -28,8 +27,8 @@ pub(crate) fn contract_fee_parts(summary: &ClassicSummary) -> Vec<(&'static str,
     ]
 }
 
-/// Writes the lasting facts of `intent`. `envelope` is the summary of the
-/// envelope presented with it, which adds the fee parts of a contract payment.
+/// Writes the facts of `intent`. For a contract payment, `envelope` adds the fee parts of the
+/// envelope that was presented with it. Every stored text is escaped for the terminal.
 pub(crate) fn write(
     intent: &ClassicIntent,
     envelope: Option<&ClassicSummary>,

@@ -100,7 +100,8 @@ pub(crate) async fn register_get(
 /// - `403` `csrf_invalid`: the token is absent, malformed or wrong.
 /// - `400` `approval_not_found`: no such entry, it has expired, is of another
 ///   kind, carries no challenge or is already used, or the store could not be
-///   written. After a failed write the entry in memory holds the passkey.
+///   written. When only the sync after the replacement of the file failed, the
+///   entry holds the passkey all the same.
 /// - `400` `webauthn_registration_invalid`: the response does not decode or
 ///   verify. The answer does not say which check failed.
 pub(crate) async fn register_post(

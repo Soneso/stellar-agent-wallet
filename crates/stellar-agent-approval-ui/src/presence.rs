@@ -1,36 +1,46 @@
-//! Browser consent over single-use, policy-bound WebAuthn challenges.
+//! Passkey consent of protected profiles over single-use WebAuthn challenges.
 //!
-//! A listener serves one mode: the persistent inbox, whose decision path
-//! consumes a verified presence, or the ceremony of one command for one
-//! pending entry, whose completion channel carries the verified presence to
-//! that command.
+//! A listener serves one of two modes. The persistent inbox records the consent
+//! itself. The ceremony of one command serves one pending entry and hands the
+//! verified presence to that command.
 //!
-//! A listener serves at one site. A loopback listener runs at
-//! `http://localhost:<port>` under a policy without an approval origin.
-//! Under a policy that names one, every loopback challenge and listener
-//! startup refuses with `approval.origin_signed_remote`. A
-//! signed-origin listener ([`signed_origin_consent`]) runs at the signed
-//! HTTPS origin with the [`ListenerIdentity`] its caller captures.
-//! Each challenge loads the current policy and issues under that identity.
-//! A policy re-sign after capture refuses with
-//! `approval.listener_policy_stale`. Its inbox consent is attributed to the
-//! remote surface, and its rejection needs a fresh assertion as a consent
-//! does. A [`ConsentSessionGate`] checks the session of each request; the
-//! loopback gate is the listener's own session state.
+//! # Where consent runs
 //!
-//! Pending-store locks cover snapshots and final decisions only. Challenge-table
-//! locks cover insertion and removal only. The policy-state lock comes before
-//! the pending store: a route takes it while it holds no pending store, and
-//! reads the policy under a pending store only through a guard it holds. No
-//! route holds the policy-state lock across a browser wait. The attestation
-//! key of a page view and of an approve loads while no pending-store lock is
-//! held, because its keyring can ask the owner for a password.
+//! A loopback listener runs at `http://localhost:<port>` and only under a
+//! policy without an approval origin. Under a policy that names one, its start,
+//! pages and challenges refuse with `approval.origin_signed_remote`.
 //!
-//! Other keyring reads stay under the pending-store lock: each policy read
-//! through a guard, the durable origin, precheck and revocation reads of the
-//! [`DecisionContext`]'s recording, the attestation key a published completion
-//! verifies its handoff with, and the audit anchor of a row. A consent route that
-//! meets the held lock answers `approval.presence_policy_busy`, never unavailable.
+//! A signed-origin listener ([`signed_origin_consent`]) runs at the signed
+//! HTTPS origin with the [`ListenerIdentity`] that its caller captured. Its
+//! [`ConsentSessionGate`] checks each request first. A challenge then loads the
+//! current policy and refuses with `approval.listener_policy_stale` when the
+//! policy was signed again since the capture. A rejection or revocation there
+//! needs a fresh assertion, as a consent does.
+//!
+//! # Locks
+//!
+//! The policy-state lock comes before the pending store. A route reads the
+//! policy under an open store only through a guard that it already holds. No
+//! lock is held while the browser waits for the passkey.
+//!
+//! The attestation key of a page view and of an approve loads while the store
+//! is closed, because its keyring can ask the owner for a password. These
+//! keyring reads can run under the store lock:
+//!
+//! - each policy read through a guard;
+//! - the reads of the context's
+//!   [`ConsentRecording`](crate::decision::ConsentRecording);
+//! - the attestation key that checks the handoff of a published consent;
+//! - the audit anchor of a row.
+//!
+//! # Limits
+//!
+//! User verification proves that the authenticator verified its user, not that
+//! the user read or understood the page. A process of the same user that holds
+//! the attestation key can wrap an assertion that its own localhost page
+//! obtained. Loopback listeners record signature counters without enforcing
+//! them; the signed-origin gate of `stellar-agent-approval-remote` enforces
+//! them.
 
 use crate::{
     PageIdentity, PresenceStartRefusal, ServeStartError,
@@ -79,25 +89,27 @@ use tokio::sync::oneshot;
 #[cfg(test)]
 use stellar_agent_core::approval::{issue_presence, presence_consent_view_digest};
 
-/// Trusted inputs for a single protected consent page.
+/// What a consent ceremony for one pending entry needs.
 pub struct PresenceConfig {
-    /// The pending entry the command presents.
+    /// The entry that the command presents; the stored entry must match it.
     pub entry: PendingApproval,
-    /// The authenticated stored intent, absent for legacy envelope consent.
+    /// The authenticated intent; `None` for an entry whose consent covers its
+    /// envelope.
     pub intent: Option<ClassicIntent>,
-    /// Persisted profile and network context.
+    /// The persisted profile and its network.
     pub context: ApprovalContext,
-    /// The owner-signed credential authority.
+    /// The owner-signed approval policy.
     pub authority: PresenceApprovalAuthority,
-    /// The pending store selected by the command.
+    /// The pending store of the command.
     pub store_path: PathBuf,
-    /// The identity displayed by the page.
+    /// The name and mark that the page shows.
     pub page_identity: PageIdentity,
 }
 
 type Completion = oneshot::Sender<Result<VerifiedPresence, WalletError>>;
 
-/// Admits the selected protected scope before any local listener resource exists.
+/// Loads the current policy of a loopback listener, before the listener binds or
+/// creates a token.
 pub(crate) fn local_policy(
     context: &ApprovalContext,
     authority: Option<&PresenceApprovalAuthority>,
@@ -124,14 +136,12 @@ struct Challenge {
     view_digest: String,
 }
 
-/// The listener a presence state serves, and where a verified presence goes.
 enum Mode {
-    /// The persistent inbox: a verified assertion goes to the decision path
-    /// of this context, which records the consent.
+    /// The persistent inbox: a verified assertion becomes a decision in this
+    /// context.
     Inbox(Arc<DecisionContext>),
-    /// The ceremony of one command for the entry `nonce`, which lasts until
-    /// the entry expires at `expires_at` (unix ms). The first outcome, a
-    /// verified presence or a refusal, goes to `completion`.
+    /// The ceremony of one command for the entry `nonce`, which expires at
+    /// `expires_at` (Unix milliseconds).
     OneShot {
         nonce: String,
         intent: Option<Box<ClassicIntent>>,
@@ -141,7 +151,6 @@ enum Mode {
 }
 
 impl Mode {
-    /// The session purpose whose proof the page's requests carry.
     fn purpose(&self) -> SessionPurpose {
         match self {
             Self::Inbox(_) => SessionPurpose::Inbox,
@@ -149,8 +158,8 @@ impl Mode {
         }
     }
 
-    /// Whether this listener serves the entry `nonce`: every entry for the
-    /// inbox, the one entry of its command for a ceremony.
+    /// Whether this listener serves the entry `nonce`; a ceremony serves only its
+    /// own.
     fn serves(&self, nonce: &str) -> bool {
         match self {
             Self::Inbox(_) => true,
@@ -168,80 +177,82 @@ impl Mode {
     }
 }
 
-/// Most outstanding presence challenges a listener holds across its sessions
-/// and entries, a fixed memory bound of this listener; a further mint for a
-/// new session and entry refuses.
+/// Most outstanding challenges of one listener, across its sessions and entries.
+///
+/// The limit bounds the listener's memory. At the limit, a new session and
+/// entry pair gets no challenge until another one ends.
 const MAX_OUTSTANDING_CHALLENGES: usize = 128;
 
-/// The consent page a ceremony's bootstrap lands on: the detail page of its
-/// one entry, `/approval/{nonce}`.
+/// The page that the bootstrap of a ceremony opens.
 pub(crate) fn one_shot_destination(nonce: &str) -> String {
     format!("/approval/{nonce}")
 }
 
 /// The session check of a consent listener.
 ///
-/// The consent routes call it at their auth boundary, before anything else.
-/// A state-changing route calls [`Self::authorize_mutation`] and then reads
-/// the session with [`Self::session`]. The detail page and the script read
-/// the session only. The loopback listeners implement it over their own
-/// session state, whose checks and responses this trait does not change.
+/// Each consent route calls it before anything else, so an unauthenticated
+/// request changes no challenge and reads no entry.
 pub trait ConsentSessionGate: Send + Sync + 'static {
     /// The session a request carries.
     type Session;
 
-    /// The live session `headers` carry.
+    /// The live session that `headers` carry.
     ///
     /// # Errors
     ///
-    /// The ready response that refuses a request without a live session. A
-    /// gate answers status 503 only for a busy policy-state lock, which
-    /// keeps the session.
+    /// Returns the ready response for a request without a live session. Status
+    /// `503` is reserved for a busy policy-state lock, because the caller then
+    /// treats the session as still live.
     #[allow(
         clippy::result_large_err,
         reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection"
     )]
     fn session(&self, headers: &HeaderMap) -> Result<Self::Session, Response>;
 
-    /// Authorizes a state-changing request whose CSRF value names
+    /// Authorizes a state-changing request whose CSRF value is bound to
     /// `csrf_nonce`.
     ///
     /// # Errors
     ///
-    /// The ready response that refuses the request.
+    /// Returns the ready response that refuses the request.
     #[allow(
         clippy::result_large_err,
         reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection"
     )]
     fn authorize_mutation(&self, headers: &HeaderMap, csrf_nonce: &str) -> Result<(), Response>;
 
-    /// The key of `session`, which scopes its outstanding challenges.
+    /// The key that ties a challenge to `session`, so no other session can answer
+    /// it.
     fn session_key(&self, session: &Self::Session) -> String;
 
-    /// The CSRF value of `nonce` in `session`, which the page sends back in
+    /// The CSRF value of `nonce`, which the page returns in
     /// `X-Stellar-Approval-CSRF`.
     fn csrf(&self, session: &Self::Session, nonce: &str) -> String;
 
-    /// Checks verified action facts before approval or rejection proceeds.
+    /// Checks a verified assertion before its approval, rejection or revocation.
+    ///
+    /// A gate that enforces signature counters does it here. The default
+    /// accepts every assertion. The challenge is already spent, so a request
+    /// that is refused here, also as busy, needs a new one.
     ///
     /// # Errors
-    /// Returns a refusal when the listener cannot accept the verified assertion.
+    /// Returns a refusal when the listener does not accept the assertion.
     fn verified(&self, _presence: &VerifiedPresence) -> Result<(), WalletError> {
         Ok(())
     }
 
-    /// Authorizes a state-changing request as [`Self::authorize_mutation`]
-    /// does and returns its session, with the policy admission `admit` takes.
+    /// [`Self::authorize_mutation`] that also returns the session and the guard
+    /// that `admit` takes.
     ///
     /// A gate that reads the policy calls `admit` after its cookie and CSRF
-    /// checks and reads the policy only through the returned admission, so
-    /// the request takes the policy-state lock once. The default suits a
-    /// gate that reads no policy.
+    /// checks, so an unauthenticated request never takes the policy-state lock.
+    /// It then reads the policy only through that guard, so the request takes the
+    /// lock once. The default suits a gate that reads no policy.
     ///
     /// # Errors
     ///
-    /// The ready response that refuses the request, or the response `admit`
-    /// returns.
+    /// Returns the ready response that refuses the request, or the one that
+    /// `admit` returns.
     #[allow(
         clippy::result_large_err,
         reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection"
@@ -257,8 +268,9 @@ pub trait ConsentSessionGate: Send + Sync + 'static {
         Ok((session, admit()?))
     }
 
-    /// [`Self::verified`] for a request that holds `admission`. A gate that
-    /// reads the policy reads it through the admission.
+    /// [`Self::verified`] for a request that holds `admission`.
+    ///
+    /// A gate that reads the policy must read it through `admission`.
     ///
     /// # Errors
     /// As [`Self::verified`].
@@ -272,8 +284,8 @@ pub trait ConsentSessionGate: Send + Sync + 'static {
     }
 }
 
-/// The loopback gate: the cookie, CSRF and session proof checks of the
-/// listener's own session state.
+/// The gate of the loopback listeners: session cookie, CSRF value and session
+/// proof.
 impl ConsentSessionGate for Mutex<AuthState> {
     type Session = SessionState;
 
@@ -294,11 +306,10 @@ impl ConsentSessionGate for Mutex<AuthState> {
     }
 }
 
-/// Where a presence listener serves, which selects how its challenges issue.
+/// Where a listener serves, which selects how its challenges are issued.
 enum Site {
-    /// `http://localhost:<port>`, under a policy without an approval origin.
     Loopback,
-    /// The signed HTTPS origin, under the identity its listener captured.
+    /// The signed HTTPS origin, with the identity that its caller captured.
     Signed(ListenerIdentity),
 }
 
@@ -336,17 +347,22 @@ impl PresenceState {
 }
 
 impl<G: ConsentSessionGate> PresenceState<G> {
-    /// Drops every outstanding challenge for the entry `nonce`, in every
-    /// session.
+    /// Drops every outstanding challenge for the entry `nonce`, in every session.
+    ///
+    /// The caller authorizes its request first, so a failed login cannot end a
+    /// ceremony.
     pub(crate) fn discard(&self, nonce: &str) {
         if let Ok(mut challenges) = self.challenges.lock() {
             challenges.retain(|(_, n), _| n != nonce);
         }
     }
 
-    /// The pending store and the current policy, read before the store opens:
-    /// through `admission` when the request holds one, otherwise by a load
-    /// that advances the pin and refuses a signed listener's stale policy.
+    /// Reads the current policy, then the intent, and opens the pending store
+    /// last.
+    ///
+    /// A request that holds a guard passes it as `admission`. Without one the
+    /// load advances the policy pin, and a signed-origin listener whose captured
+    /// policy is stale refuses.
     fn snapshot(
         &self,
         nonce: &str,
@@ -391,9 +407,9 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             Mode::OneShot { intent, .. } => intent.as_deref().cloned(),
         };
         let store = open_store(&self.store_path)?;
-        // The installed inbox lookup already refuses an intent of another
-        // chain or policy; the chain and policy clause holds the same for a
-        // one-shot intent, which no lookup checked.
+        // An installed lookup already refuses an intent of another chain or
+        // policy. This check covers the intent of a ceremony too, which no
+        // lookup read.
         if let Some(entry) = store.get(nonce)
             && !intent_in_scope(entry, intent.as_ref(), &self.context, &current)
         {
@@ -402,13 +418,14 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         Ok((store, current, intent))
     }
 
-    /// The refusal `error` of an inbox assertion for `nonce`. An assertion
-    /// whose challenge is already consumed, for an attested value entry,
-    /// first completes that entry's durable consent from its verified stored
-    /// proof. It issues no challenge and writes no row; a failed completion
-    /// answers with its own refusal. When a lock another request holds stops
-    /// the read of the entry, the answer is the busy refusal, so that a repeat
-    /// completes the consent. Any other failed read answers `error`.
+    /// Completes a consent that an earlier assertion attested but did not
+    /// finish.
+    ///
+    /// It acts only when `error` says that the challenge is consumed and the
+    /// inbox holds an attested value entry. It writes no row. The answer stays
+    /// `error`, unless the completion fails or a lock that another request
+    /// holds stops the read of the entry. That read answers busy, so the owner
+    /// repeats the request.
     fn recover_consumed(
         &self,
         nonce: &str,
@@ -448,12 +465,11 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         }
     }
 
-    /// The attestation key the reshow of an attested trustline clawback
-    /// opt-in verifies its blob with, or `None` for any other entry.
+    /// The attestation key for the page of an attested trustline clawback opt-in;
+    /// `None` for any other entry.
     ///
-    /// The entry's kind is read under a short store lock that is released
-    /// before the key loads, since a keyring read can wait on an operator
-    /// prompt.
+    /// The store closes before the key loads, because the keyring can prompt the
+    /// operator.
     fn reshow_key(
         &self,
         nonce: &str,
@@ -479,9 +495,11 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         .map(Some)
     }
 
-    /// The answer to a decision outcome, as the inbox decision routes give it.
-    /// Their text for an entry of another OS user names a command of the wallet
-    /// host, which the reader at a signed origin cannot run.
+    /// The response to a decision outcome.
+    ///
+    /// The shared text for an entry of another operating-system user names a
+    /// command. The reader at a signed origin cannot run it on the wallet host,
+    /// so that site has its own text.
     fn outcome_response(&self, outcome: Outcome) -> Response {
         match (&self.site, outcome) {
             (Site::Signed(_), Outcome::UserMismatch) => Json(json!({
@@ -493,9 +511,8 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         }
     }
 
-    /// The response to a refused presence request: a presence refusal in its
-    /// one body shape and status, and an entry outcome as
-    /// [`Self::outcome_response`] answers it.
+    /// The response to a refused consent request, in the same form as the inbox
+    /// decisions use.
     fn error_response(&self, error: &WalletError) -> Response {
         self.outcome_response(
             crate::decision::presence_refusal(error)
@@ -503,10 +520,11 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         )
     }
 
-    /// The detail page of an entry this listener offers no passkey consent
-    /// for. The loopback inbox renders it with the inbox's decision buttons.
-    /// A ceremony has no decision routes, and a signed-origin rejection needs
-    /// an assertion, so both render the same card without actions.
+    /// The detail page of an entry that takes no passkey consent here.
+    ///
+    /// Only the loopback inbox shows decision buttons on it. A signed-origin
+    /// rejection needs an assertion, which this page cannot run, and a ceremony
+    /// takes no other decision.
     fn settled_page(
         &self,
         view: &PendingApprovalView,
@@ -515,8 +533,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
     ) -> Response {
         let csrf = self.auth.csrf(session, &view.approval_nonce);
         let html = match (&self.mode, &self.site) {
-            // A mainnet approve takes a passkey consent, which this page does
-            // not offer, so it carries no view digest.
+            // The page offers no approve, so it carries no view digest.
             (Mode::Inbox(_), Site::Loopback) => crate::templates::render_detail_page(
                 view,
                 &self.context,
@@ -549,8 +566,9 @@ impl<G: ConsentSessionGate> PresenceState<G> {
 /// Opens the pending store of a consent route or of a ceremony's start.
 ///
 /// # Errors
-/// `approval.presence_policy_busy` while another request holds the store, and
-/// `approval.presence_unavailable` for a store that cannot be read.
+/// Returns `approval.presence_policy_busy` while another request holds the
+/// store, so a lock that only delays is not reported as a broken store. A store
+/// that cannot be read gives `approval.presence_unavailable`.
 fn open_store(path: &std::path::Path) -> Result<PendingApprovalStore, WalletError> {
     open_with_retry(path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF).map_err(|error| {
         store_busy_or(&error, |error| {
@@ -560,18 +578,12 @@ fn open_store(path: &std::path::Path) -> Result<PendingApprovalStore, WalletErro
     })
 }
 
-/// A private listener whose completion carries verified presence to its owner.
+/// A running loopback ceremony and the completion that its command awaits.
 ///
-/// The listener holds `127.0.0.1` and `[::1]` on one port for as long as the
-/// handle lives; shutting it down or dropping it closes both.
+/// # Drop behavior
 ///
-/// # Drop behaviour
-///
-/// Dropping the handle without calling [`PresenceHandle::shutdown`]
-/// drops its [`PairServer`], whose drop aborts both listener tasks at once:
-/// both addresses stop accepting without waiting for open connections.
-/// Call `shutdown` to let open connections finish and to wait for both
-/// listeners.
+/// Dropping the handle aborts both listeners at once, without waiting for open
+/// connections. Call [`PresenceHandle::shutdown`] to let them finish.
 pub struct PresenceHandle {
     bootstrap_url: String,
     completion: Option<oneshot::Receiver<Result<VerifiedPresence, WalletError>>>,
@@ -593,16 +605,22 @@ impl PresenceHandle {
         self.server.as_ref().map(PairServer::listener_tasks)
     }
 
-    /// The private bootstrap destination, passed only to the private opener.
+    /// The URL that starts the ceremony.
+    ///
+    /// It carries the one-time bootstrap token, so the caller passes it only to
+    /// the browser opener.
     #[must_use]
     pub fn bootstrap_url(&self) -> &str {
         &self.bootstrap_url
     }
 
-    /// Waits for a verified assertion until the entry deadline.
+    /// Waits for the outcome of the ceremony until `deadline`.
     ///
     /// # Errors
-    /// Returns the ceremony refusal, expiry, or an unavailable completion.
+    /// Returns the refusal that ended the ceremony, or
+    /// `approval.presence_expired` at `deadline`. A listener that ended early
+    /// gives `approval.presence_unavailable`, and a second call gives
+    /// `approval.presence_consumed`.
     pub async fn await_presence(
         &mut self,
         deadline: Instant,
@@ -614,13 +632,14 @@ impl PresenceHandle {
         await_completion(receiver, deadline).await
     }
 
-    /// Stops both loopback listeners and waits for them within five seconds.
-    /// Listener tasks that run longer are aborted, and both have ended when this
-    /// returns.
+    /// Stops both listeners and waits up to five seconds for them. A listener
+    /// task that runs longer is aborted.
+    ///
+    /// A second call does nothing.
     ///
     /// # Errors
-    /// Returns presence unavailable if shutdown fails or exceeds its deadline;
-    /// both listeners are closed either way.
+    /// Returns `approval.presence_unavailable` when a listener failed or did
+    /// not stop in time. Both listener tasks have ended in that case too.
     pub async fn shutdown(&mut self) -> Result<(), WalletError> {
         if let Some(server) = self.server.take() {
             server.shutdown();
@@ -633,7 +652,6 @@ impl PresenceHandle {
     }
 }
 
-/// Waits on a ceremony's completion until `deadline`.
 async fn await_completion(
     receiver: oneshot::Receiver<Result<VerifiedPresence, WalletError>>,
     deadline: Instant,
@@ -644,9 +662,10 @@ async fn await_completion(
         .map_err(|_| failure(Failure::PresenceUnavailable))?
 }
 
-/// The start refusal of a snapshot or entry check: the policy, busy-lock,
-/// signed-origin, stale-listener and changed-entry refusals keep their codes. An entry
-/// that is not pending as presented is a changed entry.
+/// The start refusal of a policy, store or entry check.
+///
+/// An entry that is no longer pending as presented counts as changed. A failure
+/// without its own refusal is reported as unavailable.
 fn start_refusal(error: &WalletError) -> ServeStartError {
     let refusal = match error {
         WalletError::Approval(Failure::PresencePolicyUnavailable) => {
@@ -673,35 +692,37 @@ fn start_refusal(error: &WalletError) -> ServeStartError {
     ServeStartError::Presence(refusal)
 }
 
-/// Starts a localhost-only presence listener without holding the pending store.
+/// Starts a loopback ceremony for one pending entry.
 ///
-/// The listener binds `127.0.0.1` and `[::1]` on one OS-assigned port before
-/// it creates the bootstrap token, because the page runs at
-/// `http://localhost:<port>` and a browser may reach either address. Both
-/// serve the same session and close together.
-///
-/// The stored entry must be the one `config` presents: its consent view
-/// digest under the current policy must equal that of `config.entry`.
-/// Before binding, admission checks the intent's subject kind, actual chain
-/// and policy. Rejected and consumed entries refuse as changed requests.
+/// The stored entry must be pending and show the terms that `config` presents
+/// under the current policy. Its intent must belong to the same chain and
+/// policy. The listener then binds `127.0.0.1` and `[::1]` on one free port,
+/// because the page runs at `http://localhost:<port>` and a browser may reach
+/// either address. Both serve the same session and close together. The
+/// bootstrap token is created last. The pending store is closed while the
+/// browser waits.
 ///
 /// # Errors
-/// [`ServeStartError::Presence`] with
-/// [`PresenceStartRefusal::PolicyUnavailable`] when the current signed
-/// policy cannot be verified for the profile.
-/// [`PresenceStartRefusal::OriginSignedRemote`] when it names an approval
-/// origin. [`PresenceStartRefusal::Changed`] when the stored entry is not the
-/// presented one. [`PresenceStartRefusal::PolicyBusy`] when another request
-/// holds the policy-state lock or the store, and
-/// [`PresenceStartRefusal::Unavailable`] when the store cannot be read.
-/// [`ServeStartError::LoopbackPair`] when both loopback
-/// addresses cannot be held on one port.
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::PolicyUnavailable`]: the signed policy cannot be
+///   verified for the profile and its network.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::PolicyBusy`]: the
+///   policy-state lock or the pending store stays busy through the retries.
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::OriginSignedRemote`]: the policy names an approval
+///   origin.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::Changed`]: the
+///   stored entry is not pending as presented.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::Unavailable`]:
+///   the store or the user of this process cannot be read.
+/// - [`ServeStartError::LoopbackPair`]: no port could be held on both loopback
+///   addresses.
 pub async fn start_presence(config: PresenceConfig) -> Result<PresenceHandle, ServeStartError> {
     start_presence_with(config, || LoopbackPair::bind(0)).await
 }
 
-/// [`start_presence`] with the loopback pair from `bind_pair`, which
-/// runs after admission and before token creation.
+/// [`start_presence`] with a replaceable bind, so a test can see that a refusal
+/// comes before it.
 async fn start_presence_with<B, F>(
     config: PresenceConfig,
     bind_pair: B,
@@ -781,8 +802,7 @@ where
     })
 }
 
-/// Checks at a ceremony's start that the stored entry is `presented`: live,
-/// and with the consent view digest of `presented` under the current policy.
+/// Checks that the stored entry is still the one that the command presents.
 fn check_presented<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     presented: &PendingApproval,
@@ -793,9 +813,8 @@ fn check_presented<G: ConsentSessionGate>(
     check_presented_entry(&state.context, &store, &current, presented, intent.as_ref())
 }
 
-/// The entry `nonce` while it still awaits a decision: unknown, expired,
-/// attested, rejected and spent entries refuse with their entry failures,
-/// which the consent routes answer as the inbox does.
+/// The entry `nonce` while it awaits a decision; any other state refuses with its
+/// own entry failure.
 fn live_entry(store: &PendingApprovalStore, nonce: &str) -> Result<PendingApproval, WalletError> {
     let uid = process_uid_for_attestation().map_err(|_| failure(Failure::PresenceUnavailable))?;
     let entry = load_and_validate_entry(store, nonce, &ApproverIdentity::OsUid(uid), &[])?;
@@ -810,9 +829,10 @@ fn live_entry(store: &PendingApprovalStore, nonce: &str) -> Result<PendingApprov
     }
 }
 
-/// Whether `intent` is the scope of `entry`: an intent-digest entry has an
-/// intent of the chain of `context` and of the `current` policy, and any
-/// other entry has none.
+/// Whether `entry` and `intent` belong together.
+///
+/// An entry that signs an intent needs one of the chain of `context` and of the
+/// `current` policy. Any other entry must have none.
 fn intent_in_scope(
     entry: &PendingApproval,
     intent: Option<&ClassicIntent>,
@@ -851,26 +871,25 @@ fn check_presented_entry(
     Ok(())
 }
 
-/// What a signed-origin consent listener does with a verified assertion.
+/// What a signed-origin listener does with a verified assertion.
 #[non_exhaustive]
 pub enum SignedOriginMode {
-    /// The persistent inbox: a verified assertion approves through the
-    /// decision path of `context`, attributed to the remote surface, and a
-    /// verified assertion posted to the reject route rejects.
+    /// The persistent inbox: an assertion approves, rejects or revokes through
+    /// `context`, attributed to the remote surface.
     Inbox {
-        /// The decision context of the served profile, with its mainnet
+        /// The decision context of the served profile, with its presence
         /// authority.
         context: Arc<DecisionContext>,
-        /// The identity the pages display.
+        /// The name and mark that the pages show.
         page_identity: PageIdentity,
     },
-    /// The ceremony of one command for `config.entry`: the first verified
-    /// presence or refusal goes to the returned [`PresenceCompletion`].
+    /// The ceremony of one command. The first verified presence or cancellation
+    /// goes to the returned [`PresenceCompletion`]; a failed assertion leaves
+    /// the ceremony open.
     OneShot(Box<PresenceConfig>),
 }
 
-/// The consent routes of a signed-origin listener and, for a ceremony, the
-/// completion its command awaits.
+/// The routes of a signed-origin listener and the completion of its ceremony.
 pub struct SignedOriginConsent {
     router: Router,
     completion: Option<PresenceCompletion>,
@@ -891,7 +910,7 @@ impl SignedOriginConsent {
     }
 }
 
-/// Where a signed-origin ceremony's verified presence arrives.
+/// The outcome of a signed-origin ceremony.
 pub struct PresenceCompletion(oneshot::Receiver<Result<VerifiedPresence, WalletError>>);
 
 impl std::fmt::Debug for PresenceCompletion {
@@ -901,42 +920,53 @@ impl std::fmt::Debug for PresenceCompletion {
 }
 
 impl PresenceCompletion {
-    /// Waits for a verified assertion until the entry deadline.
+    /// Waits for the outcome of the ceremony until `deadline`.
     ///
     /// # Errors
-    /// Returns the ceremony refusal, expiry, or an unavailable completion.
+    /// Returns the refusal that ended the ceremony, or
+    /// `approval.presence_expired` at `deadline`. A listener that ended early
+    /// gives `approval.presence_unavailable`.
     pub async fn await_presence(self, deadline: Instant) -> Result<VerifiedPresence, WalletError> {
         await_completion(self.0, deadline).await
     }
 }
 
-/// The consent routes at the signed `origin` under `listener`, the identity
-/// captured from the policy that signs `origin`. The `gate` checks each request's session.
+/// Builds the consent routes of the signed `origin`.
 ///
-/// The router serves `GET /approval/{nonce}`, the challenge, assertion and
-/// cancel actions, and `GET /static/mainnet-presence.js`. The inbox also
-/// serves `POST /approval/{nonce}/reject`, which rejects only with a fresh
-/// assertion from an approval credential of the current policy. The pages
-/// also load `/static/app-shared.js` and `/static/app.js`, which the caller
-/// serves. No `Host`, `Origin`, security header or body limit layer is
-/// installed: the caller installs the signed-origin layers for `origin`.
+/// `listener` is the identity captured from the policy that signs `origin`, and
+/// `gate` checks the session of each request. A ceremony refuses here unless its
+/// stored entry is the one that the command presents.
 ///
-/// Each challenge loads the current policy and issues under `listener`, so a
-/// policy signed again since the capture refuses with
-/// `approval.listener_policy_stale` and issues nothing. A ceremony first
-/// checks that the stored entry is the one `config` presents.
+/// The router serves:
+///
+/// - `GET /approval/{nonce}` and the challenge, assertion and cancel actions
+///   below it;
+/// - `GET /static/mainnet-presence.js`, `/static/revoke.js` and
+///   `/static/revoke.css`;
+/// - for the inbox, `POST /approval/{nonce}/reject` and
+///   `POST /approval/{nonce}/revoke`, each only with a fresh assertion.
+///
+/// The caller must also:
+///
+/// - serve `/static/app-shared.js` and `/static/app.js`, which the pages load;
+/// - install the `Host`, `Origin`, security header and body limit layers for
+///   `origin`, because this router has none.
 ///
 /// # Errors
-/// [`ServeStartError::Presence`] with
-/// [`PresenceStartRefusal::PolicyUnavailable`] for an inbox context without
-/// a mainnet authority. A ceremony also refuses with
-/// [`PresenceStartRefusal::PolicyUnavailable`] when the current signed policy
-/// cannot be verified for the profile. [`PresenceStartRefusal::Changed`]
-/// applies when the stored entry is not the presented one,
-/// [`PresenceStartRefusal::ListenerPolicyStale`] when the policy was signed
-/// again since `listener` was captured, [`PresenceStartRefusal::PolicyBusy`]
-/// when another request holds the policy-state lock or the store, and
-/// [`PresenceStartRefusal::Unavailable`] when the store cannot be read.
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::PolicyUnavailable`]: an inbox context has no
+///   presence authority, or a ceremony cannot verify the signed policy for its
+///   profile.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::PolicyBusy`]: the
+///   policy-state lock or the pending store of a ceremony stays busy through the
+///   retries.
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::ListenerPolicyStale`]: the policy of a ceremony was
+///   signed again since `listener` was captured.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::Changed`]: the
+///   stored entry of a ceremony is not pending as presented.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::Unavailable`]: a
+///   ceremony cannot read the store.
 pub fn signed_origin_consent<G: ConsentSessionGate>(
     mode: SignedOriginMode,
     listener: ListenerIdentity,
@@ -1008,7 +1038,6 @@ pub fn signed_origin_consent<G: ConsentSessionGate>(
     }
 }
 
-/// The consent routes and the detail route of a signed-origin listener.
 fn signed_origin_routes<G: ConsentSessionGate>(state: Arc<PresenceState<G>>) -> Router {
     routes(state.clone())
         .route(
@@ -1046,10 +1075,11 @@ fn now_ms() -> Result<u64, WalletError> {
     stellar_agent_core::timefmt::now_unix_ms().map_err(|_| failure(Failure::PresenceUnavailable))
 }
 
-/// The live session a mutation reads again inside its request, after the
-/// gate authorized it. A gate refusal with status 503 is a busy
-/// policy-state lock and refuses as `approval.presence_policy_busy`. Every
-/// other refusal means the session ended, so the challenge is consumed.
+/// Reads the session again after the gate authorized the request.
+///
+/// A `503` of the gate is a busy policy-state lock and answers
+/// `approval.presence_policy_busy`. Any other refusal means that the session
+/// ended, which answers `approval.presence_consumed`.
 fn session_again<G: ConsentSessionGate>(
     gate: &G,
     headers: &HeaderMap,
@@ -1063,12 +1093,6 @@ fn session_again<G: ConsentSessionGate>(
     })
 }
 
-/// The HTTP status of a mainnet presence refusal.
-///
-/// 403 for a refusal no retry of the same request can overcome, 409 for a
-/// challenge or entry that changed or ended, 503 for an authority or store
-/// that cannot be read or stays busy. A failure that is not a presence refusal is a
-/// server error.
 #[must_use]
 fn refusal_status(failure: &Failure) -> StatusCode {
     match failure {
@@ -1089,12 +1113,12 @@ fn refusal_status(failure: &Failure) -> StatusCode {
     }
 }
 
-/// The HTTP status of the presence refusal whose stable code is `code`.
+/// The HTTP status of the presence refusal whose stable code is `code`; `500` for
+/// any other code.
 ///
-/// Returns 403 for a refusal no retry of the same request can overcome, 409
-/// for a challenge or entry that changed or ended, 503 for an authority or
-/// store that cannot be read or stays busy, and 500 for any code that does
-/// not name a presence refusal.
+/// `403` means that a retry of the same request cannot succeed. `409` means that
+/// the challenge or entry changed or ended. `503` means that the policy or store
+/// cannot be read or stays busy.
 #[must_use]
 pub fn refusal_status_of_code(code: &str) -> StatusCode {
     crate::decision::presence_refusal_failure(code)
@@ -1103,7 +1127,6 @@ pub fn refusal_status_of_code(code: &str) -> StatusCode {
         })
 }
 
-/// `GET /bootstrap/{token}` of a ceremony, landing on its `destination`.
 async fn bootstrap(
     State((state, destination)): State<(Arc<PresenceState>, String)>,
     Path(token): Path<String>,
@@ -1114,9 +1137,10 @@ async fn bootstrap(
     bootstrap_exchange(auth, &token, &destination)
 }
 
-/// Exchanges the bootstrap `token` that `auth` holds for a session and
-/// answers the bootstrap page landing on `destination` with the session
-/// cookie, or a bare `404` for any other token.
+/// Exchanges the bootstrap `token` for a session and answers the page that opens
+/// `destination`.
+///
+/// Any other token answers a bare `404`.
 pub(crate) fn bootstrap_exchange(
     mut auth: std::sync::MutexGuard<'_, AuthState>,
     token: &str,
@@ -1148,14 +1172,13 @@ async fn detail_get<G: ConsentSessionGate>(
     }
 }
 
-/// `GET /approval/{nonce}` of a mainnet listener.
+/// The page of the entry `nonce`.
 ///
-/// A live entry renders the consent page with its view digest. An entry
-/// this listener offers no passkey consent for keeps the inbox detail
-/// route's outcome: an unknown nonce is the not-found page with 404, and an
-/// expired, rejected, spent, inconsistent or recorded entry is its detail
-/// card. A recorded consent is shown as an approval only after its receipt
-/// verifies against the current signed policy.
+/// An entry that awaits consent gets the consent page. An expired, rejected,
+/// spent, inconsistent or attested entry gets its detail card, which shows the
+/// approval message only after the stored consent verifies against the current
+/// signed policy. A nonce without an entry answers `404`. A ceremony refuses
+/// any nonce but its own with `approval.presence_changed`.
 pub(crate) fn detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
@@ -1167,12 +1190,11 @@ pub(crate) fn detail<G: ConsentSessionGate>(
     }
 }
 
-/// The detail page of `nonce`, showing the authenticated stored intent the
-/// snapshot reads, when there is one, in place of the envelope summary.
+/// Renders the page of `nonce`.
 ///
-/// The island carries the consent view digest of the entry with that
-/// intent, [`presence_intent_consent_view_digest`], so the page stands for
-/// the intent it renders and for no other.
+/// When the entry signs an intent, the page shows the authenticated intent
+/// instead of the envelope summary. The digest on the page covers the same
+/// intent, so a consent stands for exactly the terms that the page shows.
 fn render_detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
@@ -1181,8 +1203,8 @@ fn render_detail<G: ConsentSessionGate>(
     if !state.mode.serves(nonce) {
         return Err(failure(Failure::PresenceChanged));
     }
-    // One shared guard covers every policy read of the page, taken before
-    // the pending store.
+    // One shared guard, taken before the pending store, covers every policy read
+    // of the page.
     let admission = state.authority.admit()?;
     let key = state.reshow_key(nonce, &admission)?;
     let (store, current, stored_intent) = state.snapshot(nonce, Some(&admission))?;
@@ -1228,9 +1250,8 @@ fn render_detail<G: ConsentSessionGate>(
                         crate::decision::needs_durable_consent(&context.context, &entry.kind)
                     }) =>
             {
-                // The inbox shows a value approval only once its durable
-                // consent is complete; the commit runs after the store and
-                // the guard drop.
+                // A value approval shows as approved only once its durable
+                // consent is complete.
                 drop(key);
                 match crate::decision::complete_consent(
                     context,
@@ -1241,7 +1262,9 @@ fn render_detail<G: ConsentSessionGate>(
                     crate::decision::ConsentRowSource::Recovered,
                 ) {
                     Ok(()) => consent,
-                    // The next load of the page completes the consent.
+                    // Another request holds the store or the window lock, so
+                    // the page answers busy and its next load retries the
+                    // completion.
                     Err(error) if crate::decision::is_policy_busy(&error) => return Err(error),
                     Err(error) => {
                         tracing::warn!(code = %error.code(), "stored page: consent completion failed");
@@ -1337,15 +1360,13 @@ async fn signed_revoke<G: ConsentSessionGate>(
     )
 }
 
-/// Applies `decision` for `nonce` in the inbox `context` after the session,
-/// its per-nonce CSRF and a fresh action assertion verify on the
-/// signed-origin inbox.
+/// Rejects or revokes `nonce` after a fresh assertion on the signed-origin inbox.
 ///
-/// The gate takes the admission `admit` makes after its cookie and CSRF
-/// checks and before the challenge is consumed, so a busy lock answers
-/// before anything changes. The request holds that one guard until the
-/// decision returns, and every policy read and write runs under it. A
-/// revocation takes it exclusively, so its durable write needs no lock.
+/// The guard is taken after the cookie and CSRF checks and before the challenge
+/// is consumed, so a busy policy-state lock leaves the challenge and the
+/// counter unchanged. The request holds that one guard until the decision
+/// returns. A revocation takes it exclusively, because its durable write needs
+/// the lock.
 fn signed_action<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     context: &DecisionContext,
@@ -1399,9 +1420,9 @@ async fn revoke_style<G: ConsentSessionGate>(
     )
 }
 
-/// The settled consent of `nonce`, after its receipt verifies against the
-/// current signed policy. `key` is the attestation key
-/// [`PresenceState::reshow_key`] loaded for a trustline clawback opt-in.
+/// Verifies the stored consent of `nonce` against the current signed policy.
+///
+/// `key` is the result of [`PresenceState::reshow_key`].
 fn verified_consent_state<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     store: &PendingApprovalStore,
@@ -1421,8 +1442,8 @@ fn verified_consent_state<G: ConsentSessionGate>(
     }
     match &entry.kind {
         ApprovalKind::TrustlineClawbackOptIn { .. } => {
-            // The entry became an attested opt-in after the key was read:
-            // the page is stale.
+            // Without a key the entry became an attested opt-in after the first
+            // snapshot, so the page is stale.
             let key: &[u8; 32] = key
                 .ok_or_else(|| failure(Failure::PresenceChanged))?
                 .try_into()
@@ -1454,13 +1475,11 @@ fn verified_consent_state<G: ConsentSessionGate>(
     Ok(ConsentState::settled(entry.attestation_for_agent()))
 }
 
-/// The rendered consent digest returned on challenge issue.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresenceChallengeRequest {
     consent_view_digest: String,
 }
-/// The bounded raw WebAuthn response and its challenge identifier.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresenceAssertionRequest {
@@ -1532,9 +1551,9 @@ async fn challenge<G: ConsentSessionGate>(
                     now,
                     instant,
                 )?;
-                // The policy the identity names signs the origin this
-                // listener serves; a challenge for any other origin could
-                // never verify here.
+                // The captured policy may sign another origin than this listener
+                // serves, and an assertion for that origin could never verify
+                // here.
                 if pending.expected_origin() != state.origin {
                     return Err(failure(Failure::ListenerPolicyStale));
                 }
@@ -1567,10 +1586,13 @@ async fn challenge<G: ConsentSessionGate>(
     }
 }
 
-/// Takes this session's challenge for `nonce` that `body` names and
-/// verifies the assertion `body` carries against it, consuming the
-/// challenge. Returns the verified presence and the view digest the
-/// challenge was issued for.
+/// Verifies the assertion in `body` and returns it with the view digest of its
+/// challenge.
+///
+/// The challenge is removed before the assertion is checked, so a failed
+/// attempt cannot be repeated against it. A body that does not name the
+/// outstanding challenge of this session and entry leaves that challenge in
+/// place.
 fn verified_presence<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
@@ -1613,17 +1635,20 @@ fn verified_presence<G: ConsentSessionGate>(
     Ok((presence, challenge.view_digest))
 }
 
-/// `POST /approval/{nonce}/assertion`: verifies a consent assertion and
-/// approves, or completes a ceremony.
+/// Verifies a consent assertion and approves the entry, or completes the
+/// ceremony.
 ///
-/// The gate takes the shared policy admission after its cookie and CSRF
-/// checks, before the challenge is consumed and the counter recorded. The
-/// request holds that one guard until the attestation persists, and reads
-/// the policy only through it. A busy lock answers `503` before anything
-/// changes, and the same body succeeds later. Lock order: policy-state
-/// lock, challenge map, credential store, pending store. The durable
-/// consent commit of an inbox approve then takes the window lock after the
-/// guard and the pending store are released.
+/// The guard is taken after the cookie and CSRF checks, before the challenge is
+/// consumed and the counter recorded. When the policy-state lock is busy at that
+/// point, the same body can therefore be sent again while the challenge lasts.
+/// After a lock that is busy later, a retry needs a new challenge. When the entry
+/// is already attested, the same body retries its durable consent instead
+/// ([`PresenceState::recover_consumed`]). The request reads the policy only
+/// through the guard.
+///
+/// The locks are taken in this order: policy-state lock, challenge map,
+/// credential store, pending store. The durable consent of an inbox approve
+/// commits after the pending store and the guard are released.
 async fn assertion<G: ConsentSessionGate>(
     State(state): State<Arc<PresenceState<G>>>,
     headers: HeaderMap,
@@ -1703,13 +1728,11 @@ async fn assertion<G: ConsentSessionGate>(
     }
 }
 
-/// `POST /approval/{nonce}/cancel`: drops this session's outstanding
-/// challenge for the entry.
+/// Drops this session's challenge for the entry.
 ///
-/// A ceremony completes its command with the refusal of the reason, or
-/// with an expired presence once the entry's deadline has passed; the inbox
-/// leaves the pending entry unchanged. Cancellation is never evidence of
-/// presence.
+/// A ceremony ends with the refusal of the given reason, or as expired when its
+/// challenge or entry has expired. In the inbox the entry stays pending. A
+/// cancellation never counts as presence.
 async fn cancel<G: ConsentSessionGate>(
     State(state): State<Arc<PresenceState<G>>>,
     headers: HeaderMap,
@@ -1773,15 +1796,8 @@ async fn cancel<G: ConsentSessionGate>(
     }
 }
 
-/// `POST /approval/{nonce}/reject` of a signed-origin inbox.
-///
-/// A rejection needs this session's challenge and a fresh assertion over it.
-/// With both decision locks held, it rechecks the current verified policy,
-/// listener identity, admitted credential, challenged entry, and live deadlines.
-/// These checks precede the rejection row and tombstone. Each refusal uses
-/// the approval path's code and status, and writes neither record.
-/// A request without a verified assertion refuses and leaves the entry pending.
-/// A verified rejection drops every outstanding challenge for the entry.
+/// Rejects an entry on the signed-origin inbox; the entry stays pending without a
+/// verified assertion.
 async fn signed_reject<G: ConsentSessionGate>(
     State((state, context)): State<(Arc<PresenceState<G>>, Arc<DecisionContext>)>,
     headers: HeaderMap,
@@ -1799,6 +1815,7 @@ async fn signed_reject<G: ConsentSessionGate>(
     )
 }
 
+/// Refuses an approve without an assertion, which a ceremony never accepts.
 async fn stale_approve(
     State(state): State<Arc<PresenceState>>,
     headers: HeaderMap,
@@ -1823,8 +1840,7 @@ fn session_script<G: ConsentSessionGate>(
     )
 }
 
-/// Serves `source` with `content_type` to a request that holds a session of
-/// `gate`.
+/// Serves `source` to a request with a live session.
 pub(crate) fn session_asset<G: ConsentSessionGate>(
     gate: &G,
     headers: &HeaderMap,

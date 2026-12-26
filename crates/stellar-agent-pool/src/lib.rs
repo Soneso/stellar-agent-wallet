@@ -10,6 +10,9 @@
 //! sends one transaction through a leased channel. The channel keys derive at
 //! `m/44'/148'/index'` from a master seed in the OS keyring. This crate
 //! derives them on demand and stores none of them.
+//!
+//! Creating channels and submitting through them refuse mainnet. New channel
+//! accounts hold no XLM, so fund each one before it sends a transaction.
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]

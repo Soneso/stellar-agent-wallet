@@ -1,16 +1,10 @@
-//! `stellar-agent counterparty warm-up [--profile <name>]`: refresh all
-//! HOME_DOMAIN entries from the profile's counterparty allowlist.
-//!
-//! The command reads the owner-signed policy TOML from the conventional policy
-//! directory and extracts `counterparty_allowlist` criteria that include
-//! `HOME_DOMAIN`. It skips strkeys and `CODE:ISSUER` values, refreshes the
-//! remaining domain candidates, and emits a JSON summary.
+//! `counterparty warm-up`: refreshes the cached `stellar.toml` of the domains
+//! in the policy's `counterparty_allowlist` criteria.
 //!
 //! A binding is evidence for one hour from its fetch, so operators schedule
-//! warm-up more often than hourly. Warm-up covers only the domains named in
-//! `counterparty_allowlist` criteria that contain `HOME_DOMAIN`. A policy that
-//! uses `home_domain_resolved` keeps each domain it relies on live with a
-//! scheduled `stellar-agent counterparty refresh <domain>`.
+//! warm-up more often than hourly. A domain that only a `home_domain_resolved`
+//! criterion names is not covered and needs its own scheduled `counterparty
+//! refresh`.
 
 use std::collections::BTreeSet;
 
@@ -29,7 +23,6 @@ use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty warm-up`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct WarmUpArgs {
@@ -56,6 +49,9 @@ struct WarmUpData {
 }
 
 /// Prints the envelope for `entries` and returns the exit code.
+///
+/// One failed domain makes the whole result an error under the code of the
+/// first failure. The data still lists the outcome of each domain.
 fn report(profile: &str, entries: Vec<WarmUpEntry>) -> i32 {
     let total = entries.len();
     let refreshed = entries.iter().filter(|entry| entry.ok).count();
@@ -80,19 +76,19 @@ fn report(profile: &str, entries: Vec<WarmUpEntry>) -> i32 {
     i32::from(!envelope.ok)
 }
 
-// The typed `load_signed_policy` + `CounterpartyAllowlistCriterion` path is
-// not reusable here: `CounterpartyAllowlistCriterion::kinds` and
-// `CounterpartyAllowlistCriterion::allowlist` are private fields with no public
-// accessor. Using `toml_edit` structural extraction avoids duplicating the
-// deserialization logic or adding an accessor that would widen the criterion's
-// public API.
-//
-// Warm-up obtains evidence from the domain through the resolver's fetch and
-// validation path. Authorization still uses the signed policy at evaluation,
-// so this extraction needs no separate signature verification.
-/// Extracts domain candidates from criteria containing `HOME_DOMAIN`.
-/// Stellar strkeys and values containing `:` belong to other allowlist kinds.
-/// All other values remain candidates so malformed domains fail during refresh.
+/// Extracts the domain candidates from the `counterparty_allowlist` criteria
+/// that contain `HOME_DOMAIN`.
+///
+/// Values that are strkeys or contain `:` belong to other allowlist kinds and
+/// are skipped. All other strings stay candidates, so that a malformed domain
+/// fails visibly during its refresh.
+///
+/// The signature of the policy is not checked here. A forged file can only
+/// cause fetches, cache entries and the creation of a missing cache key, because
+/// authorization evaluates the signed policy.
+///
+/// The text is read directly because the typed criterion has no public accessor
+/// for its kinds and its allowlist.
 fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<String>, WalletError> {
     let doc: DocumentMut = body.parse().map_err(|e: toml_edit::TomlError| {
         WalletError::Internal(InternalError::UnexpectedState {
@@ -149,19 +145,15 @@ fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<Stri
     Ok(domains.into_iter().collect())
 }
 
-/// Runs `stellar-agent counterparty warm-up [--profile <name>]`.
+/// Runs the subcommand.
 ///
-/// Returns `0` when all discovered domains refresh successfully, `1` when
-/// profile loading, policy reading or parsing, resolver construction, or any
-/// refresh fails. A profile without a policy file has no domains and returns
-/// `0`.
+/// A profile without a policy file, or with a policy that names no domain, is a
+/// success with no entries, once the resolver is ready. A domain that fails
+/// does not stop the domains after it.
 pub(super) async fn run(args: &WarmUpArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -200,7 +192,6 @@ pub(super) async fn run(args: &WarmUpArgs) -> i32 {
         }
     };
 
-    // The hooks log under this module's target.
     let resolver = match super::prepare_resolver(
         &profile_name,
         &profile,

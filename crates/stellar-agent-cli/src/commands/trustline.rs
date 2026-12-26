@@ -1,50 +1,29 @@
-//! `stellar-agent trustline` subcommand: stablecoin `ChangeTrust` verb.
+//! `stellar-agent trustline`: opens, changes or removes a trustline with one
+//! `ChangeTrust`.
 //!
-//! Builds, signs and submits one `ChangeTrust` through the workflow of
-//! [`stellar_agent_network::payment`]. This module passes in the denomination,
-//! the clawback gate with its preview, and the second read of the opt-in.
+//! The change runs through the workflow that [`crate::commands::pay`]
+//! describes, always as a full run. This module adds the denomination and the
+//! clawback gate.
 //!
 //! # Order
 //!
-//! A negative limit is refused before step 1, before the keyring and any
-//! request.
+//! 1. The limit, the holder and the denomination, before any request.
+//! 2. The issuer and source reads, the fee and the unsigned envelope. The
+//!    policy therefore judges the fee too.
+//! 3. The policy. A denial parks no opt-in request. On standard testnet it needs
+//!    no audit log. A protected run has opened the log to look up its operation.
+//! 4. The audit log, then the clawback gate. A run whose audit log does not
+//!    open parks no opt-in request.
+//! 5. The witness, the enrolled signer from the keyring, the signature and the
+//!    send.
 //!
-//! 1. `resolve_denomination`: USDT refusal, lookalike denylist,
-//!    pinned-issuer mismatch and unpinned bare code. A removal takes an
-//!    explicit `CODE:ISSUER` as written.
-//! 2. The endpoint probe and the readiness check on the one client that every
-//!    later read and the send use.
-//! 3. The issuer and source reads, under the readiness deadline.
-//! 4. The fee selection and the unsigned envelope, so the policy counts the
-//!    fee.
-//! 5. The policy evaluation. A denial signs nothing and needs no audit setup.
-//! 6. The audit log, which must open before any later step.
-//! 7. The clawback gate and the typed preview. The opt-in comes from the
-//!    approval store and is never a flag. A removal needs none.
-//! 8. The witness of the source account, its trustline for the asset and the
-//!    issuer.
-//! 9. The enrolled keyring signer, which must be the `--from` account, then
-//!    the signature and the send.
-//!
-//! The fee cap applies between steps 7 and 8 on an ordinary profile, and
-//! between steps 5 and 6 on a protected one.
-//!
-//! # Protected profiles
-//!
-//! A protected profile runs from the stored profile of an explicit
-//! `--profile` selection and a verified signed policy. It accepts only an
-//! opt-in with the owner's presence. After the confirmation and the rebuild
-//! of the envelope, it reads the opt-in again before the seed is read.
-//! A build without `mainnet-write` refuses a mainnet profile with
-//! `network.mainnet_write_forbidden` before the keyring and any request.
+//! The fee cap applies after the clawback gate on standard testnet, and before
+//! it on a protected profile.
 //!
 //! # Output
 //!
-//! One JSON envelope on stdout. Returns `0` on success, `1` on error.
-//!
-//! The typed preview is rendered once, after the gate passed: in
-//! `data.preview` on success, and in `error.details.preview` when a later step
-//! refuses. An earlier refusal carries no preview.
+//! The output is one JSON envelope. It carries the preview once the clawback
+//! gate has passed, also when a later step refuses.
 
 use std::cell::OnceCell;
 use std::io::Write;
@@ -89,17 +68,6 @@ use crate::common::protected_write::mainnet_write_build_refusal;
 use crate::common::render::{WithPreview, with_preview_detail, write_envelope};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `stellar-agent trustline` subcommand.
-///
-/// # Asset grammar
-///
-/// - Bare code `"USDC"` — resolved via the pin table.
-/// - `"CODE:ISSUER"` — explicit code+issuer pair.
-/// - `"C…"` (56-char C-strkey SAC address) — deferred (returns a typed error).
 #[derive(Debug, Args)]
 #[command(after_help = "Example:\n  stellar-agent trustline --from GACCOUNT --asset USDC")]
 pub(crate) struct TrustlineArgs {
@@ -129,18 +97,7 @@ pub(crate) struct TrustlineArgs {
     pub(crate) business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// run
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Dispatches the `stellar-agent trustline` subcommand.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Returns `1` on any gate failure, denomination error, issuer read error,
-/// fee cap or witness refusal, build error, sign error, or submit error.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub(crate) async fn run(args: &TrustlineArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -151,14 +108,6 @@ pub(crate) async fn run(args: &TrustlineArgs) -> i32 {
     .await
 }
 
-/// Testable core of [`run`] with the profile loader, the platform-keyring
-/// initializer, and the output writer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader,
-/// [`init_platform_keyring_store`], and stdout. Tests substitute an in-memory
-/// profile and a spy initializer, and read the one envelope the command
-/// writes from an in-memory writer. They assert the keyring store is
-/// registered before signer resolution without touching the OS keychain.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &TrustlineArgs,
     load_profile: LoadProfile,
@@ -169,22 +118,10 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // ── Resolve the profile name ──────────────────────────────────────────────
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved = resolve_profile_name(args.profile.as_deref());
 
-    // ── Load profile ──────────────────────────────────────────────────────────
-    // Reconciliation runs here after every injected loader result, including
-    // test loaders.
-    //
-    // A load failure keeps this verb's own `trustline.profile_load_failed`
-    // code. The protected refusals keep their typed codes: a protected
-    // overlay, an implicit protected-profile selection, a mainnet profile
-    // without `rpc_url`, an endpoint URL that breaks the endpoint rule, an
-    // invalid provider attestation, or a `protections` setting or `version`
-    // that does not fit the chain.
-    // A name mismatch reports the shared `profile.name_mismatch`, the same
-    // code every other CLI surface emits for it.
+    // Only an ordinary load failure gets this verb's own code. A refusal that
+    // protects the profile keeps its shared code, so callers can tell them apart.
     let profile = match reconcile_loaded_profile(load_profile(&resolved.name), &resolved) {
         Ok(p) => p,
         Err(e @ ProfileAccessError::Load(_)) if !e.requires_refusal() => {
@@ -212,8 +149,9 @@ where
     run_admitted(args, &resolved, &profile, &context, init_keyring, out).await
 }
 
-/// The caller must enforce the halt marker
-/// and the mainnet refusal in builds without `mainnet-write` before dispatch.
+/// The caller owes the checks that
+/// [`stellar_agent_network::payment::PaymentSession::run`] names, except the
+/// endpoint flags, which this verb does not have.
 async fn run_admitted(
     args: &TrustlineArgs,
     resolved: &ResolvedProfileName,
@@ -252,20 +190,12 @@ async fn run_admitted(
     render_trustline_outcome(out, preview.map(trustline_preview_view), outcome)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The trustline's parts of the workflow
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// How the clawback gate ended when it did not refuse.
+/// How the clawback gate ended. A gate that only refused leaves no value.
 enum ConsentGate {
-    /// The trustline may proceed. Every later answer carries the preview.
     Passed(TrustlinePreview),
-    /// The issuer needs an opt-in, and this answer names the parked request.
     Requested(Envelope<serde_json::Value>),
 }
 
-/// One run of the command: its arguments, the change their limit makes and how
-/// its clawback gate ended.
 struct TrustlineRun<'a> {
     args: &'a TrustlineArgs,
     change: TrustlineChange,
@@ -290,7 +220,6 @@ impl TrustlineArgs {
 }
 
 impl<'a> TrustlineRun<'a> {
-    /// Refuses a negative limit.
     fn new(args: &'a TrustlineArgs, name: &'a str) -> Result<Self, Envelope<()>> {
         let change = TrustlineChange::from_limit(args.limit_stroops)
             .map_err(|e| Envelope::err_raw("trustline.invalid_limit", e.to_string()))?;
@@ -317,12 +246,11 @@ impl<'a> TrustlineRun<'a> {
         }
     }
 
-    /// Validates the holder, then on an ordinary profile the business id, and
-    /// resolves the denomination.
+    /// Checks the holder, then the denomination. A standard run checks its
+    /// business id between them. A protected run checks it when it looks up the
+    /// operation, after the reads and the fee parsing.
     fn resolve(&self, profile: &Profile) -> Result<TrustlineAsset, Envelope<()>> {
         validate_from_address(&self.args.from)?;
-        // A protected run needs the id only at its record, after every refusal
-        // a run without one gives.
         if !profile.protection_requirements().is_protected() {
             entry_business_id(profile, self.args.business_id.as_deref())
                 .map_err(|e| Envelope::err(&e))?;
@@ -335,13 +263,13 @@ impl<'a> TrustlineRun<'a> {
         })
     }
 
-    /// Whether the approval store holds a current clawback opt-in for
-    /// `code:issuer`. A protected profile accepts only one with the owner's
-    /// presence under `policy`, and none without a policy. Every failure on
-    /// the way reads as no opt-in.
+    /// Whether the approval store holds a current clawback opt-in for the
+    /// asset. A protected profile accepts only one with the owner's presence
+    /// under `policy`.
     ///
-    /// The opt-in is never a flag, and its attestation is verified: a check
-    /// for its presence alone would accept a forged entry.
+    /// The opt-in is never a flag, so an agent that builds the command line
+    /// cannot give it. Its attestation is verified, because a forged store
+    /// entry would pass a check for presence. Every failure reads as no opt-in.
     fn opted_in(
         &self,
         profile: &Profile,
@@ -380,8 +308,11 @@ impl<'a> TrustlineRun<'a> {
         )
     }
 
-    /// Refuses when no valid opt-in is left for the clawback-enabled issuer of
-    /// a line that opens, and when the gate did not pass.
+    /// Reads the opt-in again after the owner's confirmation.
+    ///
+    /// The ceremony takes time in which the opt-in can expire or be removed.
+    /// The run must stop on an error, before it consumes the consent. A gate
+    /// that did not pass is refused too.
     fn recheck_opt_in(
         &self,
         profile: &Profile,
@@ -414,8 +345,8 @@ impl<'a> TrustlineRun<'a> {
         )?)
     }
 
-    /// Returns the answer that names the asset's waiting opt-in request, which
-    /// it parks for the operator to approve when none waits.
+    /// Returns the answer that names the asset's waiting request. Parks one
+    /// for `stellar-agent approve` when none waits.
     fn request_opt_in(
         &self,
         network: &str,
@@ -447,10 +378,14 @@ impl<'a> TrustlineRun<'a> {
         })))
     }
 
-    /// Applies the clawback gate after the audit log opened, which an ordinary
-    /// write opens here. A line that opens for a clawback-enabled issuer without
-    /// an opt-in parks a request that `stellar-agent approve` consents to. A
-    /// removal reads no opt-in and parks none.
+    /// Decides whether the line may open, and keeps the answer in `gate`.
+    ///
+    /// A line that opens for an issuer that can claw back needs an opt-in.
+    /// Without one the run refuses, also when it cannot park a request. A
+    /// removal reads no opt-in, because it takes on no clawback risk.
+    ///
+    /// Standard testnet opens the audit log here, before anything is parked.
+    /// A protected run has opened it earlier.
     fn consent(
         &self,
         profile: &Profile,
@@ -514,12 +449,10 @@ impl<'a> TrustlineRun<'a> {
     }
 }
 
-/// The time at which an opt-in is read or requested.
 fn gate_now_ms() -> Result<u64, Envelope<()>> {
     stellar_agent_network::clock::now_ms().map_err(|e| Envelope::err(&e))
 }
 
-/// Renders a refusal of the workflow under this verb's codes.
 fn trustline_error(error: PaymentError) -> Envelope<()> {
     match error {
         PaymentError::Submission(e, signed_xdr) => trustline_submission_error(&e, &signed_xdr),
@@ -527,7 +460,6 @@ fn trustline_error(error: PaymentError) -> Envelope<()> {
     }
 }
 
-/// The success payload of a submitted `ChangeTrust` transaction.
 #[derive(Debug, serde::Serialize)]
 struct TrustlineSubmitted {
     status: &'static str,
@@ -539,12 +471,12 @@ struct TrustlineSubmitted {
     tx_hash: String,
     ledger: u32,
     cross_check: CrossCheckView,
-    /// The business id the run named. Absent when the run named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_id: Option<String>,
 }
 
-/// Refuses a result without its preview, submission or witness status.
+/// Refuses a result that lacks its preview, submission or witness: the
+/// transaction may be on the ledger, so the answer asks to check the account.
 fn submitted(
     args: &TrustlineArgs,
     chain: stellar_agent_core::profile::caip2::Caip2,
@@ -586,8 +518,8 @@ fn submitted(
     })
 }
 
-/// Preserves the no-send timeout envelope so callers can distinguish it from
-/// an unknown submission outcome.
+/// Keeps the shared code of a timeout before the send, so callers can tell that
+/// nothing was sent.
 fn trustline_submission_error(error: &WalletError, signed_xdr: &str) -> Envelope<()> {
     if matches!(
         error,
@@ -603,7 +535,6 @@ fn trustline_submission_error(error: &WalletError, signed_xdr: &str) -> Envelope
     )
 }
 
-/// Validates `--from` as a Stellar G-strkey.
 fn validate_from_address(from: &str) -> Result<(), Envelope<()>> {
     stellar_strkey::ed25519::PublicKey::from_string(from)
         .map(|_| ())
@@ -615,7 +546,6 @@ fn validate_from_address(from: &str) -> Result<(), Envelope<()>> {
         })
 }
 
-/// Parses and resolves the trustline asset denomination.
 fn resolve_trustline_asset(
     asset: &str,
     change: TrustlineChange,
@@ -633,7 +563,6 @@ fn resolve_trustline_asset(
     })
 }
 
-/// The typed preview as the nested `preview` object of the output envelope.
 fn trustline_preview_view(preview: &TrustlinePreview) -> serde_json::Value {
     json!({
         "code": &preview.code,
@@ -648,10 +577,8 @@ fn trustline_preview_view(preview: &TrustlinePreview) -> serde_json::Value {
 
 /// Writes the outcome as one envelope and returns the exit code.
 ///
-/// The preview sits in `data.preview` on success and in
-/// `error.details.preview` on a failure after the clawback gate. An envelope
-/// that cannot be written or flushed exits `1` with the failure on stderr,
-/// whatever the outcome.
+/// Output that cannot be written or flushed exits `1` with the failure on
+/// stderr, also after a submitted change.
 fn render_trustline_outcome<T: serde::Serialize>(
     out: &mut dyn Write,
     preview: Option<serde_json::Value>,

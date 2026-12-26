@@ -1,10 +1,12 @@
-//! Acknowledges lost queued operator rows, then removes the profile's decided
-//! approvals from its approval inbox and revokes its toolset grants. The
-//! acknowledgement row precedes the removal, and the loss stands until the
-//! removal is complete, so a rerun after an interruption finishes it.
-//! It writes no `revoked` state to a durable approval record; a mainnet
-//! consent whose queued row was lost refuses with
-//! `approval.consent_undelivered` at its delivery check.
+//! `audit acknowledge-outbox-loss`: accepts that queued operator rows were lost.
+//!
+//! The wallet no longer knows which decisions those rows recorded. So the command appends the
+//! acknowledgement row, removes the decided approvals and the toolset grants of the profile, and
+//! only then clears the loss. If it stops in between, the loss stays, and running the command again
+//! finishes the work.
+//!
+//! It changes no durable approval record. A mainnet consent whose row was lost stays unusable: its
+//! delivery check refuses with `approval.consent_undelivered`.
 
 use std::path::Path;
 
@@ -29,7 +31,6 @@ use crate::commands::profile::audit_emit::{absent_key_as_none, load_audit_hmac_k
 use crate::common::help;
 use crate::common::render;
 
-/// Arguments for acknowledging an outbox loss.
 #[derive(Debug, Args)]
 pub(super) struct AcknowledgeOutboxLossArgs {
     #[arg(long, help = help::PROFILE_REQUIRED)]
@@ -52,7 +53,6 @@ struct AcknowledgementResult {
     report: OutboxLossReport,
 }
 
-/// Runs the acknowledgement and renders its result. Returns 1 on refusal.
 pub(super) async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
     let result = (|| {
         let profile = super::load_profile!(
@@ -78,6 +78,11 @@ pub(super) async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
     }
 }
 
+/// Records the loss, removes the permissions and clears the loss.
+///
+/// When the removal fails, some permissions can be gone already, and the acknowledgement row stays
+/// in the log. A repeated run writes another row, which counts only the permissions that are left
+/// at that time. Permissions that the first run counted but did not remove can appear in both rows.
 fn acknowledge(
     args: &AcknowledgeOutboxLossArgs,
     profile: &Profile,
@@ -85,10 +90,9 @@ fn acknowledge(
     grants_path: &Path,
 ) -> Result<AcknowledgementResult, WalletError> {
     let binding = check_audit_binding(profile, &args.profile, BindingCheck::CheckOnly)?;
-    // A profile with no chain-root key yet opens unkeyed, as `audit reanchor`
-    // does: the tip anchor and the outbox commitment do not depend on that
-    // key. Every other key failure refuses, an owner-key refusal included, so
-    // a key the profile must not use never writes the acknowledgement row.
+    // Without an audit key the log opens unkeyed, because the tip anchor and the outbox commitment
+    // do not depend on it. Every other key failure refuses, so a key that the profile must not use
+    // never writes the acknowledgement.
     let hmac_key = absent_key_as_none(load_audit_hmac_key(profile, &args.profile))?;
     let mut writer = AuditWriter::open_for_outbox_acknowledgement(
         profile.audit_log_path.clone(),
@@ -109,13 +113,13 @@ fn acknowledge(
             detail: e.to_string(),
         })
     })?;
-    // Normal operator-row appends acquire the approval-store lock before the
-    // outbox lock. Recovery holds all three audit carriers and uses nonblocking
-    // acquisition of the permission stores. Both store locks stay held through
-    // the acknowledgement, so the row counts exactly what the removal finds.
+    // Other commands lock the approval store before the outbox. This one already holds the outbox,
+    // so it must not wait for a store: each open tries its lock once. Both locks stay held until
+    // the acknowledgement, so the row counts what the removal finds and nothing can be stored after
+    // it.
     let mut approvals = PendingApprovalStore::open(approvals_path.to_path_buf())
         .map_err(|e| approval_store_open_error(&e))?;
-    // Load without expiry pruning so every recorded grant is removed.
+    // Time 0 keeps expired grants in the list, so that every recorded grant is removed.
     let mut grants = ToolsetGrantStore::open(grants_path.to_path_buf(), 0)
         .map_err(|e| approval_store_open_error(&e))?;
     let decided = decided_approvals(&approvals, now);
@@ -137,8 +141,7 @@ fn acknowledge(
     })
 }
 
-/// The nonces of the approvals the acknowledgement removes: unexpired, holding
-/// an attestation or a passkey assertion, and neither consumed nor rejected.
+/// The unexpired approvals that the operator decided and nothing used yet.
 fn decided_approvals(approvals: &PendingApprovalStore, now: u64) -> Vec<String> {
     approvals
         .snapshot(now)

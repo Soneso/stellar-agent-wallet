@@ -3,11 +3,11 @@ name: Triage sweep
 # Runs after every completed `Triage review` run, on the schedule, and on
 # `workflow_dispatch`.
 # The sweep flips a pull request whose latest maintainer review sits on the
-# current head and is newer than every contributor comment or review and
-# the latest `waiting on maintainer` label event.
-# A push, comment, or review by a contributor after that review keeps the
-# pull request with the maintainer.
-# A reopen or a re-added label also keeps it with the maintainer.
+# current head and is newer than the latest `waiting on maintainer` label
+# event, unless a contributor commented or reviewed later.
+#
+# A push after that review keeps the pull request with the maintainer. A
+# reopen does so only through the label that triage.yml adds.
 # An approval leaves the labels alone because the maintainer merges next.
 # Just before the edit, the sweep re-reads the labels, so it skips an edit
 # that the triage job in triage.yml already made. It does not re-check the

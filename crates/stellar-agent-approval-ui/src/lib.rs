@@ -1,63 +1,42 @@
-//! Localhost approval-inbox web UI for the Stellar agent wallet.
+//! Browser view of the pending approvals of the Stellar agent wallet.
 //!
-//! This crate implements a loopback HTTP server that gives the operator a
-//! browser view of the pending-approval queue that would otherwise be actioned
-//! only via `stellar-agent approve --id <nonce> --profile <name>` on a terminal. It renders the
-//! wallet-controlled summary for each pending entry and drives the exact same
-//! attest / reject spine ([`stellar_agent_core::approval`]) as the CLI, with
-//! [`stellar_agent_core::approval::Surface::Serve`].
+//! The approval inbox shows each pending entry and records the operator's
+//! decision through [`stellar_agent_core::approval`], as `stellar-agent approve`
+//! does on the terminal. [`presence`] adds the passkey consent of a protected
+//! profile, and [`operator_enroll`] enrolls the passkeys.
 //!
 //! # Security posture
 //!
-//! - **Loopback-only bind.** The server refuses any non-loopback bind address
-//!   ([`ServeStartError::NonLoopbackBind`]); the queue and the approve/reject
-//!   actions must never be reachable off-host.
-//! - **Both loopback families for a `localhost` page.** A listener whose page
-//!   runs at `http://localhost:<port>` (the protected inbox, protected presence
-//!   and enrollment) binds `127.0.0.1` and `[::1]` on that port before it
-//!   creates any token, serves the same session on both, and closes both
-//!   together; when either address cannot be held it does not start
-//!   ([`ServeStartError::LoopbackPair`]). A browser may reach either address
-//!   for `localhost`, so a family the wallet leaves free could serve another
-//!   account's page under the wallet's origin. The standard-testnet inbox hands out a
-//!   `127.0.0.1` URL and keeps its single IPv4 listener.
-//! - **One-time bootstrap → session cookie and session proof.** A 32-byte
-//!   bootstrap token is emitted once (`GET /bootstrap/<hex>`); the first
-//!   successful exchange consumes it, sets an `HttpOnly; SameSite=Strict`
-//!   session cookie with a per-listener random name and a `Max-Age` of the
-//!   absolute session limit, and returns a page that stores a separate
-//!   session proof in the tab's `sessionStorage`. Every other route requires
-//!   the cookie; absent / malformed / mismatched / expired collapses to
-//!   `404`.
-//! - **Cookies are host-scoped, the proof is origin-scoped.** A browser sends
-//!   the cookie to every port on `127.0.0.1`, so another local service can
-//!   receive it. `sessionStorage` belongs to the full origin, port included,
-//!   so that service cannot read the proof, and no cookie-authorized route
-//!   returns it. State-changing POSTs require the proof in `X-Session-Proof`;
-//!   a stolen cookie can still read what the cookie authorizes until the
+//! - **Loopback only.** The servers that this crate starts refuse any other bind
+//!   address, so the queue and its actions are never reachable off-host. A signed
+//!   origin is served by a TLS listener of the caller
+//!   ([`signed_origin_consent`]).
+//! - **Both loopback families for a `localhost` page.** A browser may reach such
+//!   a page through `127.0.0.1` or `[::1]`. If the wallet left one free, another
+//!   local account could serve its own page under the wallet's origin. The
+//!   protected inbox, consent and enrollment servers therefore hold both
+//!   addresses before they create a token, or do not start.
+//! - **One-time bootstrap token.** The first exchange spends it and opens a
+//!   session with an `HttpOnly; SameSite=Strict` cookie. The session expires
+//!   after 15 minutes without operator activity, or after 8 hours, and is never
+//!   revived.
+//! - **Cookie, session proof and CSRF value.** A browser sends a cookie to
+//!   every port of a host, so another local service can receive it. A
+//!   state-changing request on loopback therefore also carries a session proof,
+//!   which that service cannot read, and a CSRF value. The value of a decision
+//!   is bound to the approval nonce. A stolen cookie can still read until the
 //!   session expires.
-//! - **Per-nonce CSRF.** State-changing POSTs carry
-//!   `hex(HMAC-SHA256(session_csrf_key, nonce))` in `X-Stellar-Approval-CSRF`,
-//!   recomputed and constant-time-compared server-side.
-//! - **Bounded session.** A session expires after 15 minutes without operator
-//!   activity or 8 hours after the bootstrap exchange, and is never revived;
-//!   restart the server for a new one. Background polling and cookie-only
-//!   requests do not count as activity.
-//! - **Layered defence stack.** Security headers + CSP (`script-src 'self'`)
-//!   on every response, Host allowlist, Origin allowlist on state-changing
-//!   methods, and a 16 KiB body cap: the same `stellar-agent-loopback-http`
-//!   layers the WebAuthn bridge applies.
-//! - **No resident store.** Every watcher tick and every handler action opens
-//!   the store via [`stellar_agent_core::approval::open_with_retry`], performs
-//!   one action, and drops it (releasing the advisory file lock) before
-//!   returning. Lock contention surfaces as a `503` busy response, never a
-//!   panic or a `500`.
+//! - **Layers around every route.** They add the security headers with a CSP
+//!   and check the Host header. They also check the Origin header of
+//!   state-changing requests and limit the body to 16 KiB.
+//! - **No resident store.** No server keeps the pending store open between
+//!   requests, so its file lock is free for the CLI and the MCP server.
 //!
-//! # Self-custodial invariant
+//! # Keys
 //!
-//! The server never touches signing keys or private key material. The
-//! attestation HMAC key is read from the platform keyring only inside the
-//! decision seam and zeroized after use; keys never pass through the HTTP layer.
+//! No signing key passes through this crate. The HMAC key that attests an
+//! approval comes from the platform keyring, is zeroized after use and never
+//! reaches a page.
 
 #![forbid(unsafe_code)]
 
@@ -102,10 +81,8 @@ pub use stellar_agent_loopback_http::host_header::HostHeaderAllowlistLayer;
 pub use stellar_agent_loopback_http::origin_header::OriginHeaderAllowlistLayer;
 pub use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
 pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
-// Approval rendering reused as-is by `stellar-agent-approval-remote`, so both
-// approval surfaces render an entry identically instead of drifting apart as
-// two copies. The browser-side half is served by both servers at
-// `/static/app-shared.js`; the server-side half renders the decision card.
+// `stellar-agent-approval-remote` renders its pages with these items, so both
+// approval surfaces show an entry the same way.
 pub use templates::{
     ConsentState, DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE,
     INCONSISTENT_NOTICE, INCONSISTENT_RECORDED_NOTICE, SIMULATED_FEE_NOTE, approve_button_label,
@@ -115,33 +92,26 @@ pub use templates::{
 };
 pub use web::APP_SHARED_JS;
 
-// Session primitives and the decision and busy responses reused as-is by
-// `stellar-agent-approval-remote`.
+// `stellar-agent-approval-remote` also shares these session checks and answers.
 pub use auth::{CSRF_HEADER_NAME, OpaqueToken, compute_csrf, session_cookie_value, verify_csrf};
 pub use routes::{STORE_BUSY_MESSAGE, outcome_to_response, store_busy};
 
 use auth::{AuthState, SessionPurpose};
 
-/// Maximum request body size accepted by the server, in bytes (16 KiB).
+/// Longest request body, in bytes (16 KiB).
 ///
-/// Approval, presence and enrollment POSTs carry small JSON bodies; the tight
-/// cap is defense-in-depth, applied at both
-/// `tower_http::limit::RequestBodyLimitLayer` and
-/// `axum::extract::DefaultBodyLimit`.
+/// Approval, consent and enrollment requests carry small JSON bodies.
 pub const BODY_LIMIT_BYTES: usize = 16 * 1024;
 
-/// Deadline for a server's shutdown to await each spawned task; a task that
-/// runs longer is aborted.
+/// Longest wait for each spawned task at shutdown; a task that runs longer is
+/// aborted.
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Shared axum state for all handlers.
 #[derive(Clone)]
 pub(crate) struct ServeState {
     pub(crate) presence: Option<Arc<presence::PresenceState>>,
     pub(crate) auth: Arc<StdMutex<AuthState>>,
     pub(crate) ctx: Arc<DecisionContext>,
-    /// The identity every served page renders, neutral unless the deployment
-    /// configured one.
     pub(crate) identity: Arc<PageIdentity>,
     /// Whether `GET /inbox` lists expired entries when its query holds no
     /// choice.
@@ -151,31 +121,22 @@ pub(crate) struct ServeState {
 /// Configuration for [`start_serve`].
 #[non_exhaustive]
 pub struct ServeConfig {
-    /// Address to bind (must be loopback; use `127.0.0.1:0` for a random port).
-    ///
-    /// A protected inbox uses only the port and binds `127.0.0.1` and `[::1]`
-    /// on it; a standard-testnet inbox binds this address.
     bind_addr: SocketAddr,
-    /// The decision context (store path, keyring ref, audit writer, profile).
     context: DecisionContext,
-    /// Channel the watcher sends the new total pending count on when the queue
-    /// grows. The CLI reads the paired receiver and prints the notice.
     on_pending_count_changed: UnboundedSender<usize>,
-    /// Whether to attempt a best-effort OS toast on a count increase.
     notify_enabled: bool,
-    /// The identity the served pages announce.
-    ///
-    /// [`PageIdentity::neutral`] unless [`ServeConfig::with_page_identity`]
-    /// supplies one: a deployment that configured nothing serves pages with a
-    /// plain title, no name, and no mark.
     page_identity: PageIdentity,
-    /// Whether the inbox page lists expired entries when its query holds no
-    /// choice; `false` unless [`ServeConfig::with_include_expired`] sets it.
     include_expired: bool,
 }
 
 impl ServeConfig {
-    /// Construct a server configuration with the neutral page identity.
+    /// A configuration with the neutral page identity.
+    ///
+    /// The caller passes `127.0.0.1` as the address of `bind_addr`; port `0`
+    /// selects a free port. A standard-testnet inbox binds that address, and
+    /// its bootstrap URL always names `127.0.0.1`. A protected inbox uses only
+    /// the port. `on_pending_count_changed` receives the new count when the
+    /// queue grows, and `notify_enabled` then may show a desktop toast.
     #[must_use]
     pub fn new(
         bind_addr: SocketAddr,
@@ -193,7 +154,7 @@ impl ServeConfig {
         }
     }
 
-    /// Sets the identity the served pages announce.
+    /// Sets the name and mark that the served pages show.
     #[must_use = "builder setters return the updated configuration by value"]
     pub fn with_page_identity(mut self, page_identity: PageIdentity) -> Self {
         self.page_identity = page_identity;
@@ -211,14 +172,12 @@ impl ServeConfig {
 
 /// Handle to a running approval-inbox server.
 ///
-/// # Drop behaviour
+/// # Drop behavior
 ///
-/// Dropping the handle without calling [`ServeHandle::shutdown`] drops the
-/// protected inbox's [`PairServer`], whose drop aborts both listener tasks at
-/// once: both addresses stop accepting without waiting for open
-/// connections. A standard-testnet inbox and the watcher are asked to stop without
-/// being waited for. Call `shutdown` before process exit to wait for every
-/// task.
+/// Dropping the handle stops the server without waiting for it. The listeners of
+/// a protected inbox are aborted at once; a standard-testnet inbox and the
+/// watcher are asked to stop. Call [`ServeHandle::shutdown`] before the process
+/// exits to wait for every task.
 pub struct ServeHandle {
     local_addr: SocketAddr,
     bootstrap_host: &'static str,
@@ -228,10 +187,9 @@ pub struct ServeHandle {
     watcher_join: JoinHandle<()>,
 }
 
-/// The listeners of a running inbox.
 enum InboxServer {
-    /// The standard-testnet inbox: one `127.0.0.1` listener, the address its
-    /// bootstrap URL names.
+    /// The standard-testnet inbox: one listener, because its bootstrap URL names
+    /// `127.0.0.1`.
     Single {
         shutdown_tx: oneshot::Sender<()>,
         join: JoinHandle<()>,
@@ -242,9 +200,9 @@ enum InboxServer {
 }
 
 impl InboxServer {
-    /// Asks the listeners to stop and waits for them within
-    /// [`SHUTDOWN_DEADLINE`]. A listener task that runs longer is aborted and
-    /// has ended when this returns.
+    /// Asks the listeners to stop and waits for them. A listener task that
+    /// outlives [`SHUTDOWN_DEADLINE`] is aborted and has ended when this
+    /// returns.
     async fn shutdown(self) -> Result<(), ServeShutdownError> {
         match self {
             Self::Single { shutdown_tx, join } => {
@@ -259,15 +217,13 @@ impl InboxServer {
     }
 }
 
-/// Waits for `task` within [`SHUTDOWN_DEADLINE`], and aborts it and waits for
-/// its end when it runs longer.
+/// Waits for `task`, and aborts it when it outlives [`SHUTDOWN_DEADLINE`]. It
+/// has ended when this returns.
 async fn join_within_deadline(task: JoinHandle<()>) -> Result<(), ServeShutdownError> {
     let abort = task.abort_handle();
     shutdown_result(join_or_abort(task, [abort], SHUTDOWN_DEADLINE).await)
 }
 
-/// The shutdown result of a timed join; a join error becomes the detail of
-/// [`ServeShutdownError::JoinFailed`].
 fn shutdown_result<E: std::fmt::Display>(
     joined: Result<Result<(), E>, tokio::time::error::Elapsed>,
 ) -> Result<(), ServeShutdownError> {
@@ -299,8 +255,8 @@ impl ServeHandle {
         }
     }
 
-    /// The actual bound socket address (with the OS-assigned port when `0` was
-    /// requested).
+    /// The bound address, with the port that the system assigned when port `0`
+    /// was requested.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -316,7 +272,10 @@ impl ServeHandle {
         &self.bootstrap_token_hex
     }
 
-    /// The full bootstrap URL the operator opens to establish a session.
+    /// The URL that the operator opens to start the session.
+    ///
+    /// It carries the one-time bootstrap token, so whoever opens it first gets
+    /// the session.
     #[must_use]
     pub fn bootstrap_url(&self) -> String {
         format!(
@@ -327,7 +286,10 @@ impl ServeHandle {
         )
     }
 
-    /// Trigger graceful shutdown of the server and watcher, awaiting both.
+    /// Stops the server and the watcher and waits for both.
+    ///
+    /// The watcher is awaited also when the server fails; the server's error is
+    /// the one returned.
     ///
     /// A listener or watcher task that outlives the deadline is aborted, and it
     /// has ended when this returns. A request handler that already runs has its
@@ -335,10 +297,10 @@ impl ServeHandle {
     ///
     /// # Errors
     ///
-    /// - [`ServeShutdownError::Timeout`]: a task did not stop within the
-    ///   deadline and was aborted.
-    /// - [`ServeShutdownError::JoinFailed`]: a task panicked, or a listener
-    ///   of a protected inbox ended with an I/O error.
+    /// - [`ServeShutdownError::Timeout`]: a task did not stop within 5 seconds
+    ///   and was aborted.
+    /// - [`ServeShutdownError::JoinFailed`]: a task panicked, or a listener of
+    ///   a protected inbox ended with an I/O error.
     pub async fn shutdown(self) -> Result<(), ServeShutdownError> {
         let _ = self.watcher_shutdown_tx.send(());
         let server = self.server.shutdown().await;
@@ -347,33 +309,31 @@ impl ServeHandle {
     }
 }
 
-/// Start the approval-inbox HTTP server.
+/// Starts the approval inbox and the watcher of its pending store.
 ///
-/// Binds the listener (loopback-only), mints a single-use bootstrap token,
-/// builds the router with the full middleware stack, and spawns the server
-/// and the pending-approval watcher. Returns a [`ServeHandle`] carrying the
-/// bound address, the bootstrap token, and a graceful-shutdown handle.
-///
-/// A standard-testnet inbox binds `config.bind_addr`, the address its
-/// `http://127.0.0.1:<port>` bootstrap URL names. A protected inbox uses only
-/// the port of `config.bind_addr` and binds `127.0.0.1` and `[::1]` on it
-/// before it creates the token, because its bootstrap URL names `localhost`
-/// and a browser may reach either address; both serve the same session and
-/// close together.
+/// A standard-testnet inbox binds `config.bind_addr`. A protected inbox uses
+/// only its port and binds `127.0.0.1` and `[::1]` on it, because its bootstrap
+/// URL names `localhost` and a browser may reach either address. Both serve the
+/// same session and close together. The bootstrap token is created only after
+/// the listeners are bound.
 ///
 /// # Errors
 ///
-/// - [`ServeStartError::NonLoopbackBind`]: `config.bind_addr` is not loopback.
-/// - [`ServeStartError::Bind`]: the standard-testnet TCP listener could not be bound
-///   (port in use, permission, etc.).
+/// - [`ServeStartError::NonLoopbackBind`]: `config.bind_addr` is not a loopback
+///   address.
+/// - [`ServeStartError::Bind`]: a standard-testnet inbox could not bind its
+///   address.
 /// - [`ServeStartError::LoopbackPair`]: a protected inbox could not hold both
 ///   loopback addresses on the port.
-/// - [`ServeStartError::Presence`]: the current owner-signed policy of a
-///   protected inbox cannot be verified
-///   ([`PresenceStartRefusal::PolicyUnavailable`]), its policy-state lock
-///   stays busy through the retries ([`PresenceStartRefusal::PolicyBusy`]),
-///   or it names an approval origin, where alone signed-origin consent runs
-///   ([`PresenceStartRefusal::OriginSignedRemote`]).
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::PolicyUnavailable`]: the context displays another
+///   chain than its profile, or the owner-signed policy of a protected profile
+///   cannot be verified.
+/// - [`ServeStartError::Presence`] with [`PresenceStartRefusal::PolicyBusy`]: the
+///   policy-state lock of a protected profile stays busy through the retries.
+/// - [`ServeStartError::Presence`] with
+///   [`PresenceStartRefusal::OriginSignedRemote`]: the policy names an approval
+///   origin, and only that origin may take consent.
 ///
 /// # Panics
 ///
@@ -467,16 +427,12 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
     })
 }
 
-/// The bound, not yet serving, listeners of an inbox.
 enum InboxListeners {
-    /// The standard-testnet inbox's `127.0.0.1` listener.
     Single(TcpListener),
-    /// The protected inbox's loopback pair.
     Pair(LoopbackPair),
 }
 
 impl InboxListeners {
-    /// Serves `router` on the listeners until [`InboxServer::shutdown`].
     fn serve(self, router: Router) -> InboxServer {
         match self {
             Self::Single(listener) => {
@@ -498,7 +454,6 @@ impl InboxListeners {
     }
 }
 
-/// Build the axum `Router` with state and the loopback middleware stack.
 fn build_router(state: ServeState, local_addr: SocketAddr) -> Router {
     let presence = state.presence.clone();
     let mut router = routes::build_router().with_state(state);
@@ -514,21 +469,18 @@ fn build_router(state: ServeState, local_addr: SocketAddr) -> Router {
     })
 }
 
-/// Applies the loopback middleware stack for a listener at `address`;
-/// `make_span` names the span of each request.
+/// Applies the loopback middleware stack for a listener at `address`.
 ///
-/// Inbound processing order (the last `.layer()` wraps outermost):
+/// `make_span` names the span of each request. It records the matched route
+/// template, never the request path, because a path carries the bootstrap token
+/// or an approval nonce.
+///
+/// A request passes the layers in this order, so a refusal of the Host or Origin
+/// check also carries the security headers:
 ///
 /// ```text
-/// guard_layers (outermost): security headers → Host → Origin
-///   → RequestBodyLimitLayer
-///   → DefaultBodyLimit
-///   → TraceLayer (innermost)
-///   → handler
+/// security headers → Host → Origin → body limits → trace → handler
 /// ```
-///
-/// The span records the matched route template, never the request path: the
-/// bootstrap and approval paths carry a token or a nonce.
 pub(crate) fn loopback_layers(
     router: Router,
     address: SocketAddr,

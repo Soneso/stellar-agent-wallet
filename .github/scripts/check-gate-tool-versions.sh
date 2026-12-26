@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # Fails when a gate tool version in docs/maintainers/building.md, a workflow,
 # or a composite action differs from the tool's reference pin. The guide and
-# CI install the same cargo-llvm-cov, cargo-machete, cargo-deny, and cargo-nextest so a local
-# gate run reproduces the CI result.
+# CI install the same version of each tool, so a local gate run reproduces the
+# CI result.
 #
 # TOOLS gives each tool's reference workflow and exact pin count. Each
 # reference line uses `tool: <tool>@<version>` and may end in a YAML comment.
-# coverage.yml pins cargo-llvm-cov once
-# for each measurement job. The first reference pin supplies the reference
-# version, and every further reference pin carries it. building.md installs
-# each tool on exactly one
+# The first reference pin supplies the reference version, and every further
+# reference pin carries it. building.md installs each tool on exactly one
 # `cargo install --locked <tool> --version <version>` line. Every other
 # workflow and composite action pins a tool only on `tool: <tool>@<version>`
 # lines, each at the reference version. A line names a tool with a version
@@ -30,10 +28,9 @@ TOOLS=(cargo-llvm-cov=coverage.yml:2 cargo-machete=ci.yml:1 cargo-deny=ci.yml:1 
 VERSION_RE='([0-9][0-9A-Za-z.+-]*)'
 FAILED=0
 
-# Sets PINS to one `<line> <version>` pair per line of file `$1` that matches
-# the line pattern `$4` for tool `$2`, and reports every other line that names
-# the tool with a version as outside the `$5` form. YAML comment lines are
-# skipped when `$3` is `yaml`.
+# Sets PINS to the `<line> <version>` pairs of tool `$2` in file `$1`, by the
+# line pattern `$4`. Reports another line that names a version of the tool as
+# outside the `$5` form. `$3` is the syntax of the file.
 collect_pins() {
   local file="$1" tool="$2" syntax="$3" pattern="$4" shape="$5" named stray line
   named=$(grep -nE "(^|[^[:alnum:]_-])${tool}([^[:alnum:]_-]|$)" "$file" |
@@ -108,9 +105,8 @@ for entry in "${TOOLS[@]}"; do
   install_re="cargo install --locked ${tool} --version ${VERSION_RE}"
   install_shape="--locked ${tool} --version <version>"
 
-  # The first of the expected reference pins supplies the comparison version,
-  # and every further reference pin carries it. The guide's line count and
-  # every file's line shapes are checked on their own.
+  # A missing reference pin skips the comparisons only. The guide's line count
+  # and every file's line shapes are still checked.
   ref_version=""
   collect_pins "$ref_file" "$tool" yaml "$pin_re" "$pin_shape"
   if reference_pins "$ref_file" "$pin_shape" "$ref_count" "$ref_word"; then

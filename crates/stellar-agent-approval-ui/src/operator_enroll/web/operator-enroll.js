@@ -1,45 +1,22 @@
-// Stellar Agent Wallet: interactive enrollment ceremony, for an operator
-// credential or an approval credential, on a loopback server or at a
-// signed HTTPS origin.
+// Runs the registration ceremony of the enrollment page, on loopback and at a
+// signed origin.
 //
-// Same-origin, no build step. Served only after the operator's browser holds
-// a session cookie: on loopback from the one-time bootstrap token exchange at
-// GET /bootstrap/{token}, at a signed origin from the enrollment code
-// exchange at POST /enroll/code. This file and the /enroll page it runs
-// inside are both gated on that cookie. The exchange also stored a session
-// proof in this tab's sessionStorage; both POSTs carry it in the
-// X-Session-Proof header, and a tab without it refuses to start the
-// ceremony, because the server would refuse the result.
+// The exchange that opened the session stored a session proof in this tab's
+// sessionStorage. Both POSTs carry it. A tab without it starts no ceremony,
+// because the server would refuse the requests.
 //
-// The ceremony:
+// The page computes the confirmation code from the server's challenge and from
+// the credential that its own ceremony created, never from a credential that
+// the server names. The operator types the code at the terminal, which enrolls
+// or exports the credential only when the codes match.
 //
-// 1. POST /enroll/challenge returns the server's single-use registration
-//    challenge and options.
-// 2. navigator.credentials.create() registers a credential over that
-//    challenge against the rp.id the server's options name (options.rp_id):
-//    "localhost" on loopback, the signed host at a signed origin (a WebAuthn
-//    credential is bound to its rp.id at creation).
-// 3. POST /enroll/credential sends the credential ID, the uncompressed SEC1
-//    public key, the label, and the authenticator's clientDataJSON and
-//    attestationObject, which the server verifies against its challenge.
-//    The server stages the credential; it does not enroll it.
-// 4. The page computes the confirmation code from the credential its own
-//    ceremony created, never from anything the server returns, and shows it.
-//    The operator types it at the terminal, which enrolls or exports the
-//    credential only when the codes match.
+// The code is the first 16 hex digits of SHA-256 over the code domain, the
+// challenge, the length of the credential ID (u32, big-endian), the credential
+// ID and the SEC1 key, in groups of four.
 //
-// The Create passkey button stays disabled while an attempt runs and after the
-// credential is sent. Any failed attempt re-enables it for a retry.
-//
-// The server renders the ceremony's purpose into the data island's
-// data-purpose attribute; the page never reads it from the URL. The purpose
-// selects the session proof key and the code domain, so a code shown for one
-// purpose never confirms the other. A page without a known purpose starts
-// nothing.
-//
-// The code is the first 16 hex characters of SHA-256 over the purpose's
-// domain || challenge (32) || u32 big-endian credential-ID length ||
-// credential ID || SEC1 key (65), shown as four groups of four.
+// The server renders the purpose into data-purpose; the page never reads it
+// from the URL. It selects the proof key and the code domain, so a code of one
+// purpose never confirms the other.
 
 (function () {
   "use strict";
@@ -106,19 +83,14 @@
     return out;
   }
 
-  // Extracts the uncompressed SEC1 EC point (65 bytes: 0x04 || X || Y) from a
-  // P-256 SubjectPublicKeyInfo DER blob, as returned by
-  // PublicKeyCredential.response.getPublicKey(). A P-256 SPKI's ASN.1 header
-  // (the algorithm identifier for id-ecPublicKey + the prime256v1 OID) is
-  // fixed-length, so the raw point is always exactly the LAST 65 bytes. The
-  // server checks it against the key the attestation object carries.
+  // The uncompressed SEC1 point (65 bytes) at the end of a P-256
+  // SubjectPublicKeyInfo. The server checks it against the key in the
+  // attestation object.
   function sec1FromSpki(spkiBuf) {
     var bytes = new Uint8Array(spkiBuf);
     return bytes.slice(bytes.length - 65);
   }
 
-  // The confirmation code, under `domain`, of the credential this page's
-  // ceremony created.
   function confirmationCode(domain, challenge, credentialId, sec1) {
     var length = domain.length + challenge.length + 4 + credentialId.length + sec1.length;
     var input = new Uint8Array(length);
@@ -158,9 +130,8 @@
     }
   }
 
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face. Writes are textContent only.
+  // `state` is "busy", "ok" or "error"; the stylesheet styles the status pill
+  // and the brand mark by it.
   function setStatus(text, state) {
     var el = document.getElementById("status");
     if (el) {
@@ -170,7 +141,6 @@
     document.documentElement.setAttribute("data-state", state);
   }
 
-  // Shows the confirmation code in its own element, or clears it.
   function showCode(code) {
     var el = document.getElementById("confirmation-code");
     if (el) {
@@ -179,10 +149,8 @@
     }
   }
 
-  // A rejected fetch means the transport never completed; in practice the
-  // enrollment server has already shut down, because its window is one-shot.
-  // The raw reason (a browser-specific TypeError) goes to the console, where
-  // it is available for diagnosis.
+  // A rejected fetch brings no HTTP answer, usually because the one-shot server
+  // has ended. The raw reason goes only to the console.
   function post(island, proof, path, body) {
     return fetch(path, {
       method: "POST",
@@ -198,15 +166,13 @@
       var err = new Error(
         "Error: could not reach the wallet. The link has likely expired."
       );
-      // Tagged so the outer handler can tell a dead link from a passkey the
-      // operator declined; a DOMException from credentials.create() also
-      // carries a message, so the message alone cannot distinguish them.
+      // Marks a message that is written for this page. A DOMException from
+      // credentials.create() also has a message, which the page does not show.
       err.pageMessage = true;
       throw err;
     });
   }
 
-  // Reads a refused response's error code into a tagged error.
   function refused(resp) {
     return resp
       .json()
@@ -314,8 +280,6 @@
       .catch(function (e) {
         btn.disabled = false;
         showCode(null);
-        // A passkey-creation rejection is a DOMException; every refusal and
-        // transport failure this page raises itself is tagged.
         setStatus(
           e && e.pageMessage
             ? e.message

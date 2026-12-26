@@ -1,29 +1,41 @@
-//! RAII guards for the two process-global environment variables the wallet's
-//! profile resolution reads: `STELLAR_AGENT_HOME` (home-directory resolution —
-//! profile loader, audit-log path, keyring backend selection) and
-//! `STELLAR_AGENT_PROFILE` (the profile name when no flag supplies one).
+//! Guards that change an environment variable and put it back when they drop.
+//!
+//! The environment belongs to the whole process, and the guards take no lock. A
+//! test that holds a guard runs under the same `#[serial]` key as every test of
+//! its binary that reads or changes the environment.
+//!
+//! On Unix, the creation or drop of a guard can be undefined behavior while another
+//! thread uses the environment outside `std::env`. That includes the threads that
+//! a library started and the tests without the key, which `#[serial]` does not
+//! stop. When a test cannot exclude them, set the variable on a subprocess instead.
+//!
+//! Nested guards of one variable drop in reverse order of creation.
 
 use std::ffi::OsString;
 use std::path::Path;
 
-/// Restores a process environment variable after a serialized fixture.
+/// Changes any environment variable until it drops.
 pub struct ScopedEnvVar(OsString, Option<OsString>);
 
 impl ScopedEnvVar {
-    /// Sets or clears a variable until drop.
-    /// Callers serialize all access to the variable.
+    /// Sets the variable `name`, or removes it for `None`, until the guard drops.
     #[must_use]
     pub fn new(name: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
         Self::set_os(OsString::from(name), value)
     }
 
-    /// Sets or clears a variable named by an owned key until drop.
-    /// Callers serialize all access to the variable.
+    /// [`Self::new`] for a name that is not a string literal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the platform rejects the name or the value, such as a name with
+    /// `=` in it.
     #[must_use]
     #[allow(unsafe_code, reason = "serialized test environment fixture")]
     pub fn set_os(name: OsString, value: Option<&std::ffi::OsStr>) -> Self {
         let previous = std::env::var_os(&name);
-        // SAFETY: callers serialize process environment access.
+        // SAFETY: the caller excludes every thread that uses the environment at
+        // the same time, as the module documentation requires.
         unsafe {
             match value {
                 Some(value) => std::env::set_var(&name, value),
@@ -37,7 +49,7 @@ impl ScopedEnvVar {
 impl Drop for ScopedEnvVar {
     #[allow(unsafe_code, reason = "serialized test environment fixture")]
     fn drop(&mut self) {
-        // SAFETY: callers serialize process environment access.
+        // SAFETY: as in `set_os`.
         unsafe {
             match self.1.take() {
                 Some(value) => std::env::set_var(&self.0, value),
@@ -47,17 +59,15 @@ impl Drop for ScopedEnvVar {
     }
 }
 
-/// A high surrogate without the low one that UTF-16 requires behind it, so the
-/// value has no Unicode form.
+/// A high surrogate, which is invalid UTF-16 without a low one behind it.
 #[cfg(windows)]
 const UNPAIRED_SURROGATE: u16 = 0xd800;
 
-/// A byte that no UTF-8 sequence contains, so the value has no Unicode form.
 #[cfg(not(windows))]
 const NON_UTF8_BYTE: u8 = 0xff;
 
-/// An environment value that is not valid Unicode, so `std::env::var` answers
-/// `VarError::NotUnicode` for a variable that holds it.
+/// Returns a value for which `std::env::var` fails with
+/// `VarError::NotUnicode`.
 #[must_use]
 pub fn non_unicode_value() -> OsString {
     #[cfg(windows)]
@@ -72,24 +82,21 @@ pub fn non_unicode_value() -> OsString {
     }
 }
 
-/// Overrides `STELLAR_AGENT_HOME` for the lifetime of the guard, restoring
-/// the previous value (or clearing the variable if it was unset) on drop.
+/// Points `STELLAR_AGENT_HOME` to a marked directory until it drops.
 ///
-/// # Concurrency
-///
-/// Environment-variable mutation is process-global. Callers MUST serialise
-/// with `#[serial]` (the `serial_test` crate) or an equivalent lock; a
-/// sibling test that reads or sets `STELLAR_AGENT_HOME` concurrently would
-/// race with this guard.
+/// Only an isolated test build of the wallet reads the variable. Drop the guard
+/// before the owner of the directory.
 pub struct StellarAgentHomeGuard {
     previous: Option<OsString>,
 }
 
 impl StellarAgentHomeGuard {
-    /// Sets `STELLAR_AGENT_HOME` to `value` for the duration of the guard.
+    /// Marks `value` with [`mark_sandbox`](crate::sandbox::mark_sandbox), which
+    /// creates it if it is absent, and sets the variable to its canonical path.
     ///
     /// # Panics
-    /// Panics when the fixture directory cannot be marked or resolved.
+    ///
+    /// Panics when the directory cannot be marked or resolved.
     #[must_use]
     #[allow(
         clippy::expect_used,
@@ -104,8 +111,7 @@ impl StellarAgentHomeGuard {
             unsafe_code,
             reason = "test-only process environment override; callers serialise with #[serial]"
         )]
-        // SAFETY: serialised by the caller's #[serial]; mutated only by this
-        // guard and unwound on Drop.
+        // SAFETY: as in `ScopedEnvVar::set_os`.
         unsafe {
             std::env::set_var("STELLAR_AGENT_HOME", value);
         }
@@ -119,8 +125,7 @@ impl Drop for StellarAgentHomeGuard {
             unsafe_code,
             reason = "test-only process environment restore; panic-safe via Drop"
         )]
-        // SAFETY: same as `new`; serialised by the caller's #[serial],
-        // restores pre-guard state regardless of panic.
+        // SAFETY: as in `ScopedEnvVar::set_os`.
         unsafe {
             if let Some(value) = self.previous.take() {
                 std::env::set_var("STELLAR_AGENT_HOME", value);
@@ -131,26 +136,16 @@ impl Drop for StellarAgentHomeGuard {
     }
 }
 
-/// Clears `STELLAR_AGENT_PROFILE` for the lifetime of the guard, restoring the
-/// previous value (or leaving it unset) on drop.
+/// Removes `STELLAR_AGENT_PROFILE` until it drops.
 ///
-/// In-process tests that exercise the "no profile was named" branch resolve
-/// through `resolve_profile_name`, which reads this variable. An exported
-/// value in the shell running `cargo test` would make the resolved name
-/// explicit and turn those tests red for a reason that has nothing to do with
-/// the code under test — the in-process counterpart of the `env_remove` every
-/// subprocess test already applies to its child.
-///
-/// # Concurrency
-///
-/// Environment-variable mutation is process-global. Callers MUST serialise
-/// with `#[serial]` (the `serial_test` crate) or an equivalent lock.
+/// A test of a call without a profile name needs it: a value from the shell that
+/// runs the tests would count as a named profile.
 pub struct ProfileEnvVarGuard {
     previous: Option<OsString>,
 }
 
 impl ProfileEnvVarGuard {
-    /// Removes `STELLAR_AGENT_PROFILE` for the duration of the guard.
+    /// Removes the variable until the returned guard drops.
     #[must_use]
     pub fn cleared() -> Self {
         let previous = std::env::var_os("STELLAR_AGENT_PROFILE");
@@ -158,8 +153,7 @@ impl ProfileEnvVarGuard {
             unsafe_code,
             reason = "test-only process environment override; callers serialise with #[serial]"
         )]
-        // SAFETY: serialised by the caller's #[serial]; mutated only by this
-        // guard and unwound on Drop.
+        // SAFETY: as in `ScopedEnvVar::set_os`.
         unsafe {
             std::env::remove_var("STELLAR_AGENT_PROFILE");
         }
@@ -173,8 +167,7 @@ impl Drop for ProfileEnvVarGuard {
             unsafe_code,
             reason = "test-only process environment restore; panic-safe via Drop"
         )]
-        // SAFETY: same as `cleared`; serialised by the caller's #[serial],
-        // restores pre-guard state regardless of panic.
+        // SAFETY: as in `ScopedEnvVar::set_os`.
         unsafe {
             if let Some(value) = self.previous.take() {
                 std::env::set_var("STELLAR_AGENT_PROFILE", value);

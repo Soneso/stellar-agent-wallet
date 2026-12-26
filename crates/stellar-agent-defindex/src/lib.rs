@@ -3,6 +3,7 @@
 //! A vault's manager can change it between two reads. The callers therefore
 //! inspect it with [`inspection::inspect_vault`] for the policy gate and the
 //! preview, and [`adapter::DefindexVaultAdapter`] reads it again before it signs.
+//! The adapter refuses deposits and withdrawals on mainnet.
 //!
 //! The interface comes from the DeFindex vault contract
 //! (`apps/contracts/vault/src/interface.rs`). That source is GPL-3.0, and none of

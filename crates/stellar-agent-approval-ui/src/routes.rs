@@ -1,4 +1,4 @@
-//! HTTP router and handlers for the approval-inbox server.
+//! Routes and handlers of the approval inbox.
 //!
 //! | Method | Path | Handler | Auth |
 //! |--------|------|---------|------|
@@ -16,12 +16,10 @@
 //! | `GET`  | `/static/revoke.css` | [`revoke_css`] | session cookie |
 //! | `GET`  | `/static/session-bootstrap.js` | [`session_bootstrap_js`] | none |
 //!
-//! The Host / Origin / security-header / body-limit / trace layers are applied
-//! at the router level in [`crate::start_serve`], not here. Session-cookie,
-//! CSRF and session-proof checks happen at the top of each handler (the auth
-//! boundary), never inside [`apply_decision`]. The successful bootstrap
-//! response is the only response that carries the session proof; see
-//! [`crate::auth`] for the session model and its lifetime.
+//! A protected inbox also serves the consent routes of [`crate::presence`].
+//!
+//! Each handler authorizes its request before it calls [`apply_decision`], which
+//! checks no session, CSRF value or proof. [`crate::auth`] describes the session.
 
 use axum::{
     Router,
@@ -50,12 +48,10 @@ use crate::templates::{
 };
 use crate::web;
 
-/// The fixed CSRF nonce `POST /session/activity` binds to; the inbox and
-/// detail pages carry its CSRF value next to the per-approval one.
+/// The nonce that the CSRF value of `POST /session/activity` is bound to.
 pub(crate) const SESSION_ACTIVITY_NONCE: &str = "session-activity";
 
-/// Build the router (without the outer middleware stack, which is applied by
-/// [`crate::start_serve`]).
+/// The inbox routes, without the layers that [`crate::start_serve`] adds.
 pub(crate) fn build_router() -> Router<ServeState> {
     Router::new()
         .route("/bootstrap/{token}", get(bootstrap_get))
@@ -73,17 +69,13 @@ pub(crate) fn build_router() -> Router<ServeState> {
         .route("/static/session-bootstrap.js", get(session_bootstrap_js))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Query
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The query pair that lists expired entries. `web/app.js` sends it.
+/// The query pair that lists expired entries; `web/app.js` sends it.
 const INCLUDE_EXPIRED: &str = "include_expired=1";
-/// The query pair that leaves expired entries out. `web/app.js` sends it.
+/// The query pair that leaves expired entries out; `web/app.js` sends it.
 const EXCLUDE_EXPIRED: &str = "include_expired=0";
 
-/// Whether the inbox page or its poll lists expired entries: the last
-/// [`INCLUDE_EXPIRED`] or [`EXCLUDE_EXPIRED`] of the raw query, else `default`.
+/// Whether the inbox page or its poll lists expired entries: the last of the
+/// two pairs in the raw query decides, else `default`.
 fn inbox_includes_expired(raw_query: Option<&str>, default: bool) -> bool {
     raw_query
         .into_iter()
@@ -96,20 +88,14 @@ fn inbox_includes_expired(raw_query: Option<&str>, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Auth boundary helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A bare `404 Not Found` with no body: the uniform auth-boundary posture.
+/// A `404` without a body, for an absent, malformed, mismatched or expired
+/// session.
 ///
-/// Absent / malformed / mismatched session, and any non-bootstrap request that
-/// fails the session check, collapse to this so no route reveals that a session
-/// concept even exists.
+/// One answer for all four does not tell a prober that a session exists.
 fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// A `403 Forbidden` with a generic JSON body for a failed CSRF check.
 fn csrf_rejected() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -119,12 +105,13 @@ fn csrf_rejected() -> Response {
         .into_response()
 }
 
-/// What the `store_busy` answer tells the owner. It names no store, because a
-/// busy approval store, credential store and policy-state lock share it.
+/// What the `store_busy` answer tells the owner.
+///
+/// It names no store, because a busy approval store, credential store and
+/// policy-state lock share it.
 pub const STORE_BUSY_MESSAGE: &str = "The wallet is busy with another request; try again.";
 
-/// The retriable `503 Service Unavailable` `store_busy` answer of both
-/// approval listeners.
+/// The retriable `503` `store_busy` answer of both approval listeners.
 #[must_use]
 pub fn store_busy() -> Response {
     (
@@ -136,7 +123,6 @@ pub fn store_busy() -> Response {
         .into_response()
 }
 
-/// A `503 Service Unavailable` `store_unavailable` body.
 fn store_unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -146,12 +132,9 @@ fn store_unavailable() -> Response {
         .into_response()
 }
 
-/// Recovers the [`SessionState`] iff the request carries the cookie of a live,
-/// unexpired session.
+/// The live session whose cookie the request carries, or a `404` response.
 ///
-/// Returns the session on success (with its per-run CSRF key), or a `404`
-/// response on an absent / malformed / mismatched cookie or an expired
-/// session. Never records activity.
+/// It records no activity.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection; boxing would only add an allocation on the reject path"
@@ -168,12 +151,12 @@ pub(crate) fn require_session(
     guard.require_session(headers, now).ok_or_else(not_found)
 }
 
-/// Authorizes a state-changing request: the session cookie, then the CSRF
-/// value for `csrf_nonce`, then the session proof, then records the activity.
+/// Authorizes a state-changing request and records its activity.
 ///
-/// Each failure returns its own response: `404` for the session, `403`
-/// `csrf_rejected`, `403` `session_proof_invalid`. A session that expired
-/// between the cookie check and the activity record answers `404` as well.
+/// It checks the session cookie, then the CSRF value of `csrf_nonce`, then the
+/// session proof. The refusals are `404`, `403` `csrf_rejected` and `403`
+/// `session_proof_invalid`. A session that passes these checks but expires
+/// before its activity is recorded answers `404`.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection; boxing would only add an allocation on the reject path"
@@ -198,7 +181,6 @@ pub(crate) fn authorize_mutation(
     }
 }
 
-/// Verifies the per-nonce CSRF header against the session key.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the CSRF rejection; boxing would only add an allocation on the reject path"
@@ -215,10 +197,6 @@ fn require_csrf(session: &SessionState, headers: &HeaderMap, nonce: &str) -> Res
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Snapshot helper (concurrency model: open → read → drop)
-// ─────────────────────────────────────────────────────────────────────────────
-
 enum SnapshotResult {
     Ok {
         /// The entries that await a decision.
@@ -232,9 +210,8 @@ enum SnapshotResult {
     Unavailable,
 }
 
-/// Opens the store, snapshots it, and drops the store (releasing the file
-/// lock) before it splits the entries. Expired entries are left out unless
-/// `include_expired` is set.
+/// Reads the entries of the store and closes it before returning, which releases
+/// its file lock.
 fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> SnapshotResult {
     let store = match open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
         Ok(s) => s,
@@ -266,16 +243,8 @@ fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> Snapsho
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /bootstrap/{token}`: one-time exchange of the bootstrap token for a
-/// session.
-///
-/// The success response sets the session cookie and returns the bootstrap
-/// page, which carries the session proof and navigates to `/inbox` once the
-/// proof is stored. This is the only response that ever carries the proof.
+/// Exchanges the bootstrap token for a session; the answer is the page that
+/// stores the session proof.
 async fn bootstrap_get(State(state): State<ServeState>, Path(token): Path<String>) -> Response {
     let guard = state
         .auth
@@ -284,8 +253,8 @@ async fn bootstrap_get(State(state): State<ServeState>, Path(token): Path<String
     crate::presence::bootstrap_exchange(guard, &token, "/inbox")
 }
 
-/// `GET /inbox`: HTML shell seeded with the current snapshot, or with a notice
-/// when the store cannot be read.
+/// Serves the inbox page with the current entries, or with a notice when the
+/// store cannot be read.
 async fn inbox_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -305,8 +274,8 @@ async fn inbox_get(
                 settled,
                 expired_count,
             } => (pending, settled, expired_count, false),
-            // The page still renders and says so; its poll of /pending.json
-            // fills in the rows once the store opens.
+            // The page says that the list cannot be read. The next poll of
+            // `/pending.json` that succeeds fills in the rows.
             SnapshotResult::Busy | SnapshotResult::Unavailable => (Vec::new(), Vec::new(), 0, true),
         };
     Html(render_inbox_page(
@@ -321,7 +290,6 @@ async fn inbox_get(
     .into_response()
 }
 
-/// `GET /pending.json`: the current snapshot as JSON.
 async fn pending_json(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -352,11 +320,11 @@ async fn pending_json(
     }
 }
 
-/// `GET /approval/{nonce}`: the per-approval detail page.
+/// Serves the detail page of one entry.
 ///
-/// The view and the [`approval_view_digest`] the page carries come from one
-/// store handle, so the digest an approve returns is the digest of the
-/// entry the page rendered.
+/// The view and the [`approval_view_digest`] on the page come from one store
+/// handle. The digest that an approve sends back is therefore the digest of the
+/// entry that the page shows.
 async fn approval_detail_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -396,13 +364,15 @@ async fn approval_detail_get(
         return Html(render_not_found_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
     };
 
-    // An attested entry shows its approval again, so a lost success response
-    // can be recovered.
+    // An attested entry shows its approval again, so the operator can recover a
+    // lost success response.
     let consent = state.ctx.attested_consent_state(&store, &nonce);
     let view_digest = store
         .get(&nonce)
         .and_then(|entry| approval_view_digest(entry, &state.ctx.context.binding()).ok())
         .map(|digest| stellar_agent_core::hex::encode(&digest));
+    // The page offers a revocation only to the operating-system user that owns
+    // the entry.
     let revocation_identity = stellar_agent_core::approval::process_uid_for_attestation()
         .is_ok_and(|uid| {
             stellar_agent_core::approval::load_and_validate_entry(
@@ -478,11 +448,12 @@ async fn revoke_css(State(state): State<ServeState>, headers: HeaderMap) -> Resp
     )
 }
 
-/// `POST /approval/{nonce}/approve`: attest / record consent for the approval.
+/// Attests the entry, or activates the grant of a toolset gate.
 ///
-/// The body is `{"view_digest":"<hex>"}`, the digest the detail page
-/// rendered. A missing, malformed or stale digest refuses with `409`
-/// `approval.presence_changed` and attests nothing.
+/// The body `{"view_digest":"<hex>"}` returns the digest from the detail page.
+/// For an entry that could be approved, a missing, malformed or stale digest
+/// answers `409` `approval.presence_changed` and attests nothing. A protected
+/// inbox refuses this route, because its consent needs a passkey assertion.
 async fn approve_post(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -503,7 +474,6 @@ async fn approve_post(
     outcome_to_response(outcome)
 }
 
-/// `POST /approval/{nonce}/reject`: write a rejection tombstone.
 async fn reject_post(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -523,13 +493,10 @@ async fn reject_post(
     outcome_to_response(outcome)
 }
 
-/// `POST /session/activity`: records operator activity, extending the idle
-/// limit; never the absolute one.
+/// Extends the idle limit of the session, never the absolute limit.
 ///
-/// Requires the cookie, the CSRF value for [`SESSION_ACTIVITY_NONCE`] and the
-/// session proof. Answers `204 No Content`. The browser sends it only on a
-/// trusted user interaction, throttled to once a minute; background polling
-/// never reaches it.
+/// The page sends it only after a user interaction, so background polling does
+/// not keep a session open.
 async fn session_activity_post(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     match authorize_mutation(&state.auth, &headers, SESSION_ACTIVITY_NONCE) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -537,11 +504,7 @@ async fn session_activity_post(State(state): State<ServeState>, headers: HeaderM
     }
 }
 
-/// `GET /static/session-bootstrap.js`: the bootstrap page's script.
-///
-/// Served without a session: the bootstrap page loads it in the same
-/// navigation that sets the cookie, and the bytes are fixed and carry no
-/// secret.
+/// Served without a session: the bytes are fixed and carry no secret.
 async fn session_bootstrap_js() -> Response {
     (
         StatusCode::OK,
@@ -554,8 +517,6 @@ async fn session_bootstrap_js() -> Response {
         .into_response()
 }
 
-/// `GET /static/app-shared.js`: the approval rendering both approval
-/// surfaces share (see [`crate::web::APP_SHARED_JS`]).
 async fn app_shared_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     session_asset(
         &*state.auth,
@@ -565,7 +526,6 @@ async fn app_shared_js(State(state): State<ServeState>, headers: HeaderMap) -> R
     )
 }
 
-/// `GET /static/app.js`: the same-origin browser glue.
 async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     session_asset(
         &*state.auth,
@@ -575,8 +535,8 @@ async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response
     )
 }
 
-/// The answer `status` about an entry whose consent is in the state `consent`:
-/// what the owner does next, or the attestation of a rule proposal.
+/// The answer `status` with what the owner does next, or with the attestation of
+/// a rule proposal.
 fn consent_body(status: &str, consent: ConsentState) -> serde_json::Value {
     match consent {
         ConsentState::NotSettled => json!({ "status": status }),
@@ -587,7 +547,11 @@ fn consent_body(status: &str, consent: ConsentState) -> serde_json::Value {
     }
 }
 
-/// Maps an [`Outcome`] onto the wire JSON response.
+/// The JSON response of an [`Outcome`], shared by both approval listeners.
+///
+/// Status `200` does not mean that the decision took effect: an expired, absent
+/// or already resolved entry also answers it. The caller reads `status` in the
+/// body.
 pub fn outcome_to_response(outcome: Outcome) -> Response {
     let (status, body) = match outcome {
         Outcome::Revocation(view) => (
@@ -638,15 +602,14 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
                 "message": crate::templates::INCONSISTENT_REJECT_MESSAGE,
             }),
         ),
-        // A refused revocation answers `403` `unauthorized`.
         Outcome::Unauthorized => (StatusCode::FORBIDDEN, json!({ "status": "unauthorized" })),
         Outcome::Busy => return store_busy(),
         Outcome::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "retriable": false }),
         ),
-        // A busy policy-state lock or credential store answers like a busy
-        // approval store.
+        // The policy-state lock, the credential store and the pending store of
+        // a consent route share this code when they are busy.
         Outcome::PresenceRefused { code, .. }
             if code == stellar_agent_core::ApprovalFailure::PresencePolicyBusy.code() =>
         {

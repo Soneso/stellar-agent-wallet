@@ -6,22 +6,12 @@ name: vendored-wasm
 # record and, where one exists, its build.rs WASM_PINS row. The manifest,
 # the exception list, and the pins live in .github/scripts/rebuild-vendored-wasm.sh.
 #
-# The check job runs the tree check and the script's self-test on every event.
-# When a change can affect a rebuild, two macOS jobs provide the pinned
-# stellar-cli binaries, and the rebuild job rebuilds every manifest file and
-# compares it byte for byte. The macos-portability job runs the self-test
-# with Bash 3.2 and BSD tools on macOS, with a 60-minute timeout.
-# It runs after check, in parallel with the stellar-cli jobs and rebuild.
-# The rebuild job waits for both stellar-cli jobs.
-# The vendored-wasm job passes every job result to one gate. It requires
-# success from both jobs and the CLI jobs when a rebuild is needed, and
-# skipped from all four otherwise. A tag run requires a rebuild. These
-# runs build both stellar-cli binaries from source. The rebuild reads the
-# install roots from this run's artifacts. No job or step continues on an
-# error, and no step of check, macos-portability, rebuild, or vendored-wasm suppresses a
-# failure. The release's Apple signing and notarization, hashing, cosign
-# signing, provenance, and publication jobs see every failed check of this
-# workflow. Crate publication verifies the successful Release run's evidence.
+# The check job runs on every event and decides whether the change can affect a
+# rebuild. If so, the two stellar-cli jobs, macos-portability, and rebuild must
+# all succeed; otherwise all four must be skipped. The vendored-wasm job enforces
+# this. A tag run always rebuilds and builds both stellar-cli binaries from
+# source. No job or step continues on an error, so release.yml, which calls
+# this workflow, sees every failed check.
 #
 # A newer push to a pull request cancels that pull request's older run. Every
 # main, tag, scheduled, and dispatched run has a concurrency group of its own.
@@ -101,7 +91,8 @@ jobs:
       CLI_COMMIT: 28484880988199233a7e8e87c97cb12dac323cb3
       HOST_RUSTC: 1.94.0
       VERSION_LINE: stellar 25.2.0
-      # Bumped whenever the build steps of this job change.
+      # Raise this when the build steps of this job change. The cache key holds
+      # it, so an older binary is then not restored.
       RECIPE_REVISION: '1'
     steps:
       - name: Install the host toolchain
@@ -178,7 +169,8 @@ jobs:
       CLI_COMMIT: c0f4d0da891bbf214c08b8c5035ae6db80e9a3bd
       HOST_RUSTC: 1.98.0
       VERSION_LINE: stellar 28.1.0 (c0f4d0da891bbf214c08b8c5035ae6db80e9a3bd)
-      # Bumped whenever the build steps of this job change.
+      # Raise this when the build steps of this job change. The cache key holds
+      # it, so an older binary is then not restored.
       RECIPE_REVISION: '1'
     steps:
       - name: Install the host toolchain
@@ -233,8 +225,7 @@ jobs:
           path: ${{ runner.temp }}/stellar-cli-28
           key: ${{ steps.key.outputs.key }}
 
-  # The rebuild script's Bash 3.2 and BSD self-test runs on macOS after check,
-  # in parallel with the stellar-cli jobs and rebuild. Rebuild waits for both CLI jobs.
+  # Contributors run the rebuild script on macOS, whose /bin/bash is Bash 3.2.
   macos-portability:
     name: macOS portability (Bash 3.2, BSD tools)
     needs: check
@@ -245,7 +236,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # /bin/bash selects the runner's Bash 3.2.
       - name: Self-test (bash 3.2, BSD tools)
         run: /bin/bash .github/scripts/test-rebuild-vendored-wasm.sh
 

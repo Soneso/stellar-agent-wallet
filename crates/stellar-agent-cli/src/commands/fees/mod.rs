@@ -1,18 +1,15 @@
-//! Fee-related CLI subcommands.
+//! `stellar-agent fees`.
 
 mod stats;
 
 use clap::{Args, Subcommand};
 
-/// `stellar-agent fees ...` command group.
 #[derive(Debug, Args)]
 pub(crate) struct FeesArgs {
-    /// Fee subcommand.
     #[command(subcommand)]
     command: FeesSubcommand,
 }
 
-/// Fee subcommands.
 #[derive(Debug, Subcommand)]
 enum FeesSubcommand {
     /// Show recent transaction fees.
@@ -23,7 +20,6 @@ enum FeesSubcommand {
     Stats(stats::FeesStatsArgs),
 }
 
-/// Dispatches the fee command group.
 pub(crate) async fn run(args: &FeesArgs) -> i32 {
     match &args.command {
         FeesSubcommand::Stats(stats_args) => stats::run(stats_args).await,
@@ -31,13 +27,9 @@ pub(crate) async fn run(args: &FeesArgs) -> i32 {
 }
 
 impl FeesArgs {
-    /// The profile name that `--profile` supplies.
-    ///
-    /// The startup advisory consumes this. `None` means that the option is
-    /// absent. [`resolve_profile_name`](crate::common::resolve_profile_name) then
-    /// falls through to `STELLAR_AGENT_PROFILE`, as the subcommand does, and
-    /// after it to `"default"`. The subcommand does not fall back to `"default"`:
-    /// without a name it loads no profile.
+    /// The value of `--profile`. When it is absent, `fees stats` and the startup advisory both use
+    /// `STELLAR_AGENT_PROFILE`. Without that, `fees stats` uses no profile, but the advisory scans
+    /// `"default"`.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             FeesSubcommand::Stats(a) => a.profile.as_deref(),

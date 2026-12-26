@@ -1,56 +1,7 @@
-//! `stellar-agent approve list`: enumerate pending approvals.
+//! `approve list`: shows the pending approvals without a key and without a network call.
 //!
-//! Opens the profile-scoped pending-approvals store read-only and renders a
-//! snapshot of every entry via [`stellar_agent_core::approval::PendingApprovalView`].
-//! No keyring access and no network calls: this command only reads the
-//! on-disk store.
-//!
-//! # Output (JSON envelope, default)
-//!
-//! `data` carries `pending` (non-tombstone entries), `resolved` (`Consumed`
-//! and `Rejected` tombstones, each keeping its `kind_name`), and
-//! `expired_count` (expired entries in the snapshot), alongside `profile`
-//! when a saved profile matches:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "pending": [ /* PendingApprovalView, non-tombstone entries */ ],
-//!     "resolved": [ /* PendingApprovalView, Consumed and Rejected tombstones */ ],
-//!     "expired_count": 1
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Output (`--output table`)
-//!
-//! One row per entry: nonce, kind, a one-line wallet-controlled summary, and
-//! an expiry column showing `(expires in <duration>)` for live entries or
-//! `(expired)` for expired entries. Tombstone entries appear in a separate
-//! section headed `Resolved`. When expired entries are omitted, a trailing
-//! note reports how many were hidden and points to `approve gc`. Every
-//! rendered field is passed through [`escape_for_terminal`]: summary values
-//! are decoded from an agent-built envelope and must not be trusted with raw
-//! terminal output.
-//!
-//! # `--include-expired`
-//!
-//! By default, expired entries are omitted from `pending` and `resolved`
-//! (they no longer grant approval and only remain on disk until the next
-//! `approve gc`). `expired_count` always reports the number of expired entries
-//! in the snapshot, regardless of this flag, so the operator can tell whether
-//! a `gc` is due even when expired entries are hidden. With `--include-expired`,
-//! `--output table` shows those entries as `(expired)` and omits the hidden
-//! entries note.
-//!
-//! # Exit codes
-//!
-//! - `0` on success (zero or more pending entries, including an empty list).
-//! - `1` when the store cannot be opened (I/O error, locked, no approval dir)
-//!   or the output cannot be written.
+//! Expired entries stay in the file until `approve gc`. The list hides them by default and still
+//! counts them in `expired_count`.
 
 use clap::Args;
 use serde::Serialize;
@@ -65,7 +16,6 @@ use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name
 use crate::common::help;
 use crate::common::render::{escape_for_terminal, print_success, print_table_error, render_json};
 
-/// Arguments for `stellar-agent approve list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ListArgs {
@@ -80,28 +30,19 @@ pub(super) struct ListArgs {
     include_expired: bool,
 }
 
-/// Success payload for the `approve list` JSON envelope.
-///
-/// Carries `pending` (non-tombstone entries), `resolved` (`Consumed` and
-/// `Rejected` tombstones, each keeping its `kind_name`), and `expired_count`
-/// (expired entries in the snapshot), plus `profile` when a saved profile
-/// matches.
 #[derive(Debug, Serialize)]
 struct ListData {
-    /// Saved profile the snapshot was taken from; absent when the name
-    /// resolves to no saved profile.
+    /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// Non-tombstone pending entries, filtered per `--include-expired`.
+    /// Entries that are neither consumed nor rejected.
     pending: Vec<PendingApprovalView>,
-    /// Tombstone entries (`Consumed` and `Rejected`), filtered per `--include-expired`.
+    /// Consumed and rejected entries.
     resolved: Vec<PendingApprovalView>,
-    /// Count of expired entries in the snapshot, independent of the filter.
+    /// Counts the hidden entries too.
     expired_count: usize,
 }
 
-/// Returns `true` when `view` is a terminal tombstone rather than an entry
-/// awaiting a decision.
 fn is_tombstone(view: &PendingApprovalView) -> bool {
     matches!(
         view.summary,
@@ -109,14 +50,6 @@ fn is_tombstone(view: &PendingApprovalView) -> bool {
     )
 }
 
-/// Runs `stellar-agent approve list`.
-///
-/// Returns `0` on success, `1` if the store cannot be opened or the output
-/// cannot be written.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) async fn run(args: ListArgs) -> i32 {
     let profile_name = match store_profile_name(args.profile.as_deref()) {
         Ok(name) => name,
@@ -165,15 +98,8 @@ pub(super) async fn run(args: ListArgs) -> i32 {
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Rendering
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Renders the pending rows, the resolved section, and the note about hidden
-/// expired entries.
-///
-/// `store_name` names the store that was read. The command in the note needs
-/// it also when no saved profile has that name and `data.profile` is absent.
+/// `store_name` names the store that was read. The command in the note needs it
+/// also when no saved profile has that name and `data.profile` is absent.
 fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired: bool) -> String {
     let mut lines = Vec::new();
     if data.pending.is_empty() {
@@ -213,16 +139,11 @@ fn print_error(err: &WalletError, format: OutputFormat) {
     }
 }
 
-/// Renders one `--output table` row: nonce, kind, one-line summary, expiry.
+/// Renders one table row.
 ///
-/// Live entries show `(expires in <duration>)` relative to `now_ms`, the same
-/// snapshot timestamp used to compute `view.expired`. Expired entries show
-/// `(expired)`.
-///
-/// Every interpolated field passes through [`escape_for_terminal`] before
-/// being written: the summary values are decoded from an agent-built
-/// envelope and the reason comes from the policy, so neither may reach the
-/// terminal unsanitised.
+/// Every stored text passes through [`escape_for_terminal`]. Summary values are untrusted request
+/// data and the reason comes from the policy, so neither may control the terminal.
+/// `now_ms` must be the time of the snapshot, or the row can contradict `view.expired`.
 fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
     let nonce = escape_for_terminal(&view.approval_nonce);
     let kind = escape_for_terminal(view.kind_name);
@@ -243,17 +164,15 @@ fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
     format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}  {expiry}")
 }
 
-/// Width of the kind column in `--output table` rows. Every approval kind
-/// name is shorter (the longest has 22 characters), so the summaries line up.
+/// Width of the kind column, in characters. It is wider than the longest kind name (22).
 const KIND_COLUMN_WIDTH: usize = 24;
 
-/// The base-account note of a muxed destination, or nothing without one.
 fn base_account_note(base: Option<&str>) -> String {
     base.map(|base| format!(" (base account {base})"))
         .unwrap_or_default()
 }
 
-/// Renders a one-line, non-secret summary for a [`PendingApprovalView`].
+/// Renders the summary of one entry. The caller escapes the result.
 fn render_summary_line(view: &PendingApprovalView) -> String {
     match &view.summary {
         ApprovalSummaryView::Payment {
@@ -349,7 +268,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         ApprovalSummaryView::Rejected { original_kind_name } => {
             format!("rejected ({original_kind_name})")
         }
-        // An x402 tombstone identifies the payment with a network-specific digest.
+        // The digest of an x402 payment is no transaction hash.
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
@@ -357,8 +276,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } if original_kind_name == "X402Payment" => format!(
             "spent ({original_kind_name}), payment digest {tx_hash_redacted}, outcome {outcome}"
         ),
-        // A rule-proposal tombstone holds the proposal digest the operator
-        // attested, written before the install sends anything.
+        // Written before the install sends anything, so there is no transaction hash.
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
@@ -380,15 +298,10 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             tx_hash_redacted,
             outcome,
         } => format!("spent ({original_kind_name}) on {tx_hash_redacted}, outcome {outcome}"),
-        // Any other summary variant renders the entry's own kind name.
         _ => format!("({} entry)", view.kind_name),
     }
 }
 
-/// Formats the remaining time until `expires_at_unix_ms`, relative to
-/// `reference_unix_ms`, as a compact `"<n>m<n>s"` / `"<n>s"` string.
-///
-/// `reference_unix_ms` is the snapshot timestamp passed by [`render_pending_row`].
 fn format_expires_in(expires_at_unix_ms: u64, reference_unix_ms: u64) -> String {
     let remaining_ms = expires_at_unix_ms.saturating_sub(reference_unix_ms);
     let total_secs = remaining_ms / 1_000;
@@ -400,10 +313,6 @@ fn format_expires_in(expires_at_unix_ms: u64, reference_unix_ms: u64) -> String 
         format!("{seconds}s")
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

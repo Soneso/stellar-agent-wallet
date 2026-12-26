@@ -1,4 +1,4 @@
-//! Revocation of existing authenticated approval records by inbox nonce.
+//! `approve revoke` and the revocations of the inbox, on the durable approval records.
 
 use clap::Args;
 use stellar_agent_approval_ui::decision::{RevocationAccess, RevocationFailure, RevocationView};
@@ -24,7 +24,6 @@ use crate::common::profile_access::{load_profile_reconciled, profile_access_enve
 use crate::common::render::{escape_for_terminal, print_error, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `approve revoke`.
 #[derive(Debug, Args)]
 pub(crate) struct RevokeArgs {
     #[arg(long, value_name = "NONCE", allow_hyphen_values = true, help = help::APPROVAL_ID)]
@@ -35,7 +34,6 @@ pub(crate) struct RevokeArgs {
     pub(crate) output: OutputFormat,
 }
 
-/// Projects a durable record into the view the command and the inbox report.
 fn project(view: &ApprovalView) -> RevocationView {
     let record = &view.record;
     RevocationView {
@@ -70,8 +68,7 @@ fn store_failure(error: &WindowStoreError) -> RevocationFailure {
     )
 }
 
-/// The answer for a committed revocation whose audit row neither the log nor
-/// the outbox takes: the code and the message of `error`.
+/// The answer for a committed revocation whose row neither the log nor the outbox takes.
 fn unrecorded_failure(error: &WalletError) -> RevocationFailure {
     failure(
         error.code(),
@@ -86,16 +83,15 @@ fn unrecorded_failure(error: &WalletError) -> RevocationFailure {
 trait RevocationCalls {
     fn lookup(&mut self, nonce: &str) -> Result<ApprovalView, RevocationFailure>;
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure>;
-    /// Appends the revocation row and returns where it went.
     fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError>;
-    /// Releases the consent evidence of the committed revoked `record`.
+    /// Releases the consent evidence of a record whose revocation is committed.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError>;
 }
 
-/// Whether `record`, which reached the inbox gate as a pending record, holds
-/// no consent and is closed at most by the end of its waiting window. The
-/// inspection closes an unconsented record at its waiting expiry, and an
-/// operation closure at the operation's own time.
+/// Whether a record that was live when the inbox admitted the request has only expired since.
+///
+/// An expiry closes a record at its waiting expiry. Any other closing time comes from its
+/// operation, so the inbox must refuse.
 fn expired_while_admitted(record: &WireApproval) -> bool {
     record.consent.is_none()
         && record
@@ -103,18 +99,16 @@ fn expired_while_admitted(record: &WireApproval) -> bool {
             .is_none_or(|at| at == record.waiting_expires_at_ms)
 }
 
-/// Revokes the record `nonce` names, then appends its audit row, then releases
-/// its evidence.
+/// Revokes the record that `nonce` names, then appends its audit row, then releases its evidence.
 ///
-/// The revocation takes effect first because it only takes authority away: a
-/// process that holds the audit log cannot stop it. A failed append leaves the
-/// record revoked, and a second run returns its view without another row.
+/// The revocation comes first because it only takes authority away, so a process that holds the
+/// audit log cannot stop it. A failed append leaves the record revoked without a row, and a second
+/// run adds none.
 ///
 /// # Errors
 ///
-/// The lookup and store refusals, `approval.denied` for a record the inbox
-/// cannot revoke, and the code of a refused append with a message that states
-/// the committed revocation.
+/// The lookup and store refusals, `approval.denied` for a record that the inbox cannot revoke, and
+/// the code of a refused append. The message of the last one says that the record is revoked.
 fn revoke_with(
     calls: &mut impl RevocationCalls,
     nonce: &str,
@@ -123,20 +117,16 @@ fn revoke_with(
 ) -> Result<RevocationView, RevocationFailure> {
     let before = calls.lookup(nonce)?;
     let view = project(&before);
-    // A pending record is revoked at any time: a receipt verified before its
-    // waiting expiry can still commit consent until a revocation. A consumed
-    // record is revoked inside its window whatever the state of its
-    // operation, so every later mint under it refuses. A revoked record, and
-    // a consumed one whose window ended, return their view without a write.
+    // A pending record is revoked at any time, because a receipt verified before its expiry could
+    // still commit consent. A consumed one is revoked while its window is open, so that every later
+    // mint under it refuses. Otherwise there is nothing left to stop and nothing is written.
     if before.record.state == ApprovalState::Revoked
         || (before.record.state != ApprovalState::Pending && before.expired)
     {
         return Ok(view);
     }
-    // Inbox authority covers only live, unconsented pending durable records.
-    // The inbox admitted the request on a live record, so a waiting expiry
-    // that passes before this lookup still revokes; consent, a consumption,
-    // or an operation closure still refuses.
+    // The inbox may revoke only a live record without consent. One that expired after the inbox
+    // admitted the request still counts.
     if origin != Surface::Cli
         && !view.permits_inbox_revocation()
         && !expired_while_admitted(&before.record)
@@ -149,7 +139,7 @@ fn revoke_with(
     let after = calls.revoke(before.record.id)?;
     let mut view = project(&after);
     if after.record.state == ApprovalState::Revoked {
-        // The row names the authenticated record's kind on every surface.
+        // The kind comes from the authenticated record, not from the inbox entry.
         let outcome = calls
             .append(AuditEntry::new_approval_revoked(
                 before.record.kind.kind_name(),
@@ -162,7 +152,7 @@ fn revoke_with(
         if outcome == OperatorRowOutcome::Queued {
             view.audit_row = Some(outcome.label());
         }
-        // The committed revocation stands whether or not its evidence leaves.
+        // The committed revocation stands even when its evidence stays.
         if let Err(error) = calls.release(&after.record) {
             tracing::warn!(
                 code = error.code(),
@@ -173,7 +163,7 @@ fn revoke_with(
     Ok(view)
 }
 
-/// The facade performs no operation transition during revocation.
+/// A revocation moves no operation, so an operation row here would be a defect.
 struct NoOperationRows;
 impl OperationAudit for NoOperationRows {
     fn append(&mut self, _: AuditEntry) -> Result<(), String> {
@@ -184,7 +174,7 @@ impl OperationAudit for NoOperationRows {
 pub(super) struct DurableRevocations {
     store: PersistedWindowStore,
     profile: Profile,
-    /// The inbox's sink of one decision; `None` in `approve revoke`.
+    /// The sink of one inbox decision, or `None` in `approve revoke`.
     row_sink: Option<OperatorRowSinkSource>,
     name: String,
 }
@@ -227,8 +217,7 @@ impl RevocationCalls for &DurableRevocations {
         append_operator_row(&sink, &self.name, entry)
     }
 
-    /// Releases `record`'s evidence, then sweeps every other retained ended
-    /// record the same outbox still holds.
+    /// Also sweeps the evidence of every other ended record.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError> {
         let name = profile_name_for_approval(&self.profile);
         if !delivery_enforced(&name, record.kind) {
@@ -270,8 +259,8 @@ impl RevocationAccess for DurableRevocations {
     }
 }
 
-/// The durable calls of a request that holds the exclusive policy-state
-/// guard `lock`: the write runs under it and takes no lock.
+/// Revocation calls for a caller that already holds the policy-state lock. The write uses that
+/// lock. Taking it again would block.
 struct HeldRevocations<'a> {
     inner: &'a DurableRevocations,
     lock: &'a WindowStoreLock,
@@ -297,15 +286,12 @@ impl RevocationCalls for HeldRevocations<'_> {
         RevocationCalls::append(&mut self.inner, entry)
     }
 
-    /// The caller still holds the window guard, so release waits for the
-    /// next admission, recovery or revocation sweep.
+    /// Leaves the evidence for a later sweep, because the caller still holds the window lock.
     fn release(&mut self, _: &WireApproval) -> Result<(), WalletError> {
         Ok(())
     }
 }
 
-/// Renders the view as one `name: value` line per field; an absent time prints
-/// `none`, and `audit_row` has a line only when it is present.
 fn render_view(view: &RevocationView) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
     let mut fields = vec![
@@ -333,8 +319,6 @@ fn render_view(view: &RevocationView) -> String {
         .join("\n")
 }
 
-/// Prints the view or the refusal in the selected format and returns the exit
-/// code.
 fn print_result(result: Result<RevocationView, RevocationFailure>, output: OutputFormat) -> i32 {
     match result {
         Ok(view) => print_success(&mut std::io::stdout(), view, output, |view| {
@@ -347,10 +331,7 @@ fn print_result(result: Result<RevocationView, RevocationFailure>, output: Outpu
     }
 }
 
-/// Revokes an existing durable approval in the selected profile.
-///
-/// Returns zero for a view, including no-ops, and one for a refusal or for
-/// output that cannot be written.
+/// Revokes a durable approval. Returns `0` for a view, also when nothing changed.
 pub(crate) fn run(args: &RevokeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {

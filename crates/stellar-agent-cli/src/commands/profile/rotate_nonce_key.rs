@@ -1,25 +1,5 @@
-//! `stellar-agent profile rotate-nonce-key <name>`: rotate the HMAC nonce key.
-//!
-//! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
-//! and atomically replaces the keyring entry for the named profile's
-//! `mcp_nonce_key_alias`.
-//!
-//! # Output
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": { "profile": "default", "rotated": true },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded or the keyring
-//! operation fails.
+//! `profile rotate-nonce-key`: replaces the key that authenticates commit
+//! nonces, so that no nonce issued before can still commit.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -39,7 +19,6 @@ use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::prepare_key_rotation;
 use super::profile_target;
 
-/// Arguments for `stellar-agent profile rotate-nonce-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
@@ -52,38 +31,21 @@ pub(crate) struct RotateNonceKeyArgs {
 }
 
 impl RotateNonceKeyArgs {
-    /// Returns the resolved profile name.
     pub(super) fn profile_name(&self) -> &str {
         profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `rotate-nonce-key` envelope.
 #[derive(Debug, Serialize)]
 struct RotateNonceKeyData {
-    /// Name of the profile whose nonce key was rotated.
     profile: String,
-    /// Always `true` on success.
     rotated: bool,
 }
 
-/// Runs `stellar-agent profile rotate-nonce-key <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(crate) fn run(args: &RotateNonceKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initializer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initializer over a mock keyring store.
 fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateNonceKeyArgs,
     load_profile: LoadProfile,
@@ -125,10 +87,10 @@ where
     }
 }
 
-/// Writes a new nonce key at the coordinate of `profile` and records it in
-/// the audit log under `tool`.
+/// Writes a new nonce key and records it in the audit log under `tool`.
 ///
-/// Nonces minted under a key it replaces no longer verify.
+/// Open the keyring store first. The audit row is best effort, so `Ok` proves
+/// the key write alone.
 pub(super) fn write_nonce_key(
     profile: &Profile,
     profile_name: &str,
@@ -146,10 +108,6 @@ pub(super) fn write_nonce_key(
     );
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

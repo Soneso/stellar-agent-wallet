@@ -1,27 +1,4 @@
-//! SEP-10 JWT session holder with decoded claim accessors.
-//!
-//! [`Sep10Session`] holds the decoded claims from a server-issued JWT. Parsing
-//! is intentionally minimal: the crate hand-rolls JWT segment splitting +
-//! base64-url decode + `serde_json` claim extraction WITHOUT signature
-//! verification.
-//!
-//! # No JWT signature verification
-//!
-//! The JWT is issued by the SEP-10 server over HTTPS. The client trusts the JWT
-//! issuer via TLS: the server's TLS certificate authenticates the connection.
-//! Signature verification inside the client would require the server's HS256 /
-//! RS256 key to be known to the client, which contradicts the spec's design
-//! (SEP-10 v3.4.1).
-//!
-//! # `sub` claim format
-//!
-//! The `sub` claim has three possible formats (SEP-10 v3.4.1):
-//! 1. Plain G-key: `"G...WXYZ"`, accessed via [`Sep10Session::account_id`].
-//! 2. G-key with memo: `"G...WXYZ:17509749319012223907"`, where
-//!    [`Sep10Session::account_id`] returns the G-key prefix and the `:MEMO`
-//!    suffix is validated as a `u64` in [`Sep10Session::parse`].
-//! 3. Muxed M-key: `"M..."`, accessed via [`Sep10Session::account_id`] directly
-//!    (full muxed strkey).
+//! The token that a SEP-10 server issues, with its claims.
 
 use base64::{
     Engine as _, alphabet,
@@ -33,44 +10,31 @@ use stellar_agent_network::redact::quote_server_text;
 
 use crate::error::Sep10Error;
 
-/// Base64 URL-safe no-padding engine for JWT segment decoding.
-///
-/// JWT uses URL-safe base64 without padding per RFC 7519 §2.
 static BASE64_URL_NO_PAD: GeneralPurpose = GeneralPurpose::new(&alphabet::URL_SAFE, NO_PAD);
 
-/// A parsed and decoded SEP-10 JWT session.
+/// A SEP-10 token and its decoded claims.
 ///
-/// Constructed via [`Sep10Session::parse`]. Fields reflect the decoded JWT
-/// claims as specified in SEP-10 v3.4.1. The raw JWT string is retained so
-/// callers can forward it to downstream anchors.
+/// `Debug` shows at most the first and last eight characters of `jwt`.
 #[derive(Clone)]
 pub struct Sep10Session {
-    /// The raw JWT string, retained for forwarding to downstream anchor
-    /// endpoints that require bearer-token authentication.
+    /// The token as received. Whoever holds it can act as the account at this
+    /// service until it expires.
     pub jwt: String,
 
-    /// The `sub` (subject) claim, identifying the authenticated Stellar account.
-    ///
-    /// Format per SEP-10 v3.4.1:
-    /// - Plain G-key: `"G..."`
-    /// - G-key with memo: `"G...:17509749319012223907"`
-    /// - Muxed M-key: `"M..."`
-    ///
-    /// Use [`Sep10Session::account_id`] to extract the account portion.
+    /// The authenticated account. SEP-10 allows `G...`, `G...:<memo>`, and `M...`.
+    /// [`Sep10Session::parse`] checks only that a memo after `:` is a `u64`.
     pub sub: String,
 
-    /// The `iss` (issuer) claim: URI identifying the SEP-10 server.
+    /// The issuer that the token names. It is not compared with the server.
     pub iss: String,
 
-    /// The `iat` (issued-at) claim: Unix timestamp of JWT issuance.
+    /// Time of issue in Unix seconds.
     pub iat: u64,
 
-    /// The `exp` (expiration) claim: Unix timestamp after which the JWT
-    /// must not be accepted.
+    /// Expiry in Unix seconds.
     pub exp: u64,
 
-    /// The `client_domain` claim, present if the challenge included a
-    /// `client_domain` ManageData operation.
+    /// The client domain that the token names, if any.
     pub client_domain: Option<String>,
 }
 
@@ -88,8 +52,8 @@ impl std::fmt::Debug for Sep10Session {
 }
 
 fn redact_jwt_for_debug(jwt: &str) -> String {
-    // chars()-based slicing so that Debug never panics on non-ASCII JWT values.
-    // A JWT with ≤ 16 chars cannot yield a meaningful first-8-last-8 redaction.
+    // Sixteen characters or fewer would show the whole token. Counting characters
+    // avoids a cut inside a multi-byte one.
     let char_count = jwt.chars().count();
     if char_count <= 16 {
         return "<redacted>".to_owned();
@@ -106,28 +70,18 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
     format!("{first}...{last}")
 }
 
-/// The longest token, in bytes, that [`Sep10Session::parse`] accepts.
-///
-/// A SEP-10 token carries a handful of short claims; the bound keeps a
-/// server-chosen token from growing without limit on its way into a tool
-/// result.
+/// The longest accepted token in bytes. A SEP-10 token has a few short claims,
+/// and the server must not choose the size of a tool result.
 const MAX_JWT_BYTES: usize = 8192;
 
-/// The detail of a token that is not in compact JWT form.
 const NOT_A_COMPACT_JWT: &str = "token answer is not a compact JWT";
 
-/// Whether `segment` holds only base64url characters (`A-Z`, `a-z`, `0-9`,
-/// `-`, `_`), the alphabet of a compact JWT segment.
 fn is_base64url_segment(segment: &str) -> bool {
     segment
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Internal serde struct for JWT payload claim extraction.
-///
-/// All fields are `Option` except `sub`, `iss`, `iat`, `exp` which are
-/// required by SEP-10 v3.4.1.
 #[derive(Debug, Deserialize)]
 struct JwtClaims {
     sub: String,
@@ -138,70 +92,31 @@ struct JwtClaims {
 }
 
 impl Sep10Session {
-    /// Parses a SEP-10 JWT and decodes its claims.
+    /// Parses a token in compact JWT form and decodes its claims.
     ///
-    /// Splits the JWT on `'.'`, base64-url-decodes the middle (payload) segment,
-    /// and extracts `sub`, `iss`, `iat`, `exp`, and optional `client_domain`
-    /// claims via `serde_json`.
+    /// The signature is not verified, because SEP-10 gives the client no key for it.
+    /// The claims are as trustworthy as the TLS connection that delivered the token,
+    /// so `jwt` must come directly from the SEP-10 server. The expiry is not checked
+    /// either: see [`Sep10Session::is_expired`].
     ///
-    /// Does NOT verify the JWT signature. The trust model assumes the JWT was
-    /// received over a TLS-authenticated connection from the SEP-10 server:
-    /// the server's TLS certificate authenticates the channel, and the JWT
-    /// content is trusted because the channel is trusted. This method must not
-    /// be called with JWTs obtained from any source that is not a direct
-    /// TLS-authenticated SEP-10 server response.
-    ///
-    /// The token must be in compact form: at most 8192 bytes, a
-    /// non-empty header and payload segment, and only base64url characters in
-    /// every segment. The stored token therefore holds only those characters
-    /// and the two dots.
+    /// The accepted token holds only base64url characters and two dots, so it is
+    /// safe in a header or a terminal.
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::JwtParseError`] with the detail `token answer is not a
-    ///   compact JWT` if the token is longer than 8192 bytes, has an
-    ///   empty header or payload segment, or has a character outside the
-    ///   base64url alphabet in any segment.
-    /// - [`Sep10Error::JwtParseError`] if the JWT does not have exactly 3
-    ///   base64-separated segments (header.payload.signature).
-    /// - [`Sep10Error::JwtParseError`] if the payload segment cannot be
-    ///   base64-url-decoded.
-    /// - [`Sep10Error::JwtParseError`] if the payload is not valid UTF-8 JSON.
-    /// - [`Sep10Error::JwtParseError`] if required claims (`sub`, `iss`, `iat`,
-    ///   `exp`) are missing or have wrong types.
-    /// - [`Sep10Error::JwtParseError`] if the `sub` claim contains a `:`
-    ///   separator but the portion after it is not a valid `u64` memo.
+    /// Returns [`Sep10Error::JwtParseError`] if the token
     ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep10::Sep10Session;
-    ///
-    /// // Construct a minimal valid JWT (header.payload.signature).
-    /// let payload_json = r#"{"sub":"GABCDEFG","iss":"https://example.com","iat":1000,"exp":2000}"#;
-    /// use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    /// let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    /// let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
-    /// let jwt = format!("{}.{}.fakesignature", header_b64, payload_b64);
-    ///
-    /// let session = Sep10Session::parse(&jwt).unwrap();
-    /// assert_eq!(session.sub, "GABCDEFG");
-    /// assert_eq!(session.iss, "https://example.com");
-    /// assert_eq!(session.exp, 2000);
-    /// assert!(!session.is_expired(1500));
-    /// assert!(session.is_expired(2001));
-    /// ```
+    /// - is longer than 8192 bytes, does not have three segments, or has a
+    ///   character outside base64url
+    /// - has an empty header, or a payload that is not base64url JSON with `sub`,
+    ///   `iss`, `iat`, and `exp`
+    /// - has a `sub` with a `:` that no `u64` memo follows
     pub fn parse(jwt: &str) -> Result<Self, Sep10Error> {
         if jwt.len() > MAX_JWT_BYTES {
             return Err(Sep10Error::JwtParseError {
                 detail: NOT_A_COMPACT_JWT.to_owned(),
             });
         }
-        // Split into exactly 3 segments: header.payload.signature.
         let parts: Vec<&str> = jwt.splitn(4, '.').collect();
         if parts.len() != 3 {
             return Err(Sep10Error::JwtParseError {
@@ -211,8 +126,7 @@ impl Sep10Session {
                 ),
             });
         }
-        // The signature segment may be empty (an unsecured JWT); the header
-        // and the payload may not.
+        // The signature may be empty, because nothing here relies on it.
         if parts[0].is_empty()
             || parts[1].is_empty()
             || !parts.iter().all(|segment| is_base64url_segment(segment))
@@ -223,7 +137,6 @@ impl Sep10Session {
         }
         let payload_b64 = parts[1];
 
-        // Base64-url decode the payload segment.
         let payload_bytes =
             BASE64_URL_NO_PAD
                 .decode(payload_b64)
@@ -231,16 +144,12 @@ impl Sep10Session {
                     detail: format!("JWT payload base64-url decode failed: {e}"),
                 })?;
 
-        // Parse the JSON payload into JwtClaims.
         let claims: JwtClaims =
             serde_json::from_slice(&payload_bytes).map_err(|e| Sep10Error::JwtParseError {
                 detail: format!("JWT payload {}", describe_json_error(&e)),
             })?;
 
-        // Validate the `sub` claim format.
-        // When `sub` contains a `:` separator the portion after it must be a
-        // valid `u64` memo. Silent `None` from a malformed memo would
-        // mis-bind the session to the wrong account.
+        // A malformed memo would leave it unclear which user the token is for.
         if let Some(colon_idx) = claims.sub.find(':') {
             let memo_str = &claims.sub[colon_idx + 1..];
             memo_str
@@ -263,88 +172,25 @@ impl Sep10Session {
         })
     }
 
-    /// Returns `true` if the session has expired at `now_unix`.
+    /// Returns whether the token has expired at `now_unix`, in Unix seconds.
     ///
-    /// Per RFC 7519 §4.1.4: the JWT must not be accepted on or after the `exp`
-    /// time. Returns `true` when `now_unix >= self.exp`.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep10::Sep10Session;
-    ///
-    /// let payload = r#"{"sub":"GABC","iss":"https://example.com","iat":1000,"exp":2000}"#;
-    /// use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    /// let header = URL_SAFE_NO_PAD.encode("{}");
-    /// let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
-    /// let jwt = format!("{}.{}.sig", header, payload_b64);
-    /// let session = Sep10Session::parse(&jwt).unwrap();
-    ///
-    /// assert!(!session.is_expired(1999));
-    /// assert!(session.is_expired(2000));
-    /// assert!(session.is_expired(9999));
-    /// ```
+    /// The token is no longer valid at the `exp` time itself.
     #[must_use]
     pub fn is_expired(&self, now_unix: u64) -> bool {
         now_unix >= self.exp
     }
 
-    /// Returns the Stellar account identifier from the `sub` claim.
+    /// Returns the account of the `sub` claim without its memo.
     ///
-    /// Handles all three `sub` formats from SEP-10 v3.4.1:
-    ///
-    /// - Plain G-key (`"G..."`): returns the full `sub`.
-    /// - G-key with memo (`"G...:17509749319012223907"`): returns the G-key
-    ///   prefix (before the first `:`).
-    /// - Muxed M-key (`"M..."`): returns the full `sub` (M-keys encode the
-    ///   memo in the strkey itself; there is no `:` separator).
-    ///
-    /// The returned account is the server-issued `sub` claim. It is validated
-    /// only for memo format (`:` separator); strict strkey validation is
-    /// intentionally not applied here, matching the TLS-trust model for JWT
-    /// parsing (see [`Sep10Session::parse`]).
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep10::Sep10Session;
-    /// use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    ///
-    /// // Plain G-key
-    /// let p = r#"{"sub":"GABC","iss":"https://x.com","iat":0,"exp":9999}"#;
-    /// let b64 = URL_SAFE_NO_PAD.encode(p);
-    /// let jwt = format!("{}.{}.sig", URL_SAFE_NO_PAD.encode("{}"), b64);
-    /// let s = Sep10Session::parse(&jwt).unwrap();
-    /// assert_eq!(s.account_id(), "GABC");
-    ///
-    /// // G-key with memo
-    /// let p2 = r#"{"sub":"GABC:12345","iss":"https://x.com","iat":0,"exp":9999}"#;
-    /// let b64_2 = URL_SAFE_NO_PAD.encode(p2);
-    /// let jwt2 = format!("{}.{}.sig", URL_SAFE_NO_PAD.encode("{}"), b64_2);
-    /// let s2 = Sep10Session::parse(&jwt2).unwrap();
-    /// assert_eq!(s2.account_id(), "GABC");
-    /// assert_eq!(s2.sub, "GABC:12345");
-    /// ```
+    /// The text is what the server sent. It is not checked to be a strkey.
     #[must_use]
     pub fn account_id(&self) -> &str {
-        // If sub contains ':', return the prefix (G-key with memo case).
-        // M-keys do not contain ':', so they are returned as-is.
         match self.sub.find(':') {
             Some(idx) => &self.sub[..idx],
             None => &self.sub,
         }
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

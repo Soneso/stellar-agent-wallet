@@ -1,4 +1,7 @@
-//! Request-context normalization and cryptographic binding.
+//! The request that a challenge belongs to.
+//!
+//! Its digest enters the fingerprint and the replay identity of an
+//! authorization, so an approval counts only for this request.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -14,12 +17,10 @@ use crate::{
     limits::MAX_FIELD_BYTES,
 };
 
-/// Length in bytes of a SHA-256 digest. Two hexadecimal characters encode one
-/// byte.
+/// Two hex characters encode one byte.
 const SHA256_DIGEST_BYTES: usize = SHA256_HEX_LEN / 2;
 
-/// Length of the padded base64 of a SHA-256 digest. Base64 encodes each started
-/// group of three bytes as four characters.
+/// Padded base64 encodes each started group of three bytes as four characters.
 const SHA256_BASE64_LEN: usize = SHA256_DIGEST_BYTES.div_ceil(3) * 4;
 
 /// The HTTP request that the payment is for.
@@ -40,14 +41,15 @@ pub struct HttpRequestContext {
 }
 
 impl HttpRequestContext {
-    /// Validates and normalizes an HTTPS request context.
+    /// Checks the parts of a request and normalizes them.
     ///
-    /// `resource` must be an absolute URL on `origin`. Fragments and embedded
-    /// credentials are forbidden.
+    /// `resource` must be an absolute URL on `origin`. Neither may hold a user name
+    /// or a password.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.challenge_mismatch` for an invalid or cross-origin context.
+    /// Returns `mpp.challenge_mismatch` for an invalid part or a resource on
+    /// another origin.
     pub fn new(
         origin: &str,
         http_method: &str,
@@ -83,35 +85,34 @@ impl HttpRequestContext {
         })
     }
 
-    /// Returns the normalized HTTPS origin.
+    /// Returns the HTTPS origin.
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
-    /// Returns the uppercase HTTP method.
+    /// Returns the method in upper case.
     #[must_use]
     pub fn http_method(&self) -> &str {
         &self.http_method
     }
 
-    /// Returns the canonical absolute resource URL.
+    /// Returns the full URL. Its query can hold sensitive data, so show
+    /// [`Self::display_resource`] instead.
     #[must_use]
     pub fn canonical_resource(&self) -> &str {
         &self.canonical_resource
     }
 
-    /// Returns the optional canonical body digest.
+    /// Returns the digest of the body with its prefix `sha-256=`.
     #[must_use]
     pub fn content_digest(&self) -> Option<&str> {
         self.content_digest.as_deref()
     }
 
-    /// Returns the resource for operator display: origin plus path, with the
-    /// query and fragment stripped. Query values may carry sensitive request
-    /// data and never reach approval summaries, previews, or status output;
-    /// the full canonical resource stays bound in the context digest and the
-    /// authorization fingerprint.
+    /// Returns the URL without its query, for the operator.
+    ///
+    /// A query can hold sensitive data. The digest of the context still covers it.
     #[must_use]
     pub fn display_resource(&self) -> String {
         match Url::parse(&self.canonical_resource) {
@@ -120,9 +121,7 @@ impl HttpRequestContext {
                 url.set_fragment(None);
                 url.to_string()
             }
-            // The stored resource is always a validated HTTPS URL; if it ever
-            // fails to re-parse, fall back to the origin rather than leaking
-            // the raw string.
+            // The URL was parsed before. If that ever fails, the raw text stays hidden.
             Err(_) => self.origin.clone(),
         }
     }
@@ -170,13 +169,14 @@ pub struct McpRequestContext {
 }
 
 impl McpRequestContext {
-    /// Builds a context and computes the params digest. `None` is intentionally
-    /// distinct from `Some(JSON null)`.
+    /// Checks the parts of a call and computes the digest of its parameters.
+    ///
+    /// No parameters and a JSON `null` give different digests.
     ///
     /// # Errors
     ///
-    /// Returns a redacted challenge error for oversized fields or values that
-    /// cannot be canonicalized.
+    /// Returns `mpp.challenge_mismatch` for an invalid identity or target, and
+    /// `mpp.challenge_invalid` when the parameters cannot be encoded.
     pub fn from_params(
         server_identity: &str,
         operation: McpOperationKind,
@@ -199,25 +199,25 @@ impl McpRequestContext {
         })
     }
 
-    /// Returns the stable upstream server identity.
+    /// Returns the identity of the MCP server.
     #[must_use]
     pub fn server_identity(&self) -> &str {
         &self.server_identity
     }
 
-    /// Returns the operation family.
+    /// Returns the kind of the operation.
     #[must_use]
     pub const fn operation(&self) -> McpOperationKind {
         self.operation
     }
 
-    /// Returns the operation target.
+    /// Returns the name or URI of the target.
     #[must_use]
     pub fn target(&self) -> &str {
         &self.target
     }
 
-    /// Returns the lowercase params SHA-256 digest.
+    /// Returns the digest of the parameters in lowercase hex.
     #[must_use]
     pub fn params_digest(&self) -> &str {
         &self.params_digest
@@ -242,11 +242,13 @@ pub enum RequestContext {
 }
 
 impl RequestContext {
-    /// Computes the versioned context SHA-256 digest.
+    /// Returns the SHA-256 over a versioned prefix and the canonical JSON of the
+    /// context.
     ///
     /// # Errors
     ///
-    /// Returns a redacted challenge error if canonical serialization fails.
+    /// Returns `mpp.challenge_mismatch` when the context is not valid or not
+    /// normalized, and `mpp.challenge_invalid` when it cannot be encoded.
     pub fn digest(&self) -> Result<[u8; 32], MppError> {
         self.validate()?;
         let value = serde_json::to_value(self).map_err(|_error| {
@@ -316,7 +318,7 @@ fn validate_content_digest(value: &str) -> Result<String, MppError> {
     Ok(value.to_owned())
 }
 
-/// Requires a lowercase hex SHA-256 digest; `message` names the refused field.
+/// Requires a SHA-256 digest in lowercase hex. `message` names the refused field.
 fn validate_hex_digest(value: &str, message: &'static str) -> Result<String, MppError> {
     if !is_lower_hex(value, SHA256_HEX_LEN) {
         return Err(context_error(message));

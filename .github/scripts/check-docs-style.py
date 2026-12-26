@@ -4,29 +4,18 @@
 Usage: check-docs-style.py [--root ROOT] [FILE ...]
 
 ROOT defaults to this repository. With no FILE, scan tracked Markdown except
-CHANGELOG.md and crates/*/vendor/**.
-FILE paths are relative to ROOT; a FILE outside ROOT or without .md is checked
-as given with no baseline allowance. Explicit files may be untracked.
-A FILE inside ROOT is reported by its path from ROOT and uses the same
-exclusions; an excluded FILE exits 2 with "not a scanned path".
-Fenced code, inline code spans, autolinks, link destinations and titles,
-and bare URLs are exempt. Link and reference labels remain subject to the
-prose rules.
+CHANGELOG.md and crates/*/vendor/**. FILE paths are relative to ROOT and may
+be untracked. An excluded FILE exits 2. Code, link targets and URLs are
+exempt; link labels are not.
 
 Rules:
-- em-dash: U+2014 fails; ASCII hyphens pass.
-- en-dash: U+2013 between letters fails; numeric ranges pass.
-- curly-quotes: U+2018 through U+201F fail; straight quotes pass.
-- filler: The banned praise word fails as a standalone word; longer words pass.
-- emoji: Pictographs, dingbats, flags, keycaps, and joined sequences fail.
-  Plain copyright and trademark symbols pass without emoji presentation.
-- british-initialis: British initialize inflections fail; initialism passes.
-- british-serialis: British serialize inflections fail; serialism passes.
-- british-recognis: Words containing this British stem fail; recognize passes.
-- british-authoris: Words containing this British stem fail; authorize passes.
-- british-behaviour: Words containing this British stem fail; behavior passes.
-- british-licence: The singular and plural noun spellings fail; licensing passes.
-  This rule matches whole words without inferring grammatical roles.
+- em-dash: U+2014.
+- en-dash: U+2013 between letters.
+- curly-quotes: U+2018 through U+201F.
+- filler: the banned praise word as a whole word.
+- emoji: pictographs, dingbats, flags, keycaps, and joined sequences.
+- british-initialis, british-serialis, british-recognis, british-authoris,
+  british-behaviour, british-licence: the British spelling of the word.
 
 docs-style-baseline.json maps each file path to rule names and positive counts.
 A path or rule absent from the baseline allows zero hits.

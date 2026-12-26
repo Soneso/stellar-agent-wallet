@@ -1,6 +1,7 @@
-//! The shared sink for the operator rows the CLI writes: the consent,
-//! rejection and revocation rows of the approval surfaces, and the halt and
-//! resume rows of `profile halt` and `profile resume`.
+//! The audit sink for the rows that record an operator's decision.
+//!
+//! It serves the consent, rejection and revocation rows of the approvals and the rows of `profile
+//! halt` and `profile resume`.
 
 use std::sync::Arc;
 use stellar_agent_core::approval::{
@@ -16,7 +17,7 @@ use stellar_agent_core::{
 };
 use stellar_agent_network::audit_acquisition::{self, KeyedAcquireError};
 
-/// The keyed outbox for reservation and publication under this profile.
+/// The outbox that reserves and publishes consent evidence. It refuses a changed audit binding.
 pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbox, WalletError> {
     stellar_agent_network::policy_state::approvals::consent_evidence_outbox(
         profile,
@@ -25,8 +26,9 @@ pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbo
     )
 }
 
-/// Verifies the original receipt and handoff under the held admission.
-/// Both guards are released before the caller can commit the completion.
+/// Verifies the stored receipt and its publication, then releases the store and the admission.
+///
+/// Both are gone when it returns, as the commit that follows requires.
 pub(crate) fn publication_completion(
     pending: stellar_agent_core::approval::PendingApprovalStore,
     profile: &Profile,
@@ -44,45 +46,37 @@ pub(crate) fn publication_completion(
     completion
 }
 
-/// How long a writer that [`acquire_operator_row_sink`] opens holds the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriterHold {
-    /// The registry keeps the writer until this process exits.
+    /// The registry keeps the writer until the process exits.
     Process,
-    /// The writer goes with the returned sink. A long-running inbox takes one
-    /// per decision, so another process can write between two decisions.
+    /// The writer goes with the sink, so another process can write between two decisions.
     Decision,
 }
 
-/// Returns `true` when an acquisition failure is contention for the writer's
-/// sidecar lock, the one failure [`acquire_operator_row_sink`] retries and then
-/// resolves by probing the drain lock.
-///
-/// Classified by the typed error. Every other failure, `audit.outbox_busy`
-/// included, refuses the row.
+/// Whether another process holds the writer's lock. Only this failure is retried and can end in the
+/// outbox. Every other one refuses the row.
 fn is_sidecar_contention(error: &KeyedAcquireError) -> bool {
     matches!(error, KeyedAcquireError::Writer(WriterError::FileLocked))
 }
 
-/// Acquires the sink for an operator row.
+/// Acquires the sink for one operator row.
 ///
-/// The keyed writer is acquired through the registry, or for
-/// [`WriterHold::Decision`] opened outside it, and either open drains any
-/// queued rows. Sidecar contention is retried with the approval store's
-/// bounded retry, since a CLI command's startup advisory holds the lock
-/// briefly. Still locked, a probe of the drain lock through the carrier record
-/// decides. The probe try-locks once. If it acquires the lock, it compares the
-/// held identity with the carrier record before releasing it. Contention
-/// returns a held result without a record check. Held means a draining writer
-/// owns the log, such as a running MCP server, and the row is queued. Free
-/// means the holder does not drain, and the row is refused with
-/// `audit.writer_locked`. A free drain lock file that is not the recorded one
-/// refuses with its carrier code instead.
+/// The writer is tried first, with the bounded retry of the approval store, because the startup
+/// advisory of another command holds the lock only briefly. When it stays locked, the drain lock
+/// decides:
+///
+/// - Held: a process that drains the outbox owns the log, such as an MCP server. The row is queued.
+/// - Free: the holder would never drain it. The row is refused, and the message names
+///   `audit.writer_locked`.
+///
+/// A held drain lock is not compared with its recorded identity, because the comparison needs the
+/// lock.
 ///
 /// # Errors
 ///
-/// The [`WalletError`] for any acquisition failure other than contention, and
-/// for contention with a holder that does not drain.
+/// The refusal of the writer, a holder that does not drain, and a free drain lock file that is not
+/// the recorded one.
 pub(crate) fn acquire_operator_row_sink(
     profile: &Profile,
     profile_name: &str,
@@ -145,16 +139,15 @@ pub(crate) fn acquire_operator_row_sink(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatorRowOutcome {
-    /// Appended to the audit log through this process's writer.
+    /// Appended to the audit log by this process.
     Written,
-    /// Queued in the audit outbox for the draining writer of another process.
-    /// A protected consumption refuses until its queued consent row is
-    /// delivered.
+    /// Queued in the audit outbox. The process that drains it appends the row later. A protected
+    /// commit refuses until its consent row is delivered.
     Queued,
 }
 
 impl OperatorRowOutcome {
-    /// The word a result reports, equal to the serialized form.
+    /// Must equal the serialized form.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Written => "written",
@@ -162,7 +155,6 @@ impl OperatorRowOutcome {
         }
     }
 
-    /// The diagnostic code of a queued row; a written row has none.
     pub(crate) fn code(self) -> Option<&'static str> {
         match self {
             Self::Written => None,
@@ -175,8 +167,7 @@ impl OperatorRowOutcome {
 ///
 /// # Errors
 ///
-/// The [`WalletError`] of a poisoned writer mutex, of a refused append to the
-/// log, or of a refused append to the outbox.
+/// When the writer mutex is poisoned, or when the log or the outbox refuses the row.
 pub(crate) fn append_operator_row(
     sink: &OperatorRowSink,
     profile_name: &str,

@@ -1,4 +1,4 @@
-//! Sponsored transaction ledger reconciliation.
+//! Checks on the ledger what became of a transaction that carries a charge.
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -17,14 +17,14 @@ use stellar_xdr::{
 
 use crate::{AuthorizationRecord, LedgerOutcome, MppAuthorizationStore, MppError, MppErrorCode};
 
-/// Closed RPC transaction status used by reconciliation.
+/// The status of a transaction as the endpoint reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionStatus {
-    /// Transaction succeeded in a final ledger.
+    /// It succeeded.
     Success,
-    /// Transaction failed in a final ledger.
+    /// It failed.
     Failed,
-    /// RPC has no final transaction result.
+    /// The endpoint does not know it. It can still be pending or too old.
     NotFound,
 }
 
@@ -32,38 +32,38 @@ pub enum TransactionStatus {
 /// verified yet.
 #[derive(Clone, Debug)]
 pub struct TransactionObservation {
-    /// Closed status.
+    /// The reported status.
     pub status: TransactionStatus,
-    /// Final ledger when available.
+    /// The ledger that holds the transaction.
     pub ledger: Option<u32>,
-    /// Direct or fee-bump envelope when final.
+    /// The direct or fee-bump transaction, if the answer holds one.
     pub envelope: Option<TransactionEnvelope>,
 }
 
-/// The ledger lookup of a reconciliation. Production uses
-/// [`StellarReconciliationRpc`], and a test supplies its own answer.
+/// Answers what the endpoint knows about a transaction.
+///
+/// [`reconcile_transaction`] checks the answer before anything is stored.
 #[async_trait]
 pub trait ReconciliationRpc: Send + Sync {
-    /// Looks up a lowercase transaction hash.
+    /// Returns the endpoint's answer for a hash.
     async fn transaction(
         &self,
         transaction_hash: &[u8; 32],
     ) -> Result<TransactionObservation, MppError>;
 }
 
-/// Production reconciliation RPC backed by the wallet's Stellar RPC client.
+/// Looks up transactions through the RPC endpoint of the profile.
 ///
-/// Reads `getTransaction` raw: status and ledger are taken as received, and
-/// only the envelope is decoded, under the wallet's untrusted-decode limits.
-/// The reported transaction hash is not read, because the hash of the envelope
-/// identifies the transaction. The result meta is never decoded.
+/// It never decodes the result meta, so a meta that the wallet cannot decode does
+/// not stop a reconciliation. It does not read the hash in the answer, because
+/// [`reconcile_transaction`] computes the hash from the envelope.
 pub struct StellarReconciliationRpc {
     client: StellarRpcClient,
 }
 
 impl StellarReconciliationRpc {
-    /// Wraps `client`. The caller builds it from the wallet profile, so it
-    /// carries the profile's RPC credential.
+    /// Uses `client`, which the caller must build from the wallet profile, so that
+    /// it carries the profile's RPC credential.
     #[must_use]
     pub const fn new(client: StellarRpcClient) -> Self {
         Self { client }
@@ -96,27 +96,34 @@ impl ReconciliationRpc for StellarReconciliationRpc {
     }
 }
 
-/// Redacted reconciliation result.
+/// A stored ledger outcome. It holds no full transaction hash.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReconciliationResult {
-    /// Durable authorization identifier.
+    /// The authorization.
     pub authorization_id: String,
-    /// Verified outcome of the named transaction (`settled` or `failed`).
+    /// `settled` or `failed`, for the named transaction.
     ///
-    /// `failed` does not speak about the charge. A failed transaction does not
-    /// use up the nonce of the signed entry, so the server can settle the charge
-    /// with another transaction until the signature expires.
+    /// `failed` does not show that the charge stays unpaid; see
+    /// [`crate::AuthorizationStatus::Failed`].
     pub outcome: String,
-    /// Final ledger sequence.
+    /// The ledger of the transaction.
     pub ledger: u32,
-    /// First-eight/last-eight transaction hash rendering.
+    /// The first and last eight characters of the transaction hash.
     pub transaction_reference_redacted: String,
 }
 
-/// Verifies that a final direct or fee-bump transaction is the exact prepared
-/// sponsored charge, then records its independent ledger outcome. That works
-/// for each charge that the wallet may have signed, also for one whose
-/// credential was withheld, whose commit was interrupted, or that has expired.
+/// Looks up a transaction, checks that it carries the charge and stores the
+/// outcome.
+///
+/// It works for each charge that the wallet may have signed. This includes one
+/// whose credential was withheld, whose commit stopped, or that has expired.
+///
+/// The wallet itself checks the hash, the transfer, the expiry, the nonce, the
+/// payer's signature and the submitter's signature. The nonce tells two charges
+/// with the same terms apart. The status and the ledger are the endpoint's word.
+///
+/// When a receipt is stored, also one that arrives during the request, only the
+/// transaction that it names is accepted.
 ///
 /// `transaction_hash` names the transaction whose envelope the endpoint
 /// returns. For a fee bump it is the hash of the outer or of the inner
@@ -124,13 +131,12 @@ pub struct ReconciliationResult {
 ///
 /// # Errors
 ///
-/// Returns `mpp.reconciliation_unavailable` for malformed hashes, not-found or
-/// incomplete RPC observations, ledger 0, an envelope with another hash,
-/// receipt-reference mismatch, or transaction semantic mismatch. Returns
-/// `network.rpc_credential_refused` when the endpoint refuses the credential, the
-/// errors of [`MppAuthorizationStore::load`] for the authorization, and
-/// `mpp.authorization_replayed` or `mpp.receipt_conflict` as
-/// [`MppAuthorizationStore::record_ledger_outcome`] does.
+/// - `mpp.reconciliation_unavailable` when the hash is not 64 lowercase hex
+///   characters, the endpoint has no complete answer, the transaction is not
+///   this charge, or a stored receipt names another transaction
+/// - `network.rpc_credential_refused` when the endpoint refuses the credential
+/// - the errors of [`MppAuthorizationStore::load`]
+/// - the other errors of [`MppAuthorizationStore::record_ledger_outcome`]
 pub async fn reconcile_transaction(
     state_store: &MppAuthorizationStore,
     authorization_id: &str,
@@ -202,6 +208,8 @@ fn inspect_observed_envelope(
     inspect_inner(record, inner)
 }
 
+/// Compares the transaction with the prepared charge. The source, the sequence
+/// number, the fee and the resources are the payee's, so they are not compared.
 fn inspect_inner(
     record: &AuthorizationRecord,
     envelope: &TransactionV1Envelope,
@@ -254,6 +262,8 @@ fn inspect_inner(
     verify_address_signature(credentials, auth)
 }
 
+/// Requires that the submitter signed the transaction. The placeholder source of
+/// the simulation is refused.
 fn verify_server_envelope_signature(envelope: &TransactionV1Envelope) -> Result<(), MppError> {
     let MuxedAccount::Ed25519(Uint256(public_key)) = &envelope.tx.source_account else {
         return Err(unavailable());
@@ -284,6 +294,7 @@ fn verify_server_envelope_signature(envelope: &TransactionV1Envelope) -> Result<
         .map_err(|_error| unavailable())
 }
 
+/// Requires that the payer's own key signed the authorization entry for testnet.
 fn verify_address_signature(
     credentials: &stellar_xdr::SorobanAddressCredentials,
     auth: &stellar_xdr::SorobanAuthorizationEntry,

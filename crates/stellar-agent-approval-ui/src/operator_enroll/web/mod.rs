@@ -1,28 +1,14 @@
-//! Static web assets for the interactive enrollment server.
-//!
-//! Holds the wallet-authored, same-origin `operator-enroll.js` served at
-//! `GET /static/operator-enroll.js`. Vanilla JS, no build step, no external
-//! dependency. It reads the server-rendered data island, requests the
-//! server's challenge at `POST /enroll/challenge`, runs the WebAuthn
-//! registration ceremony over it, POSTs the response to
-//! `POST /enroll/credential`, and shows the confirmation code of the
-//! credential it created.
-//!
-//! A signed-origin listener also serves `operator-enroll-code.js` before a
-//! session exists. It posts the terminal's enrollment code to
-//! `POST /enroll/code`, stores the session proof of the reply and opens
-//! `/enroll`.
+//! Browser scripts that the enrollment servers serve themselves, so no page loads
+//! a file from another origin.
 
-/// Wallet-authored operator-enrollment browser glue served at
-/// `GET /static/operator-enroll.js`.
-///
-/// Source-of-truth: `src/operator_enroll/web/operator-enroll.js`.
+/// Runs the WebAuthn registration over the server's challenge, posts the response
+/// and shows the confirmation code.
 pub(super) const OPERATOR_ENROLL_JS: &[u8] = include_bytes!("operator-enroll.js");
 
-/// The enrollment code form's script, served at
-/// `GET /static/operator-enroll-code.js` by a signed-origin listener only.
+/// The script of the enrollment code form, on a signed-origin listener only.
 ///
-/// Source-of-truth: `src/operator_enroll/web/operator-enroll-code.js`.
+/// It posts the code from the terminal, stores the session proof of the reply and
+/// opens `/enroll`.
 pub(super) const OPERATOR_ENROLL_CODE_JS: &[u8] = include_bytes!("operator-enroll-code.js");
 
 #[cfg(test)]
@@ -41,7 +27,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         assert_eq!(
             hex::encode(Sha256::digest(OPERATOR_ENROLL_JS)),
-            "3b6995c0be741a61d984fc44c8dcdf2d6aa57bd84eb589291b6ebb24ae6ea056"
+            "0e9c3d7f422932122752e87653db0377cf0d60a8b316c65622cc90bf2f29e390"
         );
     }
 

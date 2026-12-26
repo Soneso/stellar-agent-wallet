@@ -1,29 +1,7 @@
-//! `stellar-agent counterparty` subcommand group.
+//! `counterparty` subcommands: the cache of `stellar.toml` files that lets a
+//! signed policy allow payments by home domain.
 //!
-//! Parent module for all counterparty-resolution CLI subcommands.  Provides:
-//!
-//! - [`list`]: list cached `stellar.toml` bindings for a profile.
-//! - [`refresh`]: force-refresh the cached `stellar.toml` for a home domain.
-//! - [`evict`]: delete one cached home-domain binding.
-//! - [`warm_up`]: refresh all HOME_DOMAIN policy allowlist entries.
-//! - [`rotate_hmac_key`]: rotate the per-profile cache HMAC key.
-//!
-//! # Dispatch
-//!
-//! [`CounterpartyArgs`] is a `clap` [`Args`] struct with a nested
-//! [`CounterpartySubcommand`] enum.  The top-level [`crate::main`] function
-//! routes `Commands::Counterparty(args)` to [`run`], which delegates to the
-//! appropriate subcommand handler.
-//!
-//! # Cache directory
-//!
-//! Cache files are stored at the OS-conventional path:
-//! `~/.local/share/stellar-agent/counterparty/<profile>/` (Linux).  On macOS:
-//! `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/`.
-//! On Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\`.
-//!
-//! Provides the CLI surface for counterparty resolution and HOME_DOMAIN
-//! binding cache management, backing the counterparty allowlist policy.
+//! [`list::counterparty_cache_dir`] resolves the directory of that cache.
 
 mod envelope;
 mod evict;
@@ -49,7 +27,6 @@ use crate::common::help;
 pub(in crate::commands) use envelope::to_counterparty_envelope;
 pub(in crate::commands) use list::counterparty_cache_dir;
 
-/// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct CounterpartyArgs {
@@ -58,7 +35,6 @@ pub(crate) struct CounterpartyArgs {
     subcommand: CounterpartySubcommand,
 }
 
-/// Subcommands of `stellar-agent counterparty`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum CounterpartySubcommand {
@@ -95,15 +71,7 @@ enum CounterpartySubcommand {
     RotateHmacKey(rotate_hmac_key::RotateHmacKeyArgs),
 }
 
-/// Runs the `counterparty` subcommand group.
-///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs the selected subcommand and returns its exit code, `0` or `1`.
 pub(crate) async fn run(args: &CounterpartyArgs) -> i32 {
     match &args.subcommand {
         CounterpartySubcommand::List(a) => list::run(a).await,
@@ -114,8 +82,11 @@ pub(crate) async fn run(args: &CounterpartyArgs) -> i32 {
     }
 }
 
-/// Opens the keyring store that holds the cache key, then constructs a
-/// [`StellarTomlResolver`] for an existing `cache_dir`.
+/// Builds the resolver for `cache_dir`, which the caller has checked or
+/// created.
+///
+/// The keyring store opens first, because the resolver reads the cache key from
+/// it. Without that order, each key read fails as an unavailable keyring.
 fn build_resolver(
     profile_name: &str,
     profile: &Profile,
@@ -132,14 +103,15 @@ fn build_resolver(
     .map_err(|e| to_counterparty_envelope(&e))
 }
 
-/// Resolves and creates the per-profile cache directory, then constructs a
-/// [`StellarTomlResolver`]. A reserved place of the cache key refuses before
-/// the directory is created and the keyring store opens.
+/// Creates the cache directory of the profile and builds its resolver.
 ///
-/// This function logs nothing itself: it passes a failed directory creation to
-/// `log_create_error` and a failed mode change to `log_harden_error`, as
-/// [`create_cache_dir`] describes. Each caller supplies those functions, so
-/// their `tracing` events keep the caller's module as their target.
+/// A reserved place of the cache key is refused before the directory is created
+/// and the keyring opens.
+///
+/// A failed creation goes to `log_create_error` and refuses. A failed mode
+/// change goes to `log_harden_error` and does not, as [`create_cache_dir`]
+/// explains. Both are functions of the caller, so that their `tracing` events
+/// carry the caller's module as target.
 fn prepare_resolver(
     profile_name: &str,
     profile: &Profile,
@@ -160,14 +132,12 @@ fn prepare_resolver(
 }
 
 impl CounterpartyArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// Returns the `--profile` value of the selected subcommand.
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// On `None`, resolve the name through
+    /// [`resolve_profile_name`](crate::common::resolve_profile_name), as the
+    /// subcommand does. The startup advisory relies on this to scan the audit
+    /// log of the profile that the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             CounterpartySubcommand::List(a) => a.profile.as_deref(),

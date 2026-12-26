@@ -4,8 +4,8 @@
 Usage: test-check-run-evidence.py [--case LABEL] [--mutations]
 
 Each case builds a world of workflow runs and jobs, serves it from an HTTP
-server bound to 127.0.0.1, and runs the check against that server with
---poll-seconds 0. The server answers only the requests the check is meant to
+server bound to 127.0.0.1, and runs the check against that server, by default
+with --poll-seconds 0. The server answers only the requests the check is meant to
 make, with the exact query and token; any other request gets HTTP 400, 401
 or 404. An accepting case requires exit 0 and exactly the accepted run lines;
 a refusing case requires exit 1 and a failure line that starts with the

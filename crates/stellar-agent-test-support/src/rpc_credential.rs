@@ -1,9 +1,7 @@
-//! A mocked RPC endpoint that wants a credential or refuses a request.
+//! A mocked RPC endpoint that requires a credential or refuses a request.
 //!
-//! [`require_rpc_credential`] answers HTTP 401 to a request without
-//! [`RPC_CREDENTIAL`]. [`answer_with_status`] answers the requests of one kind
-//! with an HTTP status, such as 401 for a credential the endpoint does not
-//! accept, and [`assert_hides_endpoint_and_credential`] checks the refusal text.
+//! These mocks have priority 1. They win over mocks with the default priority,
+//! but not over one of priority 1 that was mounted earlier.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,14 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
-/// The provider credential the credential tests store and require, sent as
-/// the value of [`RPC_CREDENTIAL_HEADER`].
+/// The credential that [`require_rpc_credential`] expects.
 pub const RPC_CREDENTIAL: &str = "Bearer mcp-rpc-credential-0123456789";
 
 /// The header that carries [`RPC_CREDENTIAL`].
 pub const RPC_CREDENTIAL_HEADER: &str = "X-API-Key";
 
-/// Whether `request` carries [`RPC_CREDENTIAL`] in [`RPC_CREDENTIAL_HEADER`].
+/// Whether `request` carries the expected credential.
 #[must_use]
 pub fn carries_rpc_credential(request: &Request) -> bool {
     request
@@ -27,7 +24,6 @@ pub fn carries_rpc_credential(request: &Request) -> bool {
         .is_some_and(|value| value.as_bytes() == RPC_CREDENTIAL.as_bytes())
 }
 
-/// Matches a request without [`RPC_CREDENTIAL`].
 struct LacksRpcCredential;
 
 impl Match for LacksRpcCredential {
@@ -36,8 +32,9 @@ impl Match for LacksRpcCredential {
     }
 }
 
-/// Answers every request on `server` that lacks [`RPC_CREDENTIAL`] with HTTP
-/// 401, ahead of the server's other mocks.
+/// Answers each `POST` request without [`RPC_CREDENTIAL`] with HTTP 401.
+///
+/// A request with the credential goes to the other mocks of `server`.
 pub async fn require_rpc_credential(server: &MockServer) {
     Mock::given(method("POST"))
         .and(LacksRpcCredential)
@@ -47,10 +44,10 @@ pub async fn require_rpc_credential(server: &MockServer) {
         .await;
 }
 
-/// Keeps the answer of [`answer_with_status`] in force until it drops.
+/// Ends the answer of [`answer_with_status`] when it drops.
 ///
-/// wiremock's own scoped mock does not serve here: its guard names a mock by the
-/// position at which it was mounted, and a mock with a priority moves the others.
+/// The scoped mock of wiremock would not work here. Its guard finds a mock by the
+/// position where it was mounted, and a mock with a priority moves the others.
 #[must_use]
 pub struct StatusAnswer(Arc<AtomicBool>);
 
@@ -60,8 +57,8 @@ impl Drop for StatusAnswer {
     }
 }
 
-/// Answers every request on `server` whose JSON body contains `body` with the
-/// HTTP `status`, ahead of the server's other mocks, until the guard drops.
+/// Answers each request whose JSON body contains `body` with an HTTP status,
+/// until the returned guard drops.
 pub async fn answer_with_status(
     server: &MockServer,
     body: serde_json::Value,
@@ -78,12 +75,15 @@ pub async fn answer_with_status(
     StatusAnswer(active)
 }
 
-/// Asserts that `text` names neither the address of `server` nor
+/// Asserts that `text` holds neither the address of `server` nor
 /// [`RPC_CREDENTIAL`].
+///
+/// The address is `127.0.0.1:<port>`. A test that reaches the server under
+/// `localhost` has to check that form itself.
 ///
 /// # Panics
 ///
-/// Panics if `text` contains one of them.
+/// Panics with `text` if it contains one of them.
 pub fn assert_hides_endpoint_and_credential(text: &str, server: &MockServer) {
     assert!(!text.contains(&server.address().to_string()), "{text}");
     assert!(!text.contains(RPC_CREDENTIAL), "{text}");

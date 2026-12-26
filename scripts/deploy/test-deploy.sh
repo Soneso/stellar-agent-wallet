@@ -1,26 +1,17 @@
 #!/usr/bin/env bash
 # Offline test of the deployment scripts in scripts/deploy/.
 #
-# Renders the wrapper and sudoers templates through a copy of bootstrap.sh
-# whose fixed values point into a temporary root, once for macOS and once
-# for Linux. Logging stubs stand in for every native and system command: the
-# two wallet binaries, env, security, dbus-daemon, gnome-keyring-daemon,
-# setsid, sudo, and the user database tools. The rendering of the host
-# platform meets the real stat and pgrep, and on Linux the real getfacl;
-# the other rendering gets a stat stub and the real pgrep, and the Linux
-# rendering on a macOS host a getfacl stub. The macOS rendering reads ls
-# through a stub on both hosts: it lists the access control entries a case
-# marks and otherwise runs the real ls of a macOS host. Nothing runs as
-# root, calls sudo, or reaches the network, and the real security,
-# dbus-daemon, and gnome-keyring-daemon never run.
+# Renders the templates through a copy of bootstrap.sh whose fixed values
+# point into a temporary root, once for macOS and once for Linux. Stubs stand
+# in for the wallet binaries, sudo, security, the daemons, and the user
+# database tools. The rendering of the host platform meets the real stat and
+# pgrep, and on Linux the real getfacl. Nothing runs as root or reaches the
+# network.
 #
-# Each case asserts exit codes, the refusal line, the stub calls, and the
-# files. A prompt runs on a terminal fixture: a pseudo-terminal whose input
-# queue holds the typed lines, or, in its scripted mode, that types each
-# reply only after its prompt appears. So a prompted value never rests in a
-# file, and the case reads back what the wrappers wrote to the terminal. A
-# perl or mv stub can put a directory at a rename destination after the
-# installs check it.
+# A prompt runs on a pseudo-terminal, either with the typed lines queued or
+# with each reply typed only after its prompt appears. The case reads back
+# what the wrappers wrote to the terminal. A perl or mv stub can put a
+# directory at a rename destination after the installs check it.
 #
 # Usage: test-deploy.sh [--case <name>]
 # Prints "deploy test: N of N passed" and exits 0, or lists each failed case
@@ -362,19 +353,14 @@ STUB
   fi
   : >"$STATE/acl"
   if [ "$P" = macos ]; then
-    # The macOS rendering's ls lists the access control form that the
-    # case marks for a path in the acl state file, one "<form><tab><path>"
-    # line: deny, one deny entry; allow, an allow entry after a deny entry;
-    # inherited, an inherited allow entry; unreadable, a + mark without an
-    # entry line; plain, an entry line without the + mark; garbled, an
-    # entry line outside the grammar; empty, no output; fail, the listing
-    # and exit 1. "."
-    # is the current directory. A marked form keeps only the type and the
-    # nine permission characters of the real listing, the first ten, so a
-    # marker that the host's ls appends for the path (@, +, or .) does not
-    # change the form. An unmarked path meets the real ls
-    # on a macOS host and a listing without entries on a Linux host, whose
-    # ls has no -e. Bootstrap reads it from its own stub directory.
+    # The macOS rendering's ls prints the access control form that the acl
+    # state file marks for a path, one "<form><tab><path>" line each. "." is
+    # the current directory. A marked form keeps only the first ten characters
+    # of the real listing, the type and the permissions, so a marker that the
+    # host's ls appends (@, +, or .) does not change the form. An unmarked
+    # path meets the real ls on a macOS host and a listing without entries on
+    # a Linux host, whose ls has no -e. Bootstrap reads it from its own stub
+    # directory.
     stub_header "$STUBS/ls" ls
     cat >>"$STUBS/ls" <<'STUB'
 log "$@"
@@ -411,10 +397,7 @@ STUB
   fi
   if [ "$P" = linux ] && [ "$HOST_PLATFORM" = macos ]; then
     # The Linux rendering's getfacl on a macOS host: the base entries of a
-    # file or directory, with the form the acl state file marks: access, a
-    # masked named user; group, a masked named group; mask, a mask alone;
-    # default, default entries; malformed, one line outside the grammar;
-    # empty, no output; fail, exit 1.
+    # path, with the form that the acl state file marks.
     stub_header "$STUBS/getfacl" getfacl
     cat >>"$STUBS/getfacl" <<'STUB'
 log "$@"
@@ -662,15 +645,10 @@ clear_native_acl() {
   esac
 }
 
-# Puts access control form $1 on path $2 of platform $P. The host
-# rendering builds the forms its platform has through the real tools: on
-# Linux a masked named user (access) or group (group), a mask alone
-# (mask), and default entries (default), each leaving the stat mode as it
-# was; on macOS one deny entry (deny) and an allow entry after a deny
-# entry (allow). The -xattr forms add an extended attribute alongside
-# the named entry, and xattr adds the attribute alone.
-# Every other form, and every form of the other rendering,
-# is a mark in the acl state file for the ls or getfacl stub.
+# Puts access control form $1 on path $2 of platform $P. The host rendering
+# builds the forms its platform has through the real tools, and on Linux each
+# leaves the stat mode as it was. Every other form, and every form of the
+# other rendering, is a mark in the acl state file for the ls or getfacl stub.
 set_acl() {
   local native=yes
   if [ "$P" = "$HOST_PLATFORM" ]; then
@@ -691,7 +669,8 @@ set_acl() {
   printf '%s\t%s\n' "$1" "$2" >>"$STATE/acl"
 }
 
-# Removes what set_acl put on path $2 of platform $P.
+# Removes what set_acl put on path $1 of platform $P, and every mark of the
+# acl state file.
 clear_acl() {
   if [ "$P" = "$HOST_PLATFORM" ]; then
     clear_native_acl "$1"
@@ -756,12 +735,12 @@ with_getfacl() {
 
 # Writes the getfacl stand-ins of an inspection that fails, once per test
 # root: fail prints the base entries and exits 1, empty prints nothing,
-# malformed prints a line outside
-# the grammar, and unexecutable lacks the execute bit. commented prints the
-# base entries among comment and empty lines, which pass. A path named missing
-# does not exist. With a path in the file getfacl-target, a stand-in fails
-# for that path only ("." is the current directory) and hands every other
-# path to the getfacl of the Linux rendering.
+# malformed prints a line outside the grammar, and unexecutable lacks the
+# execute bit. commented prints the base entries among comment and empty
+# lines, which pass. A path named missing does not exist. With a path in the
+# file getfacl-target, a stand-in fails for that path only ("." is the
+# current directory) and hands every other path to the getfacl of the Linux
+# rendering.
 write_getfacl_failures() {
   local name delegate=$HOST_GETFACL
   [ -n "$delegate" ] || delegate="$WORK/linux/stubs/getfacl"
@@ -1158,11 +1137,8 @@ $expected"
 # The predicate call and the native calls of a form.
 PREDICATE="stellar-agent profile enable-mainnet --profile mainnet --state"
 
-# The listed forms: wrapper, eligibility (E, Y, N), the input a run needs,
-# and the arguments. Inputs: none; keychain, the unlock password; secret,
-# one prompted value; providers, a fragment on standard input; cert and
-# policy, a file on standard input; key, a PEM private key pasted on the
-# terminal; signed, a signed-origin policy.
+# The listed forms, one per line: the wrapper, the eligibility (E, Y, N), the
+# input that prepare_input sets up, and the arguments.
 FORMS="cli-launch E keychain keychain-unlock
 cli-launch Y none keychain-lock
 cli-launch Y none profile show
@@ -4059,36 +4035,16 @@ WRITER_LOCKED_ENVELOPE='{
   "request_id": "req-writer"
 }'
 
-# Writes to file $1 the stand-in of the three wrappers, which each
-# validation root links as prefix/<wrapper>; it reads the root and the
-# wrapper from its own path. It logs its arguments and the digest of a
-# file on its standard input, and it keeps
-# the wallet state that the recipe order depends on in the state directory
-# of the root: the profile, the enrollment, the installed policies, the
-# signatures, enablement, and the final check. A form out of order fails
-# as the wallet refuses it: a lock or a profile form without a profile
-# refuses with 65; an enrollment after a signature, or without a terminal
-# on standard input and standard error, exits 1; an installed-origin
-# enrollment before the origin policy, enablement before the policy that
-# holds the credential, the check without a signature after enablement,
-# and a runtime form before the check exit 1. The root actions that the
-# validators print are files of the state directory: symlink, owner, and
-# acl make profile show refuse with the reason of that drift, and holder
-# stands for the maintainer's MCP server. The conf file holds key=value
-# choices of a case: each fail line names the form words of a step that
-# exits 1; each unknown line those of a step the binary does not know (exit
-# 2); serve=allow lets a serve form start beside a server;
-# eligibility=open lets enroll-signer run after enablement; argument is
-# the exit of a caller --profile (64); race is the answer of
-# rotate-audit-key while the holder runs (locked, refused, rotated,
-# other); mcp makes the server answer with an error, for id 2, without a
-# result, or with both a result and an error, or stay after the end of
-# its input (error, id2, noresult, both, deaf); daemons=replaced makes keychain-unlock start
-# new daemons. The mode file keeps the read-attempt modes: in modes b and
-# d the keychain dump holds no wallet item, in mode d the signer
-# enrollment fails, and in mode h the server writes a status line to
-# standard error. The ceremonies print a single-use URL with the marker on
-# standard error.
+# Writes to file $1 the stand-in of the three wrappers, which each validation
+# root links as prefix/<wrapper>. It reads the root and the wrapper from its
+# own path. It keeps the wallet state in the state directory of the root and
+# refuses a form out of order. The root actions that the validators print are
+# files of that directory: symlink, owner, and acl make profile show refuse,
+# and holder stands for the maintainer's MCP server.
+#
+# The conf file holds the key=value choices of a case, and the mode file the
+# mode of its read attempts. The ceremonies print a single-use URL with the
+# marker on standard error, which no record may hold.
 write_validation_wrapper() {
   {
     printf '#!/bin/bash -p\nPERL=%q\nMARKER=%q\nWRITER_LOCKED_ENVELOPE=%q\n' \
@@ -4304,37 +4260,11 @@ STUB
 }
 
 # Writes into directory $1 the tool stubs, which each validation root links
-# into its stubs directory; each reads the root from its own path and logs
-# its call in the root's tools.log. In
-# mode a the keychain read attempt is refused with the platform's
-# access-denial text, and the user database tools answer. Its SecurityAgent
-# log holds one item-access, one password, and one other line. In
-# mode b the read attempt succeeds, the log holds no item-access line, and
-# dscl and getent are missing. In mode c the read attempt fails on a
-# missing keychain or a D-Bus autolaunch failure and the log is empty. In
-# mode d the read attempt is refused with the access-denial text and the
-# log holds one password line and one redacted line. In modes e and f the
-# Linux read attempt fails with an authentication error: AuthFailed in
-# mode e and exhausted mechanisms in mode f. The macOS read attempt is
-# refused with the access-denial text. The log of mode e holds the filter
-# banner and the column header only, and the log of mode f one password
-# line after them. In mode g the macOS log holds one item-access event with
-# a hexadecimal thread id and one password event with a decimal one.
-# Every log but the empty one of mode c starts with the filter banner and
-# the column header. secret-tool always prints a stand-in secret, which
-# the record must never hold.
-#
-# codesign -dvvv answers by the hash mode in the file hash-mode: equal
-# prints one CDHash, the same for every file; failed exits 1; absent prints
-# no CDHash line; empty prints an empty one; duplicate prints two; unequal
-# prints a CDHash derived from the file name. codesign -d -r- prints one
-# designated requirement for both names, or with requirement-differs one
-# per file name; requirement-adhoc prints the form of an ad hoc signature, and
-# requirement-missing-<name> prints none for that file name, or for both with
-# requirement-missing-both. In mode l, log fails. getent and dscl answer with the
-# home and shell of the conf's home and shell keys, and dscl shows an
-# AuthenticationAuthority with auth=present. launchctl finds a GUI session
-# with gui=present.
+# into its stubs directory. Each reads the root from its own path and logs its
+# call in the root's tools.log. The mode file selects the answers of the read
+# attempts and of the macOS log, hash-mode those of codesign, and conf those
+# of the user database tools and launchctl. secret-tool always prints a
+# stand-in secret, which the record must never hold.
 write_validation_tools() {
   local name
   cat >"$1/who" <<'STUB'
@@ -4478,21 +4408,9 @@ STUB
 }
 
 # Writes into directory $1 the operator-side probes, which each validation
-# root links like the tools and which read the root from their own path:
-# id answers for the wallet account with UID 4321, or the operator's UID
-# with walletuid=same in the conf, and the groups in the root's groups file;
-# stat prints "<uid> <mode>" in the GNU and the BSD form; ls -lde lists the
-# home with a deny entry when the conf holds home_acl=deny and an allow
-# entry while the state holds acl, and runs the real ls otherwise; getfacl
-# lists the home with a masked named user while the state holds acl;
-# pgrep matches the command lines of the state's procs and daemons files,
-# unless the conf holds pgrep=no-server or daemons=none, and the holder
-# file as the maintainer's MCP server; sha256sum and shasum
-# print the SHA-256 of a file; sw_vers prints a version. sleep for the
-# settle wait of process-refusal returns once the held server is in the
-# procs file, where pgrep finds it. One polling process enforces a
-# one-second monotonic deadline, with each pause capped by the remaining
-# budget. Any other sleep is the real one.
+# root links like the tools. sleep for the settle wait of process-refusal
+# returns once the procs file has content, or at the deadline. Any other sleep
+# is the real one.
 write_validation_probes() {
   local stubs=$1
   cat >"$stubs/id" <<'STUB'
@@ -4660,10 +4578,9 @@ COMMIT_OK='{
 COMMIT_LINE='{"ok":true,"data":{"tx_hash":"'"$(printf 'ab%.0s' $(seq 32))"'","cross_check":{"status":"matched"},"ledger":4242,"business_id":"probe-business"},"request_id":"req-commit"}'
 
 # Starts validation script $1 of root $2 for phase $3 into the record
-# directory record-<label $4>, on a scripted terminal that answers with the
-# validation_replies of the elements of the array REPLIES, with the root's
-# tmp directory as TMPDIR. The root's state starts fresh, with the files
-# named in PRESTATE. Sets VALIDATION_PID.
+# directory record-<label $4>. The scripted terminal answers with
+# validation_replies of the array REPLIES. The root's state starts fresh, with
+# the files named in PRESTATE. Sets VALIDATION_PID.
 start_validation() {
   local script=$1 root=$2 phase=$3 label=$4 name
   local BASE=$root TTY="$root/tty"

@@ -67,13 +67,12 @@ VERIFY_TIMEOUT=600
 RATE_LIMIT_WAIT=620
 # Seconds for the registry index to serve a dependency from an earlier tier.
 INDEX_WAIT=60
-# A crate waits at most this many times for the rate limit or the index, so a
-# failure that repeats ends the run.
+# The last attempt of a crate that may wait for the rate limit or the index, so
+# a failure that repeats ends the run. Every attempt counts, whatever ended it.
 RETRY_WAIT_LIMIT=6
 # Seconds between attempts while crates.io or the network is unavailable.
 NETWORK_RETRY_WAIT=120
-# A crate waits at most this many times for the network, so an outage that
-# lasts ends the run.
+# The same limit for a wait on the network.
 NETWORK_RETRY_LIMIT=8
 
 if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
@@ -101,8 +100,9 @@ if [ "$ALL_TIERED" != "$ALL_WORKSPACE" ]; then
   exit 2
 fi
 
-# Read normal and build dependencies, including target-specific tables.
-# Development dependencies do not participate in cargo publish --no-verify.
+# Requires each normal and build dependency on a workspace member, in target
+# tables too, to be in an earlier tier. Development dependencies are not
+# compared.
 if ! python3 - "$TIER0" "$TIER1" "$TIER2" "$TIER3" "$TIER4" "$TIER5" "$TIER6" "$TIER7" "$TIER8" 3<<<"$METADATA" <<'PYTIERS'
 import json
 import os

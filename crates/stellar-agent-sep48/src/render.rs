@@ -1,38 +1,4 @@
-//! SEP-48 typed-arg rendering.
-//!
-//! Given a parsed [`soroban_spec_tools::Spec`] and a decoded invocation
-//! `(function_name, args: Vec<ScVal>)`, this module renders each argument as a
-//! typed JSON value using the function's parameter spec.
-//!
-//! # Output shape
-//!
-//! The output is a deterministic JSON object:
-//!
-//! ```json
-//! {
-//!   "contract": "CBIELTK6...",
-//!   "function": "approve",
-//!   "args": {
-//!     "from": "GABC...",
-//!     "spender": "GABC...",
-//!     "amount": "1000000",
-//!     "live_until_ledger": 100
-//!   }
-//! }
-//! ```
-//!
-//! JSON keys are alphabetically sorted (`serde_json::Map` uses `BTreeMap` by
-//! default), giving deterministic JSON serialisation. The positional mapping
-//! from `ScVal` args to parameter names follows spec declaration order
-//! (`inputs` list of `ScSpecFunctionV0`). This mirrors the field-by-field
-//! mapping in KMP Stellar SDK `contract/ContractSpec.kt`.
-//!
-//! # SEP-48 specification
-//!
-//! The SEP-48 specification: `ScSpecFunctionV0` carries an `inputs` list of
-//! `ScSpecFunctionInputV0 { name: String, type_: SCSpecTypeDef }`. Each param
-//! name and type is used to label and coerce the corresponding positional
-//! `ScVal` arg.
+//! Renders the arguments of a contract call with the names and types in its spec.
 
 use std::collections::BTreeSet;
 
@@ -43,58 +9,44 @@ use stellar_xdr::{ScSpecEntry, ScSpecFunctionV0};
 
 use crate::error::Sep48Error;
 
-/// A fully typed preview of a contract function invocation.
-///
-/// Produced by [`render_typed_args`]. Serialises as a deterministic JSON
-/// object with alphabetically sorted keys.
+/// A contract call with named and typed arguments, for display.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedPreview {
     /// The C-strkey of the invoked contract.
     pub contract: String,
     /// The name of the invoked function.
     pub function: String,
-    /// Typed argument values, keyed by parameter name in alphabetical order.
+    /// The argument values, by parameter name.
     ///
-    /// The underlying `serde_json::Map` uses `BTreeMap` (alphabetically sorted)
-    /// which gives deterministic JSON serialisation. Keyed on parameter names
-    /// from the SEP-48 spec (`ScSpecFunctionInputV0.name`).
+    /// The keys are sorted, so the JSON is the same on every run.
     pub args: serde_json::Map<String, Value>,
-    /// Human-readable function documentation from the spec, if present.
+    /// The documentation of the function in the spec, or `None` when it is empty.
+    ///
+    /// The author of the contract chose the text. Bytes that are not UTF-8 are
+    /// replaced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
 }
 
-/// Renders a contract invocation as a [`TypedPreview`] by mapping each
-/// positional `ScVal` argument to its declared name and type from the SEP-48
-/// spec.
+/// Renders a contract call with the parameter names and types of its spec.
 ///
-/// # Arguments
+/// `entries` must be the spec of the contract at `contract_strkey`. The address is
+/// copied into the result and not compared with the spec.
 ///
-/// * `entries`: the parsed `ScSpecEntry` list from the contract's
-///   `contractspecv0` custom section.
-/// * `contract_strkey`: the C-strkey of the invoked contract (for the output
-///   `contract` field).
-/// * `function_name`: the name of the invoked function.
-/// * `args`: the positional `ScVal` arguments from `InvokeContractArgs.args`.
-///
-/// # Output
-///
-/// Returns a [`TypedPreview`] with `args` keyed by parameter name. Keys are
-/// in alphabetical order (BTreeMap, deterministic output). The positional
-/// argument-to-parameter mapping uses spec declaration order.
+/// A rendered value does not prove that the argument fits its type.
+/// `soroban_spec_tools` ignores surplus and missing elements of tuples and structs,
+/// names the fields of a struct by position, and accepts a `BytesN` of any length.
+/// Before relying on the preview, check nested keys and lengths in the original
+/// arguments.
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::FunctionNotFound`]: the function is not in the spec.
-/// - [`Sep48Error::DuplicateParameterName`]: the spec declares two parameters
-///   of the function under one name, so the preview could not show both
-///   arguments.
-/// - [`Sep48Error::ArgCountMismatch`]: the number of supplied args does not
-///   match the number of parameters declared in the spec. Fail-closed: a
-///   surplus arg is refused instead of dropped, and a missing arg is refused
-///   instead of leaving its parameter out of a partial preview.
-/// - [`Sep48Error::UnsupportedArgType`]: an argument's `ScType` cannot be
-///   rendered to JSON by `soroban_spec_tools::Spec::xdr_to_json`.
+/// - [`Sep48Error::FunctionNotFound`]: the spec does not declare the function.
+/// - [`Sep48Error::DuplicateParameterName`]: two parameters have the same name after
+///   lossy decoding.
+/// - [`Sep48Error::ArgCountMismatch`]: the number of arguments differs from the spec.
+/// - [`Sep48Error::UnsupportedArgType`]: `soroban_spec_tools` failed or panicked on
+///   an argument.
 pub fn render_typed_args(
     entries: &[ScSpecEntry],
     contract_strkey: &str,
@@ -141,13 +93,8 @@ pub fn render_typed_args(
         }
     }
 
-    // ── Fail-closed arity check ───────────────────────────────────────────────
-    //
-    // A Soroban contract function has fixed arity defined by its SEP-48 spec.
-    // Mismatch → hard error BEFORE rendering. The render loop zips the args
-    // with the parameters, so without this check a surplus arg would be
-    // dropped and a missing arg would leave its parameter out, both producing
-    // a misleading partial preview.
+    // The loop below stops at the shorter list. Without this check it would drop a
+    // surplus argument or leave out a parameter, and the preview would mislead.
     let expected = func.inputs.len();
     let actual = args.len();
     if actual != expected {
@@ -159,17 +106,9 @@ pub fn render_typed_args(
         if s.is_empty() { None } else { Some(s) }
     };
 
-    // Build the args map; `serde_json::Map` is a `BTreeMap`, so the keys are
-    // in alphabetical order (deterministic output).
-    //
-    // `soroban_spec_tools::Spec::xdr_to_json` uses `todo!()` for unimplemented
-    // type combinations (e.g. `ScVal::Error` vs `ScType::Error`, exotic map
-    // keys, UDT/ContractInstance variants, ClaimableBalance/LiquidityPool
-    // ScAddress). The `catch_unwind` boundary turns an argument that reaches
-    // one of these `todo!()` paths into a refusal:
-    //   - `(ScVal::Error(_), ScType::Error) => todo!()`
-    //   - `(v, typed) => todo!("{v:#?} doesn't have a matching {typed:#?}")`
-    //   - exotic map/bytes/ContractInstance paths
+    // `xdr_to_json` reaches a `todo!` for some pairs of value and type. The arguments
+    // are untrusted, so `catch_unwind` turns that panic into a refusal. A build with
+    // `panic = "abort"` would lose this guard.
     let mut args_map = Map::new();
     for (i, (val, param)) in args.iter().zip(func.inputs.iter()).enumerate() {
         let param_type = &param.type_;

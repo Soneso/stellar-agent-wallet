@@ -86,6 +86,9 @@ DONE=0
 # shellcheck disable=SC2154 # rc is assigned inside the trap.
 trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
+# Writes the skill archive $1 from a staged copy in $2. The fixed file times, the
+# C-locale order and zip -X make equal sources give equal bytes, which --check
+# compares with the committed archive.
 build_archive() {
   local output=$1 stage=$2
   mkdir -p "$stage/stellar-agent-wallet"

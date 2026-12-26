@@ -94,8 +94,9 @@ pub(crate) async fn approve_get(
 /// - `invalid_body`, with the status of the JSON parser.
 /// - `403` `csrf_invalid`: the token is absent, malformed or wrong.
 /// - `400` `approval_not_found`: no such entry, it has expired, is of another
-///   kind or is already used, or the store could not be written. After a
-///   failed write the entry in memory holds the assertion.
+///   kind or is already used, or the store could not be written. When only
+///   the sync after the replacement of the file failed, the entry holds the
+///   assertion all the same.
 /// - `400` `webauthn_assertion_invalid`: the assertion does not decode or
 ///   verify, or the passkey has no registered key. The answer does not say
 ///   which, so it does not reveal whether a passkey is registered.
@@ -242,8 +243,8 @@ pub(crate) async fn approve_assertion_post(
 /// the same `204`, so the answer does not reveal such an entry; that entry stays
 /// in the store.
 ///
-/// A removal that could not be written also gets `204`. The entry is gone from
-/// memory then, but may be back when the store is opened again.
+/// A failed removal also gets `204`. The entry then stays, unless only the sync
+/// after the replacement of the file failed.
 pub(crate) async fn approve_cancel_post(
     Path(nonce): Path<String>,
     State(state): State<BridgeState>,

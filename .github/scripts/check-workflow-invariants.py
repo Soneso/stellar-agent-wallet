@@ -4,422 +4,120 @@ coverage, and rehearsal workflows.
 
 Usage: ``check-workflow-invariants.py [repository-root]``
 
-Reads ``release.yml``, ``publish.yml``, ``notarize-smoke.yml``, ``labels.yml``,
-``stale.yml``, ``triage.yml``, ``triage-review.yml``, ``triage-sweep.yml``,
-``welcome.yml``, ``coverage.yml``, ``release-rehearsal.yml``, ``ci.yml``,
-``vendored-wasm.yml``, ``changelog.yml``, ``testnet.yml``, ``install-surface.yml``, and ``take.yml``
-under ``.github/workflows/``.
-Also reads the composite action
-``.github/actions/macos-sign-notarize/action.yml``, the shared build script
-``.github/scripts/release/build.sh``, and the host recipe
-``.github/scripts/release/check-host.sh``. The CI profile check reads
-``.config/nextest.toml``. Toolchain checks read
-``rust-toolchain.toml``, every ``*.yml`` and ``*.yaml`` workflow, and every
-``action.yml`` under ``.github/actions/``. Needs Python 3.11 or later and PyYAML.
+The check reads the workflows, the local actions, the release scripts they
+call, ``.config/nextest.toml``, and ``rust-toolchain.toml``. It prints one
+finding for each broken rule. It needs Python 3.11 or later and PyYAML.
 
-A job is credentialed when it reads the ``secrets`` expression context,
-passes secrets to a reusable workflow, declares ``environment:``, or holds ``id-token: write``,
-``contents: write``, or ``write-all`` (its own permissions, else the
-workflow's). Shared shell checks drop comment lines before joining continuation
-lines. The release-evidence template keeps physical lines and comments.
-The check fails when any of these holds:
+Each code names what is forbidden. "Credentialed" is defined at
+``credential_reasons``.
 
-- ``unreadable``: a workflow or the composite action is missing or is not
-  valid YAML.
-- ``missing-job``: a job that a release, publish, or notarization rule below
-  names does not exist.
-- ``workflow-mapping``: a workflow has a non-mapping ``env``, or a job or step has a non-mapping ``with`` or ``env``.
-  The finding names its location; later checks receive an empty mapping.
-- ``workflow-permissions``: a workflow sets no top-level ``permissions``.
-- ``cred-compile``: a credentialed job uses ``Swatinem/rust-cache``,
-  ``actions/cache``, or a sub-action of either, runs ``cross``, or runs a
-  cargo subcommand other than ``metadata``, ``-V``, ``--version``, or
-  ``package``/``publish`` with ``--no-verify``. Every ``cargo`` command word
-  on a line counts, also as the last component of a path and in quotes. The
-  arguments of a call end at ``;``, ``&``, ``|``, ``)``, a backtick, or a
-  comment. The check covers the job's ``run:`` blocks, the scripts under
-  ``.github/scripts/`` or ``.github/actions/`` they name, and the composite
-  actions the job uses.
-- ``cred-toolchain``: a credentialed job installs a Rust toolchain, except
-  the ``publish`` job of ``publish.yml``, whose install compiles nothing.
-- ``signing-env``: a job other than the two signing jobs references
-  ``release-signing`` or an ``APPLE_`` secret, or a signing job does not
-  declare ``environment: release-signing``. The pinned guard comparison in
-  ``testnet.yml:config`` is the sole exception for the environment name.
-  Secret expressions are case-insensitive and accept dot or literal bracket access.
-  A non-signing job may read ``secrets[vars.NAME]`` with an eligible environment name.
-  The environment is a string or a mapping with a string ``name``, non-empty after stripping whitespace.
-  After stripping, only a literal without ``${{``, or exactly ``${{ vars.NAME }}``
-  or ``${{ needs.JOB.outputs.NAME }}`` gives the allowance.
-  Every other value gives no allowance, including other contexts, functions, quoted strings,
-  bracket reads, and mixed templates; a ``secrets[vars.NAME]`` read in such a job counts as an unrestricted secret read.
-  Expression identifiers are ASCII; job and output names may contain hyphens.
-  Context keywords ignore case; whitespace is allowed inside delimiters and around dots.
-  The whole index must be one ASCII dot-form property read, with case-insensitive contexts.
-  A repository variable names the secret; only maintainers set it in repository settings.
-  Pull requests and dispatch inputs cannot change that variable.
-  Other dynamic indexing, wildcards and whole-context reads require a signing job.
-  Other references to ``release-signing`` are forbidden outside signing jobs regardless of case.
-  An expression the parser refuses counts as an unrestricted secret read.
-  Prose and quoted expression strings name no secret context.
-- ``acceptance-config``: testnet config lacks its pinned guard or repository
-  reference mappings, has an environment or secrets, or writes outputs before
-  the guard. Execution environments require config; secret indices use only
-  its three references, with checked mappings and comparisons before execution.
-- ``checkout-credentials``: an ``actions/checkout`` step lacks
-  ``persist-credentials: false``.
-- ``run-inputs``: a ``run:`` block holds an expression that reads ``inputs.``.
-- ``cred-run-outputs``: a credentialed job's ``run:`` block holds an
-  expression that reads ``needs.`` or ``steps.``.
-- ``cred-with-needs``: a credentialed job passes an expression that reads
-  ``needs.`` to an action's ``with:``, or to a reusable workflow input other
-  than the two of the SLSA provenance job: ``base64-subjects`` from the
-  hashes job and ``provenance-name`` from the preflight version.
-- ``cred-env-validation``: an expression that reads ``needs.`` or
-  ``inputs.`` reaches a credentialed job through the workflow ``env`` or the
-  job ``env``, or through the ``env`` of a step whose ``run:`` block has no
-  ``=~`` test.
-- ``cred-download-path``: a credentialed job downloads an artifact to a path
-  outside ``${{ runner.temp }}`` or with a ``..`` segment.
-- ``verify-crates-download``: a credentialed job can download
-  ``verify-crates``.
-- ``credential-order``: a signing job or the ``publish.yml`` publish job
-  breaks one of these. The step that receives the credential exists: the
-  signing action, or the step that mints the registry token. For each check
-  that ``CREDENTIAL_GUARDS`` lists for the job, an earlier step holds its
-  text on a line that is not a comment. A clean-checkout step runs between
-  the last artifact download and the first step that holds the job's recheck
-  text. Another runs after the last step that holds the recheck text and
-  before the credential step. No earlier step that holds a check sets ``if``
-  or ``continue-on-error``, turns off errexit with ``set +e``, or holds the
-  check's text on a line with ``;``, ``&``, or ``|``. The job does not set
-  ``continue-on-error``.
-- ``composite-expression``: a ``run:`` block of the composite action holds an
-  expression other than ``github.action_path``.
-- ``publish-tag-ref``: a ``publish.yml`` checkout uses a ref other than
-  ``refs/tags/...`` or ``github.workflow_sha``, or a ``publish.yml`` job has
-  no ``refs/tags/`` checkout. The ``release-evidence`` job is exempt;
-  ``publish-release-evidence`` binds its checkout to the verified commit.
-- ``ancestry-check``: the ``release.yml`` preflight or a ``publish.yml`` job
-  has no line whose first word is the path of ``check-ref-on-main.sh`` and
-  that holds no shell operator. The step of that line sets ``if`` or
-  ``continue-on-error``, or the job sets ``continue-on-error``. A
-  ``publish.yml`` job passes the script the dispatch commit (``GITHUB_SHA``).
-- ``coverage-trigger``: ``coverage.yml`` differs from the complete ``COVERAGE_TRIGGERS``
-  mapping, including both branch lists, schedule and dispatch, or has an extra trigger.
-  It has no ``pull_request`` trigger, a
-  ``paths`` or ``paths-ignore`` filter, no ``types`` list, or a list missing
-  an event in ``COVERAGE_EVENTS``, or includes an extra or duplicate event.
-  The rule reports every missing event and rejects extra or duplicate types.
-- ``coverage-condition``: ``coverage.yml`` lacks a job of ``COVERAGE_PARTS``
-  or the gate job ``coverage``. A part's ``if`` is not a string equal to
-  ``COVERAGE_CONDITION``, or the gate's ``if`` is not a string equal to
-  ``COVERAGE_GATE_CONDITION``, after the check strips the surrounding
-  whitespace and one enclosing ``${{ }}``. The gate runs on always() only. Its first step must be ``decision`` and pass
-  ``MEASURE`` the next pull-request exclusion, label override, and push docs-only clauses,
-  as the exact ``COVERAGE_MEASURE`` text, including ``${{ }}``.
-  Every gate checkout, download and floor
-  step must use the measured output guard, optionally enclosed in ``${{ }}``.
-- ``coverage-names``: a job name is not its required plain constant.
-- ``selftest-selection``: a self-test has an unknown group, the wrong condition,
-  or a changed command inventory, or its CI job fails to run after changes fails.
-- ``selftest-checks``: a check or setup step can be skipped or allowed to fail.
-  The sole exception is "Check the skill archive", whose archive rule pins
-  ``SKILL_ARCHIVE_CONDITION`` and failure behavior. A self-test step holds
-  only listed self-test commands and cannot suppress failures.
-- ``selftest-selector``: install surface lacks full history or the named selector
-  immediately after checkout with the shared event environment.
-- ``coverage-split``: a ``run:`` line of ``coverage.yml`` that names
-  ``cargo llvm-cov`` or ``check-coverage.py`` differs from the two
-  measurement and two floor commands, runs in another job than its own, or
-  runs more than once there. The feature-off command belongs to
-  ``coverage-off``, the feature-on command to ``coverage-on``, and both
-  floors to ``coverage``. Or a part lacks an unconditional upload of its
-  ``COVERAGE_EXPORTS`` report after its measurement, with
-  ``if-no-files-found: error``.
-- ``coverage-gate``: the gate does not need both parts and ``changes``. Its first
-  step sets ``if``, differs from the literal decision id, environment keys and
-  values or line-for-line ``COVERAGE_DECISION_RUN`` template, or fails to require
-  successful classification. Its second and last steps do not reject a
-  cancelled run: ``if`` equal to ``cancelled()``, no ``continue-on-error``,
-  and ``exit 1`` as the only command. The last step does not follow both
-  floors, or another step sets ``if`` except a checkout, download or floor
-  guarded by the measured output (optionally enclosed in ``${{ }}``), or a
-  checkout, download or floor lacks that guard. Or a report is not downloaded once,
-  when measured, from this run, before the first floor.
-- ``coverage-nextest``: a part does not measure with ``COVERAGE_RUNNER``, or
-  its ``COVERAGE_INSTALL_ACTION`` steps do not install exactly
-  ``COVERAGE_TOOLS``, one tool per step and in that order, before its
-  measurement.
-- ``coverage-summary-only``: a part's measurement lacks ``COVERAGE_SUMMARY``.
-- ``coverage-cleanup``: a part lacks exactly one ``Free disk space`` step whose
-  body is ``COVERAGE_CLEANUP_RUN``, the test shards' directory set between two
-  free-space prints.
-- ``coverage-disk-report``: a part lacks exactly one ``COVERAGE_DISK_REPORT``
-  step after its measurement; that step alone of a part may run under
-  ``always()``.
-- ``coverage-cache-owner``: a part has other than one rust-cache step, the
-  step sets one of ``CACHE_KEY_INPUTS`` or differs from ``COVERAGE_CACHE``
-  (the ``coverage`` prefix and the push-only save), or another job of
-  ``coverage.yml`` has a rust-cache step. The job ID keys each part's cache,
-  so each feature state has one writer per branch and run.
-- ``coverage-seed``: ``coverage.yml`` lacks a ``push`` trigger for both
-  ``COVERAGE_SEED_BRANCHES``, filters pushes by path, or lets later runs
-  cancel a running push.
-- ``coverage-attempt``: an upload or download of ``coverage.yml`` names
-  another artifact than a ``COVERAGE_EXPORTS`` report, whose name ends in
-  ``${{ github.run_attempt }}``, or a download sets ``pattern`` or
-  ``merge-multiple``. The gate then reads only reports of its own attempt.
-- ``cache-save-if``: a ``Swatinem/rust-cache`` step, in any letter case, of
-  any ``*.yml`` or ``*.yaml`` workflow that ``pull_request`` or
-  ``pull_request_target`` triggers lacks ``save-if`` equal to
-  ``CACHE_SAVE_CONDITION`` after the check strips one enclosing ``${{ }}``, or boolean ``false``.
-  Only ci.yml's test and feature-on-test accept the additional matrix.shard == 1 condition.
-  Its release-shape job requires the additional refs/heads/next restriction.
-  Feature-on clippy and rustdoc jobs must only restore the shared feature-on cache.
-- ``ci-result``: the aggregate lacks its base-specific name, complete dependencies,
-  matching script job set, cancellation guard, always-run result check, or exact environment.
-  Every CI job whose condition reads a changes output must need ``changes``.
-  A wrong Rust gate produces one condition error for that job under this rule.
-- ``docs-classifier``: CI or coverage filters push paths, changes its classifier
-  inputs or full-history checkout, or the classifier drops a protected input.
-- ``deploy-macos``: deploy-scripts lacks its changes dependency, matrix runner,
-  or exact OS selection that retains macOS unless deploy_macos is false.
-- ``deploy-gate``: the deployment shellcheck of deploy-scripts misses a file
-  of scripts/deploy/ other than the declared non-shell files, or names a
-  path that is no such file; or the job lacks the harness on every matrix
-  leg, or the Linux ACL tools install before it.
-- ``push-concurrency``: CI, coverage, or install-surface shares groups between push runs.
-- ``wasm-branches``: vendored Wasm pull request or push branches omit main or next.
-- ``rehearsal-credentials``: ``release-rehearsal.yml`` holds a credential. A
-  job is credentialed as above. The workflow permissions, or a job's own
-  permissions or the workflow's when it sets none, are anything but exactly
-  ``contents: read``. An expression reads the ``secrets`` context, the
-  workflow token ``github.token``, or the ``github`` context other than by a
-  named property. The expressions are the ``${{ }}`` parts of every key and
-  value and job and step ``if`` conditions, read without regard to case.
-  A condition with any ``${{`` is a template; only a condition without one is an implicit expression.
-  An ``if`` key in other mappings is a plain value unless it contains ``${{ }}``.
-  An unterminated expression or quoted string is refused, and so is a parsed
-  value other than a mapping, list, string, number, boolean, date or null.
-  A double quote outside a single-quoted string is refused as well, because
-  GitHub rejects one in an expression.
+Files, permissions, and credentials:
 
-A command below runs unconditionally when a logical line of a step equals
-it, outside any compound command and after no line that exits, returns, or
-turns off errexit, in a step whose shell is bash with errexit. No comment,
-prefix, operator, substitution, or variable can then skip the command or
-discard its status. In a step that names the command, a line before the
-call that leaves a quote, a substitution, a subshell, or a group open, that
-opens a heredoc, that ends in &&, ||, | or |& and so makes the next line
-conditional or piped, or that holds the command inside a longer line, is
-reported as unmodelled shell syntax under the rule that looks for the
-command. A function defined earlier in the step that shadows the counted
-command, as bash() { return 0; } does, makes the check count a call that
-runs the function.
+- ``unreadable``: a workflow or action that is missing or is not valid YAML.
+- ``missing-job``: a release, publish, or notarization job that is absent.
+- ``workflow-mapping``: a ``with`` or ``env`` that is not a mapping.
+- ``workflow-permissions``: a workflow without top-level ``permissions``.
+- ``cred-compile``: a credentialed job that compiles code or uses a cache.
+- ``cred-toolchain``: a credentialed job that installs a Rust toolchain.
+- ``signing-env``: signing secrets or the signing environment outside the
+  signing jobs, or a signing job without that environment.
+- ``acceptance-config``: testnet secret names that skip the pinned guard.
+- ``checkout-credentials``: a checkout that persists its credentials.
+- ``run-inputs``: a workflow input expression inside a ``run:`` block.
+- ``cred-run-outputs``: a job or step output expression in a credentialed
+  ``run:`` block.
+- ``cred-with-needs``: a job output passed to an action of a credentialed job.
+- ``cred-env-validation``: an input or job output that a credentialed job
+  receives through ``env`` without a test.
+- ``cred-download-path``: a credentialed download outside the runner's
+  temporary directory.
+- ``verify-crates-download``: a credentialed job that can download the
+  ``verify-crates`` artifact.
+- ``credential-order``: a credential step that its checks do not precede.
+- ``composite-expression``: an expression in a ``run:`` block of the signing
+  action, other than the action path.
+- ``publish-tag-ref``: a publish checkout of another ref than the tag or the
+  workflow commit.
+- ``ancestry-check``: the release preflight, or the publish jobs ``verify``
+  and ``publish``, without an unconditional test that the tag is on main.
 
-- ``release-shared-scripts``: a build job of ``release.yml`` or
-  ``release-rehearsal.yml`` does not call the shared sodium and build
-  scripts once each, or ``build.sh`` does not run the environment guard on
-  its own checkout as its first command. The normalized logical lines of
-  ``build.sh`` differ from ``BUILD_BODY``, or those of the notarization
-  smoke's build step differ from ``SMOKE_BUILD``, or those of
-  ``copy-alias.sh`` differ from ``COPY_HELPER_BODY``: comments and blank lines
-  are dropped and each run of blanks collapses to one space.
-- ``rehearsal-security-probes``: the build job lacks exactly one optimized
-  probe step immediately after ``Build binaries``, its name, Linux x86_64
-  guard, bash shell or normalized command differs, or it has extra keys.
-  A probe matches by name or a normalized cargo test command naming the
-  integration target; comments do not count. The guard allows expression wrappers.
-  Workflow, job and probe env must leave ``CARGO_BUILD_JOBS``, ``RUSTFLAGS``,
-  ``CARGO_ENCODED_RUSTFLAGS`` and ``CARGO_PROFILE_*`` unset, as must earlier
-  steps writing to ``GITHUB_ENV``. Job ``continue-on-error`` is also refused.
-- ``signing-order``: ``sign-notarize.sh`` lacks the contiguous normalized
-  ``SIGN_BLOCK``, which signs and verifies ``stellar-agent``, derives the
-  alias from the signed file and packs both names; a codesign call other
-  than ``SIGN_LINE`` signs; or the script does not end with ``SIGN_FINAL``;
-  or the normalized logical lines of ``derive-alias.sh`` differ from
-  ``DERIVE_BODY``.
-- ``release-guard-order``: the build does not immediately follow the sodium
-  setup step, so a command could follow its environment writes
-  unguarded.
-- ``release-packaged-gate``: ``hashes`` does not need ``verify-packaged``,
-  ``verify-packaged`` does not need ``preflight``, ``build``, and
-  ``sign-macos``, or a ``verify-packaged`` job of ``release.yml`` or
-  ``release-rehearsal.yml`` does not run ``ARCHIVE_CHECK`` unconditionally.
-- ``release-provenance-gate``: ``publish`` does not need
-  ``verify-provenance``, ``verify-provenance`` does not need ``preflight``,
-  ``provenance``, ``hashes``, and ``sign``, or it does not run each command of
-  ``PROVENANCE_CHECKS`` unconditionally.
-- ``release-signatures``: ``sign`` or ``verify-provenance`` lacks the pinned
-  cosign installer with ``cosign-release: v3.1.6``, or the signature upload
-  does not set ``if-no-files-found: error``.
-- ``publish-dry-gate``: the ``publish.yml`` publish job does not need
-  ``verify``, or in ``verify`` and the rehearsal's ``verify-crates`` the
-  packaging step does not create the start timestamp before it packages,
-  unconditionally, or the next step does not run the packaged marker check.
-- ``release-version-binding``: packaged checks do not use the validated
-  version output, the rehearsal lacks one version step before packaging,
-  or the install check does not use the validated tag output.
-- ``publish-install-gate``: ``verify-install`` does not need ``publish``, or
-  does not run the install check of the dispatched commit unconditionally.
-- ``release-check-unconditional``: a job of ``GUARDED_JOBS`` or one of its
-  steps sets ``if`` or ``continue-on-error``, or a step turns off errexit or
-  ends a line with ``|| true``, ``|| :``, or ``|| exit 0``. The publish
-  dispatch's verify_only condition and the Rosetta step's target condition
-  are the only exceptions.
-- ``verification-credentials``: a job of ``VERIFY_JOBS`` is credentialed as
-  above, has permissions other than exactly ``contents: read``, receives
-  ``GH_TOKEN`` or ``GITHUB_TOKEN`` from the workflow, job, or step
-  ``env``, or holds or inherits from the workflow ``env`` or ``defaults``
-  an expression that reads the ``secrets`` context, the workflow token, or
-  the ``github`` context other than by a named property, read as for
-  ``rehearsal-credentials``, which covers the rehearsal's inherited level.
-- ``release-verify-matrix``: a ``verify-packaged`` matrix of ``release.yml``
-  or ``release-rehearsal.yml`` differs from ``VERIFY_RUNNERS``, the job does
-  not run on ``${{ matrix.os }}``, the archive check does not take
-  ``TARGET`` from ``${{ matrix.target }}``, or the job's first step is not
-  the Rosetta check of the Intel macOS target.
-- ``release-cache``: a job of ``release.yml`` or ``release-rehearsal.yml``
-  uses ``Swatinem/rust-cache``, ``actions/cache``, or a sub-action of either,
-  in any letter case, or passes a ``cache`` input to an ``actions/setup-*``
-  action.
-- ``release-wasm-gate``: the release lacks an unconditional local
-  ``vendored-wasm`` workflow call without inputs or secrets, or ``sign-macos``,
-  ``hashes``, or ``publish`` does not need it, or ``sign-macos`` sets ``if``
-  or ``continue-on-error``. Apple signing and notarization, hashing, cosign
-  signing, provenance, and publication wait for rebuild and macOS portability success. The
-  called workflow must declare ``workflow_call``.
-  Its cache guards must lead with
-  ``github.ref_type != 'tag'``. Each cache step
-  restores, or saves exactly on ``WASM_SAVE_CONDITION``, so only push and
-  schedule runs save. Its rebuild
-  must read both stellar-cli artifacts of its own run and use no cache.
-  ``macos-portability`` needs only ``check``, runs on ``macos-26`` with a
-  60-minute timeout when a rebuild is needed, and uses no cache.
-  It runs after ``check``, in parallel with the stellar-cli jobs and ``rebuild``.
-  The rebuild waits for both CLI jobs. The rebuild script's unconditional
-  self-test uses ``/bin/bash`` for Bash 3.2 and BSD tools, with the default shell and no
-  workflow, job, or step environment overrides. No
-  job or step of it sets ``continue-on-error``, and no step of ``check``,
-  ``macos-portability``, ``rebuild``, or ``vendored-wasm`` suppresses a failure as for
-  ``release-check-unconditional``. ``rebuild`` runs exactly on
-  ``needs.check.outputs.rebuild == 'true'`` and its full-mode step
-  unconditionally. The ``vendored-wasm`` job runs on ``always()``, needs
-  exactly ``WASM_GATE_NEEDS``, and has one unconditional gate step that runs
-  ``WASM_GATE_CALL`` with ``WASM_GATE_ENV``. The gate requires successful
-  rebuild and portability results when needed, and skipped results otherwise.
-- ``publish-release-evidence``: publish needs the compile-free evidence job.
-  It needs verify, runs on ubuntu-24.04 even for verify_only, and has exactly
-  contents: read and actions: read, with no environment or id-token.
-  It checks out the verified SHA and runs release-mode run selection,
-  signature verification, the digest-pinned SLSA verifier, provenance checks
-  bound to the selected run and latest attempt, and the offline tree check.
-  Its steps equal PUBLISH_EVIDENCE_TEMPLATE: the same count, order, keys,
-  and values, with no extra step, key, environment entry, comment, or run line.
-  Run blocks split on newline characters, trim spaces and tabs, and drop empty
-  lines; comments remain. The first differing step and field are reported.
-  The job and template change in the same commit. Job settings and credential
-  expressions remain checked separately; only the two pinned API steps may
-  set GH_TOKEN to github.token. The template does not judge script contents,
-  action behavior, downloaded artifacts, or runtime GitHub evidence.
-  Publish itself runs exactly on ``${{ !inputs.verify_only }}``.
-- ``release-vars``: an expression reads the ``vars`` context in
-  ``release.yml``, in a local reusable workflow it calls, or in the
-  ``action.yml`` of a local action it uses, followed through every local
-  ``uses:`` of a job or step, or such a local reference names no file in the
-  repository. The expressions are read as for ``rehearsal-credentials``, with
-  string literals masked. The release provenance records the ``vars`` context
-  as its parameters; this keeps a repository, organization, or environment
-  variable out of the release build.
-- ``release-publish-sums``: ``publish`` does not run the archive checksum
-  check unconditionally before the GitHub Release action.
-- ``release-toolchain``: ``RELEASE_TOOLCHAIN`` of ``release.yml`` or
-  ``release-rehearsal.yml`` differs from that of ``publish.yml``, or either
-  build job or the rehearsal's ``verify-crates`` does not install it and pin
-  ``RUSTUP_TOOLCHAIN`` between the install and the build or packaging.
-- ``wallet-toolchain``: the repository channel is not an exact Rust version,
-  a workflow or local action installs another toolchain, or a release workflow
-  does not use its matching ``RELEASE_TOOLCHAIN`` value. Toolchain overrides
-  are forbidden except in ``vendored-wasm.yml`` and the release pin line.
-- ``ci-feature-jobs``: a test job differs from CI_TEST_JOBS, including
-  shard membership, setup, cache policy, doctests, and auxiliary commands.
-  The nextest configuration must equal NEXTEST_PROFILE, including its group comment.
-  Or a job of ``CI_FEATURE_JOBS`` is missing, it or one of
-  its steps has an unsupported condition or sets ``continue-on-error``, or
-  it does not run each of its commands. The ``feature-discipline`` job needs
-  changes, runs unless cancelled, and selects its self-tests by their inputs.
-  A job of ``DOCS_ONLY_SKIPPED_JOBS`` instead
-  needs exactly ``changes`` and sets ``if`` to ``DOCS_ONLY_CONDITION`` plus the Rust input condition
-  for members of ``RUST_JOBS``, within
-  at most one enclosing ``${{ }}``. A job of ``CONDITIONED_FEATURE_JOBS`` is
-  missing, its ``if`` differs from its documented condition after the check
-  strips the surrounding whitespace and one enclosing ``${{ }}``, it sets
-  ``continue-on-error``, one of its steps sets ``if`` or
-  ``continue-on-error``, or it does not run each of its commands
-  unconditionally. A cancel rejection step of the coverage gate is exempt
-  from the step rule: ``if`` equal to ``cancelled()``, no
-  ``continue-on-error``, and ``exit 1`` as its only command. Gate checkouts,
-  downloads and floors may use only the measured output guard, without
-  ``continue-on-error``. Or
-  ``check-host.sh`` does not run each command of
-  ``HOST_CHECKS`` unconditionally.
-- ``skill-archive``: ``release-contracts`` can be bypassed, or its skill
-  archive step is missing, duplicated, allowed to fail, uses another command,
-  or has a condition that differs from ``SKILL_ARCHIVE_CONDITION``.
-  Its effective shell must be unset or ``bash``.
-- ``apt-bounds``: a workflow calls apt-get directly, or its package helper call,
-  arguments, platform guard, five-minute step limit, or root-owned attempt body differs.
-  Comments are ignored. Both workflow filename extensions are checked.
-  Non-mapping jobs, job entries, or steps and non-list steps containers each
-  report once when loaded. Invalid ``jobs`` and ``steps`` containers become an empty
-  mapping and list, respectively; invalid job and step entries are dropped before other checks.
-  Local actions report malformed ``runs``, ``steps``, or step entries once and skip them.
-- ``release-shape-cache``: the isolated next-push cache is missing, duplicated,
-  changed, or placed after the build.
-- ``production-surface``: the normal build, metadata consumers, or unconditional
-  CI proof call differs from its reviewed contract.
-- ``executed-tests``: a timed Windows step of ``EXECUTED_TEST_STEPS``, including
-  its result guard, differs in the job ``WINDOWS_LANES`` names as its owner, its
-  compilation is missing, duplicated or follows execution in that job, or
-  pinned Python 3.13 is absent or follows a guard.
-- ``windows-three-lanes``: the ``ci.yml`` jobs on a Windows runner differ from
-  the three ``WINDOWS_LANES`` jobs, or one runs as a matrix or with
-  ``continue-on-error``.
-- ``windows-lane-setup``: a Windows job's runner, timeout or ``changes``
-  dependency differs, its first steps differ from ``WINDOWS_SETUP`` (checkout,
-  toolchain, Python, cache with ``cache-on-failure`` and the push-only save),
-  or its cache step sets one of ``CACHE_KEY_INPUTS``, or the shell of a step
-  after the setup is not bash.
-- ``windows-test-debug-zero``: a Windows job's ``env`` is not exactly
-  ``WINDOWS_ENV``, or one of its steps sets ``CARGO_PROFILE_TEST_DEBUG``.
-- ``windows-command-union``: a Windows job's steps after setup differ from its
-  ordered ``WINDOWS_LANES`` entry, or the Windows jobs together hold other than
-  ``WINDOWS_BUILDS`` compile lines and ``WINDOWS_TIMED_COMMANDS`` timed lines.
-- ``windows-lane-prebuild-isolation``: a timed Windows step's compile step is
-  absent from its own job, so it would reuse another job's build.
-- ``ci-triggers``: ``ci.yml`` lacks ``push``, a ``pull_request`` branch list
-  containing ``main``, or ``workflow_dispatch`` without inputs, or adds an
-  event that requires re-evaluating the archive condition.
-- ``release-ci-evidence``: the ``release.yml`` preflight's permissions are not
-  exactly ``RELEASE_EVIDENCE_PERMISSIONS``, the job sets ``if`` or
-  ``continue-on-error``, or the workflow or another release job holds an
-  ``actions`` scope or a string permission. Only the SLSA ``provenance``
-  job, with exactly ``RELEASE_PROVENANCE_PERMISSIONS``, which the generator
-  needs, the ``uses:`` of ``RELEASE_PROVENANCE_USES``, and no ``steps:``,
-  keeps ``actions: read``. The preflight lacks exactly one
-  ``RELEASE_EVIDENCE_STEP`` directly after the ancestry step, the step sets
-  ``if`` or ``continue-on-error``, its effective shell is not the default
-  bash, its command differs from ``RELEASE_EVIDENCE_COMMAND``, or its
-  ``env`` differs from ``RELEASE_EVIDENCE_ENV``. The workflow ``env``, the
-  job ``env``, or another step sets ``GH_TOKEN`` or ``GITHUB_TOKEN``, in any
-  letter case. Any other expression of the preflight, or of the workflow
-  ``env`` and ``defaults``, reads the ``secrets`` context, the workflow
-  token, or the ``github`` context other than by a named property, read as
-  for ``rehearsal-credentials``.
-- ``changelog-check``: fragment validation or tests can be bypassed, or checkout lacks full history and the main ref.
-- ``changelog-guard``: integration changelog protection differs from its condition, event SHAs, shell, or command.
-- ``release-fragments``: preflight lacks the read-only pending-fragment check immediately after the version header check.
+Coverage:
+
+- ``coverage-trigger``: triggers that differ from ``COVERAGE_TRIGGERS``.
+- ``coverage-condition``: a part or the gate under another condition.
+- ``coverage-names``: a job name that differs from its required constant.
+- ``coverage-split``: a measurement or floor command outside its own job, or a
+  part without its report upload.
+- ``coverage-gate``: a gate that can pass without both results and floors.
+- ``coverage-nextest``: another runner or other tools than the pinned ones.
+- ``coverage-summary-only``: a measurement without the summary format.
+- ``coverage-cleanup``: a part without the reviewed disk cleanup.
+- ``coverage-disk-report``: a part without the disk report after measurement.
+- ``coverage-cache-owner``: a coverage cache with more than one writer.
+- ``coverage-seed``: a push run that is filtered by path or canceled.
+- ``coverage-attempt``: a report name that is not bound to the run attempt.
+
+CI:
+
+- ``selftest-selection``: a self-test with another group, condition, or
+  command.
+- ``selftest-checks``: a check or setup step that can be skipped or can fail.
+- ``selftest-selector``: an install-surface job without the change selector.
+- ``cache-save-if``: a Rust cache that a pull request run can save.
+- ``ci-result``: an aggregate job that can miss a failed or skipped job.
+- ``docs-classifier``: a changed docs-only classifier or path filter.
+- ``deploy-macos``: a deploy-scripts job without its macOS selection.
+- ``deploy-gate``: a deploy script that shellcheck or the harness misses.
+- ``push-concurrency``: push runs that share a concurrency group.
+- ``wasm-branches``: a vendored Wasm trigger without main or next.
+- ``ci-feature-jobs``: a CI or coverage job that differs from its reviewed
+  commands or condition, or a nextest profile that differs.
+- ``skill-archive``: a skill archive check that can be bypassed.
+- ``apt-bounds``: an apt-get call outside the bounded package helper, or jobs
+  and steps of the wrong type.
+- ``release-shape-cache``: a changed or late release-shape cache.
+- ``production-surface``: a changed production-surface proof.
+- ``executed-tests``: a timed Windows step without its compile step or its
+  result guard.
+- ``windows-three-lanes``: other Windows jobs than ``WINDOWS_LANES``.
+- ``windows-lane-setup``: a Windows job with another setup.
+- ``windows-test-debug-zero``: a Windows job with other debug information.
+- ``windows-command-union``: Windows commands that differ from the full set.
+- ``windows-lane-prebuild-isolation``: a timed step that reuses a build of
+  another job.
+- ``ci-triggers``: CI triggers that differ from the reviewed ones.
+- ``changelog-check``: fragment validation that can be bypassed.
+- ``changelog-guard``: a changed guard of the integration changelog.
+
+Release, rehearsal, and publish:
+
+- ``rehearsal-credentials``: a credential in the release rehearsal.
+- ``rehearsal-security-probes``: a rehearsal build without the optimized
+  probe step.
+- ``release-shared-scripts``: a build that differs from the shared scripts.
+- ``signing-order``: signing steps that differ from the reviewed order.
+- ``release-guard-order``: a step between the sodium setup and the build.
+- ``release-packaged-gate``: hashes without the packaged archive check.
+- ``release-provenance-gate``: a publish job without verified provenance.
+- ``release-signatures``: another cosign installer, or a signature upload that
+  accepts missing files.
+- ``publish-dry-gate``: a package build without the packaged marker check.
+- ``release-version-binding``: a check that reads an unvalidated version.
+- ``publish-install-gate``: a publish run without the install check.
+- ``release-check-unconditional``: a release check that can be bypassed.
+- ``verification-credentials``: a verification job that holds a credential.
+- ``release-verify-matrix``: an archive check on another runner or target.
+- ``release-cache``: a cache in a release or rehearsal job.
+- ``release-wasm-gate``: a release that does not wait for the Wasm rebuild.
+- ``publish-release-evidence``: a publish job without the evidence job, or an
+  evidence job that differs from its template.
+- ``release-vars``: a repository variable that the release build reads.
+- ``release-publish-sums``: a GitHub Release without the checksum check.
+- ``release-toolchain``: release, rehearsal, and publish toolchains that differ.
+- ``wallet-toolchain``: a job that uses another Rust version.
+- ``release-ci-evidence``: a release without proof of a green CI run, or an
+  ``actions`` scope outside the reviewed jobs.
+- ``release-fragments``: a release with pending changelog fragments.
 """
 
 import ast
@@ -593,8 +291,7 @@ COVERAGE_ON_COMMAND = (f"{COVERAGE_RUNNER} --workspace --features "
 COVERAGE_INSTALL_ACTION = "taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112"
 # Each part installs these tools, each in its own step, before its measurement.
 COVERAGE_TOOLS = ("cargo-llvm-cov@0.8.7", "cargo-nextest@0.9.152")
-# Both parts free the directories of the test shards' cleanup and print the
-# free space before and after.
+# The cleanup of the test shards.
 COVERAGE_CLEANUP_NAME = "Free disk space"
 COVERAGE_CLEANUP_RUN = ("df -h /\n"
                         "sudo rm -rf /usr/share/dotnet\n"
@@ -919,9 +616,8 @@ DEPLOY_SHELLCHECK_STEP = "Shellcheck the deployment scripts"
 DEPLOY_ACL_STEP = "Install the Linux ACL tools"
 DEPLOY_HARNESS_STEP = "Run the deployment harness"
 DEPLOY_NON_SHELL = ("sudoers",)
-# The feature jobs of ci.yml and the commands that define each of them. The
-# off jobs pass --no-default-features, which keeps mainnet-write off; the
-# binary packages enable it by default.
+# The self-test commands of each job. The value is the classify-self-tests.py
+# group whose output gates the command's step.
 SELFTEST_GROUPS = ("scripts", "rust", "docs", "preflight")
 SELFTESTS = {
     "ci.yml:feature-discipline": {
@@ -1136,6 +832,9 @@ filter = 'package(=stellar-agent-network) & (binary(=classic_resolve_context) | 
 test-group = "network-trybuild"
 """
 
+# The feature jobs of ci.yml and the commands that define each of them. The
+# off jobs pass --no-default-features, which keeps mainnet-write off; the
+# binary packages enable it by default.
 CI_FEATURE_JOBS = {
     "clippy": (
         'cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" '
@@ -1162,9 +861,9 @@ CI_FEATURE_JOBS = {
         'cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" '
         '-- -D warnings',),
 }
-# The feature jobs of ci.yml that skip a pull request or unforced push into next that
-# changes only documentation. Each needs only the changes job and runs under
-# DOCS_ONLY_CONDITION, with RUST_INPUT_CONDITION for RUST_JOBS.
+# The feature jobs of ci.yml that skip a pull request or unforced push into
+# next that changes only documentation. Each needs only the changes job and
+# runs under DOCS_ONLY_CONDITION, with RUST_INPUT_CONDITION for RUST_JOBS.
 DOCS_ONLY_SKIPPED_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape", "windows-storage")
 DOCS_ONLY_CONDITION = "!cancelled() && needs.changes.outputs.docs_only != 'true'"
@@ -1178,9 +877,7 @@ WINDOWS_GATES_JOBS = frozenset({
     "windows-gates",
 })
 WINDOWS_GATES_CONDITION = "!cancelled() && needs.changes.outputs.windows_gates != 'false'"
-# The feature jobs of other workflows that run under a documented job
-# condition: for each workflow and job, that condition and the commands that
-# define the job.
+# Feature jobs of other workflows: the condition and commands of each job.
 CONDITIONED_FEATURE_JOBS = {
     (COVERAGE_WORKFLOW, "coverage-off"): (COVERAGE_CONDITION, (COVERAGE_OFF_COMMAND,)),
     (COVERAGE_WORKFLOW, "coverage-on"): (COVERAGE_CONDITION, (COVERAGE_ON_COMMAND,)),
@@ -1188,11 +885,8 @@ CONDITIONED_FEATURE_JOBS = {
         COVERAGE_RESULT_CHECKS[0], COVERAGE_RESULT_CHECKS[1], 'test "$CHANGES" = success',
         COVERAGE_OFF_FLOORS, COVERAGE_ON_FLOORS)),
 }
-# The host recipe: the release build for the host target, which places the
-# stellar-agent-mcp copy, the byte comparison of both names and the version and marker
-# check of each; then the build of the CLI package alone, the copy of its
-# debug executable to the alias name with copy_alias, the byte comparison,
-# and the name, version, and marker check of both debug names.
+# The host recipe: the release build and then the debug build of the CLI
+# package, each with the byte comparison and the marker check of both names.
 HOST_ALIAS = "target/tmp/host-alias/stellar-agent-mcp"
 HOST_CHECKS = ('bash .github/scripts/release/build.sh "$target"',
                'cmp "target/$target/release/stellar-agent" "target/$target/release/stellar-agent-mcp"',
@@ -1205,13 +899,9 @@ HOST_CHECKS = ('bash .github/scripts/release/build.sh "$target"',
                f"cmp target/debug/stellar-agent {HOST_ALIAS}",
                'bash .github/scripts/check-binary-marker.sh target/debug/stellar-agent on "stellar-agent $version"',
                f'bash .github/scripts/check-binary-marker.sh {HOST_ALIAS} on "stellar-agent-mcp $version"')
-# For each job: the action that receives a credential, and the text of the
-# checks that earlier steps must hold. The third entry is the text of the
-# workspace code that reads the downloaded data. A clean-checkout check must
-# run before that step and again after it, before the action.
-# The signing jobs validate the unsigned binaries and check the checkout. The
-# publish job runs the ancestry check, the checksum comparison, the checkout
-# check, and the toolchain check.
+# For each job: the action that receives a credential, the text of the checks
+# that earlier steps must hold, and the text of the workspace code that reads
+# the downloaded data.
 SIGNING_ACTION = "./.github/actions/macos-sign-notarize"
 CLEAN_CHECK = "status --porcelain"
 CREDENTIAL_GUARDS = {
@@ -1829,14 +1519,10 @@ class Checker:
     def expressions(text, require_closed=False):
         """Returns the expressions of text.
 
-        Each ends at the first ``}}`` outside a single-quoted string.
-        GitHub rejects a double quote outside a single-quoted string. The
-        require_closed option refuses one, so the boundary
-        and the masking handle single-quoted strings only.
-
-        Doubled single quotes belong to their string. With require_closed,
-        a double quote outside a single-quoted string, an unfinished
-        expression, and an unfinished string each raise ValueError.
+        Each ends at the first ``}}`` outside a single-quoted string. With
+        require_closed, an unfinished expression or string raises
+        ValueError, and so does a double quote outside a single-quoted
+        string, which GitHub rejects.
         """
         text = "" if text is None else str(text)
         expressions = []
@@ -1876,6 +1562,7 @@ class Checker:
 
     @staticmethod
     def logical_lines(text):
+        """The lines of text with comment lines dropped, then continuations joined."""
         lines = ("" if text is None else str(text)).split("\n")
         uncommented = "\n".join(line for line in lines if not line.lstrip(BLANKS).startswith("#"))
         return re.sub(r"\\\n", " ", uncommented).split("\n")
@@ -1904,6 +1591,11 @@ class Checker:
         return "if" in step or "continue-on-error" in step
 
     def check_shell(self, where, text):
+        """Report each cargo or cross call that can compile in a credentialed job.
+
+        Every cargo command word of a line counts, also in quotes or at the
+        end of a path. Packaging and publishing pass with --no-verify.
+        """
         for line in self.logical_lines(text):
             if CROSS_CALL.search(line):
                 self.report(where, "cred-compile", f"runs cross: {line.strip(BLANKS)}")
@@ -1964,9 +1656,9 @@ class Checker:
 
     @staticmethod
     def secret_accesses(node, allow_variable_names=False):
-        """Secret names, an empty name for allowed vars.NAME indices, or None
-        for unrestricted or unparseable reads. Variable names require an environment
-        name matching the literal, vars, or needs whole-value allowlist in check_job.
+        """The secret names a node reads. An allowed index by a repository
+        variable gives an empty name; an unrestricted read, or an expression
+        the parser refuses, gives None.
         """
         try:
             expressions = list(Checker.expression_values(node, ("jobs", "<job>")))
@@ -1989,8 +1681,11 @@ class Checker:
 
     @staticmethod
     def credential_reasons(job, workflow_doc):
-        """Returns why a job is credentialed, one phrase per reason,
-        or no phrase.
+        """Returns why a job is credentialed, one phrase per reason.
+
+        A job is credentialed when it reads or passes on secrets, declares an
+        environment, or can write contents or an identity token. Its own
+        permissions count, or the workflow's when it sets none.
         """
         reasons = []
         if "secrets" in job:
@@ -2013,6 +1708,12 @@ class Checker:
         return bool(Checker.credential_reasons(job, workflow_doc))
 
     def check_credential_order(self, where, job, steps, action, checks, recheck):
+        """Every check runs before the step that receives the credential.
+
+        recheck runs workspace code on downloaded data. The checkout must be
+        clean before it, so that the download changed no code, and clean
+        again after it, before the credential arrives.
+        """
         if "continue-on-error" in job:
             self.report(where, "credential-order", "the job sets continue-on-error")
         for index, step in enumerate(steps):
@@ -2107,6 +1808,10 @@ class Checker:
         environment = job.get("environment")
         if isinstance(environment, dict):
             environment = environment.get("name")
+        # A job may read a secret whose name comes from a repository variable
+        # when its environment is a literal, one variable or one job output.
+        # Only maintainers set those variables; pull requests and dispatch
+        # inputs cannot change them.
         trusted_environment = (
             isinstance(environment, str) and bool(environment.strip())
             and ("${{" not in environment or re.fullmatch(
@@ -2524,17 +2229,10 @@ class Checker:
     def expression_values(node, path=()):
         """Yields the expressions of a parsed workflow node.
 
-        These are the ${{ }} parts of each string, and the whole value of a
-        job or step if condition containing no ${{ opener anywhere.
-        Conditions containing an opener are templates, including quoted prefixes.
-        Other if keys hold plain values; only their ${{ }} parts are expressions.
-        Paths start at a workflow or composite action root.
-        Every key is scanned for credential expressions whether or not
-        GitHub evaluates it. An unterminated expression or quoted string is
-        refused, and so is a parsed value other than a mapping, list, string,
-        number, boolean, date or null.
-        A double quote outside a single-quoted string is refused as well,
-        because GitHub rejects one in an expression.
+        These are the ${{ }} parts of each key and string. A job or step if
+        condition without a ${{ opener is an expression as a whole. path
+        starts at a workflow or composite action root. A value of another
+        YAML type raises ValueError, as does what expressions() refuses.
         """
         if isinstance(node, dict):
             for child_key, child in node.items():
@@ -2647,18 +2345,14 @@ class Checker:
 
         position is the index of the logical line that runs command
         unconditionally, else -1. The line must equal command after each
-        run of spaces and tabs is collapsed to one space, so no comment,
-        prefix, operator, substitution or variable can skip it or discard
-        its status, and no other character counts as a blank. A line
+        run of spaces and tabs is collapsed to one space, so no prefix,
+        operator or variable can skip it or discard its status. A line
         inside a compound command, or after a line that exits, returns or
-        turns off errexit, does not count. When the block names command, a
-        line before the call whose syntax the check does not model fails
-        closed: problem names the line that leaves a quote, a substitution,
-        a subshell or a group open, opens a heredoc, ends in an operator
-        that joins it to the next line, or holds command inside a longer
-        line, so a heredoc in such a block is refused. Otherwise
-        problem is None. Whether the block names command is read from the
-        same joined logical lines that the match reads.
+        turns off errexit, does not count.
+
+        When the block names command, problem names an earlier line that
+        line_syntax does not model or that holds command in a longer line.
+        A function defined earlier that replaces the command goes unseen.
         """
         text = "" if run is None else str(run)
         lines = [" ".join(re.split(r"[ \t]+", line.strip(BLANKS))) for line in self.logical_lines(text)]
@@ -2749,6 +2443,12 @@ class Checker:
             self.report(workflow, rule, "probe job must not suppress failures")
 
     def check_shared_build(self):
+        """Release and rehearsal build only through the reviewed scripts.
+
+        The build directly follows the sodium setup, so no other step runs
+        with the environment values that the setup writes before the guard
+        of the build script checks them.
+        """
         for workflow in ("release.yml", "release-rehearsal.yml"):
             job = self.job(workflow, "build") or {}
             steps = job.get("steps", [])
@@ -2925,7 +2625,10 @@ class Checker:
 
     @staticmethod
     def evidence_template_difference(steps):
-        """Name the first differing step and field, keeping physical run lines."""
+        """Name the first differing step and field, keeping physical run lines.
+
+        It does not judge what the scripts, the actions or the artifacts do.
+        """
         for index in range(max(len(steps), len(PUBLISH_EVIDENCE_TEMPLATE))):
             location = f"step {index + 1}"
             if index >= len(steps):
@@ -2986,6 +2689,10 @@ class Checker:
                     self.report(workflow, rule, f"release-evidence sets forbidden token variable {key}")
 
     def check_release_wasm_gate(self):
+        """Signing, hashing and publication wait for the Wasm rebuild.
+
+        A tag run reads no cache, so it rebuilds the files from source.
+        """
         rule = "release-wasm-gate"
         job = self.job("release.yml", "vendored-wasm") or {}
         if job.get("uses") != "./.github/workflows/vendored-wasm.yml" or any(
@@ -3907,6 +3614,11 @@ class Checker:
         return relative if path.is_file() else None
 
     def check_release_vars(self):
+        """The release and every local file it uses read no repository variable.
+
+        The provenance records the variables context as build parameters, so
+        a variable must not be able to change the build.
+        """
         rule = "release-vars"
         pending, seen = [WORKFLOW_DIR / "release.yml"], set()
         while pending:

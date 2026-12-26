@@ -1,42 +1,31 @@
-//! Session and CSRF primitives for the approval inbox, the two enrollment
-//! servers and the one-shot protected consent listener (see
-//! [`SessionPurpose`]).
+//! Session, proof and CSRF checks of the approval inbox, the enrollment servers
+//! and the one-shot consent listener (see [`SessionPurpose`]).
 //!
-//! A loopback server authenticates its page with a one-time bootstrap-token
-//! exchange; a signed-origin enrollment exchanges its enrollment code instead
-//! and its cookie also carries `Secure`:
+//! A loopback server opens its session with a one-time bootstrap token. A
+//! signed-origin enrollment uses its enrollment code instead.
 //!
-//! - A 32-byte [`OpaqueToken`] bootstrap token is minted at server start and
-//!   emitted once as `GET /bootstrap/<hex>`. On the first successful exchange
-//!   it is consumed (single use) and a [`SessionState`] is minted: a session
-//!   id, a per-session CSRF key, and a separate session proof.
-//! - The session id travels in an `HttpOnly` cookie whose name carries a
-//!   random per-listener suffix. Every other route requires that cookie,
-//!   compared in constant time; absent, malformed, mismatched, and expired
-//!   sessions collapse to the same "not found" posture.
-//! - The session proof is delivered once, in the body of the successful
-//!   bootstrap response, and the page's script keeps it in `sessionStorage`.
-//!   Browser cookies are scoped to a host, not to a port, so another listener
-//!   on the same loopback host name can receive the cookie; `sessionStorage`
-//!   is scoped to the full origin (scheme, host and port), so that listener
-//!   cannot read the proof. No route that a cookie alone authorizes ever
-//!   returns the proof again.
-//! - State-changing POSTs carry the proof in the `X-Session-Proof` header and
-//!   `hex(HMAC-SHA256(csrf_key, nonce))` in the `X-Stellar-Approval-CSRF`
-//!   header; both are compared in constant time.
-//! - A session expires [`SESSION_IDLE_TIMEOUT`] after its last recorded
-//!   activity or [`SESSION_ABSOLUTE_TIMEOUT`] after the bootstrap exchange,
-//!   whichever comes first, measured on the monotonic clock. An expired
-//!   session is cleared and never revived; the bootstrap token is already
-//!   spent, so a new session needs a new server run. Only a request that
-//!   passes the proof and CSRF checks records activity: cookie-only reads,
-//!   background polls and failed attempts do not.
+//! - **Session cookie.** A route that shows or changes an approval, or runs an
+//!   enrollment ceremony, requires it. The pages and scripts that open a session
+//!   do not.
+//! - **Session proof.** Browser cookies are scoped to a host, not to a port.
+//!   Another listener on the same loopback host name can therefore receive the
+//!   cookie. The page script keeps the proof in `sessionStorage`, which is scoped
+//!   to scheme, host and port, so that listener cannot read it. The server sends
+//!   the proof once, in the response that opens the session.
+//! - **CSRF value.** It binds a request to one nonce. A state-changing request of
+//!   an open session carries the proof and this value.
+//! - **Expiry.** A session ends [`SESSION_IDLE_TIMEOUT`] after its last
+//!   recorded activity or [`SESSION_ABSOLUTE_TIMEOUT`] after it opened,
+//!   whichever comes first. A request that passes the proof and CSRF checks
+//!   while the session is still live records activity, also when its decision
+//!   is then refused. Background polls, cookie-only reads and requests that
+//!   fail these checks do not. The token that opened the session is spent, so a
+//!   new session needs a new server run.
 //!
-//! A stolen cookie therefore cannot mutate, but it can still read what the
+//! A stolen cookie therefore cannot decide anything. It can still read what the
 //! cookie authorizes until the session expires.
 //!
-//! All comparisons go through [`subtle::ConstantTimeEq`]; token bytes are never
-//! logged and the [`OpaqueToken`] `Debug` impl is redacted.
+//! Secrets are compared in constant time and never logged.
 
 use std::time::{Duration, Instant};
 
@@ -53,26 +42,25 @@ pub const CSRF_HEADER_NAME: &str = "x-stellar-approval-csrf";
 /// Request header carrying the session proof on state-changing POSTs.
 pub(crate) const SESSION_PROOF_HEADER_NAME: &str = "x-session-proof";
 
-/// Idle limit: a session with no recorded activity for this long expires.
+/// Longest time without recorded activity before a session expires.
 pub(crate) const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Absolute limit: a session expires this long after the bootstrap exchange,
-/// whatever its activity.
+/// Longest life of a session, whatever its activity.
 pub(crate) const SESSION_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// `Max-Age` of the session cookie, in seconds: the absolute limit. The
-/// server-side idle and absolute checks stay authoritative; the attribute
-/// only stops a browser from presenting a cookie no server would accept.
+/// `Max-Age` of the session cookie, in seconds.
+///
+/// It only stops a browser from sending a cookie that no server accepts. The
+/// server's own expiry checks decide.
 const SESSION_COOKIE_MAX_AGE_SECS: u64 = SESSION_ABSOLUTE_TIMEOUT.as_secs();
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// An opaque 32-byte token sourced from `rand_core::OsRng`.
+/// A random 32-byte secret: a bootstrap token, session id or session proof.
 ///
-/// Used for the single-use bootstrap token, the session id and the session
-/// proof. Comparison MUST use [`OpaqueToken::ct_eq`]; `==` is deliberately not
-/// implemented. Raw bytes are never exposed via `Debug`; hex is only for URL,
-/// cookie and bootstrap-page emission.
+/// Compare tokens with [`OpaqueToken::ct_eq`]. The type has no `==`, so a
+/// comparison whose time depends on the secret does not compile. `Debug` shows
+/// only the length.
 #[derive(Clone)]
 pub struct OpaqueToken([u8; 32]);
 
@@ -90,7 +78,7 @@ pub(crate) fn tokens_generated_on_this_thread() -> u64 {
 }
 
 impl OpaqueToken {
-    /// Generate a fresh 32-byte token from `rand_core::OsRng`.
+    /// Creates a token from the operating system's random source.
     #[must_use]
     pub fn generate() -> Self {
         #[cfg(test)]
@@ -100,21 +88,22 @@ impl OpaqueToken {
         Self(bytes)
     }
 
-    /// Hex-encode the token (64 lowercase hex characters) for URL / cookie use.
+    /// Encodes the token as 64 lowercase hex characters.
+    ///
+    /// The result is the secret itself, so the caller never logs it.
     #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
 
-    /// Parse a 64-character lowercase-or-uppercase hex string into a token.
-    ///
-    /// Returns `None` when the input is not exactly 64 hex characters.
+    /// Parses a token of either letter case; `None` unless `s` is exactly 64 hex
+    /// characters.
     #[must_use]
     pub fn from_hex(s: &str) -> Option<Self> {
         stellar_agent_core::hex::decode_hex32(s).ok().map(Self)
     }
 
-    /// Constant-time equality comparison via [`subtle::ConstantTimeEq`].
+    /// Compares two tokens in constant time.
     #[must_use]
     pub fn ct_eq(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()
@@ -122,7 +111,6 @@ impl OpaqueToken {
 }
 
 impl std::fmt::Debug for OpaqueToken {
-    /// Redacted `Debug`: shows only the byte length, never the token contents.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpaqueToken")
             .field("_len", &self.0.len())
@@ -130,21 +118,20 @@ impl std::fmt::Debug for OpaqueToken {
     }
 }
 
-/// Which loopback server a session belongs to.
+/// Which server a session belongs to.
 ///
-/// Fixes the cookie-name prefix, the `sessionStorage` key the bootstrap page
-/// stores the proof under, and the page the bootstrap page navigates to, so
-/// no two servers share a cookie name or a storage key.
+/// It fixes the cookie-name prefix, the `sessionStorage` key of the proof and the
+/// landing page. No two purposes share a cookie name or a storage key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionPurpose {
     /// The approval inbox (`approve serve`).
     Inbox,
     /// The interactive operator enrollment (`approve operator enroll --interactive`).
     OperatorEnroll,
-    /// The mainnet approval credential enrollment
+    /// The approval credential enrollment of a protected profile
     /// (`approve credential enroll`).
     PresenceApprovalEnroll,
-    /// A single mainnet consent ceremony.
+    /// The consent ceremony of one pending entry on a protected profile.
     Presence,
 }
 
@@ -159,8 +146,10 @@ impl SessionPurpose {
         }
     }
 
-    /// The `sessionStorage` key holding the proof. The browser scripts read
-    /// the same literal.
+    /// The `sessionStorage` key that holds the proof.
+    ///
+    /// `app.js` and `operator-enroll.js` repeat the literals of their servers.
+    /// The consent script reads its key from the data island of the page.
     pub(crate) fn proof_storage_key(self) -> &'static str {
         match self {
             Self::Inbox => "stellar-agent-approval-session-proof",
@@ -170,9 +159,10 @@ impl SessionPurpose {
         }
     }
 
-    /// The fixed page the bootstrap page navigates to once the proof is
-    /// stored, or `None` for a purpose whose destination is the consent page
-    /// of one pending entry, which its listener selects.
+    /// The page that the bootstrap page opens once the proof is stored.
+    ///
+    /// `None` when the listener selects it: the consent page of its one pending
+    /// entry.
     pub(crate) fn landing_path(self) -> Option<&'static str> {
         match self {
             Self::Inbox => Some("/inbox"),
@@ -182,28 +172,27 @@ impl SessionPurpose {
     }
 }
 
-/// A live session minted during a successful bootstrap exchange.
+/// A live session.
 ///
-/// Only one session exists per server run: the bootstrap token is single-use,
-/// so the CSRF key and the proof are per-run as well.
+/// A server run has at most one, because the token or code that opens it is
+/// single-use.
 #[derive(Clone)]
 pub(crate) struct SessionState {
-    /// Session id compared against the cookie value in constant time.
+    /// Compared with the cookie value in constant time.
     pub(crate) session_id: OpaqueToken,
-    /// Per-session key for the per-nonce CSRF HMAC.
+    /// Key of the per-nonce CSRF value.
     pub(crate) csrf_key: [u8; 32],
-    /// Origin-scoped proof required on every state-changing request. Leaves
-    /// the server exactly once, in the successful bootstrap response.
+    /// Required on every state-changing request. It leaves the server once, in
+    /// the response that opens the session.
     pub(crate) session_proof: OpaqueToken,
-    /// When the bootstrap exchange minted this session; anchors the absolute
-    /// limit.
+    /// When the session opened; the absolute limit counts from here.
     pub(crate) created_at: Instant,
-    /// The last proof-and-CSRF-authorized request; anchors the idle limit.
+    /// When the last request passed the proof and CSRF checks; the idle limit
+    /// counts from here.
     pub(crate) last_activity_at: Instant,
 }
 
 impl SessionState {
-    /// Mint a fresh session at `now`: random session id, CSRF key and proof.
     fn generate(now: Instant) -> Self {
         let mut csrf_key = [0u8; 32];
         OsRng.fill_bytes(&mut csrf_key);
@@ -216,10 +205,10 @@ impl SessionState {
         }
     }
 
-    /// `true` once `now` reaches the idle deadline or the absolute deadline.
+    /// `true` once `now` reaches the idle or the absolute deadline.
     ///
     /// A deadline that does not fit in an [`Instant`] counts as reached, so an
-    /// arithmetic overflow fails closed.
+    /// overflow ends the session.
     fn is_expired(&self, now: Instant) -> bool {
         let reached = |start: Instant, limit: Duration| {
             start
@@ -230,42 +219,35 @@ impl SessionState {
             || reached(self.created_at, SESSION_ABSOLUTE_TIMEOUT)
     }
 
-    /// `true` iff `submitted` is the hex form of this session's proof,
-    /// compared in constant time.
     fn verify_proof(&self, submitted: &str) -> bool {
         OpaqueToken::from_hex(submitted).is_some_and(|token| self.session_proof.ct_eq(&token))
     }
 }
 
-/// In-memory authentication state for one loopback server.
+/// In-memory authentication state of one server.
 ///
-/// Held behind a single mutex; no async work happens while the guard is held.
-/// Expiry checks and activity updates both happen under that mutex.
+/// One mutex guards it, and no guard is held across an await point. The expiry
+/// check and the activity update each run under one guard, so no request
+/// revives an expired session.
 pub(crate) struct AuthState {
     /// The single-use bootstrap token; `None` once consumed.
     bootstrap: Option<OpaqueToken>,
-    /// The live session; `None` until a bootstrap exchange succeeds, and
-    /// `None` again once it expires.
+    /// `None` until the session opens, and again once a request finds it expired.
     pub(crate) session: Option<SessionState>,
-    /// The session cookie name: the purpose prefix plus a random suffix, so
-    /// two listeners on one host name never overwrite each other's cookie.
+    /// The purpose prefix plus eight random bytes, which usually keep the
+    /// cookies of two listeners on one host name apart.
     cookie_name: String,
-    /// The server this state belongs to.
     purpose: SessionPurpose,
-    /// The monotonic time source for expiry.
     clock: SessionClock,
-    /// Whether the session cookie carries `Secure`, for a page served over
-    /// HTTPS.
+    /// Whether the session cookie carries `Secure`, for a page served over HTTPS.
     secure_cookie: bool,
 }
 
 impl AuthState {
-    /// Create fresh auth state carrying the given single-use bootstrap token.
     pub(crate) fn new(bootstrap: OpaqueToken, purpose: SessionPurpose) -> Self {
         Self::with_clock(bootstrap, purpose, SessionClock::system())
     }
 
-    /// [`Self::new`] with an explicit clock.
     pub(crate) fn with_clock(
         bootstrap: OpaqueToken,
         purpose: SessionPurpose,
@@ -283,14 +265,12 @@ impl AuthState {
         }
     }
 
-    /// This state with a session cookie that carries `Secure`, for a page
-    /// served over HTTPS; every other attribute is unchanged.
+    /// Adds `Secure` to the session cookie, for a page served over HTTPS.
     pub(crate) fn with_secure_cookie(mut self) -> Self {
         self.secure_cookie = true;
         self
     }
 
-    /// The current monotonic time from this state's clock.
     pub(crate) fn now(&self) -> Instant {
         self.clock.now()
     }
@@ -301,16 +281,14 @@ impl AuthState {
         &self.cookie_name
     }
 
-    /// The server this state belongs to.
     pub(crate) fn purpose(&self) -> SessionPurpose {
         self.purpose
     }
 
-    /// Exchanges the bootstrap token for a fresh session at `now`.
+    /// Exchanges the bootstrap token for a new session at `now`.
     ///
-    /// Returns the new session only when `submitted_hex` matches the unspent
-    /// bootstrap token in constant time. The token is consumed by that first
-    /// match, so every later exchange returns `None`.
+    /// The first match, compared in constant time, spends the token. Every later
+    /// exchange returns `None`. A wrong token spends nothing.
     pub(crate) fn exchange_bootstrap(
         &mut self,
         submitted_hex: &str,
@@ -330,11 +308,11 @@ impl AuthState {
         Some(session)
     }
 
-    /// Recovers the live session iff `headers` carry its cookie and it has
-    /// not expired at `now`.
+    /// The live session, if `headers` carry its cookie and it has not expired at
+    /// `now`.
     ///
     /// An expired session is cleared here, whoever asks, and never revived.
-    /// Reading the session never records activity.
+    /// Reading the session records no activity.
     pub(crate) fn require_session(
         &mut self,
         headers: &HeaderMap,
@@ -353,12 +331,11 @@ impl AuthState {
             .then(|| session.clone())
     }
 
-    /// Records activity at `now` for the session identified by `session_id`.
+    /// Records activity at `now` for the session `session_id`.
     ///
-    /// Returns `false`, recording nothing, when no session is live, the id
-    /// does not match, or the session has expired by `now` (it is then
-    /// cleared). Activity moves only the idle deadline, never the absolute
-    /// one.
+    /// Returns `false` and records nothing when that session is not live or has
+    /// expired by `now`; a matching expired one is then cleared. Activity moves
+    /// the idle deadline, never the absolute one.
     pub(crate) fn record_activity(&mut self, session_id: &OpaqueToken, now: Instant) -> bool {
         let Some(session) = self.session.as_mut() else {
             return false;
@@ -374,9 +351,10 @@ impl AuthState {
         true
     }
 
-    /// The `Set-Cookie` value for `session`: `HttpOnly; SameSite=Strict;
-    /// Path=/` and a `Max-Age` of the absolute limit, then `; Secure` for a
-    /// state made with [`Self::with_secure_cookie`].
+    /// The `Set-Cookie` value for `session`.
+    ///
+    /// `HttpOnly` hides the session id from page scripts. `SameSite=Strict` keeps
+    /// the browser from sending it with a request that another site starts.
     pub(crate) fn set_cookie_value(&self, session: &SessionState) -> String {
         let cookie = format!(
             "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
@@ -391,12 +369,10 @@ impl AuthState {
     }
 }
 
-/// Monotonic time source for session expiry.
+/// Monotonic time source for session expiry, so a change of the system clock does
+/// not extend a session.
 ///
-/// Production state reads [`Instant::now`]. Unit tests substitute a manual
-/// clock so the idle and absolute boundaries are exercised exactly, without
-/// sleeping and without subtracting from an [`Instant`] near the platform's
-/// epoch.
+/// Unit tests substitute a manual clock to reach the deadlines without sleeping.
 #[derive(Clone, Default)]
 pub(crate) struct SessionClock {
     #[cfg(test)]
@@ -404,12 +380,10 @@ pub(crate) struct SessionClock {
 }
 
 impl SessionClock {
-    /// The system monotonic clock.
     fn system() -> Self {
         Self::default()
     }
 
-    /// The current time on this clock.
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(manual) = &self.manual {
@@ -440,7 +414,6 @@ impl SessionClock {
     }
 }
 
-/// A `403 Forbidden` with the `session_proof_invalid` JSON body.
 fn session_proof_invalid() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -450,10 +423,10 @@ fn session_proof_invalid() -> Response {
         .into_response()
 }
 
-/// Verifies the `X-Session-Proof` header against `session`'s proof.
+/// Checks the `X-Session-Proof` header against the proof of `session`.
 ///
-/// A missing, non-ASCII, malformed or wrong proof yields the
-/// `session_proof_invalid` response.
+/// A missing, non-ASCII, malformed or wrong proof answers `403` with
+/// `session_proof_invalid`.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the proof rejection; boxing would only add an allocation on the reject path"
@@ -473,16 +446,15 @@ pub(crate) fn require_session_proof(
     }
 }
 
-/// Computes `hex(HMAC-SHA256(csrf_key, approval_nonce_bytes))`.
+/// Computes the CSRF value of a nonce:
+/// `hex(HMAC-SHA256(csrf_key, approval_nonce))`.
 ///
-/// This is the value embedded in rendered pages and required back on POSTs. It
-/// binds a CSRF value to a specific nonce so a value minted for one approval
-/// cannot authorise an action on another.
+/// A page carries it and its POST returns it. A value made for one approval
+/// cannot authorize an action on another.
 ///
 /// # Panics
 ///
-/// Never panics: `new_from_slice` fails only for a zero-length key, and
-/// `csrf_key` is always exactly 32 bytes.
+/// Never panics: HMAC accepts a key of any length.
 #[must_use]
 pub fn compute_csrf(csrf_key: &[u8; 32], approval_nonce: &str) -> String {
     #[allow(
@@ -495,11 +467,10 @@ pub fn compute_csrf(csrf_key: &[u8; 32], approval_nonce: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Verifies a submitted CSRF hex value against the recomputed HMAC for `nonce`.
+/// Checks a submitted CSRF value in constant time.
 ///
-/// Returns `true` only when the submitted value equals the lowercase hex of the
-/// HMAC of `approval_nonce` under `csrf_key` ([`compute_csrf`]), compared byte
-/// for byte in constant time.
+/// Accepts only the exact lowercase hex that [`compute_csrf`] returns for
+/// `csrf_key` and `approval_nonce`.
 #[must_use]
 pub fn verify_csrf(csrf_key: &[u8; 32], approval_nonce: &str, submitted_hex: &str) -> bool {
     let expected = compute_csrf(csrf_key, approval_nonce);
@@ -509,11 +480,10 @@ pub fn verify_csrf(csrf_key: &[u8; 32], approval_nonce: &str, submitted_hex: &st
     expected.as_bytes().ct_eq(submitted_hex.as_bytes()).into()
 }
 
-/// Extracts the value of the cookie named `cookie_name` from a `Cookie`
-/// request header, if present.
+/// The value of the cookie `cookie_name` in the `Cookie` header.
 ///
-/// Parses the standard `name=value; name2=value2` cookie syntax. Returns
-/// `None` when the header is absent, non-ASCII, or does not carry that cookie.
+/// Returns `None` when the header is absent, is not ASCII or lacks that cookie.
+/// The first cookie wins when a name repeats.
 #[must_use]
 pub fn session_cookie_value(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;

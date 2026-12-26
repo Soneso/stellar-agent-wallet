@@ -1,38 +1,21 @@
-//! `stellar-agent approve credential enroll`: enrolls a WebAuthn approval
-//! credential for an owner-signed protected policy.
+//! `approve credential enroll`: creates a passkey that can later approve on a protected profile.
 //!
-//! Without `--origin-from` the command runs the loopback registration
-//! ceremony of `stellar_agent_approval_ui::operator_enroll` for
-//! `EnrollmentPurpose::PresenceApproval`. A one-shot server listens on
-//! `127.0.0.1` and serves the page at `http://localhost:<port>`. The page
-//! creates a credential bound to `rp_id: "localhost"` over the server's
-//! challenge. It computes a confirmation code from that credential under the
-//! mainnet approval domain. In private-open mode the bearer URL reaches the
-//! browser only through [`private_open::open_private`]; it is never printed,
-//! and a launch failure refuses with `approval.presence_browser_required`.
+//! The command writes nothing. It prints the credential and the entry for `approval_credentials`.
+//! The credential approves only after the owner adds that entry to the policy and signs it with
+//! `profile sign-policy`. The profile must be stored and protected, but it needs no enablement and
+//! no policy yet, because the first policy has to list a credential.
 //!
-//! With `--origin-from <PATH>` the credential is enrolled for the RP of a
-//! signed approval origin. The command reads an unsigned policy body, which
-//! need not be installed or signed, and validates it as `profile
-//! policy-check` does. The body's `approval_origin` supplies the page origin
-//! and its host the RP; its `approval_cert_spki_sha256` pins the TLS leaf.
-//! The listener uses the profile's `[remote_approval]` bind and TLS paths.
-//! The command prints the secret-free URL and an eight-digit enrollment code
-//! on stderr; the code opens the page's session once. This mode needs no
-//! display and no browser opener.
+//! Without `--origin-from`, a one-shot loopback server registers the passkey for `localhost`. In
+//! private-open mode its bearer URL reaches the browser only through [`private_open`] and is never
+//! printed.
 //!
-//! In both modes the operator types the page's confirmation code at this
-//! terminal before the deadline. The command then prints one success envelope
-//! with the RP ID, the credential ID, the P-256 public key, its fingerprint and the
-//! inline-table entry for the policy's `approval_credentials`. It writes nothing:
-//! no profile, policy, keyring entry or operator credential store changes,
-//! and the label stays on the page. The credential approves protected consent
-//! only after the owner adds the entry to the policy and signs it with
-//! `profile sign-policy`.
+//! With `--origin-from`, the passkey is registered for the approval origin of a policy file that
+//! need not be signed or installed. The TLS listener uses the bind and the TLS paths of the
+//! profile. The URL carries no secret. The printed enrollment code opens the page's session once.
 //!
-//! The profile must be a persisted protected profile; neither an enabled
-//! installation nor an existing policy is required, so a credential
-//! can be enrolled before the owner writes the policy that lists it.
+//! In both modes the operator types the page's confirmation code at this terminal before the
+//! deadline. That ties the credential to the person at the terminal, not to whoever reached the
+//! page.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -71,7 +54,7 @@ use crate::common::served_pages::page_identity_for;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
 use crate::common::{display_available, validate_path_component_ascii_safe};
 
-/// Guidance names the authored table, or both accepted spellings for first enrollment.
+/// Names the table that the policy file uses, or both spellings when there is no file yet.
 fn policy_note(profile: &str, table: Option<&str>) -> String {
     let target = table.map_or_else(
         || "[protections].approval_credentials (legacy [mainnet].approval_credentials is also accepted)".to_owned(),
@@ -83,7 +66,6 @@ fn policy_note(profile: &str, table: Option<&str>) -> String {
     )
 }
 
-/// The refusals of the command, as `(code, message)`.
 const TTY_REQUIRED: (&str, &str) = (
     "approve.credential_enroll_tty_required",
     "Approval credential enrollment needs a terminal on stdin and stderr to type the code shown \
@@ -121,16 +103,13 @@ const ORIGIN_MISSING: (&str, &str) = (
      enrollment.",
 );
 
-/// Arguments for `stellar-agent approve credential`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct CredentialArgs {
-    /// Nested subcommand (`enroll`).
     #[command(subcommand)]
     subcommand: CredentialSubcommand,
 }
 
-/// Subcommands of `stellar-agent approve credential`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum CredentialSubcommand {
@@ -142,7 +121,6 @@ enum CredentialSubcommand {
     Enroll(EnrollApprovalCredentialArgs),
 }
 
-/// Arguments for `stellar-agent approve credential enroll`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 struct EnrollApprovalCredentialArgs {
@@ -175,7 +153,6 @@ struct EnrollApprovalCredentialArgs {
 }
 
 impl CredentialArgs {
-    /// The profile name the selected subcommand names.
     pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             CredentialSubcommand::Enroll(args) => Some(&args.profile),
@@ -183,9 +160,6 @@ impl CredentialArgs {
     }
 }
 
-/// Runs `stellar-agent approve credential`.
-///
-/// Returns `0` when a credential is exported, `1` on any refusal.
 pub(super) async fn dispatch(args: CredentialArgs) -> i32 {
     match args.subcommand {
         CredentialSubcommand::Enroll(args) => {
@@ -206,9 +180,6 @@ fn refuse((code, message): (&str, &str)) -> i32 {
     1
 }
 
-/// Runs `approve credential enroll`, handing the enrollment code to
-/// `on_code`, with the interruption signal `interrupt`, and the terminal prompt
-/// `read_code`.
 async fn run_enroll<Code>(
     args: EnrollApprovalCredentialArgs,
     on_code: impl FnOnce(&str),
@@ -219,8 +190,7 @@ async fn run_enroll<Code>(
 where
     Code: Future<Output = io::Result<Option<String>>>,
 {
-    // The confirmation code is typed at this terminal; without one the
-    // ceremony could never be confirmed, so nothing starts.
+    // Without a terminal the confirmation code could never be typed, so nothing starts.
     if !stdin_and_stderr_are_terminals() {
         return refuse(TTY_REQUIRED);
     }
@@ -303,10 +273,10 @@ where
     report(end, &args.profile, PRESENCE_RP_ID, table)
 }
 
-/// Runs the enrollment at the signed origin of the unsigned body at `path`.
+/// Runs the enrollment at the origin that the policy file at `path` names.
 ///
-/// Every body, configuration and TLS refusal happens before the listener
-/// binds. The signed branch opens no browser and needs no display.
+/// The body, the configuration and the TLS files are checked before the listener binds. The
+/// certificate pin in the file, `approval_cert_spki_sha256`, must match the TLS certificate.
 async fn run_signed<Code>(
     args: EnrollApprovalCredentialArgs,
     path: &Path,
@@ -360,18 +330,16 @@ where
     report(end, &args.profile, &rp_id, Some(table))
 }
 
-/// The opener of the signed branch, which launches no browser.
 fn refuse_opener(_url: &str) -> io::Result<()> {
     Err(io::Error::other(
         "signed-origin enrollment opens no browser",
     ))
 }
 
-/// The origin and the pin of the unsigned policy body at `path`.
+/// Reads the approval origin and the certificate pin from the policy file at `path`.
 ///
-/// The body passes the unsigned policy checks for `profile_name` and the
-/// profile's passphrase, then bootstrap checks of its `[protections]` or `[mainnet]`
-/// table, and holds no criterion that no call can meet. No signature, credential or installed policy plays a part.
+/// The file passes the checks of an unsigned policy for this profile. No signature is checked: the
+/// file only decides where the page is served and grants nothing.
 fn signed_origin_from(
     path: &Path,
     profile_name: &str,
@@ -418,32 +386,22 @@ impl EnrollCeremony for SignedEnrollmentHandle {
     }
 }
 
-/// How an enrollment ended.
 #[derive(Debug)]
 enum EnrollmentEnd {
-    /// The operator typed the page's code before the deadline.
     Exported(PresenceApprovalCredential),
-    /// No usable local browser: no display, or the private open failed.
+    /// No display, or the private open failed.
     BrowserRequired,
-    /// No verified registration arrived before the deadline, or the
-    /// deadline passed at the prompt.
+    /// The deadline passed before the registration or at the prompt.
     Expired,
-    /// The operator interrupted, or the prompt ended without a code.
+    /// The operator interrupted, or gave no code.
     Canceled,
-    /// The typed code was malformed or not the page's.
     Mismatch,
-    /// The enrollment code of a signed origin has no attempt left.
     CodeExhausted,
-    /// The server failed, or the confirmed credential has no policy form.
+    /// The server failed, or the credential has no policy form.
     Unavailable,
 }
 
-/// Delivers the ceremony URL, waits for registration, then asks for the page's code.
-///
-/// Private mode gives `opener` a redirect file's URL; operator mode prints the
-/// ceremony URL on stderr. The ceremony then runs as
-/// [`confirm_registration`] describes, and a confirmed credential is exported
-/// in its policy form.
+/// Delivers the URL, waits for the registration, and asks for the page's code.
 async fn enroll_until_done<Handle, Code>(
     handle: Handle,
     mode: crate::common::presence::OpenMode,
@@ -496,7 +454,6 @@ where
     }
 }
 
-/// The success data of `approve credential enroll`.
 #[derive(Debug, Serialize)]
 struct EnrolledCredential {
     profile: String,
@@ -507,8 +464,8 @@ struct EnrolledCredential {
     policy_entry_toml: String,
 }
 
-/// Renders how the enrollment ends and returns the exit code. `rp_id` is
-/// the RP the credential is registered for.
+/// Prints the outcome and returns the exit code. `rp_id` is the RP that the credential was
+/// registered for.
 fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -> i32 {
     match end {
         EnrollmentEnd::Exported(credential) => {
@@ -537,8 +494,6 @@ fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -
     }
 }
 
-/// Prints the enrollment code of a signed-origin enrollment, once, on
-/// stderr. The URL line follows from the ceremony loop.
 #[allow(
     clippy::print_stderr,
     reason = "CLI binary intentional guidance; stdout stays JSON-only"
@@ -550,8 +505,7 @@ fn print_enrollment_code(code: &str) {
     );
 }
 
-/// The startup guidance: what opens and what the terminal then asks for.
-/// It carries no URL.
+/// Tells the operator what happens next. It must not contain the URL, which carries a secret.
 fn startup_notice(profile: &str) -> String {
     format!(
         "stellar-agent: approval credential enrollment for profile {} is opening in the \

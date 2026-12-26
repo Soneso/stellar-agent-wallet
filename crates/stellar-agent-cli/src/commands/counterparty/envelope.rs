@@ -1,24 +1,14 @@
-//! Shared counterparty CLI error-envelope mapping.
-//!
-//! Converts [`stellar_agent_network::CounterpartyError`] values into the
-//! `counterparty.*` wire-code namespace used by the `counterparty` commands and
-//! `profile rotate-counterparty-key`.
+//! Maps [`CounterpartyError`] to the wire codes of the `counterparty`
+//! subcommands.
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_network::{CounterpartyError, CounterpartyKindParseError};
 
-/// Converts a [`CounterpartyError`] into an error [`Envelope`] using the
-/// wire codes defined in the `CounterpartyError` documentation.
+/// Builds the error envelope for a counterparty failure, under the codes that
+/// the documentation of [`CounterpartyError`] lists.
 ///
-/// The `error.code` field carries the stable wire code (e.g.
-/// `"counterparty.fetch_failed"`); `message` is the error's `Display` output.
-/// Uses [`Envelope::err_raw`] to bypass the [`stellar_agent_core::WalletError`]
-/// hierarchy so the `counterparty.*` wire-code namespace is preserved in the
-/// JSON output.
-///
-/// # Panics
-///
-/// Only if `Uuid::new_v4` fails to obtain OS entropy (extremely rare).
+/// [`Envelope::err_raw`] carries them because
+/// [`stellar_agent_core::WalletError`] has no variant for them.
 pub(in crate::commands) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> {
     let code = match err {
         CounterpartyError::WriterLocked => "counterparty.writer_locked",
@@ -42,7 +32,8 @@ pub(in crate::commands) fn to_counterparty_envelope(err: &CounterpartyError) -> 
         CounterpartyError::PolicyPinCoordinate => "validation.policy_pin_coordinate",
         CounterpartyError::Io { .. } => "counterparty.io",
         CounterpartyError::Internal(error) => error.code(),
-        // Non-exhaustive match; unlisted variants map to the generic code.
+        // `CounterpartyError` is `#[non_exhaustive]`. Give a new variant its
+        // own arm: this code names no cause that a script could act on.
         _ => "counterparty.unknown",
     };
     Envelope::err_raw(code, err.to_string())

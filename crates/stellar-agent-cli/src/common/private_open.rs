@@ -1,39 +1,12 @@
-//! Opens a bearer URL in the browser without placing the URL in any child
-//! process's arguments.
+//! Opens a loopback URL that carries a secret, without putting the URL into process arguments.
 //!
-//! The approval inbox, the interactive operator enrollment and the passkey
-//! registration each hand the browser a loopback URL that carries a
-//! single-use secret. A platform launcher passes its argument to a child
-//! process (on Linux and the BSDs, `xdg-open` or the browser itself), whose
-//! argument vector other local users can read. [`open_private`] therefore
-//! never gives the launcher the bearer URL:
+//! A platform launcher passes its argument to a child process, and other local users can read the
+//! arguments of a process. [`open_private`] therefore writes the URL into a redirect file that only
+//! the current user can read, and gives the launcher the `file://` URL of that file.
 //!
-//! 1. It accepts only the wallet's loopback HTTP destinations
-//!    (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
-//!    `http://[::1]:<port>`).
-//! 2. It creates a fresh directory that only the current user can open: mode
-//!    `0700` on Unix; on Windows a protected DACL whose single ACE grants the
-//!    current user access and is inherited by the file inside. A path that
-//!    already exists, a symbolic link included, is refused.
-//! 3. It creates the redirect file inside it, mode `0600` on Unix, verifies
-//!    both are private, and only then writes a minimal HTML page that
-//!    redirects to the bearer URL, with a `no-referrer` policy and no external
-//!    resource.
-//! 4. It flushes and closes the file, then gives the launcher only the file's
-//!    `file://` URL.
-//!
-//! The returned [`PrivateOpen`] keeps the file for as long as the browser may
-//! still need it; the caller holds it until the ceremony or the server ends.
-//! [`PrivateOpen::close`] and its `Drop` remove the file and the directory.
-//! Every failure removes whatever was created and returns an error whose text
-//! never contains the URL. A caller that printed the URL then points the
-//! operator to it; a caller that keeps the URL private refuses. [`Handoff`]
-//! names which of the two a caller is, and the redirect page says what the
-//! operator can do in each. There is no retry that passes the bearer URL to
-//! the launcher.
-//!
-//! A platform without a private-directory implementation refuses, so only a
-//! caller that prints the URL works there.
+//! The order in [`open_private_at`] must hold: create the directory, create the file, verify that
+//! both are private, and only then write the URL. No failure falls back to giving the URL to the
+//! launcher. A platform without private directories refuses.
 
 #[cfg(any(unix, windows))]
 use std::fs::{File, OpenOptions};
@@ -45,43 +18,34 @@ use std::path::{Path, PathBuf};
 use rand_core::{OsRng, RngCore as _};
 use url::{Host, Url};
 
-/// Name of the redirect file inside the private directory.
 #[cfg(any(unix, windows))]
 const REDIRECT_FILE_NAME: &str = "open.html";
 
-/// Prefix of the private directory's name; a random suffix follows.
 const DIRECTORY_PREFIX: &str = "stellar-agent-open-";
 
-/// Length of the private directory's random suffix in bytes: 128 bits from the
-/// OS random source, hex-encoded into the name, so the name cannot be guessed
-/// and pre-placed.
+/// Length of the random name suffix: 128 bits, so nobody can guess the name and create the path
+/// first.
 const DIRECTORY_SUFFIX_BYTES: usize = 16;
 
-/// What the operator of a [`Handoff::PrintedUrl`] page does when the redirect
-/// does not happen.
 #[cfg(any(unix, windows))]
 const PRINTED_URL_HINT: &str =
     "If it does not open, use the address the command printed in the terminal.";
 
-/// What the operator of a [`Handoff::Private`] page does when the redirect does
-/// not happen. The terminal shows no address there, and a new run makes a new
-/// one.
+/// The terminal shows no address here, so only a new run gives the operator another one.
 #[cfg(any(unix, windows))]
 const PRIVATE_HINT: &str =
     "If it does not open, press Ctrl-C in the terminal and run the command again.";
 
-/// Whether the command that opens a private redirect file also printed its URL.
+/// Whether the command that opens a redirect file also printed the URL. The redirect page tells the
+/// operator accordingly what to do when the redirect does not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Handoff {
-    /// The command printed the URL in the terminal.
     PrintedUrl,
-    /// The URL reaches the browser only through the redirect file.
     Private,
 }
 
 #[cfg(any(unix, windows))]
 impl Handoff {
-    /// The sentence of the redirect page for a redirect that does not happen.
     fn hint(self) -> &'static str {
         match self {
             Self::PrintedUrl => PRINTED_URL_HINT,
@@ -90,10 +54,11 @@ impl Handoff {
     }
 }
 
-/// Owns a private redirect file and its directory.
+/// Owns a redirect file and its directory, and tries to remove both on [`PrivateOpen::close`] or
+/// drop.
 ///
-/// Dropping it, or calling [`PrivateOpen::close`], removes both. `Debug`
-/// shows nothing: the file holds a bearer URL.
+/// Hold it for as long as the browser may still read the file. `Debug` shows nothing, so a log
+/// never says where the secret is.
 pub(crate) struct PrivateOpen {
     directory: PathBuf,
     file: PathBuf,
@@ -107,11 +72,11 @@ impl std::fmt::Debug for PrivateOpen {
 }
 
 impl PrivateOpen {
-    /// Removes the redirect file and its directory.
+    /// Removes the file and its directory, and reports a failure, which a drop only logs.
     ///
     /// # Errors
     ///
-    /// Returns the first removal error other than an already absent path.
+    /// The first removal error. A path that is already gone is no error.
     pub(crate) fn close(mut self) -> io::Result<()> {
         self.remove()
     }
@@ -151,16 +116,15 @@ fn remove_if_present(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Opens `url` through a private redirect file in the system temporary
-/// directory, giving `opener` only the file's `file://` URL. `handoff` selects
-/// what the redirect page tells the operator to do when nothing opens.
+/// Opens `url` through a private redirect file in the system's temporary directory.
+///
+/// `opener` receives only the file's `file://` URL.
 ///
 /// # Errors
 ///
-/// Returns an error, after removing everything it created, when `url` is not
-/// a wallet loopback destination, when the private directory or file cannot
-/// be created and verified, or when `opener` fails. No error text contains
-/// `url`.
+/// When `url` is no wallet loopback URL, when the directory or the file cannot be created and
+/// verified, or when `opener` fails. The guard then tries to remove what was created, as a drop
+/// does. No error text contains `url`.
 pub(crate) fn open_private(
     url: &str,
     handoff: Handoff,
@@ -169,12 +133,10 @@ pub(crate) fn open_private(
     open_private_in(&std::env::temp_dir(), url, handoff, opener)
 }
 
-/// Opens `url` through [`open_private`] and returns the guard, or, when the
-/// open fails, tells the operator on stderr to use `printed_at`, the place
-/// the command printed the URL, and returns `None`.
+/// [`open_private`] for a command that already printed the URL.
 ///
-/// The notice names only the error kind, never the URL; the printed URL is
-/// the only fallback.
+/// When the open fails, it tells the operator to use `printed_at`, the place where the URL was
+/// printed, and returns `None`.
 pub(crate) fn open_or_point_to_handoff(
     url: &str,
     opener: impl FnOnce(&str) -> io::Result<()>,
@@ -198,13 +160,10 @@ pub(crate) fn open_or_point_to_handoff(
     }
 }
 
-/// The launcher [`open_private`] uses outside tests: the system default
-/// browser.
 pub(crate) fn browser_opener(file_url: &str) -> io::Result<()> {
     webbrowser::open(file_url)
 }
 
-/// [`open_private`] under `base`.
 fn open_private_in(
     base: &Path,
     url: &str,
@@ -217,10 +176,9 @@ fn open_private_in(
     open_private_at(&directory, url, handoff, opener)
 }
 
-/// [`open_private_in`] with an explicit directory path, which must not exist.
+/// Opens `url` through a file in `directory`, which must not exist.
 ///
-/// A platform without a private-directory implementation refuses with
-/// `Unsupported` once the destination is accepted.
+/// Another platform than Unix or Windows refuses with `Unsupported`.
 fn open_private_at(
     directory: &Path,
     url: &str,
@@ -239,8 +197,7 @@ fn open_private_at(
     #[cfg(any(unix, windows))]
     {
         create_private_directory(directory)?;
-        // From here on the guard owns cleanup: every early return attempts to
-        // remove the redirect file and its containing directory.
+        // From here on a failure drops the guard, which tries to remove the file and the directory.
         let guard = PrivateOpen {
             directory: directory.to_path_buf(),
             file: directory.join(REDIRECT_FILE_NAME),
@@ -266,10 +223,10 @@ fn open_private_at(
     }
 }
 
-/// Parses `url` and accepts only a wallet loopback HTTP destination: scheme
-/// `http`, host `127.0.0.1`, `localhost` or `::1`, an explicit port, no
-/// credentials, and a serialization free of characters that would need
-/// quoting in the redirect page.
+/// Accepts only an `http` URL on `127.0.0.1`, `localhost` or `::1` with an explicit port and
+/// without credentials.
+///
+/// It also refuses characters that would need quoting in the redirect page.
 fn loopback_destination(url: &str) -> io::Result<Url> {
     let refuse = || {
         io::Error::new(
@@ -300,9 +257,8 @@ fn loopback_destination(url: &str) -> io::Result<Url> {
     Ok(parsed)
 }
 
-/// The redirect page: a meta refresh to `target`, a `no-referrer` policy, and
-/// a content security policy that loads nothing. The text names the way
-/// `handoff` leaves when the refresh does not happen.
+/// The content security policy loads nothing and `no-referrer` keeps the file's path from the
+/// target.
 #[cfg(any(unix, windows))]
 fn redirect_page(target: &Url, handoff: Handoff) -> String {
     let hint = handoff.hint();

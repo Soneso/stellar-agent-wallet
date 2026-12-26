@@ -1,22 +1,8 @@
-//! Shared keyring helpers for the profile commands that write a key.
+//! Keyring steps that several profile commands share: the checks before a key
+//! is written, the rotation of an HMAC key, and the read of the owner public
+//! key.
 //!
-//! [`rotate_hmac_like_key`] generates 32 CSPRNG bytes for HMAC-keyed
-//! operations (attestation, audit-log chain root).  The
-//! bytes are consumed as `HMAC-SHA256(key, …)`.
-//! The stored value is URL-safe base64 (no padding) encoded; the path
-//! delegates to [`stellar_agent_network::keyring::rotate_keyring_secret_32`],
-//! the same primitive used by `stellar-agent-nonce::rotate_nonce_key`.
-//!
-//! # Self-custodial conformance
-//!
-//! The helper never returns, logs, or stores the raw key bytes outside the
-//! keyring; the zeroization discipline is inherited from the shared network
-//! helper.
-//!
-//! # Caller tag
-//!
-//! `caller_tag` is used only in `tracing::debug!` messages for operator
-//! forensics; it never appears in the keyring entry itself.
+//! No function here returns, prints or logs secret key bytes.
 
 use keyring_core::Entry as KeyringEntry;
 use stellar_agent_core::{
@@ -44,7 +30,8 @@ use crate::common::profile_access::{
     ProfileAccessError, profile_access_envelope, reconcile_loaded_profile,
 };
 
-/// Refuses a blank or whitespace-only `--reason` with `validation.reason_empty`.
+/// Refuses a blank `--reason`, because the stored reason is the only record of
+/// why the operator ran the command.
 pub(super) fn validate_nonblank_reason(reason: &str) -> Result<(), Envelope<()>> {
     if reason.trim().is_empty() {
         return Err(Envelope::<()>::err_raw(
@@ -55,9 +42,11 @@ pub(super) fn validate_nonblank_reason(reason: &str) -> Result<(), Envelope<()>>
     Ok(())
 }
 
-/// Refuses unless `derived` equals the `--expected-address` guard, when one is
-/// given. `source` names where the derived address came from, and `code_prefix`
-/// selects the command's error-code namespace.
+/// Refuses a key that is not the one the operator expects, before it is stored.
+///
+/// `source` names the origin of the key in the message. `code_prefix` starts
+/// the error code, which scripts read per command. Call this before the first
+/// write: the message states that no entry was written.
 pub(super) fn check_expected_address(
     code_prefix: &str,
     expected: Option<&str>,
@@ -85,13 +74,17 @@ pub(super) fn check_expected_address(
     Ok(())
 }
 
-/// Opens `coord` in the platform keyring and probes whether an entry already
-/// exists without returning its contents.
+/// Opens the keyring entry at `coord` and tells whether it already holds a
+/// value.
 ///
-/// Any retrieved value is handed to `discard` so the caller controls
-/// zeroization of legacy or secret entries before release. `log_failure`
-/// emits the caller's debug message on construction or probe failure so each
-/// command keeps its own module tracing target.
+/// A present value goes to `discard`, which must clear it when it can be
+/// secret. `log_failure` gets a fixed text. It is a function of the caller so
+/// that the event carries the caller's module as target.
+///
+/// # Errors
+///
+/// Fails when the entry cannot be opened or read. Only a missing entry counts
+/// as absent, so a locked keyring never leads to a silent overwrite.
 pub(super) fn probe_keyring_entry(
     coord: &KeyringEntryRef,
     discard: impl FnOnce(String),
@@ -126,25 +119,23 @@ pub(super) fn probe_keyring_entry(
     Ok((entry, present))
 }
 
-/// Failure modes when reading and decoding an enrolled owner public key.
+/// Why the enrolled owner public key could not be used.
+///
+/// `OlderForm` is a 32-byte value in base64 instead of a G-strkey.
+/// `InvalidFormat` is a value in neither form.
 #[derive(Debug)]
 pub(super) enum OwnerKeyReadError {
-    /// Constructing the keyring entry handle failed.
     Construct(WalletError),
-    /// No entry exists at the owner coordinate.
     NotEnrolled,
-    /// Reading the existing entry failed.
     Read(WalletError),
-    /// The entry holds the legacy 32-byte base64 encoding.
     OlderForm,
-    /// The entry is neither a valid G-strkey nor the legacy encoding.
     InvalidFormat,
 }
 
-/// Reads and decodes the enrolled 32-byte owner public key from `coord`.
+/// Reads the enrolled owner public key at `coord`.
 ///
-/// Distinguishes missing entries, keyring operation failures, legacy base64
-/// entries, and malformed values so each command can render its own message.
+/// The raw value is held in [`Zeroizing`], because a damaged or foreign entry
+/// can hold a secret.
 pub(super) fn read_enrolled_owner_pubkey(
     coord: &KeyringEntryRef,
 ) -> Result<[u8; 32], OwnerKeyReadError> {
@@ -172,17 +163,14 @@ pub(super) fn read_enrolled_owner_pubkey(
     })
 }
 
-/// Failure from the shared key-rotation prelude.
 pub(in crate::commands) enum RotationPreludeError {
-    /// Profile loading or reconciliation refused.
     ProfileAccess(ProfileAccessError),
-    /// The reserved-place check or the keyring initialization failed.
     Wallet(WalletError),
 }
 
 impl RotationPreludeError {
-    /// Renders the refusal as a JSON error envelope, invoking `log_profile_access`
-    /// so each command preserves its own tracing target.
+    /// Builds the error envelope. `log_profile_access` belongs to the caller so
+    /// that the event carries the caller's module as target.
     pub(in crate::commands) fn into_envelope(
         self,
         log_profile_access: impl FnOnce(&ProfileAccessError),
@@ -197,9 +185,12 @@ impl RotationPreludeError {
     }
 }
 
-/// Loads and reconciles the profile, refuses a reserved place for `key_field`
-/// with [`refuse_reserved_key_coordinate`], and initializes the platform keyring
-/// store.
+/// Does what each rotation needs before it writes a key at `entry_ref`.
+///
+/// The order matters. The profile must load and match its name before its
+/// coordinates count. A reserved coordinate is refused before the keyring
+/// opens, as [`refuse_reserved_key_coordinate`] requires, so a refusal changes
+/// nothing.
 pub(in crate::commands) fn prepare_key_rotation(
     resolved: &ResolvedProfileName,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
@@ -215,24 +206,23 @@ pub(in crate::commands) fn prepare_key_rotation(
     Ok(profile)
 }
 
-/// Shared counterparty cache HMAC rotation core for `profile
-/// rotate-counterparty-key` and `counterparty rotate-hmac-key`: replaces the
-/// key and writes its `keyring_key_written` row, which names `tool`.
+/// Replaces the HMAC key of the counterparty cache and writes the audit row of
+/// the key write, which names `tool`.
 ///
-/// The row is best effort, as [`emit_keyring_key_written`] documents: without
-/// an available audit writer the rotation stands and a warning is logged.
+/// Cache entries written before fail verification afterwards.
+/// [`rotate_cache_key`] writes the key under the lock that a refresh holds. The
+/// row is best effort, as [`emit_keyring_key_written`] documents.
 ///
-/// The new key is written by [`rotate_cache_key`], under the lock that a refresh
-/// holds. `log_profile_access` runs on a refused profile and
-/// `log_rotation_error` on a failed rotation, so each command preserves its own
-/// debug messages and tracing target.
+/// Both log functions belong to the caller so that the events carry the
+/// caller's module as target.
 ///
 /// # Errors
 ///
-/// The envelope of the refusal: `counterparty.writer_locked` while a refresh
-/// runs, `counterparty.io` when the cache directory cannot be used, and the
-/// keyring's own code for a failed key write. Every refusal keeps the stored key
-/// and writes no row.
+/// `counterparty.writer_locked` during a refresh or another rotation,
+/// `counterparty.io` when the cache directory or its lock file cannot be used,
+/// or the code of the refused profile, coordinate or keyring operation. No row
+/// is written then. The stored key is unchanged unless the key write itself
+/// failed.
 pub(in crate::commands) fn rotate_counterparty_cache_key(
     tool: &str,
     resolved: &ResolvedProfileName,
@@ -268,8 +258,6 @@ pub(in crate::commands) fn rotate_counterparty_cache_key(
     Ok(())
 }
 
-/// Logs a shared HMAC-like key rotation failure under this module's tracing
-/// target.
 pub(super) fn log_hmac_rotation_failure(e: &impl std::error::Error, caller_tag: &str) {
     tracing::debug!(
         error = %e,
@@ -278,52 +266,25 @@ pub(super) fn log_hmac_rotation_failure(e: &impl std::error::Error, caller_tag: 
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HMAC-key path (attestation, audit)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Generates a fresh 32-byte HMAC key and atomically replaces the keyring
-/// entry identified by `entry_ref`.
+/// Writes a new random HMAC key at `entry_ref`, over any key that is there.
 ///
-/// The new key is generated by
-/// [`rotate_keyring_secret_32`] via `OsRng::fill_bytes` (CSPRNG) and encoded
-/// as URL-safe base64 (no padding) before storage.  Calling this when no entry
-/// exists (first-run) succeeds by creating the entry.  Calling it when an entry
-/// exists replaces the value atomically via `set_password`.
+/// A replaced key is gone. First verify what it authenticated, or sign that
+/// data again afterwards. Never pass the coordinate of an ed25519 key: the
+/// owner key and the signer key have their own enrollment commands.
 ///
-/// **This helper is for HMAC keys only.**  The policy-file owner key is an
-/// ed25519 key enrolled via `stellar-agent profile enroll-owner-key`, not an
-/// HMAC key.
-///
-/// `caller_tag` appears only in `tracing::debug!` messages; it is never
-/// written to the keyring.
+/// `caller_tag` appears in debug logs only.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Auth`] with the keyring failure classified by
-///   [`stellar_agent_network::keyring::map_keyring_operation_error`]:
-///   `KeyringInteractiveSessionRequired` when the Windows Credential Manager
-///   is unreachable from a non-interactive session, and `KeyringPlatformError { detail }`
-///   for construction or write failures. The detail names the operation,
-///   store, and safe cause.
-///
-/// # Panics
-///
-/// Never panics.
+/// See [`rotate_keyring_secret_32`]. The error passes through unchanged, so that
+/// a Windows session without a desktop keeps its own code.
 pub(super) fn rotate_hmac_like_key(
     entry_ref: &KeyringEntryRef,
     caller_tag: &str,
 ) -> Result<(), WalletError> {
-    // The shared helper classifies keyring failures; surface its error
-    // unchanged so environmental causes (a non-interactive Windows session)
-    // keep their typed code instead of collapsing into "not found".
     rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account)
         .inspect_err(|e| log_hmac_rotation_failure(e, caller_tag))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

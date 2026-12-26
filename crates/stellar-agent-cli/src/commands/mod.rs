@@ -1,7 +1,4 @@
-//! CLI subcommand dispatch module.
-//!
-//! Each subcommand lives in its own submodule. The `Commands` enum is the
-//! `clap` top-level subcommand union dispatched from `main.rs`.
+//! The subcommands of `stellar-agent`, one module each, and the helpers that only they share.
 
 pub(super) mod accounts;
 pub(super) mod approve;

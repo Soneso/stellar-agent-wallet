@@ -20,8 +20,6 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# Parsing and strkey decoding of the SDK fixture inputs in
-# tests/sdk_preimage_fixtures.rs.
 serde_json = { workspace = true }
 stellar-strkey = { workspace = true }
 

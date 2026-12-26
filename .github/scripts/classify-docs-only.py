@@ -37,11 +37,10 @@ RUST_INPUT_SCRIPTS = {
     ".github/scripts/classify-self-tests.py",  # changes: self-test selection
     ".github/scripts/install-packages.sh",  # native build dependencies
     ".github/scripts/check-production-surface.py",  # test-extra
-    ".github/scripts/check-test-results.py",  # windows-storage, windows-libraries and rehearsal
+    ".github/scripts/check-test-results.py",  # the three Windows test jobs and the rehearsal build
     ".github/scripts/check-proof-matrix.py",  # test-extra, feature-on-test-extra
-    ".github/scripts/proof-matrix.toml",  # Those jobs; crates/stellar-agent-cli/src/main.rs
-    # crates/stellar-agent-smart-account/vendor/oz-ed25519-verifier/v0.7.2/build.sh
-    ".github/scripts/rebuild-vendored-wasm.sh",
+    ".github/scripts/proof-matrix.toml",  # the same jobs; a test in stellar-agent-cli's main.rs embeds it
+    ".github/scripts/rebuild-vendored-wasm.sh",  # each vendor/*/*/build.sh of the smart-account crate
     ".github/scripts/classify-docs-only.py",  # changes
     ".github/scripts/changed_paths.py",  # changes: classifier diff collection
     ".github/scripts/docs_paths.py",  # changes: classifier documentation paths

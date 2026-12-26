@@ -1,8 +1,5 @@
-//! `stellar-agent counterparty evict <home-domain> [--profile <name>]`:
-//! delete one cached `stellar.toml` binding.
-//!
-//! This is a targeted incident-response command: it removes the single cache
-//! file for a domain without deleting the rest of the per-profile cache.
+//! `counterparty evict`: deletes the cached `stellar.toml` of one domain, so
+//! that rules which rely on it stop matching without the loss of other entries.
 
 use clap::Args;
 use serde::Serialize;
@@ -16,7 +13,6 @@ use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty evict`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct EvictArgs {
@@ -42,17 +38,15 @@ fn evict_envelope(profile: &str, home_domain: &str, evicted: bool) -> Envelope<E
     })
 }
 
-/// Runs `stellar-agent counterparty evict <home-domain> [--profile <name>]`.
+/// Runs the subcommand. A file that is already absent is a success with
+/// `evicted: false`.
 ///
-/// Returns `0` on success, including when the target cache file was already
-/// absent; returns `1` for profile, domain, or filesystem errors.
+/// No cache lock is taken, so a refresh that runs at the same time can store the
+/// file again.
 pub(super) async fn run(args: &EvictArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let _profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {

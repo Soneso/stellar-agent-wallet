@@ -504,14 +504,15 @@ fn profile_show_displays_a_mismatched_profile_instead_of_refusing() {
 // The fail-open sites (the refusal must surface, not be swallowed)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Commands whose profile load tolerates some failures must still surface a
-/// reconciliation refusal instead of continuing with a default.
+/// Each command surfaces the reconciliation refusal with its own code, also one
+/// that can run on the built-in testnet profile when no name is given.
 #[test]
 fn every_fail_open_site_surfaces_the_refusal() {
     let sites: &[(&str, &[&str])] = &[
         // `smart_account::list_rules::run` loads and reconciles the profile
-        // via `load_command_profile` before resolving the network context or
-        // scan bound (`resolve_max_scan_id` reads the already-loaded `Profile`).
+        // via `load_profile_or_synthesize_testnet` before resolving the network
+        // context or scan bound (`resolve_max_scan_id` reads the already-loaded
+        // `Profile`).
         (
             "smart-account list-rules",
             &[
@@ -526,7 +527,7 @@ fn every_fail_open_site_surfaces_the_refusal() {
             ],
         ),
         // `smart_account::rules::set_name_run` loads and reconciles the profile
-        // via `load_command_profile` before the halt check, network resolution,
+        // via `write_entry` before the halt check, network resolution,
         // and `CommonHandlerContext::new_admitted`, whose
         // `context_rule_manager` passes the loaded `Profile` to
         // `construct_context_rule_manager_from_fields`.
@@ -551,7 +552,7 @@ fn every_fail_open_site_surfaces_the_refusal() {
             ],
         ),
         // `smart_account::multicall::run` loads and reconciles the profile via
-        // `load_command_profile` before the halt check,
+        // `write_entry` before the halt check,
         // `network_context_for_command`, multicall registry load, and audit
         // setup.
         (
@@ -618,10 +619,9 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `audit/verify.rs` (cause-discarding). The log path must sit in a
-        // directory this process owns: the parent-ownership check runs before
-        // the profile is resolved, so a nonexistent path would refuse earlier
-        // and the pin would prove nothing.
+        // From here on each command loads through `load_profile_reconciled` or
+        // `reconcile_loaded_profile` and reports the code of
+        // `ProfileAccessError::to_wallet_error`, which keeps the cause.
         (
             "audit verify",
             &[
@@ -632,17 +632,13 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `fees/stats.rs` and `balances.rs` load through `read_endpoint`, which
-        // keeps the cause.
         ("fees stats", &["fees", "stats", "--profile", REQUESTED]),
         (
             "balances",
             &["balances", "--account", SOURCE_G, "--profile", REQUESTED],
         ),
-        // `pool/*.rs` (cause-discarding).
         ("pool list", &["pool", "list", "--profile", REQUESTED]),
         ("pool status", &["pool", "status", "--profile", REQUESTED]),
-        // `counterparty/*.rs` (cause-discarding).
         (
             "counterparty list",
             &["counterparty", "list", "--profile", REQUESTED],
@@ -665,9 +661,9 @@ fn every_fail_open_site_surfaces_the_refusal() {
 
     for (label, argv) in sites {
         let home = mismatched_home();
-        // A log file inside the temp home: `audit verify` checks the parent
-        // directory's ownership before it resolves the profile, so the path has
-        // to exist and be ours or the run refuses before reaching the pin.
+        // On Unix `audit verify` checks the parent directory of the log before
+        // it resolves the profile. A parent that is missing or belongs to another
+        // user would refuse first, so the log is in the temp home.
         let audit_log = home.path().join("i107-audit.jsonl");
         std::fs::write(&audit_log, "").expect("write empty audit log");
         let audit_log = audit_log.to_string_lossy().into_owned();

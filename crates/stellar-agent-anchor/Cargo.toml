@@ -34,13 +34,10 @@ tracing           = { workspace = true }
 url               = { workspace = true }
 reqwest           = { workspace = true }
 stellar-agent-network = { workspace = true }
-# `http_body::CappedBodyError`, the capped response-body reader's error.
 stellar-agent-core = { workspace = true }
 
-# stellar-agent-sep10 and stellar-agent-sep45 are intentionally absent.
-# The library receives the JWT as a `&str`; it does not depend on Sep10Session
-# or Sep45Session types.  The caller extracts the JWT and passes the raw string
-# to start_sep24_interactive / get_sep6_info, keeping the dep-closure minimal.
+# The caller passes the JWT as a `&str`, so this crate needs neither
+# stellar-agent-sep10 nor stellar-agent-sep45.
 
 [dev-dependencies]
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
@@ -54,12 +51,10 @@ url                 = { workspace = true }
 wiremock            = { workspace = true }
 
 [features]
-# Expose test-only helpers (test fixtures, etc.). The plain-HTTP client among
-# them reaches a mock server on loopback, which test-loopback permits.
+# Exposes a plain-HTTP client that reaches a mock server on loopback, which
+# test-loopback permits.
 test-helpers = ["stellar-agent-network/test-loopback"]
-# Gate end-to-end testnet acceptance tests against testanchor.stellar.org.
-# These tests are NOT run under default `cargo test`; invoke with:
-#   cargo test -p stellar-agent-anchor --features testnet-acceptance
+# Builds the live suites against testanchor.stellar.org.
 testnet-acceptance = ["test-helpers"]
 
 [lints]

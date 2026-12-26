@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
 """Per-crate line-coverage floor gate for the offline test suite.
 
-Reads the ``llvm.coverage.json.export`` document produced by
-``cargo llvm-cov nextest --profile ci --workspace ... --json --summary-only``
-and enforces a minimum line-coverage percentage for each workspace crate. The
-check reads only each file entry's ``filename`` and ``summary.lines``
-``covered`` and ``count``, which the summary and the detailed export hold
-alike. A crate's coverage is aggregated over every instrumented file under
-``crates/<crate>/src/`` (test and build files are excluded).
-
-The floors are a regression ratchet set a few points below the current offline
-line coverage, not the aspirational 90% target. Several crates sit well below
-90% because their remaining lines are live-network or on-chain paths exercised
-only by the ``testnet-acceptance`` / ``testnet-integration`` suites, which do not
-run in this offline gate; those crates carry an explicit lower floor. A crate
-not listed here must clear ``DEFAULT_FLOOR``.
+Reads the JSON export of ``cargo llvm-cov`` and enforces a minimum
+line-coverage percentage for each workspace crate, over its instrumented files
+under ``crates/<crate>/src/``. The live-network suites do not run in this
+offline gate, so a crate with many live-network lines has a lower floor. A
+crate without a floor of its own must clear ``DEFAULT_FLOOR``.
 
 Usage: ``check-coverage.py <cov.json> --configuration feature-off|feature-on``
 """
@@ -110,7 +101,7 @@ def workspace_members(root):
 
 
 def comment_only(path):
-    """The exemption lasts only while at least one Rust file contains comments alone."""
+    """Whether src holds at least one Rust file and only blank and ``//`` lines."""
     files = list((path / "src").rglob("*.rs"))
     return bool(files) and all(
         not line.strip() or line.lstrip().startswith("//")

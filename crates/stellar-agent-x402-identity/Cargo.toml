@@ -14,38 +14,21 @@ categories = ["cryptography::cryptocurrencies", "authentication"]
 name = "stellar_agent_x402_identity"
 
 [dependencies]
-# SEP-10 ephemeral key flow — auth_with_ephemeral_key entry point.
-# Provides Sep10Client, Sep10Session, Sep10Error.
 stellar-agent-sep10 = { workspace = true }
-
-# stellar.toml fetch + MinimalSep1 parser — home-domain → WEB_AUTH_ENDPOINT +
-# SIGNING_KEY resolution.  Provides fetch_stellar_toml, parse_minimal_sep1.
 stellar-agent-network = { workspace = true }
-
-# The mainnet passphrase, the mainnet signing refusal detail, and the verified
-# policy, enablement and approval proofs of the authorized gate.
 stellar-agent-core = { workspace = true }
-
-# Typed error derives.
 thiserror = { workspace = true }
-
-# Structured logging facade.
 tracing = { workspace = true }
-
-# URL parsing for the SSRF same-domain bind host extraction.
 url = { workspace = true }
 
-# HTTP client — the `reqwest::Client` type for the test seam's optional
-# client parameter. In production the toml fetch goes through
-# `fetch_stellar_toml`, which builds its own no-redirect / HTTPS-only client.
+# Only the test seam of the gate takes a `reqwest::Client`. In production,
+# `fetch_stellar_toml` builds its own client without redirects.
 reqwest = { workspace = true }
 
 [dev-dependencies]
 tokio      = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock   = { workspace = true }
 serde_json = { workspace = true }
-# SEP-10 test helpers: generate_ephemeral_seed + signing_key_from_seed.
-# Required for constructing wire-correct SEP-10 challenges in the offline gate tests.
 stellar-agent-sep10 = { path = "../stellar-agent-sep10", features = ["test-helpers"] }
 ed25519-dalek  = { workspace = true }
 rand_core      = { workspace = true }
@@ -57,17 +40,15 @@ base64 = { workspace = true }
 reqwest = { workspace = true }
 
 [features]
-# Enables mainnet-write in core, network and sep10.
 mainnet-write = [
     "stellar-agent-core/mainnet-write",
     "stellar-agent-network/mainnet-write",
     "stellar-agent-sep10/mainnet-write",
 ]
-# Exposes test-helper constructors for adversarial integration tests across crate
-# boundaries.  Never enable in production binaries. Propagates to the SEP-10
-# test-helper client constructor the gate test seam needs.
+# Exposes the seams of the gate to integration tests, with the SEP-10 client they
+# need. Never enable in production binaries.
 test-helpers = ["stellar-agent-sep10/test-helpers"]
-# Gated testnet acceptance tests.  Implies test-helpers.
+# Builds the live testnet suites.
 testnet-acceptance = ["test-helpers"]
 
 [lints]

@@ -1,10 +1,10 @@
-//! The spending preview a command writes to stderr before its first write.
+//! The spending preview that a command shows before it writes a policy.
 //!
-//! `profile init` previews the bounds of the policy body it is about to write,
-//! and `profile enable-mainnet` the bounds of the body it is about to bind.
-//! `profile policy add-counterparty` previews the body it is about to sign or
-//! write, with the scope of its edit beside the summary.
-//! The preview is one JSON line by default, or a flattened table:
+//! The operator sees the limits before they take effect: a preview that cannot
+//! be written stops the command. A shown preview is kept, so a later refusal can
+//! repeat it at `error.details.preview`.
+//!
+//! The preview goes to stderr as one JSON line, or as a flattened table:
 //!
 //! ```text
 //! phase: before_write
@@ -14,10 +14,6 @@
 //! Plan
 //! Floor M: 1.7 XLM
 //! ```
-//!
-//! A preview that cannot be written stops the command before it writes
-//! anything, so no bound takes effect unseen. A shown preview is kept, so a
-//! later refusal can carry it at `error.details.preview`.
 
 use std::io::Write;
 
@@ -27,10 +23,10 @@ use stellar_agent_core::policy::v1::presets::{PresetPlan, SpendingSummary};
 
 use super::render;
 
-/// The refusal code of a preview that could not be written.
 const SPENDING_PREVIEW_UNWRITABLE: &str = "profile.spending_preview_unwritable";
 
-/// The top-level keys of [`SpendingSummary`], in declaration order.
+/// The order of the table lines for [`SpendingSummary`]. A key that is missing
+/// here is printed after these.
 const SUMMARY_KEYS: [&str; 16] = [
     "authority_status",
     "policy_version",
@@ -50,7 +46,7 @@ const SUMMARY_KEYS: [&str; 16] = [
     "notes",
 ];
 
-/// The top-level keys of [`PresetPlan`], in declaration order.
+/// The order of the table lines for [`PresetPlan`].
 const PLAN_KEYS: [&str; 17] = [
     "preset",
     "asset",
@@ -71,13 +67,11 @@ const PLAN_KEYS: [&str; 17] = [
     "assumptions",
 ];
 
-/// The fields that name an array element in a table path, in precedence
-/// order.
+/// The fields that can name an array element in a table path. The first one
+/// that holds a string wins.
 const ELEMENT_NAMES: [&str; 3] = ["tool", "recipient", "asset"];
 
-/// `refusal` with `shown`, the preview a command wrote, at
-/// `error.details.preview`. Before a preview is shown the refusal is
-/// unchanged.
+/// Adds the preview to a refusal, once one was shown.
 #[must_use]
 pub(crate) fn with_shown_preview(refusal: Envelope<()>, shown: Option<&Value>) -> Envelope<()> {
     match shown {
@@ -86,33 +80,26 @@ pub(crate) fn with_shown_preview(refusal: Envelope<()>, shown: Option<&Value>) -
     }
 }
 
-/// Writes one spending preview and keeps the value it wrote.
 pub(crate) struct SpendingPreview<'a> {
     out: &'a mut dyn Write,
     shown: Option<Value>,
 }
 
 impl<'a> SpendingPreview<'a> {
-    /// A preview that writes to `out`, normally stderr.
     pub(crate) fn new(out: &'a mut dyn Write) -> Self {
         Self { out, shown: None }
     }
 
-    /// The preview written, or `None` before a write succeeds.
+    /// `None` until a preview was written and flushed.
     pub(crate) fn shown(&self) -> Option<&Value> {
         self.shown.as_ref()
     }
 
-    /// Writes `{"phase":"before_write","spending_summary":...}`, with `plan`
-    /// beside the summary when one is given, and flushes.
-    ///
-    /// `Table` writes the flattened layout; JSON and every other format write
-    /// one compact JSON line.
+    /// Shows the preview. The caller must not write its policy on an error.
     ///
     /// # Errors
     ///
-    /// Returns [`SPENDING_PREVIEW_UNWRITABLE`] with the I/O error when the
-    /// write or the flush fails; nothing is recorded then.
+    /// [`SPENDING_PREVIEW_UNWRITABLE`] with the I/O error.
     pub(crate) fn show(
         &mut self,
         summary: Option<&SpendingSummary>,
@@ -122,14 +109,12 @@ impl<'a> SpendingPreview<'a> {
         self.show_with(summary, plan, &[], format).map(|_| ())
     }
 
-    /// [`Self::show`] with each `extra` pair inserted after the summary and
-    /// the plan, returning the written preview value. The table layout states
-    /// no `extra` pair.
+    /// [`Self::show`] with extra JSON fields. The table leaves them out, so the
+    /// caller must show them itself.
     ///
     /// # Errors
     ///
-    /// Returns [`SPENDING_PREVIEW_UNWRITABLE`] with the I/O error when the
-    /// write or the flush fails; nothing is recorded then.
+    /// [`SPENDING_PREVIEW_UNWRITABLE`] with the I/O error.
     pub(crate) fn show_with(
         &mut self,
         summary: Option<&SpendingSummary>,
@@ -178,8 +163,6 @@ impl<'a> SpendingPreview<'a> {
     }
 }
 
-/// The table layout of a preview value: the phase, the summary under
-/// `Spending summary`, and the plan under `Plan` when present.
 fn table(preview: &Value) -> String {
     let mut lines = vec!["phase: before_write".to_owned()];
     lines.push("Spending summary".to_owned());
@@ -212,8 +195,6 @@ fn table(preview: &Value) -> String {
     text
 }
 
-/// Flattens an object's top-level keys in `order`, or the value itself at
-/// the empty path when it is not an object.
 fn flatten_top(value: &Value, order: &[&'static str], lines: &mut Vec<String>) {
     if value.is_object() {
         for (key, child) in ordered(value, order) {
@@ -224,8 +205,6 @@ fn flatten_top(value: &Value, order: &[&'static str], lines: &mut Vec<String>) {
     }
 }
 
-/// The entries of an object: the keys of `order` first, in that order, then
-/// every other key in map order.
 fn ordered<'v>(value: &'v Value, order: &[&'static str]) -> Vec<(&'v str, &'v Value)> {
     let Some(map) = value.as_object() else {
         return Vec::new();
@@ -242,7 +221,6 @@ fn ordered<'v>(value: &'v Value, order: &[&'static str]) -> Vec<(&'v str, &'v Va
     entries
 }
 
-/// Appends one `{path}: {value}` line per leaf of `value` under `path`.
 fn flatten(path: &str, value: &Value, lines: &mut Vec<String>) {
     match value {
         Value::Object(map) if map.len() == 1 && map.contains_key("uniform") => {
@@ -266,9 +244,8 @@ fn flatten(path: &str, value: &Value, lines: &mut Vec<String>) {
     }
 }
 
-/// The path segment of an array element: its first string field among
-/// `tool`, `recipient`, and `asset`; else its `window` when it has no
-/// `identifier`; else its zero-based index.
+/// Falls back to `window` for an element without an identifier, then to the
+/// index.
 fn element_name(item: &Value, index: usize) -> String {
     let field = |key: &str| item.get(key).and_then(Value::as_str);
     ELEMENT_NAMES
@@ -283,8 +260,6 @@ fn element_name(item: &Value, index: usize) -> String {
         .map_or_else(|| index.to_string(), str::to_owned)
 }
 
-/// The printed form of a leaf: `none` for null and for an empty array or
-/// object, `yes` or `no` for a boolean, and strings unquoted.
 fn leaf(value: &Value) -> String {
     match value {
         Value::Null => "none".to_owned(),

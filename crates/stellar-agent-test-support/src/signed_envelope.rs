@@ -1,34 +1,12 @@
-//! Signed-envelope fixtures whose signatures are real and whose accounts are
-//! answerable by a mocked `getLedgerEntries`.
+//! Transaction envelopes with real signatures, and the RPC answers that fit them.
 //!
-//! Available only when the `test-helpers` cargo feature is enabled.
+//! The wallet submits an envelope only when each signature belongs to a signer of
+//! a source account and was made for the network of the endpoint. The builder
+//! derives each source account from a seed, and it returns the `getLedgerEntries`
+//! result that reports these accounts.
 //!
-//! A submit path verifies that each signature on an envelope was produced for
-//! the network the endpoint serves, against the ed25519 signers of the
-//! transaction's source accounts. A fixture built by hand from an arbitrary
-//! key and an unrelated source account cannot satisfy that, so envelopes for
-//! submit-path tests are built here: the source account is derived from the
-//! signing seed, so the account's own master key is the signer, and the same
-//! builder emits the `getLedgerEntries` body that reports it.
-//!
-//! # Inventory
-//!
-//! - [`SignedTestEnvelope`] — a built envelope plus its transaction hash and
-//!   the JSON-RPC result bodies a mock server needs to answer for it.
-//! - [`SignedTestEnvelopeBuilder`] — operation-level sources, fee-bump
-//!   wrapping, signatures under any passphrase and by any key, forged
-//!   signature hints, extra or hash-x signers, and accounts deliberately
-//!   absent from the ledger.
-//! - [`get_network_result`] — the `getNetwork` result body for a passphrase.
-//! - [`mpp_server_envelope`]: the envelope an MPP server signs for a credential,
-//!   with [`MPP_SERVER_SEED`], [`MPP_TX_HASH`] and [`MPP_RECEIPT`] for the same
-//!   settlement. [`serve_mpp_settlement`] lets an endpoint report it once it is
-//!   signed.
-//! - [`MPP_CHALLENGE_LIFETIME_SECS`]: the lifetime of a test challenge.
-//! - [`sha256_hex`]: the digest form of the identifiers in audit rows.
-//!
-//! All helpers are test-only and panic on malformed input per each item's
-//! documented `# Panics` section.
+//! The transaction hash is computed here, not with the wallet's own code, so a
+//! test can check the wallet against it.
 
 #![allow(
     clippy::panic,
@@ -49,38 +27,31 @@ use stellar_xdr::{
     TransactionV1Envelope, Uint256, WriteXdr,
 };
 
-/// The canonical Stellar testnet passphrase.
+/// The passphrase of the Stellar testnet.
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
-/// The canonical Stellar mainnet passphrase.
+/// The passphrase of the Stellar mainnet.
 pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
-/// Default payment destination. A valid G-strkey that is never a source
-/// account, so it needs no ledger entry.
 const DEFAULT_DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 
-/// Default payment amount in stroops.
 const DEFAULT_AMOUNT_STROOPS: i64 = 1_000_000;
 
-/// Default native balance reported for every account in the ledger body.
 const DEFAULT_BALANCE_STROOPS: i64 = 100_000_000_000;
 
-/// Ledger sequence reported alongside every entry.
 const FIXTURE_LEDGER_SEQ: u32 = 100;
 
-/// Protocol version a mocked endpoint reports, one the wallet supports, so a
-/// submit-path test passes the protocol rule without a warning.
+/// The protocol version that the mocked endpoints report. The wallet supports it,
+/// so a submission passes the protocol check without a warning.
 pub(crate) const FIXTURE_PROTOCOL_VERSION: u32 = 29;
 
-/// Returns the ed25519 public key bytes for `seed`.
-///
-/// The seed is a test fixture, never a production key.
+/// Returns the Ed25519 public key of a test seed.
 #[must_use]
 pub fn public_key_for_seed(seed: [u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(&seed).verifying_key().to_bytes()
 }
 
-/// Returns the G-strkey for `seed`.
+/// Returns the `G...` address of a test seed.
 #[must_use]
 pub fn account_id_for_seed(seed: [u8; 32]) -> String {
     format!(
@@ -89,12 +60,16 @@ pub fn account_id_for_seed(seed: [u8; 32]) -> String {
     )
 }
 
-/// Builds a testnet transaction that opens a USD trustline and funds it.
-/// Both supplied accounts must already exist. The issuer pays the fee and
-/// uses `issuer_sequence`; the recipient signs its ChangeTrust operation.
+/// Returns a testnet transaction that gives a recipient 100 USD of a test issuer,
+/// as the asset `USD:<issuer>` and the signed envelope in base64.
+///
+/// It opens the trustline of the recipient and pays into it. Both accounts have to
+/// exist. The issuer pays the fee, and `issuer_sequence` has to be its next
+/// sequence number.
 ///
 /// # Panics
-/// Panics if fixture XDR values cannot be encoded.
+///
+/// Panics if a value cannot be encoded.
 #[must_use]
 #[allow(clippy::unwrap_used, reason = "fixed test fixture XDR shapes")]
 pub fn funded_issued_payment_envelope(
@@ -160,9 +135,9 @@ pub fn funded_issued_payment_envelope(
     )
 }
 
-/// Returns a `getNetwork` JSON-RPC result body reporting `passphrase`.
+/// Returns the result of `getNetwork` for the network `passphrase`.
 ///
-/// The body reports a protocol version the wallet supports.
+/// It reports a protocol version that the wallet supports without a warning.
 #[must_use]
 pub fn get_network_result(passphrase: &str) -> Value {
     json!({
@@ -172,16 +147,14 @@ pub fn get_network_result(passphrase: &str) -> Value {
     })
 }
 
-/// Returns a `getLedgerEntries` result body reporting each account in
-/// `account_ids` with no signers beyond its own master key.
+/// Returns the result of `getLedgerEntries` for accounts without extra signers.
 ///
-/// For envelopes assembled outside [`SignedTestEnvelopeBuilder`]: as long as
-/// each source account signed with its own key, this body answers the
-/// signer-set fetch the submit path performs.
+/// Use it for an envelope that was not built here and that each source account
+/// signed with its own key.
 ///
 /// # Panics
 ///
-/// Panics if an account ID is not a valid G-strkey or XDR encoding fails.
+/// Panics if an account ID is not a valid `G...` address.
 #[must_use]
 pub fn ledger_entries_result_for(account_ids: &[&str]) -> Value {
     let accounts: Vec<LedgerAccount> = account_ids
@@ -191,17 +164,13 @@ pub fn ledger_entries_result_for(account_ids: &[&str]) -> Value {
     ledger_entries_result(&accounts)
 }
 
-/// How one signature is produced.
 #[derive(Clone)]
 struct SignatureSpec {
     seed: [u8; 32],
     passphrase: String,
-    /// Overrides the hint that would be derived from the signing key, so a
-    /// signature can claim a hint belonging to a different signer.
     hint_override: Option<[u8; 4]>,
 }
 
-/// One account as the mocked `getLedgerEntries` will report it.
 #[derive(Clone)]
 struct LedgerAccount {
     key: [u8; 32],
@@ -219,8 +188,7 @@ impl LedgerAccount {
     }
 }
 
-/// A built envelope with real signatures, plus the JSON-RPC bodies a mock
-/// server needs to answer for it.
+/// A signed envelope and the RPC answers that fit it.
 #[derive(Clone, Debug)]
 pub struct SignedTestEnvelope {
     source: String,
@@ -234,87 +202,86 @@ pub struct SignedTestEnvelope {
 }
 
 impl SignedTestEnvelope {
-    /// Builds a payment from `seed`'s account, sequence 1, signed by that
-    /// account's own key under the testnet passphrase.
+    /// Returns a payment from the account of `seed`, with the defaults of
+    /// [`SignedTestEnvelopeBuilder`].
     ///
     /// # Panics
     ///
-    /// Panics if XDR encoding fails.
+    /// Panics if a value cannot be encoded.
     #[must_use]
     pub fn for_source(seed: [u8; 32]) -> Self {
         Self::builder(seed).build()
     }
 
-    /// Builds a payment from `seed`'s account at `sequence`, signed by that
-    /// account's own key under the testnet passphrase.
+    /// [`Self::for_source`] with the given sequence number.
     ///
     /// # Panics
     ///
-    /// Panics if XDR encoding fails.
+    /// Panics if a value cannot be encoded.
     #[must_use]
     pub fn for_source_with_sequence(seed: [u8; 32], sequence: i64) -> Self {
         Self::builder(seed).sequence(sequence).build()
     }
 
-    /// Starts a builder for a payment from `seed`'s account.
+    /// Starts a transaction from the account of `seed`.
     #[must_use]
     pub fn builder(seed: [u8; 32]) -> SignedTestEnvelopeBuilder {
         SignedTestEnvelopeBuilder::new(seed)
     }
 
-    /// The transaction source account's G-strkey.
+    /// The `G...` address of the transaction source.
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
     }
 
-    /// The seed the source account was derived from.
+    /// The seed of the transaction source.
     #[must_use]
     pub fn source_seed(&self) -> [u8; 32] {
         self.source_seed
     }
 
-    /// The sequence number the transaction consumes.
+    /// The sequence number of the transaction.
     #[must_use]
     pub fn sequence(&self) -> i64 {
         self.sequence
     }
 
-    /// The payment destination's G-strkey.
+    /// The address that a payment goes to.
     ///
-    /// The destination is not a source account, so it has no signer set here;
-    /// a caller that drives a policy gate reading destination state needs the
-    /// address to answer for it.
+    /// It is no source account, so [`Self::ledger_entries_result`] does not report
+    /// it. A flow that reads the destination needs an answer of its own. The
+    /// value has no meaning when another operation replaced the payment.
     #[must_use]
     pub fn destination(&self) -> &str {
         &self.destination
     }
 
-    /// The signed envelope as base64 XDR.
+    /// The envelope as base64 XDR.
     #[must_use]
     pub fn envelope_xdr(&self) -> &str {
         &self.envelope_xdr
     }
 
-    /// The transaction hash, 64 lowercase hex characters, computed locally
-    /// from the envelope under its own network passphrase.
+    /// The transaction hash in lowercase hex, for the network of the builder.
     #[must_use]
     pub fn tx_hash_hex(&self) -> &str {
         &self.tx_hash_hex
     }
 
-    /// A `getLedgerEntries` JSON-RPC result body reporting every source
-    /// account of this envelope, with the signers the builder configured.
+    /// The result of `getLedgerEntries` for the source accounts.
     ///
-    /// Accounts marked absent are omitted, which is how a caller reproduces an
-    /// operation source that does not exist on the ledger.
+    /// It has the extra signers of the builder and leaves out the accounts that
+    /// were marked absent. Each account reports sequence 1 and master weight 1.
     #[must_use]
     pub fn ledger_entries_result(&self) -> Value {
         self.ledger_entries_result.clone()
     }
 
-    /// Every source account named by this envelope, in the order the builder
-    /// registered them.
+    /// The `G...` address of each source account, including those marked absent.
+    ///
+    /// The order is transaction, operation, fee bump. An account that has several
+    /// of these roles is listed once, at the first.
     #[must_use]
     pub fn account_ids(&self) -> &[String] {
         &self.account_ids
@@ -323,10 +290,11 @@ impl SignedTestEnvelope {
 
 /// Builds a [`SignedTestEnvelope`].
 ///
-/// Defaults: sequence 1, no time bounds, a single native payment to a fixed
-/// destination, one signature by the source account's own key under the
-/// testnet passphrase, and a ledger body reporting every source account with
-/// no extra signers.
+/// The default is a native payment on testnet with sequence number 1 and no time
+/// bounds, which the source account signs.
+///
+/// Each account also reports sequence 1 on the ledger. A test that needs the next
+/// valid number sets [`Self::sequence`] to 2.
 pub struct SignedTestEnvelopeBuilder {
     source_seed: [u8; 32],
     sequence: i64,
@@ -345,7 +313,6 @@ pub struct SignedTestEnvelopeBuilder {
     ledger_overrides: Vec<(String, LedgerAccountOverride)>,
 }
 
-/// A change to how one account is reported by `getLedgerEntries`.
 #[derive(Clone)]
 enum LedgerAccountOverride {
     AddSigner(XdrSigner),
@@ -373,35 +340,31 @@ impl SignedTestEnvelopeBuilder {
         }
     }
 
-    /// Sets the transaction sequence number.
+    /// Sets the sequence number of the transaction.
     #[must_use]
     pub fn sequence(mut self, sequence: i64) -> Self {
         self.sequence = sequence;
         self
     }
 
-    /// Sets the transaction's minimum and maximum Unix time in seconds.
+    /// Sets the earliest and the latest time in Unix seconds.
     #[must_use]
     pub fn time_bounds(mut self, min_time: u64, max_time: u64) -> Self {
         self.time_bounds = Some((min_time, max_time));
         self
     }
 
-    /// Makes the transaction source a muxed account (`M...`) carrying `id`
-    /// over the same underlying `G...` account.
+    /// Turns the transaction source into a muxed address (`M...`) with `id`.
     ///
-    /// The mux id selects a sub-account for memo purposes. The sequence
-    /// number, the signer set and the ledger entry all belong to the account
-    /// beneath it, so the signature and the reported signers are unchanged.
+    /// The account below it keeps the sequence number and the signers, so the
+    /// ledger answer is unchanged.
     #[must_use]
     pub fn muxed_source_id(mut self, id: u64) -> Self {
         self.muxed_source_id = Some(id);
         self
     }
 
-    /// Makes the payment destination a muxed account (`M...`) carrying `id`
-    /// over the same destination key. [`SignedTestEnvelope::destination`]
-    /// then returns the `M...` strkey.
+    /// Turns the payment destination into a muxed address (`M...`) with `id`.
     #[must_use]
     pub fn muxed_destination_id(mut self, id: u64) -> Self {
         self.muxed_destination_id = Some(id);
@@ -415,56 +378,54 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Sets the passphrase the default signature is made under and the one the
-    /// transaction hash is computed for.
+    /// Sets the network of the transaction hash and of the default signatures.
+    ///
+    /// The signatures of [`Self::sign`] and [`Self::sign_outer`] have their own.
     #[must_use]
     pub fn network_passphrase(mut self, passphrase: &str) -> Self {
         self.network_passphrase = passphrase.to_owned();
         self
     }
 
-    /// Gives the payment operation its own source account, derived from
-    /// `seed`. That account becomes a second source whose signers are gathered
-    /// and reported.
+    /// Gives the operation a source account of its own, which has to sign too.
+    ///
+    /// The default signature covers the transaction source alone. Add both
+    /// signatures with [`Self::sign`].
     #[must_use]
     pub fn operation_source(mut self, seed: [u8; 32]) -> Self {
         self.operation_source = Some(seed);
         self
     }
 
-    /// Replaces the payment with a `ClaimClaimableBalance` operation for
-    /// `balance_id`.
+    /// Replaces the payment by a claim of the claimable balance `balance_id`.
     ///
-    /// A policy gate that decodes under a claim tool name only recognises a
-    /// claim-shaped envelope; a payment decodes to nothing there.
+    /// A policy test of the claim tool needs it, because the policy decoder for
+    /// `stellar_claim_commit` refuses a payment.
     #[must_use]
     pub fn claim_claimable_balance(mut self, balance_id: [u8; 32]) -> Self {
         self.claim_balance_id = Some(balance_id);
         self
     }
 
-    /// Replaces the payment with `invocation`, whose authorization entries the
-    /// envelope carries unchanged.
+    /// Replaces the payment, and also a claim, by `invocation`. The envelope carries
+    /// its authorization entries unchanged.
     #[must_use]
     pub fn invoke_host_function(mut self, invocation: InvokeHostFunctionOp) -> Self {
         self.invocation = Some(invocation);
         self
     }
 
-    /// Wraps the transaction in a fee-bump paid by `seed`'s account.
-    ///
-    /// Unless [`Self::sign_outer`] is called, the fee source signs the outer
-    /// transaction with its own key under the builder's passphrase.
+    /// Wraps the transaction in a fee bump that the account of `seed` pays and
+    /// signs.
     #[must_use]
     pub fn fee_bump(mut self, seed: [u8; 32]) -> Self {
         self.fee_bump_source = Some(seed);
         self
     }
 
-    /// Replaces the default signature set on the inner transaction with an
-    /// explicit signature by `seed`'s key under `passphrase`.
+    /// Adds a signature by `seed` for the network `passphrase`.
     ///
-    /// Repeated calls append.
+    /// The first call removes the default signature of the transaction source.
     #[must_use]
     pub fn sign(mut self, seed: [u8; 32], passphrase: &str) -> Self {
         self.inner_signatures
@@ -477,11 +438,9 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Appends a signature by `seed`'s key under `passphrase` that claims
-    /// `hint` instead of the hint derived from the signing key.
+    /// Adds a signature as [`Self::sign`] does, but with a chosen `hint`.
     ///
-    /// Reproduces a hint that matches a signer other than the one that
-    /// actually signed.
+    /// This lets the hint point to a signer other than the one that signed.
     #[must_use]
     pub fn sign_with_hint(mut self, seed: [u8; 32], passphrase: &str, hint: [u8; 4]) -> Self {
         self.inner_signatures
@@ -494,19 +453,20 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Leaves the inner transaction with no signatures at all.
+    /// Removes all signatures from the inner transaction.
     #[must_use]
     pub fn unsigned(mut self) -> Self {
         self.inner_signatures = Some(Vec::new());
         self
     }
 
-    /// Appends an outer (fee-bump) signature by `seed`'s key under
-    /// `passphrase`, replacing the default outer signature.
+    /// Adds a signature by `seed` to the fee bump.
+    ///
+    /// The first call removes the default signature of the fee source.
     ///
     /// # Panics
     ///
-    /// Panics if the builder has no fee-bump source.
+    /// Panics if [`Self::fee_bump`] was not called before.
     #[must_use]
     pub fn sign_outer(mut self, seed: [u8; 32], passphrase: &str) -> Self {
         assert!(
@@ -523,14 +483,15 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Leaves the outer (fee-bump) transaction with no signatures at all.
+    /// Removes all signatures from the fee bump. It has no effect without
+    /// [`Self::fee_bump`].
     #[must_use]
     pub fn unsigned_outer(mut self) -> Self {
         self.outer_signatures = Some(Vec::new());
         self
     }
 
-    /// Adds an ed25519 signer with weight 1 to `account_id`'s reported entry.
+    /// Adds an Ed25519 signer of weight 1 to a source account on the ledger.
     #[must_use]
     pub fn ed25519_signer(mut self, account_id: &str, signer_seed: [u8; 32]) -> Self {
         let signer = XdrSigner {
@@ -544,10 +505,10 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Adds a hash-x signer with weight 1 to `account_id`'s reported entry.
+    /// Adds a hash signer of weight 1 to a source account on the ledger.
     ///
-    /// A hash-x signer contributes no ed25519 key, so a signature whose hint
-    /// matches it alone has no candidate to verify against.
+    /// Such a signer has no Ed25519 key, so a signature that matches only its hint
+    /// cannot be verified.
     #[must_use]
     pub fn hash_x_signer(mut self, account_id: &str, key: [u8; 32]) -> Self {
         let signer = XdrSigner {
@@ -561,8 +522,7 @@ impl SignedTestEnvelopeBuilder {
         self
     }
 
-    /// Omits `account_id` from the reported `getLedgerEntries` body, as the
-    /// ledger would for an account that does not exist.
+    /// Leaves a source account out of the ledger answer, as if it did not exist.
     #[must_use]
     pub fn absent_from_ledger(mut self, account_id: &str) -> Self {
         self.ledger_overrides
@@ -574,7 +534,9 @@ impl SignedTestEnvelopeBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if XDR encoding fails or an operation list exceeds its bound.
+    /// Panics if an account whose ledger entry was changed is not a source account.
+    /// It also panics if the transaction or the fee bump has more than 20
+    /// signatures, or a reported account more than 20 extra signers.
     #[must_use]
     pub fn build(self) -> SignedTestEnvelope {
         let source_key = public_key_for_seed(self.source_seed);
@@ -631,8 +593,6 @@ impl SignedTestEnvelopeBuilder {
             ext: TransactionExt::V0,
         };
 
-        // Default: the source account signs with its own key, so the envelope
-        // is bound to the builder's network by a key the account reports.
         let inner_specs = self.inner_signatures.unwrap_or_else(|| {
             vec![SignatureSpec {
                 seed: self.source_seed,
@@ -654,7 +614,6 @@ impl SignedTestEnvelopeBuilder {
                 .unwrap_or_else(|_err| panic!("signature list must fit the 20-signature bound")),
         };
 
-        // Accounts whose signers the submit path gathers, in a stable order.
         let mut account_ids: Vec<String> = vec![source_strkey.clone()];
         if let Some(seed) = self.operation_source {
             let strkey = account_id_for_seed(seed);
@@ -713,8 +672,6 @@ impl SignedTestEnvelopeBuilder {
             .unwrap_or_else(|err| panic!("TransactionEnvelope XDR encoding failed: {err}"));
         let tx_hash_hex = hex(&payload_hash(&self.network_passphrase, &hash_tagged));
 
-        // Ledger bodies for every gathered account, with the caller's
-        // overrides applied.
         let mut ledger_accounts: Vec<LedgerAccount> = account_ids
             .iter()
             .map(|strkey| LedgerAccount::new(strkey_bytes(strkey)))
@@ -754,7 +711,6 @@ impl SignedTestEnvelopeBuilder {
     }
 }
 
-/// Builds a `getLedgerEntries` result body for the present accounts.
 fn ledger_entries_result(accounts: &[LedgerAccount]) -> Value {
     let entries: Vec<Value> = accounts
         .iter()
@@ -774,7 +730,6 @@ fn ledger_entries_result(accounts: &[LedgerAccount]) -> Value {
     })
 }
 
-/// Encodes a `LedgerKey::Account` as base64 XDR.
 fn account_ledger_key(key: [u8; 32]) -> String {
     LedgerKey::Account(LedgerKeyAccount {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key))),
@@ -783,7 +738,6 @@ fn account_ledger_key(key: [u8; 32]) -> String {
     .unwrap_or_else(|err| panic!("LedgerKey XDR encoding failed: {err}"))
 }
 
-/// Encodes a `LedgerEntryData::Account` as base64 XDR.
 fn account_entry(account: &LedgerAccount) -> String {
     let entry = AccountEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(account.key))),
@@ -806,7 +760,6 @@ fn account_entry(account: &LedgerAccount) -> String {
         .unwrap_or_else(|err| panic!("AccountEntry XDR encoding failed: {err}"))
 }
 
-/// Produces one decorated signature over `tagged` under the spec's passphrase.
 fn decorated_signature(
     spec: &SignatureSpec,
     tagged: &TransactionSignaturePayloadTaggedTransaction,
@@ -834,7 +787,7 @@ fn decorated_signature(
     }
 }
 
-/// Returns the SEP-23 payload hash for `tagged` under `passphrase`.
+/// Returns the hash that a transaction signature covers.
 fn payload_hash(
     passphrase: &str,
     tagged: &TransactionSignaturePayloadTaggedTransaction,
@@ -849,34 +802,35 @@ fn payload_hash(
     Sha256::digest(&bytes).into()
 }
 
-/// The lifetime of an MPP challenge in the tests: long enough that no test run
-/// expires it, and below the six minutes that the wallet accepts.
+/// The lifetime of an MPP challenge in the tests, in seconds.
+///
+/// It is below the six minutes that the wallet accepts.
 pub const MPP_CHALLENGE_LIFETIME_SECS: u64 = 300;
 
-/// Signing seed of the MPP server that settles a credential.
+/// The seed of the MPP server that settles a payment.
 pub const MPP_SERVER_SEED: [u8; 32] = [3; 32];
 
-/// Transaction hash of the settlement. Its first and last eight characters
-/// differ, so a swapped redaction shows.
+/// The transaction hash of a settlement. Its first and last eight characters
+/// differ, so a redaction that swaps them is noticed.
 pub const MPP_TX_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// The redacted form of [`MPP_TX_HASH`].
+/// [`MPP_TX_HASH`] as the wallet shortens it.
 pub const MPP_TX_HASH_REDACTED: &str = "01234567...89abcdef";
 
-/// Canonical JSON of a receipt that names [`MPP_TX_HASH`]. [`sha256_hex`] of
-/// it is the receipt digest.
+/// A receipt that names [`MPP_TX_HASH`], as canonical JSON. Its digest is
+/// [`sha256_hex`] of these bytes.
 pub const MPP_RECEIPT: &str = r#"{"method":"stellar","reference":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","status":"success","timestamp":"2026-07-16T12:00:00Z"}"#;
 
-/// Returns the unsigned envelope an MPP server builds from an HTTP `Payment`
-/// credential, as base64 XDR.
+/// Returns the envelope that an MPP server makes from a `Payment` credential, as
+/// base64 XDR.
 ///
-/// The account of [`MPP_SERVER_SEED`] replaces the all-zero source of the
-/// credential's transaction, and the sequence becomes 2.
+/// The account of [`MPP_SERVER_SEED`] becomes the source, with sequence number 2.
+/// The signatures of the credential's envelope stay and no longer fit, so pass a
+/// credential without any and sign the result.
 ///
 /// # Panics
 ///
-/// Panics if `authorization` is not an HTTP `Payment` credential that carries a
-/// v1 transaction envelope.
+/// Panics if `authorization` is not a `Payment` credential with a v1 envelope.
 #[must_use]
 pub fn mpp_server_envelope(authorization: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -906,15 +860,16 @@ pub fn mpp_server_envelope(authorization: &str) -> String {
         .unwrap_or_else(|err| panic!("TransactionEnvelope XDR encoding failed: {err}"))
 }
 
-/// Lets `server` report the testnet settlement `signed_xdr`, the signed form of
-/// an [`mpp_server_envelope`], in ledger 1234 and returns its transaction hash.
+/// Makes `server` report a testnet settlement in ledger 1234 and returns its
+/// transaction hash.
 ///
-/// The caller signs, because the wallet's signing code is in a crate that
-/// depends on this one in its tests.
+/// `signed_xdr` is the signed form of [`mpp_server_envelope`]. The caller signs,
+/// because this crate cannot depend on the wallet's signing code. The mock has
+/// priority 1 and answers each `getTransaction` request, whatever its hash.
 ///
 /// # Panics
 ///
-/// Panics if `signed_xdr` is not a decodable v1 or fee-bump envelope.
+/// Panics if `signed_xdr` is not a v1 or a fee-bump envelope.
 pub async fn serve_mpp_settlement(server: &wiremock::MockServer, signed_xdr: &str) -> String {
     let hash = transaction_hash_hex(signed_xdr, TESTNET_PASSPHRASE);
     wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -933,18 +888,12 @@ pub async fn serve_mpp_settlement(server: &wiremock::MockServer, signed_xdr: &st
     hash
 }
 
-/// Computes the transaction hash a Stellar endpoint reports for
-/// `envelope_xdr` under `passphrase`.
-///
-/// `SHA-256(network_id ‖ tagged transaction)`, built here from the decoded
-/// envelope rather than borrowed from the wallet, so a mocked endpoint answers
-/// what a real one would and the wallet's own computation is checked against
-/// an independent one.
+/// Returns the hash that an endpoint of the network `passphrase` reports for an
+/// envelope, in lowercase hex.
 ///
 /// # Panics
 ///
-/// Panics if `envelope_xdr` is not a decodable `TransactionEnvelope`, or is a
-/// legacy `TxV0` envelope, which has no tagged-transaction form.
+/// Panics if `envelope_xdr` is not a v1 or a fee-bump envelope.
 #[must_use]
 pub fn transaction_hash_hex(envelope_xdr: &str, passphrase: &str) -> String {
     use stellar_xdr::{FeeBumpTransactionInnerTx, ReadXdr as _};
@@ -966,22 +915,20 @@ pub fn transaction_hash_hex(envelope_xdr: &str, passphrase: &str) -> String {
     hex(&payload_hash(passphrase, &tagged))
 }
 
-/// The hash that names an envelope in receipts and audit rows: SHA-256 over
-/// its base64 text.
+/// Returns the hash that names an envelope in receipts and audit rows.
+///
+/// It is the SHA-256 digest of the base64 text, not the transaction hash.
 #[must_use]
 pub fn envelope_hash(envelope_xdr: &str) -> String {
     hex(&Sha256::digest(envelope_xdr.as_bytes()))
 }
 
-/// Computes the transaction hash for the envelope carried by a
-/// `sendTransaction` JSON-RPC request body.
-///
-/// A mocked endpoint calls this to answer with the hash of the transaction it
-/// was actually handed, the way a real endpoint does.
+/// Returns [`transaction_hash_hex`] of the envelope in a `sendTransaction`
+/// request, for a mock that answers with the hash of what it received.
 ///
 /// # Panics
 ///
-/// Panics if the request carries no decodable `transaction` parameter.
+/// Panics if the request has no valid envelope.
 #[must_use]
 pub fn send_transaction_hash_hex(request_body: &Value, passphrase: &str) -> String {
     let envelope_xdr = request_body
@@ -994,7 +941,6 @@ pub fn send_transaction_hash_hex(request_body: &Value, passphrase: &str) -> Stri
     transaction_hash_hex(envelope_xdr, passphrase)
 }
 
-/// Decodes a G-strkey into its 32 key bytes.
 fn strkey_bytes(strkey: &str) -> [u8; 32] {
     match stellar_strkey::ed25519::PublicKey::from_string(strkey) {
         Ok(pk) => pk.0,
@@ -1002,13 +948,12 @@ fn strkey_bytes(strkey: &str) -> [u8; 32] {
     }
 }
 
-/// Lowercase hex SHA-256 digest of `bytes`.
+/// Returns the SHA-256 digest of `bytes` in lowercase hex.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// Lowercase hex encoding.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()

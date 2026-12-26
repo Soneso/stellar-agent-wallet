@@ -1,17 +1,16 @@
-//! `stellar-agent audit bind-carriers --profile <NAME>`: records the
-//! identities of a log's three audit lock files in the protected audit state
-//! and starts a new outbox generation, with every wallet process stopped.
+//! `audit bind-carriers`: records which three lock files belong to an audit log.
 //!
-//! A log with keyed history refuses keyed use with `audit.carriers_unbound`
-//! until this verb runs once, and a log whose lock file was renamed, replaced
-//! or restored refuses with `audit.carrier_replaced` until it runs again. The
-//! verb takes all three lock files with one try-lock each and refuses with
-//! `audit.carriers_busy` while any wallet process holds one. The committed
-//! queued operator rows move to the new generation; the previous outbox file
-//! is kept under the retired name the result reports. An interrupted run can
-//! leave a staged generation. Every other open that passes the check of the
-//! lock files then refuses with `audit.carrier_binding_incomplete`. A rerun
-//! finishes the binding, or refuses a staged file beside an installed queue.
+//! A log with keyed history refuses keyed use with `audit.carriers_unbound` until this command
+//! runs. If a lock file was renamed, replaced or restored, the log refuses with
+//! `audit.carrier_replaced` until it runs again.
+//!
+//! Every wallet process must be stopped first. The command tries each lock once and refuses with
+//! `audit.carriers_busy` when one is held. It starts a new outbox generation, moves the committed
+//! rows into it and keeps the old outbox file under the name in the result.
+//!
+//! After an interruption, other opens can refuse with `audit.carrier_binding_incomplete`. Running
+//! the command again finishes the binding, or refuses when a staged file stands beside an installed
+//! queue.
 use crate::commands::profile::audit_emit::absent_key_as_none;
 use crate::common::help;
 use crate::common::{profile_access::load_profile_reconciled, render};
@@ -27,14 +26,12 @@ use stellar_agent_network::keyring::{
     KeyringTipAnchorStore, init_platform_keyring_store, keyed_audit_access,
 };
 
-/// Arguments for `audit bind-carriers`.
 #[derive(Debug, Args)]
 pub(super) struct BindCarriersArgs {
     #[arg(long, help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
 }
 
-/// The JSON result: the profile and the binding report.
 #[derive(Serialize)]
 struct BindingResult {
     profile: String,
@@ -42,7 +39,6 @@ struct BindingResult {
     report: CarrierBindingReport,
 }
 
-/// Binds the carriers and renders the result. Returns 1 on refusal.
 pub(super) async fn run(args: &BindCarriersArgs) -> i32 {
     let result = (|| -> Result<BindingResult, WalletError> {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile))
@@ -66,9 +62,8 @@ pub(super) async fn run(args: &BindCarriersArgs) -> i32 {
     }
 }
 
-/// Binds the carriers of `profile`'s log. A profile without an audit key yet
-/// binds through the unkeyed open, so minting the first key later needs no
-/// second binding. Every other failure to read the key refuses.
+/// Binds the lock files of the profile's log. A profile without an audit key binds unkeyed, so its
+/// first key later needs no second binding. Every other key failure refuses.
 fn bind_profile(profile: &Profile, name: &str) -> Result<CarrierBindingReport, WalletError> {
     let access = absent_key_as_none(keyed_audit_access(profile, name, BindingCheck::CheckOnly))?;
     let opened = match access {

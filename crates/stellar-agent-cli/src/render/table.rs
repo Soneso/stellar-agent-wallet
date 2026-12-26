@@ -1,32 +1,18 @@
-//! Text renderers for `--output table`.
-//!
-//! - [`render_balances_table`] renders an [`AccountView`] as a fixed-column
-//!   table. The column order is stable across versions: `Asset`, `Balance`,
-//!   `Limit`, `BuyingLiabilities`, `SellingLiabilities`. The `Asset` column
-//!   width stretches to the longest asset identifier
-//!   (`"{code}:{issuer_first4...last4}"`) with a minimum of 20 characters.
-//!   Other columns have a minimum of 16 characters.
-//! - [`render_fee_stats_table`] renders a [`FeeStatsView`] as a percentile
-//!   table of the classic and Soroban inclusion fees.
-//! - [`render_selected_fee_line`] renders the selected classic fee.
-//!
-//! The renderers depend on no external table-rendering crate.
+//! Text renderers for `--output table` and the selected-fee line.
 
 use stellar_agent_network::{AccountView, AssetView, FeeStatsView};
 
-// Minimum column widths (characters).
+/// Minimum width of the asset column, in characters.
 const MIN_ASSET_COL: usize = 20;
+/// Minimum width of each other balance column, in characters.
 const MIN_NUM_COL: usize = 16;
 
-/// Width of the fee table's class column (`Class`, `classic`, `soroban`).
+/// Width of the fee table's class column, in characters.
 const FEE_CLASS_COL: usize = 10;
-/// Width of each fee table statistic column.
+/// Width of each fee table statistic column, in characters.
 const FEE_STAT_COL: usize = 8;
 
-/// Renders the balances from an [`AccountView`] as a human-readable table.
-///
-/// Column order: `Asset`, `Balance`, `Limit`, `BuyingLiabilities`,
-/// `SellingLiabilities`. The `Asset` column stretches to the longest entry.
+/// Renders the balances as a table whose asset column stretches to the longest entry.
 #[must_use]
 pub(crate) fn render_balances_table(view: &AccountView) -> String {
     let asset_col_width = view
@@ -76,7 +62,6 @@ pub(crate) fn render_balances_table(view: &AccountView) -> String {
     lines.join("\n")
 }
 
-/// Renders [`FeeStatsView`] as a compact percentile table.
 #[must_use]
 pub(crate) fn render_fee_stats_table(view: &FeeStatsView) -> String {
     let lines = [
@@ -90,7 +75,6 @@ pub(crate) fn render_fee_stats_table(view: &FeeStatsView) -> String {
     lines.join("\n")
 }
 
-/// Renders the selected classic fee metadata for CLI table output.
 #[must_use]
 pub(crate) fn render_selected_fee_line(
     per_op_stroops: Option<u32>,
@@ -102,13 +86,13 @@ pub(crate) fn render_selected_fee_line(
     }
 }
 
-/// Formats an [`AssetView`] into a display string.
+/// Formats an asset as `native` or as `CODE:GABC...WXYZ`.
 ///
-/// Native: `"native"`. Non-native: `"{code}:{issuer_first4...last4}"`.
+/// The shortened issuer is for reading only. Two issuers can share it, so it must not identify an
+/// asset.
 fn format_asset(asset: &AssetView) -> String {
     match (asset.code.as_deref(), asset.issuer.as_deref()) {
         (Some(code), Some(issuer)) => {
-            // Show code + abbreviated issuer: first 4 chars + last 4 chars.
             let abbrev = if issuer.len() > 8 {
                 format!("{}...{}", &issuer[..4], &issuer[issuer.len() - 4..])
             } else {
@@ -120,7 +104,6 @@ fn format_asset(asset: &AssetView) -> String {
     }
 }
 
-/// Formats a single row into aligned columns.
 fn format_row(
     asset: &str,
     balance: &str,
@@ -176,10 +159,6 @@ fn format_fee_row(label: &str, fee: &stellar_agent_network::FeeDistribution) -> 
         stat = FEE_STAT_COL,
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

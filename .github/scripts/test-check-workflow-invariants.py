@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Offline regression checks for check-workflow-invariants.py.
 
-Copies the workflows, the composite action, and the scripts into a temporary
-root. Each failing case applies its edits and must make the check exit 1. For
-each rule and message fragment the case expects, in order, a line of its
-output after the previous match must name the rule and hold the fragment. The
-optional exact-count field also pins the number of reported violations. The
-unmodified copy must pass, and so must each copy that a PASSING entry edits
-into another accepted form. Each replacement changes every occurrence and must match the expected number
-of times; a case whose text drifted fails. A fixture read from the live
-workflows must match exactly once, or the run stops before any case.
-Each named mutation of the check then must fail the entries it names, and
-the restored check must pass them. With --case LABEL, the run checks the
-unmodified copy and that one failing case or PASSING entry, and the
-mutations that name it.
+Each case edits a copy of the workflows, actions, and scripts in a temporary
+root. A failing case must report its rules and messages in order; the
+unmodified copy and each PASSING entry must pass. An edit whose text drifted
+fails its case. Each named mutation of the check must then fail the entries it
+names.
+
+--case LABEL runs one failing case, one PASSING entry, or the members of one
+CASE_GROUPS group, with the mutations that name them.
 Use --decision-case deferred|docs|measured|invalid for one decision-shell branch, or
 --coverage-behavior for the workflow expression event table alone.
 """
@@ -2231,9 +2226,6 @@ CASES = [
         (WASM, WASM_TREE_CHECK, WASM_TREE_CHECK + "      - uses: ./.github/actions/absent\n", 1)], 1),
 ]
 
-# Each mutation of check-workflow-invariants.py: the text it replaces, the
-# replacement, and the CASES or PASSING labels that must fail against the
-# mutated copy and pass against the restored one.
 CASES.extend((label, changelog_rule(label), CHANGELOG_MESSAGES[label], []) for label in CHANGELOG_VARIANTS)
 
 CI_RESULT_SCRIPT = ".github/scripts/ci-result.py"
@@ -2723,6 +2715,9 @@ CASES.extend([
         (PUBLISH, "TAG: ${{ steps.tag.outputs.tag }}", "TAG: ${{ inputs.tag }}", 1)]),
 ])
 
+# Each mutation of check-workflow-invariants.py: the text it replaces, the
+# replacement, and the CASES or PASSING labels that must fail against the
+# mutated copy and pass against the restored one.
 MUTATIONS = {
     "coverage-decision-id": (
         'first.get("id") != "decision"\n                or ', '', ["coverage decision without id"]),

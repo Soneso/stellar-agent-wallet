@@ -1,23 +1,5 @@
-//! `stellar-agent friendbot` subcommand.
-//!
-//! Funds a testnet or futurenet account via the Stellar Friendbot HTTP
-//! endpoint, then checks through the RPC endpoint that the account exists.
-//! Mainnet is refused with [`NetworkError::FriendbotMainnetForbidden`] before
-//! any HTTP client exists.
-//!
-//! # Output
-//!
-//! With `--output json` (default): the JSON envelope wrapping a
-//! [`FriendbotResult`].
-//! With `--output table`: the line
-//! `Funded <G...> via <url>; tx_hash <first8>...<last8>`, or the shared error
-//! line.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 on any [`WalletError`]; the envelope's `error.code` is the diagnostic.
-//! - 1 when the output cannot be written.
+//! `stellar-agent friendbot`: funds a test account and then checks through an RPC endpoint that the
+//! account exists.
 
 use std::str::FromStr;
 
@@ -34,31 +16,21 @@ use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::render::{escape_for_terminal, print_error, print_success};
 
-/// Default RPC URL used to verify Futurenet Friendbot funding landed.
-///
-/// A testnet endpoint never sees a Futurenet account, so each network has its
-/// own default.
+/// The RPC endpoint that confirms funding on Futurenet. A testnet endpoint never sees a Futurenet
+/// account.
 const FUTURENET_RPC_URL: &str = "https://rpc-futurenet.stellar.org";
 
-/// Default Friendbot URL for Futurenet, the service SDF runs for that network.
-///
-/// It is here because [`default_friendbot_url`] is keyed by [`Caip2`], which
-/// has no Futurenet. The host is in the allow-list of
-/// [`fund_with_friendbot`].
+/// The public Friendbot of Futurenet. It stands here because [`default_friendbot_url`] is keyed by
+/// [`Caip2`], which has no Futurenet. The host is in the allow-list of [`fund_with_friendbot`].
 const FUTURENET_FRIENDBOT_URL: &str = "https://friendbot-futurenet.stellar.org";
 
-/// Network selector for the `friendbot` subcommand.
-///
-/// The parser accepts `mainnet`, so that the refusal carries its own code
-/// instead of a usage error.
+/// The value of `--network`. The parser accepts `mainnet`, so that [`funding_target`] can refuse it
+/// with its own code instead of a usage error.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FriendbotNetwork {
-    /// Stellar public testnet, the default.
     Testnet,
-    /// Stellar Futurenet (next-protocol preview network).
     Futurenet,
-    /// Stellar mainnet, which [`funding_target`] refuses.
     Mainnet,
 }
 
@@ -85,7 +57,6 @@ impl std::fmt::Display for FriendbotNetwork {
     }
 }
 
-/// Arguments for the `friendbot` subcommand.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 pub(crate) struct FriendbotArgs {
@@ -114,28 +85,19 @@ pub(crate) struct FriendbotArgs {
     output: OutputFormat,
 }
 
-/// Where one run asks for funds and where it verifies them.
 #[derive(Debug, PartialEq, Eq)]
 struct FundingTarget<'a> {
-    /// Passphrase of the network selected by `--network`.
     network_passphrase: &'static str,
-    /// Friendbot endpoint that receives the account.
     friendbot_url: &'a str,
-    /// RPC endpoint polled for the funded account.
     rpc_url: &'a str,
 }
 
-/// Resolves the funding target of `args`.
-///
-/// Both endpoints default to those of `--network`, so an account is looked for
-/// on the network that funds it. `--friendbot-url` and `--rpc-url` each
-/// replace their own default.
+/// Selects the two endpoints of the run. Both defaults belong to `--network`, so the account is
+/// looked for on the network that funds it.
 ///
 /// # Errors
 ///
-/// Refuses mainnet with [`NetworkError::FriendbotMainnetForbidden`], before
-/// any HTTP client exists, and a network without a default Friendbot unless
-/// `--friendbot-url` names one.
+/// Refuses mainnet before any HTTP client exists.
 fn funding_target(args: &FriendbotArgs) -> Result<FundingTarget<'_>, WalletError> {
     let (network_passphrase, default_rpc_url, default_friendbot_url) = match args.network {
         FriendbotNetwork::Testnet => (
@@ -170,15 +132,7 @@ fn funding_target(args: &FriendbotArgs) -> Result<FundingTarget<'_>, WalletError
     })
 }
 
-/// Runs the `friendbot` subcommand.
-///
-/// Rejects `--network mainnet` structurally before any HTTP call is made.
-/// For testnet and futurenet, calls [`fund_with_friendbot`] (or
-/// [`fund_with_friendbot_unchecked_development`] when
-/// `--friendbot-url-unchecked` is set) and renders the result according to
-/// `args.output`.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
+/// Runs `friendbot` and returns the exit code.
 pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
     let FundingTarget {
         network_passphrase,
@@ -193,9 +147,7 @@ pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
     };
 
     let funding = if args.friendbot_url_unchecked {
-        // Warn immediately when the allow-list is bypassed. The warning fires
-        // before any network call and after the mainnet rejection above, so it
-        // runs only for testnet/futurenet calls.
+        // Before the first request, so that the warning appears even when the request fails.
         tracing::warn!(
             "friendbot URL allow-list bypassed via --friendbot-url-unchecked; \
              proceed only in development/test environments"
@@ -220,8 +172,6 @@ pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
     }
 }
 
-/// Renders the funding result as one line, with the transaction hash as
-/// first-8-last-8.
 fn render_table(result: &FriendbotResult) -> std::io::Result<String> {
     Ok(format!(
         "Funded {} via {}; tx_hash {}",
@@ -230,10 +180,6 @@ fn render_table(result: &FriendbotResult) -> std::io::Result<String> {
         stellar_agent_network::redact_tx_hash(&result.tx_hash)
     ))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

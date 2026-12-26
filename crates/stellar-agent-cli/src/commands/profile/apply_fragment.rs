@@ -1,4 +1,11 @@
-//! Validated replacement of provisioning fields from standard input.
+//! `profile apply-fragment`: replaces provisioning settings of a profile from
+//! TOML on standard input.
+//!
+//! `scripts/deploy/provision` runs this command. It tells exit code `65` from
+//! the others and reads the last line of standard error after a success.
+//!
+//! [`apply_fragment_on_disk`] owns the list of settings that a fragment may
+//! replace, and validates the result before it replaces the file.
 
 use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -17,17 +24,20 @@ const KEY_REFUSED: (&str, &str) = (
     "profile.fragment_key_refused",
     "The fragment names a protected profile field.",
 );
-/// Kept apart from `io.profile_save` of the other commands, because scripts read
-/// this code.
+/// Other commands report a failed save as `io.profile_save`. This code stays,
+/// because callers can depend on it.
 const IO_FAILED: &str = "profile.fragment_io_failed";
 
-/// Arguments for `profile apply-fragment`.
 #[derive(Debug, Args)]
 pub(crate) struct ApplyFragmentArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
 }
 
+/// Builds the line that tells `scripts/deploy/provision` which providers need a
+/// credential file.
+///
+/// The script matches the whole line, so keep its form when you change it.
 fn credential_roles_line(profile: &Profile) -> String {
     let mut line = String::from("credential-roles:");
     for role in [
@@ -48,6 +58,9 @@ fn credential_roles_line(profile: &Profile) -> String {
     line
 }
 
+/// Prints the outcome and returns the exit code.
+///
+/// The roles line must stay the last output on standard error.
 #[allow(clippy::print_stderr, reason = "CLI wrapper protocol")]
 fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
     match result {
@@ -83,6 +96,8 @@ fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
     }
 }
 
+/// Reports refused input with the exit code that means "the profile is
+/// unchanged".
 #[allow(clippy::print_stderr, reason = "CLI wrapper protocol")]
 fn refused(code: &str, envelope: &Envelope<()>) -> i32 {
     eprintln!("refused: {code}");
@@ -98,7 +113,10 @@ fn io_failed(cause: &str) -> i32 {
     1
 }
 
-/// Loads the current profile, applies standard input, and reports the credential roles.
+/// Runs the subcommand.
+///
+/// The profile is loaded before standard input is read, so a profile that names
+/// another owner coordinate is refused before its file is touched.
 pub(super) fn run(args: &ApplyFragmentArgs) -> i32 {
     if let Err(error) = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile)) {
         render_json(&profile_access_envelope(&error));

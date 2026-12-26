@@ -1,61 +1,46 @@
-//! Process hardening that runs before either process role starts its async
-//! runtime.
+//! Process hardening that runs before either process role starts another thread.
 //!
-//! On Linux [`harden_process`] marks the process non-dumpable with
-//! `PR_SET_DUMPABLE 0` while it is still single-threaded. The kernel then
-//! refuses a `ptrace` attach from any process without `CAP_SYS_PTRACE` and
-//! gives the owner-only entries of `/proc/<pid>` (`environ`, `mem` and the
-//! like) to root, so another process of the same user reads neither the
-//! memory nor the environment of the CLI, and no core file of the process is
-//! readable by that user. The flag covers the whole run, including the
-//! presence wait of a mainnet ceremony and every seed an enrollment or owner
-//! ceremony reads from the environment.
+//! On Linux [`harden_process`] clears the dumpable flag. From then on the kernel refuses a `ptrace`
+//! attach from a process without `CAP_SYS_PTRACE` and gives the owner-only entries of `/proc/<pid>`
+//! (`environ`, `mem` and the like) to root. Another process of the same user therefore reads
+//! neither the memory nor the environment of the CLI, and the kernel writes no core file. This
+//! covers the presence wait of a mainnet ceremony and every seed that comes from the environment.
 //!
-//! The process keeps what it needs of its own `/proc` entries:
-//! `/proc/self/exe` resolves for the process itself, and `/proc/<pid>` keeps
-//! the effective user as its owner, which the approval identity reads.
+//! `/proc/self/exe` still resolves for the process itself. `/proc/<pid>` keeps the effective user
+//! as its owner, which the approval identity reads.
 //!
-//! Only `PR_SET_DUMPABLE` is set. `PR_SET_NO_NEW_PRIVS` is inherited across
-//! `execve`, and the CLI launches the system browser for its loopback
-//! handoffs, whose sandbox helper may need the privileges that flag removes.
+//! The tool role leaves `PR_SET_NO_NEW_PRIVS` unset. Children inherit it across `execve`, and the
+//! sandbox helper of the browser that the CLI launches may need the privileges it removes.
 //!
-//! The flag protects this process only. The shell that exported a variable,
-//! and every other process it starts, keeps its own copy of the environment.
-//! On macOS and Windows no flag is set and [`harden_process`] returns
-//! `Ok(())`.
+//! The flag protects this process only. The shell that exported a variable, and every other process
+//! it starts, keeps its own copy. macOS and Windows get no such protection.
 //!
-//! [`guarded_start`] runs the hardening first and starts the role only when it
-//! succeeded: neither a command nor the MCP server runs in a process that
-//! cannot be made non-dumpable. The server role passes
-//! [`stellar_agent_mcp::entry::harden_process`], which also sets
-//! `PR_SET_NO_NEW_PRIVS`, because the server launches no browser.
+//! The server role passes [`stellar_agent_mcp::entry::harden_process`] to [`guarded_start`]. It also
+//! sets `PR_SET_NO_NEW_PRIVS`, because the server launches no browser.
 
 use std::io::Write;
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_mcp::entry::INVOKED_NAME_ROUTE;
 
-/// The code both roles report when the process cannot be made non-dumpable.
-/// Users and scripts match it, so both reports take it from here.
+/// Scripts match this code, so both roles report it from here.
 const PROCESS_HARDENING_FAILED: &str = "wallet.process_hardening_failed";
 
-/// Marks the process non-dumpable on Linux.
+/// Marks the process non-dumpable.
 ///
-/// Call it before the async runtime starts any thread. On every other target
-/// it does nothing and returns `Ok(())`.
+/// Call it before another thread starts and before any secret is read.
 ///
 /// # Errors
 ///
-/// The reported `errno` when `prctl` fails, or `0` when the platform reported
-/// none.
+/// The `errno` when `prctl` fails, or `0` when the platform reported none. The process stays
+/// dumpable then, so no secret may be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn harden_process() -> Result<(), i32> {
     stellar_agent_core::test_trace::record("hardening");
     stellar_agent_mcp::entry::set_process_flag(stellar_agent_mcp::entry::ProcessFlag::NonDumpable)
 }
 
-/// Marks the process non-dumpable on Linux; on this target there is no such
-/// flag and the function returns `Ok(())`.
+/// Succeeds without an effect: this target has no such flag.
 ///
 /// # Errors
 ///
@@ -66,10 +51,10 @@ pub(crate) fn harden_process() -> Result<(), i32> {
     Ok(())
 }
 
-/// Runs `harden` and then `start`, returning `start`'s exit code.
+/// Runs `start` only after `harden` succeeded, and returns the exit code.
 ///
-/// When `harden` fails, `start` never runs: `report` receives the `errno`, and
-/// the exit code is `1`.
+/// When `harden` fails, `start` never runs, because a process that cannot protect its memory must
+/// read no secret. `report` then receives the `errno`, and the exit code is `1`.
 pub(crate) fn guarded_start(
     harden: impl FnOnce() -> Result<(), i32>,
     report: impl FnOnce(i32),
@@ -84,8 +69,7 @@ pub(crate) fn guarded_start(
     }
 }
 
-/// Reports the refusal of the tool role: one error envelope on stdout, as a
-/// parse failure's.
+/// Reports the refusal of the tool role as an error envelope on stdout.
 pub(crate) fn report_tool_refusal(errno: i32) {
     crate::common::render::render_json(&Envelope::<()>::err_raw(
         PROCESS_HARDENING_FAILED,
@@ -95,8 +79,8 @@ pub(crate) fn report_tool_refusal(errno: i32) {
     ));
 }
 
-/// Reports the refusal of the server role as one line on `diagnostics`, which
-/// is stderr in production, because stdout belongs to the JSON-RPC transport.
+/// Reports the refusal of the server role on `diagnostics`, which is stderr in production, because
+/// stdout belongs to the JSON-RPC transport.
 pub(crate) fn report_server_refusal(diagnostics: &mut dyn Write, errno: i32) {
     // The exit code still reports the refusal when stderr is closed.
     let _ = writeln!(

@@ -1,4 +1,8 @@
-//! Unsigned policy validation and the operator-open origin guard.
+//! `profile policy-check`: validates a policy draft before the owner signs it.
+//!
+//! The approval commands also use these checks to choose between a local and a
+//! remote approval page. Nothing here verifies a signature, so no result here
+//! is an authority.
 
 use std::io::Read as _;
 
@@ -26,7 +30,6 @@ const PROTECTED_REQUIRED: (&str, &str) = (
     "Operator-open requires a protected profile.",
 );
 
-/// Arguments for `profile policy-check`.
 #[derive(Debug, Args)]
 pub(crate) struct PolicyCheckArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
@@ -37,7 +40,8 @@ pub(crate) struct PolicyCheckArgs {
     origin: bool,
 }
 
-/// The unsigned body's local approval classification.
+/// How an unverified policy text routes approvals. `SignedOrigin` means that
+/// the text names an approval origin, not that its signature was checked.
 #[derive(Debug, PartialEq, Eq)]
 enum Classification {
     LocalOnly,
@@ -46,7 +50,8 @@ enum Classification {
     Invalid(&'static str, String),
 }
 
-/// The validated bootstrap table, parsed document, and paired origin and certificate pin.
+/// A policy text that passed the unsigned checks, with its approval origin and
+/// the certificate pin of that origin.
 pub(in crate::commands) struct BootstrapPolicy {
     pub document: toml_edit::DocumentMut,
     pub(in crate::commands) table: Option<&'static str>,
@@ -55,11 +60,17 @@ pub(in crate::commands) struct BootstrapPolicy {
     pub(in crate::commands) pin: Option<[u8; 32]>,
 }
 
-/// Validates the body and its bootstrap origin/pin pair without reading authority.
+/// Validates a policy text and its approval origin without a signature check.
 ///
-/// An unsigned version 2 body may omit `sequence` (validated with one without
-/// writing it), and a `[protections]` or `[mainnet]` table on a standard testnet
-/// profile is refused with `policy.protections_table_on_standard`.
+/// A version 2 text may omit `sequence`, because `sign-policy` assigns it. The
+/// check then runs on a copy with a sequence, and the returned document stays
+/// without one.
+///
+/// # Errors
+///
+/// Returns the refusals of [`validate_unsigned_policy`] and of the origin
+/// rules. A protections table on a profile without protections is refused,
+/// because that profile would never enforce it.
 pub(in crate::commands) fn validate_bootstrap_policy(
     body: &str,
     name: &str,
@@ -104,7 +115,6 @@ pub(in crate::commands) fn validate_bootstrap_policy(
     })
 }
 
-/// Classifies bootstrap inputs without establishing signed authority.
 fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
     match validate_bootstrap_policy(body, name, profile) {
         Ok(BootstrapPolicy {
@@ -115,13 +125,14 @@ fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
     }
 }
 
-/// Classifies the installed body for routing; admission still verifies its signature.
+/// Tells whether the installed policy text names an approval origin.
 ///
-/// The value reads the unverified policy text, so it only selects a mode: the
-/// listener mode of `approve serve` and the consent line a ceremony prints. It
-/// grants no trust and must not be used as authority. The listener's verified
-/// load of the signed policy, before any bind, decides trust and refuses a
-/// policy without `approval_origin`.
+/// The text is not verified. Use the result only to select a mode or a printed
+/// line, never as authority. The remote listener loads the signed policy with
+/// its signature check before it binds, and refuses one without
+/// `approval_origin`.
+///
+/// A missing, unreadable or invalid policy counts as no origin.
 pub(crate) fn has_signed_origin(name: &str, profile: &Profile) -> bool {
     default_policy_dir()
         .ok()
@@ -162,7 +173,8 @@ fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
     }
 }
 
-/// Reads and validates standard input, returning 0, 3, 65, or 1 for access errors.
+/// Runs the subcommand. Exit code `65` is a refused draft, `1` an unreadable
+/// profile or input, and `3` a valid draft with an origin under `--origin`.
 pub(super) fn run(args: &PolicyCheckArgs) -> i32 {
     let profile = match load_profile_reconciled(&resolve_profile_name(Some(&args.profile))) {
         Ok(profile) => profile,
@@ -182,7 +194,15 @@ pub(super) fn run(args: &PolicyCheckArgs) -> i32 {
     report(&body, args, &profile)
 }
 
-/// Operator URL handoff for local consent and first credential enrollment.
+/// Checks that the operator may open the approval page on this host.
+///
+/// Consent goes through one place only. When the policy names an approval
+/// origin, a page on this host is refused. A missing policy passes, because the
+/// first credential is enrolled before the first policy is signed. An invalid
+/// policy is refused, because it does not show which place is right.
+///
+/// The text is not verified here. The approval page loads the signed policy and
+/// refuses a local page again when that policy names an origin.
 pub(in crate::commands) fn guard_consent_operator_open(
     name: &str,
     profile: &Profile,

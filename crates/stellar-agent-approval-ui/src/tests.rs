@@ -808,15 +808,15 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app.js",
-        "43a0c5ca8d27a7b289df34819696ea0f44e766ebfcca2574d4385bdb0fe8ee8e",
+        "eecc132af6f130a034e9c3db60f531e7930af9acbf41ed92d99b1c118a652087",
     ),
     (
         "app_shared.js",
-        "2fde5e606d17a0498f0d5c0013a2f72d1daba9390b8959a3187eacd78ab91971",
+        "00317fc60a1f66d7e601b2ef353977fc13390656a4418daba0fd4fc11f533ad0",
     ),
     (
         "mainnet-presence.js",
-        "a23c7dd969abee485e008d00f474e423246d53f9178784565020e6792350e274",
+        "e962a1f4a70265c8756e26517f3b5bafa91dbf1c14f118de1a827793dfad1e4e",
     ),
 ];
 

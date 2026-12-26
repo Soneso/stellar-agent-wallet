@@ -1,28 +1,16 @@
-// Session bootstrap for the loopback approval inbox, the enrollment pages and
-// the protected consent page.
+// Stores the session proof of a loopback server in this tab and opens the
+// landing page.
 //
-// Same-origin, no build step, no external dependency. Served by the three
-// loopback servers (the approval inbox, the operator-enrollment server and the
-// one-shot protected consent listener) at GET /static/session-bootstrap.js
-// and loaded only by the page the
-// successful bootstrap exchange returns. That page carries the session proof
-// in the #session-bootstrap-data JSON island; this file stores the proof in
-// sessionStorage under the key the island names, removes it from the page,
-// and replaces the location with the island's landing path.
+// The page that a successful bootstrap exchange returns carries the proof in
+// its #session-bootstrap-data island. sessionStorage is scoped to scheme, host
+// and port, but the session cookie only to the host. A service on another
+// loopback port can therefore receive the cookie but not read the proof.
 //
-// sessionStorage is scoped to the full origin (scheme, host and port), while
-// the session cookie is scoped to the host only. A service on another
-// loopback port therefore receives the cookie but can never read the proof,
-// and the server refuses every state-changing request that lacks it.
+// If the proof cannot be stored and read back, the page stays here and says so,
+// because the server would refuse every action of the next page.
 //
-// If the proof cannot be stored and read back, the page stops here and says
-// so: navigating on would open a page whose every action is refused.
-//
-// The landing path is admitted by the storage key it arrives with: the inbox
-// key lands on /inbox, the two enrollment keys on /enroll, and the protected
-// consent key on the consent page of exactly one pending entry,
-// /approval/<nonce> with the 22-character base64url approval nonce. Any other
-// combination is refused rather than followed.
+// Each storage key admits only its own landing path, so the island cannot send
+// the browser elsewhere.
 
 (function () {
   "use strict";

@@ -1,10 +1,13 @@
-//! Isolated ordinary wallet children with caller-owned storage.
+//! Child processes of the wallet CLI that use only the storage of the test.
 
 use std::path::Path;
 use std::process::Command;
 
-/// Removes ambient wallet configuration while retaining the process environment.
-/// Explicit fixture overlays must be applied after this filter.
+/// Removes every `STELLAR_AGENT_*` variable from the environment of a child.
+///
+/// This also drops a permit for the live platform keyring that the test process
+/// inherited. Set variables of the child after this call, because it clears those
+/// that were set before.
 pub fn filter_wallet_environment(command: &mut Command) {
     command
         .env_clear()
@@ -16,12 +19,16 @@ pub fn filter_wallet_environment(command: &mut Command) {
         }));
 }
 
-/// Constructs an ordinary isolated CLI child using the supplied executable and home.
-/// The caller retains the sandbox owner until the child has stopped. This entry
-/// never grants native storage access, including when a live permit is inherited.
+/// Returns a command that runs the wallet with `home` as its storage.
+///
+/// The environment is filtered by [`filter_wallet_environment`]. Keep the owner
+/// of `home` until the child has ended.
 ///
 /// # Errors
-/// Returns an I/O error for an unmarked home or an executable without isolation.
+///
+/// Returns an error when `executable` fails
+/// [`require_isolated_executable`](crate::sandbox::require_isolated_executable),
+/// or when `home` is relative or not marked.
 pub fn cli_command(executable: impl AsRef<Path>, home: &Path) -> std::io::Result<Command> {
     crate::sandbox::require_isolated_executable(executable.as_ref())?;
     if !home.is_absolute() || !home.join(crate::sandbox::MARKER).is_file() {
