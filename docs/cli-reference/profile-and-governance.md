@@ -1556,6 +1556,7 @@ Nothing is removed, so a value that holds such a character shows that it does.
 
 A legacy payment, claim, or trustline request is inconsistent when its stored digest differs from the SHA-256 of its envelope, or the envelope does not decode as that kind. Canonical approvals bind the stored intent digest and retain their original challenge envelope.
 An MPP charge request is inconsistent when the terms it shows do not match its authorization fingerprint.
+An x402 payment is inconsistent when its invocation is not a token transfer.
 A rule proposal is inconsistent when its chain does not name its network, or its stored digest is not the digest of the account, network, chain, rule and summary it shows.
 The CLI shows such a request as `INCONSISTENT` with the reason and refuses it before the prompt, `--yes` included, with `approval.entry_inconsistent`.
 Both inboxes label it `INCONSISTENT` and offer only Reject.
@@ -1576,7 +1577,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
 `approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, standard testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
-`approval.entry_inconsistent` reports a legacy payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
+`approval.entry_inconsistent` reports a legacy payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; an x402 payment whose invocation is not a token transfer; and an MPP charge request whose shown terms do not match what it would authorize.
 Authentication, validation, and audit failures on approval paths carry their own codes.
 A nonce the store does not hold gets a different answer on each path:
 `approve --id` and `approve revoke` refuse with `approval.not_found`,

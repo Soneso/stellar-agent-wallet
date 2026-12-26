@@ -43,6 +43,7 @@ The inbox checks MPP terms and network against the authorization fingerprint bef
 The simulated fee reads `checked at commit`.
 Each commit checks the live approval and compares the transport, authority, target and simulated fee with the prepared charge. A mismatch returns `mpp.approval_invalid`.
 A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`.
+An x402 payment whose invocation is not a token transfer appears as `INCONSISTENT` too.
 The local inbox and the standard-testnet listener offer only Reject on it.
 A signed-origin listener shows it without actions.
 An approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
@@ -105,7 +106,9 @@ allowed_credentials = ["c9k3JGxPq1c_..."]
   all interfaces, or a specific interface address. Validated as a real socket
   address before TLS provisioning or binding; a malformed value refuses to start.
 - `rp_id`: the WebAuthn Relying Party ID. This must be a DNS hostname
-  that resolves to the wallet host from the device you will approve from. An
+  that resolves to the wallet host from the device you will approve from.
+  Write it in lowercase, and do not end it in a number. A browser sends the
+  host in lowercase and reads a name such as `127.1` as an address. An
   IP address is not a valid Relying Party ID per WebAuthn Level 2 §5.1.2 and
   is refused outright, not silently accepted. See the worked example below.
 - `cert_path` and `key_path`: explicit PEM files, both required for protected profiles.
@@ -182,7 +185,12 @@ The canonical profile operator store supplies counters only; a custom store path
 Missing counter rows are created with policy metadata.
 Each verified login or decision updates the counter once under the store lock.
 Login waits up to two seconds for the credential store lock.
-If the store stays busy, the listener returns HTTP 503 with `{"error":"store_busy","retriable":true}`.
+If the store stays busy, the listener returns HTTP 503 with this body:
+
+```json
+{"error":"store_busy","message":"The wallet is busy with another request; try again.","retriable":true}
+```
+
 The page retries with a fresh challenge up to three times, then shows "Wallet is busy. Try again."
 A policy-state lock that stays busy through its retries returns the same 503 response on login, session and consent requests.
 A login, consent assertion, or rejection takes the lock shared, and a revocation takes it exclusively, before it consumes its challenge.
@@ -271,7 +279,9 @@ approving device. Read it over a channel other than the connection you are
 about to trust (a phone call, a message on an already-trusted channel, or
 simply because you are standing at both machines). The certificate is
 persisted and reused across restarts, so this verification is a one-time step
-per wallet host, not a per-session one.
+per wallet host, not a per-session one. A changed `rp_id` gets a new
+certificate with a new fingerprint at the next start, so verify again and
+enroll a passkey for the new name.
 
 Do this before enrolling a passkey: the enrollment page below runs entirely
 over this same TLS connection, so the certificate must already be trusted
@@ -393,9 +403,9 @@ approval, names another `rp_id` or another chain, or cannot be read.
   real for a network-exposed surface: the challenge is bound to the entry you
   are looking at and to the terms the page shows, so an assertion produced for
   one entry can never be replayed to authorize a different one or other terms.
-- The pre-authentication login endpoint is rate-limited by an in-process
-  token bucket, to bound how fast an unauthenticated caller can mint login
-  challenges. This is not a substitute for network-level protection.
+- The pre-authentication login endpoints and the enrollment page share one
+  in-process token bucket. It bounds how fast an unauthenticated caller can
+  mint login challenges and submit login assertions. This is not a substitute for network-level protection.
 - Firewalling the listener is your responsibility. Binding `0.0.0.0` (or
   any non-loopback address) makes the port reachable from wherever your
   network routes to it; restrict access with your host or network firewall to

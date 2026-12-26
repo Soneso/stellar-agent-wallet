@@ -3079,17 +3079,6 @@ pub(crate) mod tests {
                         ),
                         |_, _| panic!("value consent"),
                     );
-                    if kind == ApprovedKind::X402Payment && index == 1 {
-                        assert_eq!(recorded.unwrap_err().code(), "approval.wrong_kind");
-                        assert!(
-                            ordinary
-                                .get(&plain.approval_nonce)
-                                .unwrap()
-                                .attestation_blob_b64
-                                .is_none()
-                        );
-                        continue;
-                    }
                     let _ = recorded.unwrap();
                     assert_eq!(
                         ordinary

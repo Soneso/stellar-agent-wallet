@@ -2583,7 +2583,11 @@ pub(super) mod tests {
         assert_eq!(response.status(), 503);
         assert_eq!(
             response.json::<Value>().await.unwrap(),
-            json!({"error": "store_busy", "retriable": true})
+            json!({
+                "error": "store_busy",
+                "message": stellar_agent_approval_ui::STORE_BUSY_MESSAGE,
+                "retriable": true,
+            })
         );
         assert_eq!(snapshot(), before);
         drop(writer);

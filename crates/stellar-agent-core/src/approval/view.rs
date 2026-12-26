@@ -110,15 +110,15 @@ pub enum ApprovalSummaryView {
     /// An x402 payment intent and its authenticated domain.
     ///
     /// The payee, the amount and the token contract are decoded from the
-    /// stored invocation, and all three are absent when that invocation is
-    /// not one `transfer(from, to, amount)` call.
+    /// stored invocation. An entry whose invocation is not one
+    /// `transfer(from, to, amount)` call is [`Self::Inconsistent`].
     X402Payment {
         /// Payee address.
-        payee: Option<String>,
-        /// Decimal token amount.
-        amount: Option<String>,
+        payee: String,
+        /// Token amount in base units, as a decimal string.
+        amount: String,
         /// Token contract address.
-        asset: Option<String>,
+        asset: String,
         /// Authenticated home domain.
         home_domain: Option<String>,
     },
@@ -808,35 +808,27 @@ impl PendingApprovalView {
     /// `summary_*` fields are not read. A contextual contract payment also
     /// requires its stored summary to agree with the envelope.
     pub(super) fn from_entry(entry: &PendingApproval, now_unix_ms: u64) -> Self {
+        let inconsistent = |error: crate::error::WalletError| ApprovalSummaryView::Inconsistent {
+            original_kind_name: entry.kind.kind_name().to_owned(),
+            reason: error.message(),
+        };
         let summary = if let Err(error) = super::verify_entry_terms(&entry.kind) {
-            ApprovalSummaryView::Inconsistent {
-                original_kind_name: entry.kind.kind_name().to_owned(),
-                reason: error.message(),
-            }
+            inconsistent(error)
         } else {
             match &entry.kind {
                 ApprovalKind::X402Payment {
                     root_invocation_xdr,
                     home_domain,
                     ..
-                } => {
-                    use stellar_xdr::ReadXdr as _;
-                    let terms = stellar_xdr::SorobanAuthorizedInvocation::from_xdr_base64(
-                        root_invocation_xdr,
-                        stellar_agent_xdr_limits::untrusted_decode_limits(
-                            root_invocation_xdr.len(),
-                        ),
-                    )
-                    .ok()
-                    .as_ref()
-                    .and_then(super::store::x402_transfer_terms);
-                    ApprovalSummaryView::X402Payment {
-                        payee: terms.as_ref().map(|terms| terms.payee.clone()),
-                        amount: terms.as_ref().map(|terms| terms.amount.to_string()),
-                        asset: terms.map(|terms| terms.asset),
+                } => super::x402_entry_terms(root_invocation_xdr).map_or_else(
+                    inconsistent,
+                    |terms| ApprovalSummaryView::X402Payment {
+                        payee: terms.payee,
+                        amount: terms.amount.to_string(),
+                        asset: terms.asset,
                         home_domain: home_domain.clone(),
-                    }
-                }
+                    },
+                ),
 
                 ApprovalKind::PaymentSimulated {
                     sac_payment_context: Some(_),
@@ -2732,6 +2724,9 @@ mod tests {
         );
     }
 
+    /// The view shows the terms of the stored invocation, not the stored
+    /// summary. An invocation that is no transfer, and one that does not
+    /// decode, have no terms, so the entry is inconsistent.
     #[test]
     fn x402_view_renders_invocation_terms() {
         use stellar_xdr::WriteXdr as _;
@@ -2775,39 +2770,44 @@ mod tests {
         };
         assert_eq!(
             payee,
-            Some(
-                stellar_strkey::ed25519::PublicKey([5; 32])
-                    .to_string()
-                    .to_string()
-            )
+            stellar_strkey::ed25519::PublicKey([5; 32])
+                .to_string()
+                .as_str()
         );
-        assert_eq!(amount.as_deref(), Some("1234"));
+        assert_eq!(amount, "1234");
         assert_eq!(
             asset,
-            Some(stellar_strkey::Contract([7; 32]).to_string().to_string())
+            stellar_strkey::Contract([7; 32]).to_string().as_str()
         );
         assert_eq!(home_domain.as_deref(), Some("merchant.example.invalid"));
 
-        let ApprovalKind::X402Payment {
-            root_invocation_xdr,
-            ..
-        } = &mut entry.kind
-        else {
-            unreachable!()
-        };
-        *root_invocation_xdr = root("approve")
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .unwrap();
-        let ApprovalSummaryView::X402Payment {
-            payee,
-            amount,
-            asset,
-            ..
-        } = PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary
-        else {
-            panic!("x402")
-        };
-        assert_eq!((payee, amount, asset), (None, None, None));
+        for unreadable in [
+            root("approve")
+                .to_xdr_base64(stellar_xdr::Limits::none())
+                .unwrap(),
+            "AAAA".to_owned(),
+        ] {
+            let ApprovalKind::X402Payment {
+                root_invocation_xdr,
+                ..
+            } = &mut entry.kind
+            else {
+                unreachable!()
+            };
+            root_invocation_xdr.clone_from(&unreadable);
+            let ApprovalSummaryView::Inconsistent {
+                original_kind_name,
+                reason,
+            } = PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary
+            else {
+                panic!("{unreadable}")
+            };
+            assert_eq!(original_kind_name, "X402Payment");
+            assert!(
+                reason.contains("its invocation is not a readable token transfer"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -2835,7 +2835,7 @@ mod tests {
             else {
                 panic!("payment");
             };
-            assert_eq!(payee, Some(destination.to_string()));
+            assert_eq!(payee, destination.to_string());
         }
     }
 

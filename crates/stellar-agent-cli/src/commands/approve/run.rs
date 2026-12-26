@@ -1508,23 +1508,16 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            use stellar_xdr::{ReadXdr as _, SorobanAuthorizedInvocation};
-            let details = SorobanAuthorizedInvocation::from_xdr_base64(
-                root_invocation_xdr,
-                stellar_agent_xdr_limits::untrusted_decode_limits(root_invocation_xdr.len()),
-            )
-            .ok()
-            .as_ref()
-            .and_then(stellar_agent_core::approval::store::x402_transfer_terms)
-            .map_or_else(
-                || "  Invocation cannot be decoded".to_owned(),
-                |terms| {
-                    format!(
-                        "  Payee: {}\n  Amount: {}\n  Asset: {}",
-                        terms.payee, terms.amount, terms.asset
-                    )
-                },
-            );
+            let details = stellar_agent_core::approval::x402_entry_terms(root_invocation_xdr)
+                .map_or_else(
+                    |error| format!("  {}", esc(&error.message())),
+                    |terms| {
+                        format!(
+                            "  Payee: {}\n  Amount: {}\n  Asset: {}",
+                            terms.payee, terms.amount, terms.asset
+                        )
+                    },
+                );
             format!(
                 "  Kind: X402Payment\n{details}\n  Home domain: {}",
                 esc(home_domain.as_deref().unwrap_or("none"))
@@ -4936,6 +4929,43 @@ mod tests {
                 .code(),
             "approval.entry_inconsistent"
         );
+    }
+
+    /// An x402 entry whose invocation is no transfer, or does not decode,
+    /// renders as inconsistent and is refused before any prompt, `--yes`
+    /// included.
+    #[test]
+    #[serial_test::serial]
+    fn an_x402_entry_without_terms_renders_as_inconsistent_and_is_never_prompted() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let no_transfer = fixtures::x402_without_terms(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            DEFAULT_TTL_MS,
+        );
+        let mut undecodable = no_transfer.clone();
+        let ApprovalKind::X402Payment {
+            root_invocation_xdr,
+            ..
+        } = &mut undecodable.kind
+        else {
+            unreachable!()
+        };
+        "AAAA".clone_into(root_invocation_xdr);
+        for entry in [no_transfer, undecodable] {
+            let mut sink = Vec::new();
+            write_summary(&entry, &test_context(), &mut sink).unwrap();
+            let text = String::from_utf8(sink).unwrap();
+            assert!(text.contains("  INCONSISTENT:      "), "{text}");
+            assert!(!text.contains("Payee"), "{text}");
+            assert_eq!(
+                prompt_approval(&entry, &test_context(), true)
+                    .unwrap_err()
+                    .code(),
+                "approval.entry_inconsistent"
+            );
+        }
     }
 
     /// An entry whose stored digest is not its envelope's renders as

@@ -306,7 +306,7 @@ identity gate against a `home_domain` first; `stellar_x402_parse_receipt` decode
 the settlement receipt. See [protocols.md](protocols.md) for the flow.
 
 Under RequireApproval, call either payment tool without approval arguments to obtain pending approval.
-After CLI approval, repeat the same request with both approval arguments.
+After the operator approves, repeat the same request with both approval arguments.
 On a protected profile both calls carry the same `business_id`.
 Keep the authenticated home domain unchanged. Mainnet Allow without proof pays in one call; a supplied proof must verify.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.

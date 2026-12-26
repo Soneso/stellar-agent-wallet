@@ -103,12 +103,19 @@ fn csrf_rejected() -> Response {
         .into_response()
 }
 
-/// A `503 Service Unavailable` `store_busy` body.
-fn store_busy() -> Response {
+/// What the `store_busy` answer tells the owner. It names no store, because a
+/// busy approval store, credential store and policy-state lock share it.
+pub const STORE_BUSY_MESSAGE: &str = "The wallet is busy with another request; try again.";
+
+/// The retriable `503 Service Unavailable` `store_busy` answer of both
+/// approval listeners.
+#[must_use]
+pub fn store_busy() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::CONTENT_TYPE, "application/json")],
-        json!({"error": "store_busy", "retriable": true}).to_string(),
+        json!({"error": "store_busy", "message": STORE_BUSY_MESSAGE, "retriable": true})
+            .to_string(),
     )
         .into_response()
 }
@@ -623,16 +630,13 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
         ),
         // A refused revocation answers `403` `unauthorized`.
         Outcome::Unauthorized => (StatusCode::FORBIDDEN, json!({ "status": "unauthorized" })),
-        Outcome::Busy => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "status": "busy", "retriable": true }),
-        ),
+        Outcome::Busy => return store_busy(),
         Outcome::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "retriable": false }),
         ),
-        // A busy policy-state lock answers the retriable busy body of a busy
-        // credential store.
+        // A busy policy-state lock or credential store answers like a busy
+        // approval store.
         Outcome::PresenceRefused { code, .. }
             if code == stellar_agent_core::ApprovalFailure::PresencePolicyBusy.code() =>
         {

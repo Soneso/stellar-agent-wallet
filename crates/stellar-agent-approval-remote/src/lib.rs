@@ -9,7 +9,8 @@
 //!
 //! Preparation and startup admit current profile scope before TLS and binding.
 //! Signed file loading requires explicit PEM paths; startup checks the actual served leaf pin.
-//! Host and Origin checks use the signed public authority, independent of backend ports.
+//! Every listener admits one HTTPS origin: `Host` must name it, and a write must carry it as `Origin`.
+//! A signed listener takes that origin from the policy, independent of backend ports.
 //! The secure session cookie and page CSRF header protect consent routes and assets.
 //! Fresh consent after a policy re-sign requires restart; listeners never reload TLS.
 //!
@@ -24,7 +25,6 @@ mod challenge_store;
 pub mod config_validate;
 pub mod enroll_listener;
 mod rate_limit;
-mod remote_origin;
 pub mod session;
 pub mod tls;
 mod verify;
@@ -64,6 +64,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
+use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
+use stellar_agent_loopback_http::signed_origin::{SignedHostLayer, SignedOriginLayer};
 
 /// [`axum_server::Handle`] specialized to a plain socket-address listener.
 type ServerHandle = axum_server::Handle<SocketAddr>;
@@ -78,6 +80,7 @@ use stellar_agent_core::approval::{
     ApprovalContext, CurrentPresencePolicy, PresenceApprovalAuthority, RemoteApprovalAuthority,
     RemoteApprovalAuthorization,
 };
+use stellar_agent_core::policy::v1::approval_origin::HTTPS_DEFAULT_PORT;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::{ApprovalFailure, WalletError};
 use tokio::task::JoinHandle;
@@ -91,18 +94,95 @@ use session::SessionState;
 pub use stellar_agent_approval_ui::BODY_LIMIT_BYTES;
 
 /// Deadline for a listener's graceful shutdown to finish its connections.
-pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Time a listener's shutdown waits for the server task beyond
 /// [`SHUTDOWN_DEADLINE`] before it reports the task as stuck.
-pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// Signals the server to stop when it goes out of scope.
+struct ShutdownGuard(ServerHandle);
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// The running TLS server of one listener.
+///
+/// Dropping it, also through the cancellation of the task that owns it, stops
+/// the server at once and releases its socket.
+pub(crate) struct ListenerServer {
+    /// What the errors and the log call this listener.
+    name: &'static str,
+    guard: ShutdownGuard,
+    task: JoinHandle<()>,
+}
+
+impl ListenerServer {
+    /// Serves `router` over TLS on the bound, nonblocking `listener`.
+    pub(crate) fn spawn(
+        name: &'static str,
+        listener: std::net::TcpListener,
+        tls: RustlsConfig,
+        router: Router,
+    ) -> Self {
+        let handle = ServerHandle::new();
+        let guard = ShutdownGuard(handle.clone());
+        let task = tokio::spawn(async move {
+            let result = match axum_server::tls_rustls::from_tcp_rustls(listener, tls) {
+                Ok(server) => {
+                    server
+                        .handle(handle)
+                        .serve(router.into_make_service())
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::error!(error = %error, "{name} task exited with error");
+            }
+        });
+        Self { name, guard, task }
+    }
+
+    /// Stops the server gracefully and waits for its task.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic string when the task does not stop within the
+    /// deadline or ends in a panic.
+    pub(crate) async fn shutdown(self) -> Result<(), String> {
+        let name = self.name;
+        self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
+        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.task)
+            .await
+            .map_err(|_| format!("{name} did not stop within the shutdown deadline"))?
+            .map_err(|error| format!("{name} task panicked: {error}"))
+    }
+
+    /// Observes the server task; completion means its listener was dropped.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.task.abort_handle()
+    }
+
+    /// A trigger that stops the server at once, as a failed server does.
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn stop_trigger(&self) -> impl Fn() + Send + Sync + 'static {
+        let server = self.guard.0.clone();
+        move || server.shutdown()
+    }
+}
 
 /// Configuration for [`start_remote_serve`].
 #[non_exhaustive]
 pub struct RemoteServeConfig {
     /// Backend address, validated at preparation and startup independently of the public origin.
     pub bind_addr: SocketAddr,
-    /// WebAuthn Relying Party ID: a DNS hostname, never an IP literal.
+    /// WebAuthn Relying Party ID: a lowercase DNS hostname whose last label is
+    /// not a number, never an IP literal.
     pub rp_id: String,
     /// Where the current stored profile lives. Standard consent uses its
     /// allowlist and enrollment; signed consent uses the canonical counter store.
@@ -217,8 +297,9 @@ pub(crate) struct RemoteServeState {
     pub(crate) selected_nonce: Option<std::sync::Arc<str>>,
     pub(crate) rp_id: std::sync::Arc<str>,
     /// The exact `https://<rp_id>[:<port>]` origin every WebAuthn
-    /// assertion's `clientDataJSON.origin` must match (see
-    /// [`remote_origin::expected_https_origin`]). Computed once here at
+    /// assertion's `clientDataJSON.origin` must match, and the one the `Host`
+    /// and `Origin` checks admit. A signed listener takes it from the policy
+    /// and the standard-testnet listener from [`expected_https_origin`], at
     /// server-start time, never per-request.
     pub(crate) expected_origin: std::sync::Arc<str>,
     /// The served profile's authorization source, read at every check.
@@ -268,10 +349,12 @@ struct ListenerConfig {
 }
 
 /// Handle to a running remote-approval server.
+///
+/// Dropping the handle, also through the cancellation of the task that owns
+/// it, stops the server at once and releases its socket.
 pub struct RemoteServeHandle {
     local_addr: SocketAddr,
-    axum_handle: ServerHandle,
-    server_join: JoinHandle<()>,
+    server: ListenerServer,
     public_origin: String,
     completion: Option<PresenceCompletion>,
     #[cfg(feature = "test-helpers")]
@@ -291,7 +374,7 @@ impl RemoteServeHandle {
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 1] {
-        [self.server_join.abort_handle()]
+        [self.server.abort_handle()]
     }
 
     /// Exposes session timing and CSRF state to adversarial listener tests.
@@ -301,7 +384,7 @@ impl RemoteServeHandle {
         self.test_session.clone()
     }
 
-    /// The public origin of this listener, including the signed canonical port.
+    /// The public origin of this listener.
     #[must_use]
     pub fn public_origin(&self) -> &str {
         &self.public_origin
@@ -325,13 +408,7 @@ impl RemoteServeHandle {
     /// Returns an error string if the server task does not stop within the
     /// shutdown deadline or panicked.
     pub async fn shutdown(self) -> Result<(), String> {
-        self.axum_handle.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.server_join)
-            .await
-            .map_err(|_| {
-                "remote-approval server did not stop within the shutdown deadline".to_owned()
-            })?
-            .map_err(|e| format!("remote-approval server task panicked: {e}"))
+        self.server.shutdown().await
     }
 }
 
@@ -348,13 +425,6 @@ pub enum RemoteServeStartError {
     /// Protected remote consent requires a signed approval origin.
     #[error("{}", ApprovalFailure::PresenceRemoteUnsupported)]
     PresenceUnsupported,
-    /// The TLS certificate/key could not be loaded into a `rustls`
-    /// `ServerConfig`.
-    #[error("remote-approval TLS config load failed: {detail}")]
-    TlsConfigLoad {
-        /// Non-secret diagnostic detail.
-        detail: String,
-    },
     /// The listener could not be bound (port in use, permission, etc.).
     #[error("remote-approval listener bind failed: {kind:?}")]
     Bind {
@@ -376,6 +446,9 @@ impl RemoteServeStartError {
         match self {
             Self::Policy(error) => error,
             Self::Tls(error) => error.wallet_error(),
+            Self::PresenceUnsupported => {
+                WalletError::Approval(ApprovalFailure::PresenceRemoteUnsupported)
+            }
             error => {
                 WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: format!("approve.remote_serve_start_failed: {error}"),
@@ -645,15 +718,7 @@ async fn start_admitted_listener(
         tls::verify_pin(&config.tls, &listener.identity.cert_spki_sha256())?;
     }
     // Public PEM fields may have changed since preparation.
-    let rustls_config = if signed.is_some() {
-        tls::signed_server_config(&config.tls)?
-    } else {
-        RustlsConfig::from_pem(config.tls.cert_pem.clone(), config.tls.key_pem.clone())
-            .await
-            .map_err(|error| RemoteServeStartError::TlsConfigLoad {
-                detail: error.to_string(),
-            })?
-    };
+    let rustls_config = tls::server_config(&config.tls)?;
 
     let chain = loaded.chain();
     let operator_credentials =
@@ -712,21 +777,12 @@ async fn start_admitted_listener(
             ))
         })?;
         let (consent, completion) = consent.into_parts();
-        Some((
-            layer_router(
-                routes::signed_router()
-                    .with_state(state.clone())
-                    .merge(consent),
-            )
-            .layer(
-                stellar_agent_loopback_http::signed_origin::SignedOriginLayer::new(origin.as_str()),
-            )
-            .layer(
-                stellar_agent_loopback_http::signed_origin::SignedHostLayer::new(origin.as_str()),
-            )
-            .layer(stellar_agent_loopback_http::security_headers::SecurityHeadersLayer::new()),
-            completion,
-        ))
+        let router = layer_router(
+            routes::signed_router()
+                .with_state(state.clone())
+                .merge(consent),
+        );
+        Some((origin_layers(router, origin.as_str()), completion))
     } else {
         None
     };
@@ -749,36 +805,22 @@ async fn start_admitted_listener(
     let (router, completion) = if let Some(router) = signed_router {
         router
     } else {
-        state.expected_origin =
-            remote_origin::expected_https_origin(&config.rp_id, local_addr.port()).into();
+        state.expected_origin = expected_https_origin(&config.rp_id, local_addr.port()).into();
         let decision = state
             .ctx
             .decision
             .clone()
             .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
-        (
-            build_router(state.clone(), decision, &config.rp_id, local_addr.port()),
-            None,
-        )
+        (build_router(state.clone(), decision), None)
     };
     let public_origin = state.expected_origin.to_string();
 
-    let axum_handle = ServerHandle::new();
-    let server_handle_for_task = axum_handle.clone();
-    let server_join = tokio::spawn(async move {
-        let result = match axum_server::tls_rustls::from_tcp_rustls(std_listener, rustls_config) {
-            Ok(server) => {
-                server
-                    .handle(server_handle_for_task)
-                    .serve(router.into_make_service())
-                    .await
-            }
-            Err(err) => Err(err),
-        };
-        if let Err(err) = result {
-            tracing::error!(error = %err, "remote-approval server task exited with error");
-        }
-    });
+    let server = ListenerServer::spawn(
+        "remote-approval server",
+        std_listener,
+        rustls_config,
+        router,
+    );
 
     tracing::info!(local_addr = %local_addr, rp_id = %config.rp_id, "remote-approval server started");
 
@@ -786,8 +828,7 @@ async fn start_admitted_listener(
         #[cfg(feature = "test-helpers")]
         test_session,
         local_addr,
-        axum_handle,
-        server_join,
+        server,
         public_origin,
         completion,
     })
@@ -805,8 +846,32 @@ pub(crate) fn open_store(
     )
 }
 
-/// Builds the full router, layers included (security headers, origin
-/// allowlist, body limits, tracing).
+/// The `https://<rp_id>[:<port>]` origin of a listener bound on `port`.
+///
+/// Browsers omit the port from `Host`, `Origin` and `clientDataJSON.origin`
+/// when it is the default port of the scheme, so the expected origin omits
+/// [`HTTPS_DEFAULT_PORT`].
+fn expected_https_origin(rp_id: &str, port: u16) -> String {
+    if port == HTTPS_DEFAULT_PORT {
+        format!("https://{rp_id}")
+    } else {
+        format!("https://{rp_id}:{port}")
+    }
+}
+
+/// Admits only requests for `origin` to `router`: the check of `Origin`, then
+/// around it the check of `Host`. The security headers sit outermost, so both
+/// refusals carry them too.
+pub(crate) fn origin_layers(router: Router, origin: &str) -> Router {
+    router
+        .layer(SignedOriginLayer::new(origin))
+        .layer(SignedHostLayer::new(origin))
+        .layer(SecurityHeadersLayer::new())
+}
+
+/// Builds the full router of the standard-testnet listener, layers included
+/// (security headers, host and origin checks of `state.expected_origin`, body
+/// limits, tracing).
 ///
 /// Visible within the crate (not only this module) so tests can exercise the
 /// real, fully-layered response a browser receives, in particular the CSP
@@ -814,12 +879,10 @@ pub(crate) fn open_store(
 pub(crate) fn build_router(
     state: RemoteServeState,
     context: std::sync::Arc<DecisionContext>,
-    rp_id: &str,
-    port: u16,
 ) -> Router {
-    layer_router(routes::build_router(context).with_state(state))
-        .layer(remote_origin::RemoteOriginAllowlistLayer::new(rp_id, port))
-        .layer(stellar_agent_loopback_http::security_headers::SecurityHeadersLayer::new())
+    let origin = state.expected_origin.clone();
+    let router = layer_router(routes::build_router(context).with_state(state));
+    origin_layers(router, &origin)
 }
 
 fn layer_router(router: Router) -> Router {
@@ -831,7 +894,7 @@ fn layer_router(router: Router) -> Router {
             tracing::info_span!(
                 "remote_approval_request",
                 method = %request.method(),
-                path = request.uri().path(),
+                path = stellar_agent_loopback_http::request_trace::route_label(request),
             )
         },
     );
@@ -846,6 +909,32 @@ fn layer_router(router: Router) -> Router {
 mod presence_tests {
     #![allow(clippy::unwrap_used, reason = "startup refusal assertions")]
     use super::*;
+
+    #[test]
+    fn expected_https_origin_omits_default_port_443() {
+        assert_eq!(
+            expected_https_origin("wallet.internal", 443),
+            "https://wallet.internal"
+        );
+    }
+
+    #[test]
+    fn expected_https_origin_includes_non_default_port() {
+        assert_eq!(
+            expected_https_origin("wallet.internal", 8443),
+            "https://wallet.internal:8443"
+        );
+    }
+
+    #[test]
+    fn unsupported_presence_names_its_approval_code() {
+        assert_eq!(
+            RemoteServeStartError::PresenceUnsupported
+                .into_wallet_error()
+                .code(),
+            "approval.presence_remote_unsupported"
+        );
+    }
 
     fn security_profile() -> stellar_agent_core::profile::schema::Profile {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

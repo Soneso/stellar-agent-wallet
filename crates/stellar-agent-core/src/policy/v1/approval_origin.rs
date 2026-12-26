@@ -18,7 +18,9 @@
 //! fields through this module, so they agree on what is accepted. The minimum
 //! evaluator and the bootstrap validator share its pairing rule. The core
 //! crate does not depend on the remote approval crate, so the host check
-//! lives here.
+//! lives here, and the remote approval crate applies
+//! [`is_canonical_host`](crate::policy::v1::approval_origin::is_canonical_host)
+//! to the configured `rp_id`.
 
 use crate::policy::PolicyError;
 use toml_edit::{Item, TableLike};
@@ -27,7 +29,7 @@ use toml_edit::{Item, TableLike};
 const SCHEME: &str = "https://";
 
 /// The default HTTPS port, which a canonical origin omits.
-const DEFAULT_PORT: u16 = 443;
+pub const HTTPS_DEFAULT_PORT: u16 = 443;
 
 /// The longest accepted host, in bytes.
 const HOST_MAX: usize = 253;
@@ -72,7 +74,7 @@ impl ApprovalOrigin {
             Some((host, port)) => (host, Some(port)),
             None => (authority, None),
         };
-        if !valid_host(host) || port.is_some_and(|port| !valid_port(port)) {
+        if !is_canonical_host(host) || port.is_some_and(|port| !valid_port(port)) {
             return Err(origin_error());
         }
         Ok(Self(text.to_owned()))
@@ -92,8 +94,9 @@ fn pin_error() -> PolicyError {
 }
 
 /// Whether `host` is a lowercase ASCII DNS name that no URL parser reads as
-/// an IPv4 address.
-fn valid_host(host: &str) -> bool {
+/// an IPv4 address, so a browser sends it unchanged in `Host` and `Origin`.
+#[must_use]
+pub fn is_canonical_host(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or_default();
     let numeric = last.bytes().all(|b| b.is_ascii_digit())
         || last
@@ -117,7 +120,7 @@ fn valid_host(host: &str) -> bool {
 fn valid_port(port: &str) -> bool {
     !port.starts_with('0')
         && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|n| n != DEFAULT_PORT)
+        && port.parse::<u16>().is_ok_and(|n| n != HTTPS_DEFAULT_PORT)
 }
 
 /// Decodes a pin of lowercase hex characters; the decoder refuses any length

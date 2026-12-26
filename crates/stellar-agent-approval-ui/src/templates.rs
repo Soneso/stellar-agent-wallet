@@ -240,6 +240,7 @@ pub fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
     matches!(
         summary,
         ApprovalSummaryView::Payment { .. }
+            | ApprovalSummaryView::X402Payment { .. }
             | ApprovalSummaryView::Claim { .. }
             | ApprovalSummaryView::Trustline { .. }
             | ApprovalSummaryView::ToolsetFirstInvokeGate { .. }
@@ -449,8 +450,8 @@ pub fn render_detail_page_with(
         (true, Some(blob)) => format!(
             "<div class=\"attested\">\n\
              <h2>Recorded attestation</h2>\n\
-             <p>This approval was already recorded. Present this attestation to \
-             the matching commit tool:</p>\n\
+             <p>This approval was already recorded. Give this attestation to \
+             your agent, which needs it to finish the request:</p>\n\
              <textarea class=\"output\" readonly rows=\"3\">{}</textarea>\n\
              </div>",
             html_escape(blob)
@@ -829,7 +830,9 @@ pub fn kind_pill(view: &PendingApprovalView) -> (String, bool) {
 /// rejected tombstone never render an approve button.
 pub fn approve_button_label(summary: &ApprovalSummaryView) -> &'static str {
     match summary {
-        ApprovalSummaryView::Payment { .. } => "Approve payment",
+        ApprovalSummaryView::Payment { .. } | ApprovalSummaryView::X402Payment { .. } => {
+            "Approve payment"
+        }
         ApprovalSummaryView::Trustline { .. } => "Approve trustline",
         ApprovalSummaryView::Claim { .. } => "Approve claim",
         ApprovalSummaryView::MppCharge { .. } => "Approve charge",
@@ -1068,23 +1071,13 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             asset,
             home_domain,
         } => {
-            let mut rows = fact_row(
-                "Amount (token base units)",
-                amount.as_deref().unwrap_or("Unknown"),
-            );
-            rows.push_str(&fact_row(
-                "Token contract",
-                asset.as_deref().unwrap_or("Unknown"),
-            ));
+            let mut rows = fact_row("Amount (token base units)", amount);
+            rows.push_str(&fact_row("Token contract", asset));
             rows.push_str(&fact_row(
                 "Home domain",
                 home_domain.as_deref().unwrap_or("Unauthenticated"),
             ));
-            format!(
-                "{}{}",
-                address_block("Recipient", payee.as_deref().unwrap_or("Unknown")),
-                facts(&rows)
-            )
+            format!("{}{}", address_block("Recipient", payee), facts(&rows))
         }
         ApprovalSummaryView::Payment {
             source,
@@ -2294,6 +2287,9 @@ mod tests {
             &neutral(),
         );
         assert!(html.contains("BLOB123"));
+        assert!(html.contains(
+            "Give this attestation to your agent, which needs it to finish the request:"
+        ));
         assert!(!html.contains("id=\"approve-btn\""));
     }
 

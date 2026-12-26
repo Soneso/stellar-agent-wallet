@@ -44,7 +44,7 @@
 //! too.
 //!
 //! [`signed_origin`] holds the `Host` and `Origin` layers of a listener served
-//! at one owner-signed HTTPS origin, which admit that origin's exact bytes in
+//! at one HTTPS origin, which admit that origin's exact bytes in
 //! place of the loopback forms.
 
 #![forbid(unsafe_code)]

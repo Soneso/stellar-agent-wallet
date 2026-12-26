@@ -11,7 +11,7 @@
 //! | `GET`  | `/` | [`login_page_get`] | none (pre-auth) |
 //! | `GET`  | `/static/login.js` | [`login_js_get`] | none (pre-auth) |
 //! | `POST` | `/login/challenge` | [`login_challenge_post`] | rate-limited, no session |
-//! | `POST` | `/login/assertion` | [`login_assertion_post`] | none (establishes session) |
+//! | `POST` | `/login/assertion` | [`login_assertion_post`] | rate-limited (establishes session) |
 //! | `GET`  | `/enroll` | [`enroll_page_get`] | rate-limited, no session |
 //! | `GET`  | `/static/enroll.js` | [`enroll_js_get`] | none (pre-auth) |
 //! | `GET`  | `/inbox` | [`inbox_get`] | session cookie |
@@ -38,6 +38,8 @@
 //! the same as a bad assertion, so no response tells an unknown, removed or
 //! unlisted credential apart.
 //! Credential-store contention answers `503` `store_busy` after a bounded wait.
+//! A credential store that fails after the assertion verified answers `503`
+//! `store_unavailable`: the passkey is right, so the answer does not blame it.
 //! A policy-state lock that a writer holds through the final retry answers the
 //! same `503` `store_busy` at every policy read, and a live session survives it.
 //! A signed-origin login holds the lock shared from before it consumes its
@@ -49,7 +51,7 @@
 //! pre-auth for the same reason. A WebAuthn credential is bound to its rp.id
 //! at creation, so enrollment must run from this origin before any session
 //! exists. `/enroll` (the page load, the only work this pre-auth surface
-//! does) shares the SAME token bucket `/login/challenge` uses. It never
+//! does) shares the SAME token bucket both login routes use. It never
 //! accepts or persists a credential; it only runs
 //! `navigator.credentials.create()` client-side and displays the result for
 //! manual entry into the loopback-only `approve operator enroll` CLI
@@ -71,14 +73,14 @@ use axum::{
 use serde_json::json;
 
 use stellar_agent_approval_ui::{
-    Decision, RequestIdentity, apply_decision, consent_changed, shown_view_digest,
+    Decision, RequestIdentity, apply_decision, consent_changed, shown_view_digest, store_busy,
 };
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::user_id::{ApproverIdentity, VerifiedPasskeyAssertion};
 use stellar_agent_core::approval::{
-    ApprovalKind, PendingApprovalView, PresenceApprovalCredential, approval_view_digest,
+    PendingApprovalView, PresenceApprovalCredential, approval_view_digest,
 };
 use stellar_agent_core::timefmt;
 
@@ -218,6 +220,9 @@ fn verified_under(
         .check_policy_sign_count(presence.credential(), &state.rp_id, presence.sign_count())
         .map_err(|error| match error {
             ApprovalError::SignCounterRegression { .. } => invalid(),
+            ApprovalError::WriterLocked => {
+                WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
+            }
             _ => WalletError::Approval(ApprovalFailure::PresenceUnavailable),
         })
 }
@@ -319,7 +324,12 @@ fn listed_credential(
 // Shared response helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Records a verified counter on the blocking pool, preserving busy and internal failure responses.
+/// Records a verified counter on the blocking pool.
+///
+/// Only a counter that did not advance and a credential that is no longer
+/// enrolled answer like an invalid assertion. A busy store answers
+/// `store_busy`. Every other failure is the wallet's own: it is logged with
+/// its cause and answers `store_unavailable`.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the counter failure"
@@ -343,8 +353,17 @@ async fn record_counter(
     {
         Ok(Ok(())) => Ok(()),
         Ok(Err(ApprovalError::WriterLocked)) => Err(store_busy()),
-        Ok(Err(_)) => Err(assertion_invalid()),
-        Err(_join) => Err(store_unavailable()),
+        Ok(Err(ApprovalError::SignCounterRegression { .. } | ApprovalError::NotFound)) => {
+            Err(assertion_invalid())
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "remote approval: sign counter not recorded");
+            Err(store_unavailable())
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "remote approval: sign counter task failed");
+            Err(store_unavailable())
+        }
     }
 }
 
@@ -370,13 +389,6 @@ fn assertion_invalid() -> Response {
 
 fn csrf_rejected() -> Response {
     json_response(StatusCode::FORBIDDEN, &json!({"error": "csrf_rejected"}))
-}
-
-fn store_busy() -> Response {
-    json_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        &json!({"error": "store_busy", "retriable": true}),
-    )
 }
 
 fn store_unavailable() -> Response {
@@ -605,18 +617,29 @@ async fn login_js_get() -> Response {
         .into_response()
 }
 
+/// Takes one token of the process-wide bucket (see `crate::rate_limit`) for a
+/// login request, or returns its `429` `rate_limited` answer.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Response for the refusal"
+)]
+fn admit_login_request(state: &RemoteServeState) -> Result<(), Response> {
+    if lock_recovering(&state.login_rate_limiter).try_acquire() {
+        return Ok(());
+    }
+    Err(json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        &json!({"error": "rate_limited"}),
+    ))
+}
+
 /// `POST /login/challenge`: mints a single-use login challenge.
 ///
-/// Rate-limited by the process-wide token bucket (see `crate::rate_limit`)
-/// that `GET /enroll` shares: both are pre-authentication endpoints that do
-/// work before any WebAuthn assertion is checked.
+/// Rate-limited by [`admit_login_request`]: it does work before any WebAuthn
+/// assertion is checked.
 async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response {
-    let allowed = lock_recovering(&state.login_rate_limiter).try_acquire();
-    if !allowed {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            &json!({"error": "rate_limited"}),
-        );
+    if let Err(response) = admit_login_request(&state) {
+        return response;
     }
 
     if let Some(listener) = &state.listener {
@@ -657,6 +680,10 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
 /// `POST /login/assertion`: verifies a login assertion and establishes a
 /// session.
 ///
+/// Rate-limited by [`admit_login_request`] before it parses the body: it reads
+/// the profile, the policy and the credential store, and a signed listener
+/// holds the policy-state lock shared, before the assertion is checked.
+///
 /// Reads current authorization before verification and before creating the session.
 /// Signed mode verifies with the policy key; standard testnet requires enrollment and allowlisting.
 /// Unknown and removed credentials receive the same refusal.
@@ -668,6 +695,9 @@ async fn login_assertion_post(
     State(state): State<RemoteServeState>,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err(response) = admit_login_request(&state) {
+        return response;
+    }
     let Ok(request) = serde_json::from_slice::<LoginAssertionRequest>(&body) else {
         return assertion_invalid();
     };
@@ -859,9 +889,8 @@ fn enrolled_public_key(state: &RemoteServeState, credential_id: &str) -> Option<
 /// enrollment must run from this origin before any session can exist. The
 /// signed router does not mount it.
 ///
-/// Shares the SAME token-bucket rate limiter `/login/challenge` uses: this
-/// is the only other pre-authentication endpoint that does real work before
-/// any WebAuthn assertion is checked.
+/// Shares the SAME token-bucket rate limiter the login routes use, and
+/// answers an empty bucket with a page.
 ///
 /// Never accepts or persists a credential. The rendered page only runs
 /// `navigator.credentials.create()` client-side (in `/static/enroll.js`).
@@ -1108,10 +1137,6 @@ async fn action_challenge_post(
     };
     drop(store);
 
-    if matches!(entry.kind, ApprovalKind::X402Payment { .. }) {
-        return json_response(StatusCode::BAD_REQUEST, &json!({"error": "wrong_kind"}));
-    }
-
     let shown = shown_view_digest(&body);
     if let Some(shown) = shown
         && approval_view_digest(&entry, &state.ctx.context.binding()).ok() != Some(shown)
@@ -1320,7 +1345,7 @@ mod tests {
 
     use std::sync::{Arc, Mutex as StdMutex};
 
-    use super::counter_tests::{Holder, assert_counter, counter_bytes};
+    use super::counter_tests::{Holder, assert_counter, busy_body, counter_bytes};
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
@@ -1335,7 +1360,9 @@ mod tests {
     use stellar_agent_core::approval::operator_credentials::{
         OperatorApprovalCredential, OperatorApprovalCredentialStore,
     };
-    use stellar_agent_core::approval::{DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore};
+    use stellar_agent_core::approval::{
+        ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
+    };
     use stellar_agent_core::audit_log::writer::AuditWriter;
     use stellar_agent_core::profile::schema::KeyringEntryRef;
 
@@ -1346,6 +1373,8 @@ mod tests {
 
     const RP_ID: &str = "wallet.test.internal";
     const ORIGIN: &str = "https://wallet.test.internal:8443";
+    /// The `Host` value of [`ORIGIN`].
+    const HOST: &str = "wallet.test.internal:8443";
 
     struct Fixture {
         dir: TempDir,
@@ -1566,8 +1595,6 @@ mod tests {
         let router = crate::build_router(
             fixture.state.clone(),
             fixture.state.ctx.decision.clone().unwrap(),
-            RP_ID,
-            8443,
         );
         let mut transcript = Vec::new();
         for (method, path, origin) in [
@@ -1577,10 +1604,13 @@ mod tests {
             ("GET", "/inbox", None),
             ("GET", "/pending.json", None),
             ("GET", "/static/app.js", None),
-            ("POST", "/login/assertion", None),
+            ("POST", "/login/assertion", Some(ORIGIN)),
             ("POST", "/login/challenge", Some("https://foreign.example")),
         ] {
-            let mut request = Request::builder().method(method).uri(path);
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, HOST);
             if let Some(origin) = origin {
                 request = request.header(header::ORIGIN, origin);
             }
@@ -1615,6 +1645,44 @@ mod tests {
             std::fs::read_to_string(path).unwrap(),
             "captured response bytes"
         );
+    }
+
+    /// The request log of a detail page names the route and never the
+    /// approval nonce.
+    #[test]
+    #[serial]
+    fn the_request_log_names_the_route_without_the_nonce() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let fx = fixture("request-log");
+        let nonce = insert_payment_entry(&fx.state.ctx.store_path);
+        let context = fx.state.ctx.decision.clone().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cookie = rt.block_on(login(
+            &build_router(context.clone()),
+            &fx.state,
+            &fx.authenticator,
+        ));
+        let router = crate::build_router(fx.state.clone(), context);
+        // The request layer logs at `DEBUG`, so the capture reads every level.
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            let resp = rt
+                .block_on(
+                    router.oneshot(
+                        Request::builder()
+                            .uri(format!("/approval/{nonce}"))
+                            .header(header::HOST, HOST)
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())
+                            .unwrap(),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        });
+        assert!(logs.contains("/approval/{nonce}"), "{logs}");
+        assert!(!logs.contains(&nonce), "{logs}");
     }
 
     #[test]
@@ -3071,10 +3139,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert!(!response.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(
-            body_json(response).await,
-            json!({"error":"store_busy", "retriable":true})
-        );
+        assert_eq!(body_json(response).await, busy_body());
         assert_eq!(counter_bytes(&fx.state), before);
         assert!(
             cookie.ends_with(
@@ -3125,10 +3190,7 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() >= Duration::from_secs(2));
-        assert_eq!(
-            body_json(response).await,
-            json!({"error":"store_busy", "retriable":true})
-        );
+        assert_eq!(body_json(response).await, busy_body());
         assert_eq!(counter_bytes(&fx.state), before);
         assert_eq!(std::fs::read(&fx.state.ctx.store_path).unwrap(), entries);
         assert_eq!(
@@ -3987,6 +4049,43 @@ mod tests {
         });
     }
 
+    /// An empty bucket refuses a login assertion before the body is parsed and
+    /// before a file is read, and leaves the challenge unspent.
+    #[tokio::test]
+    #[serial]
+    async fn login_assertion_shares_the_login_rate_limiter() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let fx = fixture("login-rate-limited");
+        let router = build_router(fx.state.ctx.decision.clone().unwrap());
+        let post = |body: Vec<u8>| {
+            router.clone().with_state(fx.state.clone()).oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login/assertion")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let challenge = fx.state.login_challenges.lock().unwrap().mint().unwrap();
+        let body = decision_body_login(&fx.authenticator.sign_valid(&challenge, RP_ID, ORIGIN, 1));
+        *fx.state.login_rate_limiter.lock().unwrap() = TokenBucket::new(0.0, 0.0);
+
+        // Without the profile every read refuses, so only the bucket can
+        // answer 429.
+        std::fs::remove_dir_all(fx.profile_dir()).unwrap();
+        for refused in [b"not json".to_vec(), body.clone()] {
+            let resp = post(refused).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body_json(resp).await, json!({"error": "rate_limited"}));
+        }
+
+        fx.allow(&[fx.authenticator.credential_id_b64url().to_owned()]);
+        *fx.state.login_rate_limiter.lock().unwrap() = TokenBucket::default();
+        assert_eq!(post(body).await.unwrap().status(), StatusCode::OK);
+    }
+
     #[test]
     #[serial]
     fn enroll_page_interaction_leaves_operator_credential_store_untouched() {
@@ -4112,12 +4211,8 @@ mod tests {
             // module's unlayered `build_router`) is the only one that applies
             // `SecurityHeadersLayer`; the CSP contract only holds through
             // that stack, exactly as a real browser experiences it.
-            let layered_router = crate::build_router(
-                fx.state.clone(),
-                fx.state.ctx.decision.clone().unwrap(),
-                RP_ID,
-                8443,
-            );
+            let layered_router =
+                crate::build_router(fx.state.clone(), fx.state.ctx.decision.clone().unwrap());
 
             // Pre-auth: GET / (the login page).
             let resp = layered_router
@@ -4126,6 +4221,7 @@ mod tests {
                     Request::builder()
                         .method("GET")
                         .uri("/")
+                        .header(header::HOST, HOST)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4140,6 +4236,7 @@ mod tests {
                     Request::builder()
                         .method("GET")
                         .uri("/enroll")
+                        .header(header::HOST, HOST)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4147,11 +4244,9 @@ mod tests {
                 .unwrap();
             assert_csp_contract(resp).await;
 
-            // Establish a real session via the full login ceremony (the
-            // login endpoints allow a missing `Origin` header, so no header
-            // juggling is required here) using the unlayered router the
-            // `login` helper expects, then reuse the resulting cookie
-            // against the layered router.
+            // Establish a real session via the full login ceremony, using the
+            // unlayered router the `login` helper expects, then reuse the
+            // resulting cookie against the layered router.
             let unlayered = build_router(fx.state.ctx.decision.clone().unwrap());
             let cookie = login(&unlayered, &fx.state, &fx.authenticator).await;
 
@@ -4161,6 +4256,7 @@ mod tests {
                     Request::builder()
                         .method("GET")
                         .uri("/inbox")
+                        .header(header::HOST, HOST)
                         .header(header::COOKIE, &cookie)
                         .body(Body::empty())
                         .unwrap(),
@@ -4175,6 +4271,7 @@ mod tests {
                     Request::builder()
                         .method("GET")
                         .uri(format!("/approval/{nonce}"))
+                        .header(header::HOST, HOST)
                         .header(header::COOKIE, &cookie)
                         .body(Body::empty())
                         .unwrap(),
@@ -4272,54 +4369,192 @@ mod tests {
         });
     }
 
-    /// A `transfer` invocation of contract `[3; 32]` with no arguments.
-    const X402_ROOT_XDR: &str =
-        "AAAAAAAAAAEDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwAAAAh0cmFuc2ZlcgAAAAAAAAAA";
+    /// Mints a challenge over `shown` and posts `decision` with a real
+    /// assertion over it, whose counter is `sign_count`.
+    async fn decide(
+        fx: &Fixture,
+        cookie: &str,
+        nonce: &str,
+        shown: Option<&str>,
+        decision: &str,
+        sign_count: u32,
+    ) -> Response {
+        let router = build_router(fx.state.ctx.decision.clone().unwrap());
+        let csrf = get_csrf(&router, &fx.state, cookie, nonce).await;
+        let resp = post_challenge(&router, &fx.state, cookie, &csrf, nonce, shown).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let challenge = challenge_of(&body_json(resp).await);
+        let assertion = fx
+            .authenticator
+            .sign_valid(&challenge, RP_ID, ORIGIN, sign_count);
+        let body = decision_body(decision, &assertion);
+        post_decision(&router, &fx.state, cookie, &csrf, nonce, body).await
+    }
 
-    #[test]
+    fn insert_entry(store_path: &std::path::Path, entry: PendingApproval) -> String {
+        let nonce = entry.approval_nonce.clone();
+        PendingApprovalStore::open(store_path.to_path_buf())
+            .unwrap()
+            .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
+            .unwrap();
+        nonce
+    }
+
+    /// The status and the body of the detail page of `nonce`.
+    async fn detail_answer(fx: &Fixture, cookie: &str, nonce: &str) -> (StatusCode, String) {
+        let resp = build_router(fx.state.ctx.decision.clone().unwrap())
+            .with_state(fx.state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/approval/{nonce}"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (resp.status(), html_body(resp).await)
+    }
+
+    /// The remote page shows both buttons for an x402 payment and decides it
+    /// like every other payment. The attestation passes the check
+    /// `stellar_x402_create_payment` makes over the entry's intent.
+    #[tokio::test]
     #[serial]
-    fn remote_refuses_x402_challenge() {
+    async fn the_remote_page_approves_and_rejects_an_x402_payment() {
+        use stellar_agent_core::approval::fixtures::{sc_contract, x402_pending_on_chain};
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let fx = fixture("x402-challenge");
-            let nonce = insert_payment_entry(&fx.state.ctx.store_path);
-            let mut store = PendingApprovalStore::open(fx.state.ctx.store_path.clone()).unwrap();
-            let mut entry = store.get(&nonce).unwrap().clone();
-            entry.kind = ApprovalKind::X402Payment {
-                intent_digest: [1; 32],
-                root_invocation_xdr: X402_ROOT_XDR.to_owned(),
-                payee: "payee".into(),
-                amount: "10".into(),
-                asset: "asset".into(),
-                home_domain: None,
-            };
-            store.remove(&nonce).unwrap();
-            store
-                .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
-                .unwrap();
-            drop(store);
+        let fx = fixture("x402");
+        let store_path = fx.state.ctx.store_path.clone();
+        let router = build_router(fx.state.ctx.decision.clone().unwrap());
+        let cookie = login(&router, &fx.state, &fx.authenticator).await;
+        let entry = |byte| {
+            x402_pending_on_chain(
+                fx.state.chain,
+                sc_contract(4),
+                sc_contract(byte),
+                DEFAULT_TTL_MS,
+            )
+        };
+
+        let nonce = insert_entry(&store_path, entry(5));
+        let (status, page) = detail_answer(&fx, &cookie, &nonce).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(r#"id="approve-btn""#), "{page}");
+        assert!(page.contains("Approve payment"), "{page}");
+        assert!(page.contains(r#"id="reject-btn""#), "{page}");
+        let shown = get_view_digest(&router, &fx.state, &cookie, &nonce).await;
+        let resp = decide(&fx, &cookie, &nonce, shown.as_deref(), "approve", 2).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let answer = body_json(resp).await;
+        assert_eq!(answer["status"], "attested");
+        let blob: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(answer["attestation"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let stored = PendingApprovalStore::open(store_path.clone())
+            .unwrap()
+            .get(&nonce)
+            .unwrap()
+            .clone();
+        let ApprovalKind::X402Payment {
+            intent_digest,
+            home_domain,
+            ..
+        } = &stored.kind
+        else {
+            panic!("x402 entry: {}", stored.kind.kind_name());
+        };
+        assert!(stellar_agent_core::approval::verify_attestation(
+            &seed_attestation_key("stellar-agent-attestation-remote-x402"),
+            &fx.state.ctx.context.binding(),
+            &nonce,
+            &stellar_agent_core::approval::subject::x402_kind_subject(
+                intent_digest,
+                home_domain.as_deref()
+            ),
+            &stored.process_uid,
+            &stored.attestation_scope().unwrap(),
+            &blob
+        ));
+        assert_eq!(fx.audit_rows("approval_attested_remote"), 1);
+
+        let nonce = insert_entry(&store_path, entry(6));
+        let resp = decide(&fx, &cookie, &nonce, None, "reject", 3).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["status"], "rejected");
+        assert_eq!(fx.audit_rows("approval_rejected_remote"), 1);
+    }
+
+    /// An x402 entry without readable terms shows no Approve button. A refused
+    /// approve leaves the approval store unchanged and records no consent. An
+    /// invocation that is no transfer is inconsistent; its signed decision
+    /// still writes the passkey counter. One that does not decode stops the
+    /// store from loading, so no challenge is minted.
+    #[tokio::test]
+    #[serial]
+    async fn the_remote_page_refuses_an_x402_payment_without_terms() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::fixtures::{x402_undecodable, x402_without_terms};
+        let chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        for (label, entry, page_status, status, error) in [
+            (
+                "x402-no-transfer",
+                x402_without_terms(chain, DEFAULT_TTL_MS),
+                StatusCode::OK,
+                StatusCode::CONFLICT,
+                "approval.entry_inconsistent",
+            ),
+            (
+                "x402-undecodable",
+                x402_undecodable(chain, DEFAULT_TTL_MS),
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+            ),
+        ] {
+            let fx = fixture(label);
+            let nonce = insert_entry(&fx.state.ctx.store_path, entry);
+            let before = std::fs::read(&fx.state.ctx.store_path).unwrap();
             let router = build_router(fx.state.ctx.decision.clone().unwrap());
             let cookie = login(&router, &fx.state, &fx.authenticator).await;
-            let csrf = get_csrf(&router, &fx.state, &cookie, &nonce).await;
-            let response = router
-                .with_state(fx.state.clone())
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri(format!("/approval/{nonce}/challenge"))
-                        .header(header::COOKIE, cookie)
-                        .header(CSRF_HEADER_NAME, csrf)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(body_json(response).await["error"], "wrong_kind");
-            assert_entry_untouched(&fx.state.ctx.store_path, &nonce);
-        });
+            let (answered, page) = detail_answer(&fx, &cookie, &nonce).await;
+            assert_eq!(answered, page_status, "{label}: {page}");
+            let loads = page_status == StatusCode::OK;
+            assert!(!page.contains(r#"id="approve-btn""#), "{label}: {page}");
+            assert_eq!(
+                page.contains(r#"id="reject-btn""#),
+                loads,
+                "{label}: {page}"
+            );
+            let resp = if loads {
+                let shown = get_view_digest(&router, &fx.state, &cookie, &nonce).await;
+                decide(&fx, &cookie, &nonce, shown.as_deref(), "approve", 2).await
+            } else {
+                let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+                let session = require_session(&fx.state, &headers).unwrap();
+                let csrf = compute_csrf(&session.csrf_key, &nonce);
+                post_challenge(&router, &fx.state, &cookie, &csrf, &nonce, None).await
+            };
+            assert_eq!(resp.status(), status, "{label}");
+            let answer = body_json(resp).await;
+            assert_eq!(answer["error"], error, "{label}");
+            assert!(answer.get("attestation").is_none(), "{label}: {answer}");
+            assert!(
+                fx.state.action_challenges.lock().unwrap().is_empty(),
+                "{label}: no challenge is held"
+            );
+            assert_eq!(
+                std::fs::read(&fx.state.ctx.store_path).unwrap(),
+                before,
+                "{label}: the store is unchanged"
+            );
+            assert_eq!(fx.audit_rows("approval_attested_remote"), 0, "{label}");
+        }
     }
 }

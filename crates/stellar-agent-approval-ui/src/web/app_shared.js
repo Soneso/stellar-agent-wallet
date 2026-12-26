@@ -238,8 +238,9 @@ var stellarAgentApproval = (function () {
     return memo.kind + " " + memo.value;
   }
 
-  // The row's headline: what this request is, in one line. Total over the eleven
-  // kinds, with a plain fallback for a kind this build does not know.
+  // The row's headline: what this request is, in one line. Every kind has a case
+  // except a consumed entry, which takes the plain fallback like a kind this
+  // build does not know.
   function headlineText(view) {
     var s = view.summary || {};
     switch (s.kind) {
@@ -251,6 +252,7 @@ var stellarAgentApproval = (function () {
       case "claim":
         return "Claim balance " + s.balance_id_strkey;
       case "mpp_charge":
+      case "x402_payment":
         // Base units of an arbitrary token contract, whose decimal scale the
         // wallet does not have here.
         return /^[0-9]+$/.test(String(s.amount))
@@ -451,7 +453,7 @@ var stellarAgentApproval = (function () {
   var TIMESTAMP_REFRESH_MS = 1000;
 
   // Renders a decision the server accepted: its status line and, when the
-  // decision produced one, the attestation blob to hand to the commit tool.
+  // decision produced one, the attestation blob to give to the agent.
   function renderResult(result, data) {
     result.textContent = "";
     result.className = "result";
@@ -462,7 +464,8 @@ var stellarAgentApproval = (function () {
     var blob = data.attestation;
     if (blob) {
       var note = document.createElement("p");
-      note.textContent = "Present this attestation to the matching commit tool:";
+      note.textContent =
+        "Give this attestation to your agent, which needs it to finish the request:";
       result.appendChild(note);
 
       var area = document.createElement("textarea");

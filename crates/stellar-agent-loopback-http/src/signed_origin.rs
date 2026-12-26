@@ -1,9 +1,10 @@
-//! `Host` and `Origin` checks for a listener served at one signed HTTPS
-//! origin.
+//! `Host` and `Origin` checks for a listener served at one HTTPS origin.
 //!
-//! A listener the owner names in a signed policy serves exactly one origin,
-//! `https://<host>[:<port>]`, whose grammar is lowercase with the default port
-//! 443 omitted. The two layers here admit that origin and nothing else:
+//! These layers serve every listener with one HTTPS origin: one the owner
+//! names in a signed policy, and the standard-testnet listener whose origin
+//! follows from its configured host and bound port. The origin is
+//! `https://<host>[:<port>]`, lowercase with the default port 443 omitted.
+//! The two layers here admit that origin and nothing else:
 //!
 //! - [`SignedHostLayer`] admits a request only when its `Host` header is
 //!   exactly the origin's authority, the origin without `https://`, so a
@@ -17,8 +18,8 @@
 //!   [`crate::origin_header`] answers; `GET` and `HEAD` pass without one,
 //!   because browsers do not reliably send it on same-origin reads.
 //!
-//! Both compare bytes exactly. The signed grammar is lowercase and has one
-//! spelling per origin, so no case folding or port normalization applies.
+//! Both compare bytes exactly. The origin is lowercase and has one spelling,
+//! so no case folding or port normalization applies.
 //! The layers take the origin as a string and read nothing else, so this
 //! crate needs no policy type. An origin that does not start with
 //! `https://` admits no request.
@@ -40,7 +41,7 @@ use axum::{
 use serde_json::json;
 use tower::{Layer, Service};
 
-/// The only scheme a signed origin has, with its separator.
+/// The only scheme an admitted origin has, with its separator.
 const SCHEME: &str = "https://";
 
 /// A JSON rejection with `status` and `{"error": error}`.
@@ -66,7 +67,7 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<
 // Host
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Tower `Layer` that admits only the `Host` of one signed origin.
+/// Tower `Layer` that admits only the `Host` of one HTTPS origin.
 ///
 /// # Examples
 ///
@@ -139,7 +140,7 @@ where
 // Origin
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Tower `Layer` that admits only the `Origin` of one signed origin.
+/// Tower `Layer` that admits only the `Origin` of one HTTPS origin.
 ///
 /// # Examples
 ///

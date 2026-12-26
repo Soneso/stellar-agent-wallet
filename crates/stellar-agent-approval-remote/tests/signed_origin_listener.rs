@@ -639,7 +639,7 @@ async fn remote_start_checks_every_profile_before_bind() {
                         "missing authority" => {
                             config.decision_context.presence_authority = None;
                             if chain.is_mainnet() {
-                                expected = "internal.unexpected_state";
+                                expected = "approval.presence_remote_unsupported";
                             }
                         }
                         "chain" => {
@@ -861,12 +861,12 @@ async fn remote_preparation_refuses_before_provisioning() {
                 "missing authority" => {
                     decision.presence_authority = None;
                     if chain.is_mainnet() {
-                        expected = "internal.unexpected_state";
+                        expected = "approval.presence_remote_unsupported";
                     }
                 }
                 "missing origin" => {
                     f.fixture.sign_policy(&[&fixture_authenticator()]);
-                    expected = "internal.unexpected_state";
+                    expected = "approval.presence_remote_unsupported";
                 }
                 "enablement" => {
                     let entry =
@@ -1100,31 +1100,50 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
     }
 }
 
+/// Turns the testnet fixture `f` into a standard profile and prepares its
+/// listener.
+async fn standard_config(f: &Fixture) -> RemoteServeConfig {
+    let (_, _, mut decision) = f.unauthorized_parts();
+    let profile = edit_profile(f, |p| {
+        p["protections"] = json!("standard");
+        p["version"] = json!(2);
+    });
+    decision.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
+    RemoteServeConfig::from_profile(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.remote_approval.as_ref().unwrap(),
+        RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap(),
+        decision,
+    )
+    .await
+    .unwrap()
+}
+
+/// The standard testnet listener makes the transport checks of the signed
+/// one, for the origin of its own bound port.
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_standard_transport_admits_only_its_origin() {
+    let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let handle = start_remote_serve(standard_config(&f).await).await.unwrap();
+    let browser = Browser::new(handle.local_addr(), handle.public_origin());
+    assert_admits_only_its_origin(&browser).await;
+    assert_http1_only(&f, &browser, "/", "standard testnet").await;
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn remote_standard_prepared_tls_uses_current_bytes() {
     for change in ["pair", "invalid", "stray authority"] {
         let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
-        let (_, _, mut decision) = f.unauthorized_parts();
-        let profile = edit_profile(&f, |p| {
-            p["protections"] = json!("standard");
-            p["version"] = json!(2);
-        });
-        decision.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
-        let mut config = RemoteServeConfig::from_profile(
-            "127.0.0.1:0".parse().unwrap(),
-            profile.remote_approval.as_ref().unwrap(),
-            RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap(),
-            decision,
-        )
-        .await
-        .unwrap();
+        let mut config = standard_config(&f).await;
         let replacement = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
         config.tls.cert_pem = replacement.cert_pem.as_bytes().to_vec();
         config.tls.key_pem = replacement.key_pem.as_bytes().to_vec();
         if change == "invalid" {
             config.tls.key_pem.clear();
-            refuses_without_bind(config, "internal.unexpected_state").await;
+            refuses_without_bind(config, "approve.remote_tls_unavailable").await;
         } else if change == "stray authority" {
             config.decision_context.presence_authority = Some(f.fixture.authority());
             refuses_without_bind(config, "approval.presence_policy_unavailable").await;
@@ -1396,49 +1415,9 @@ async fn protected_remote_transport_uses_signed_authority() {
         }
         let handle = start_remote_serve(config).await.unwrap();
         let mut browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
-        assert_http1_only(&f, handle.local_addr().port(), "protected testnet").await;
-        let response = browser
-            .request("POST", "/login/challenge")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers().contains_key("content-security-policy"));
-        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-        for field in ["host", "origin"] {
-            for foreign in [false, true] {
-                let mut request = browser
-                    .request("POST", "/login/challenge")
-                    .header("forwarded", format!("host={SIGNED_RP_ID}:8443;proto=https"))
-                    .header("x-forwarded-host", format!("{SIGNED_RP_ID}:8443"))
-                    .header("x-forwarded-proto", "https")
-                    .build()
-                    .unwrap();
-                if foreign {
-                    request.headers_mut().insert(
-                        field,
-                        if field == "host" {
-                            "foreign.example:8443"
-                        } else {
-                            "https://foreign.example:8443"
-                        }
-                        .parse()
-                        .unwrap(),
-                    );
-                } else {
-                    request.headers_mut().remove(field);
-                }
-                assert_eq!(
-                    browser.client.execute(request).await.unwrap().status(),
-                    if field == "host" {
-                        StatusCode::MISDIRECTED_REQUEST
-                    } else {
-                        StatusCode::FORBIDDEN
-                    },
-                    "{field}, foreign={foreign}"
-                );
-            }
-        }
+        let path = format!("/approvals/{}", f.entry.approval_nonce);
+        assert_http1_only(&f, &browser, &path, "protected testnet").await;
+        assert_admits_only_its_origin(&browser).await;
         browser.login(1).await;
         for path in ["/enroll", "/static/enroll.js"] {
             assert_eq!(
@@ -1815,7 +1794,9 @@ async fn signed_origin_offers_only_http1_over_alpn() {
             unprepared_or_late_config(&f, construction).await
         };
         let handle = start_remote_serve(config).await.unwrap();
-        assert_http1_only(&f, handle.local_addr().port(), construction).await;
+        let browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
+        let path = format!("/approvals/{}", f.entry.approval_nonce);
+        assert_http1_only(&f, &browser, &path, construction).await;
         handle.shutdown().await.unwrap();
     }
 }
@@ -1853,15 +1834,66 @@ async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteSer
     config
 }
 
-async fn assert_http1_only(f: &Fixture, port: u16, construction: &str) {
+/// `browser`'s listener answers a write with the right `Host` and `Origin`,
+/// refuses a foreign or missing one of either, and reads no forwarding header.
+async fn assert_admits_only_its_origin(browser: &Browser) {
+    let authority = browser.origin.trim_start_matches("https://");
+    let response = browser
+        .request("POST", "/login/challenge")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key("content-security-policy"));
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    for field in ["host", "origin"] {
+        for foreign in [false, true] {
+            let mut request = browser
+                .request("POST", "/login/challenge")
+                .header("forwarded", format!("host={authority};proto=https"))
+                .header("x-forwarded-host", authority)
+                .header("x-forwarded-proto", "https")
+                .build()
+                .unwrap();
+            if foreign {
+                request.headers_mut().insert(
+                    field,
+                    if field == "host" {
+                        "foreign.example:8443"
+                    } else {
+                        "https://foreign.example:8443"
+                    }
+                    .parse()
+                    .unwrap(),
+                );
+            } else {
+                request.headers_mut().remove(field);
+            }
+            assert_eq!(
+                browser.client.execute(request).await.unwrap().status(),
+                if field == "host" {
+                    StatusCode::MISDIRECTED_REQUEST
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{field}, foreign={foreign}"
+            );
+        }
+    }
+}
+
+/// The listener of `browser` negotiates only HTTP/1.1 and serves its sign-in
+/// page at `path`.
+async fn assert_http1_only(f: &Fixture, browser: &Browser, path: &str, construction: &str) {
     use stellar_agent_approval_remote::test_helpers::{alpn_get, alpn_handshake};
+    let port = browser.address.port();
     let reply = alpn_get(
         port,
         SIGNED_RP_ID,
         &f.leaf.issuer_pem,
         &[b"h2", b"http/1.1"],
-        SIGNED_ORIGIN.trim_start_matches("https://"),
-        &format!("/approvals/{}", f.entry.approval_nonce),
+        browser.origin.trim_start_matches("https://"),
+        path,
     )
     .await
     .unwrap_or_else(|error| panic!("{construction}: {error}"));
@@ -2867,7 +2899,11 @@ async fn assert_busy(response: Response, route: &str) {
     assert!(!response.headers().contains_key("set-cookie"), "{route}");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"error": "store_busy", "retriable": true}),
+        json!({
+            "error": "store_busy",
+            "message": stellar_agent_approval_ui::STORE_BUSY_MESSAGE,
+            "retriable": true,
+        }),
         "{route}"
     );
 }

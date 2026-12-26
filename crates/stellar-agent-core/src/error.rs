@@ -838,9 +838,12 @@ pub enum ApprovalFailure {
     /// `"approval.presence_policy_unavailable"`.
     #[error("{}", Self::PRESENCE_POLICY_UNAVAILABLE)]
     PresencePolicyUnavailable,
-    /// The policy-state lock that the current owner-signed protected policy
-    /// load requires stays busy through the final retry. The pin
-    /// freshness check has not run, so retrying the operation can succeed.
+    /// Another request holds a lock this one needs, through the final retry.
+    ///
+    /// The lock is the policy-state lock, before the pin freshness check of
+    /// the current owner-signed protected policy, or the write lock of the
+    /// credential store, before the counter of a verified passkey is
+    /// recorded. Nothing is recorded, so a new request can succeed.
     ///
     /// # Wire code
     ///
@@ -1015,7 +1018,7 @@ impl ApprovalFailure {
         "The presence challenge is unavailable or already used; start a new approval ceremony.";
     const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed protected policy cannot be verified; restore a valid policy and start a new approval ceremony.";
     const PRESENCE_POLICY_BUSY: &'static str =
-        "The owner-signed protected policy is in use by another request; retry the request.";
+        "The owner-signed policy or the passkey records are in use by another request; try again.";
     const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.";
     const ORIGIN_SIGNED_REMOTE: &'static str =
         "The owner-signed policy serves protected consent at its approval origin; approve there.";
@@ -7322,7 +7325,7 @@ mod tests {
             (
                 ApprovalFailure::PresencePolicyBusy,
                 "approval.presence_policy_busy",
-                "The owner-signed protected policy is in use by another request; retry the request.",
+                "The owner-signed policy or the passkey records are in use by another request; try again.",
             ),
             (
                 ApprovalFailure::ListenerPolicyStale,
