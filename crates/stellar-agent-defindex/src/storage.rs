@@ -1,54 +1,9 @@
-//! DeFindex vault instance-storage read primitives.
+//! Reads the instance storage of a vault.
 //!
-//! # What this module does
-//!
-//! Provides:
-//! - [`fetch_vault_instance_storage`]: reads the vault's contract instance via
-//!   `getLedgerEntries` and refuses one that does not run the pinned code.
-//! - [`read_vault_upgradable_flag`]: finds `DataKey::Upgradable` in it.
-//! - [`read_vault_assets`]: finds the asset+strategy set in it.
-//!
-//! The storage MUST be fetched ONLY after
-//! [`crate::pins::verify_defindex_vault_wasm`] passes. That check covers the
-//! code at its own request only, so each fetched instance is checked again.
-//!
-//! # `DataKey::Upgradable` encoding
-//!
-//! `DataKey` is a `#[contracttype]` enum.
-//! The `Upgradable` variant is a unit variant.  Per the soroban-sdk-macros
-//! 22.0.3 enum derive
-//! (`https://github.com/stellar/rs-soroban-sdk/blob/v22.0.3/soroban-sdk-macros/src/derive_enum.rs`),
-//! a unit-variant `into_xdr` produces:
-//!
-//! ```text
-//! let symbol = ScSymbol(case_name.try_into()?);
-//! let val = ScVal::Symbol(symbol);
-//! (val,).try_into()?              // → ScVec([Symbol("Upgradable")])
-//! → ScVal::Vec(Some(ScVec([Symbol("Upgradable")])))
-//! ```
-//!
-//! Confirmed stable across soroban-sdk-macros 22.0.3 and 25.3.1.  The
-//! deployed DeFindex vault contracts use soroban-sdk 22.0.3.
-//!
-//! The full `getLedgerEntries` key is:
-//! ```text
-//! LedgerKey::ContractData {
-//!     contract: ScAddress::Contract(ContractId(Hash([...vault bytes...]))),
-//!     key: ScVal::LedgerKeyContractInstance,
-//!     durability: ContractDataDurability::Persistent,
-//! }
-//! ```
-//! Note: all instance-stored keys (`DataKey::Upgradable`, `RolesDataKey::*`,
-//! `DataKey::TotalAssets`, `DataKey::AssetStrategySet(i)`) are stored in the
-//! CONTRACT INSTANCE entry.  The instance entry is fetched with
-//! `LedgerKeyContractInstance` and the individual keys are found by scanning
-//! the `.storage` map of the returned `ScVal::ContractInstance`.
-//!
-//! # Fail-safe: absent = upgradable:true
-//!
-//! If the `Upgradable` key is absent from instance storage, the function
-//! returns `true`, mirroring the contract's own `.unwrap_or(true)`.
-//! Absent = upgradable = fail toward refusal.
+//! The flag, the roles and the assets all lie in the storage map of the contract
+//! instance. Its keys are variants of a `#[contracttype]` enum. The Soroban SDK
+//! encodes such a variant as a vector that holds the variant's name as a symbol,
+//! followed by its value if it has one.
 
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::{
@@ -63,25 +18,10 @@ use stellar_xdr::{
 use crate::abi::{WalletAssetStrategySet, WalletStrategy};
 use crate::pins::{DEFINDEX_VAULT_WASM_HASH, DefindexPinError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Asset count safety bound
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum number of assets a DeFindex vault may report.
-///
-/// An untrusted `TotalAssets` value of `u32::MAX` would trigger a multi-GB
-/// `Vec::with_capacity` allocation.  This constant bounds that to a realistic
-/// maximum; a vault realistically has a handful of assets.
+/// Far above the few assets of a real vault. The count comes from the endpoint,
+/// and a forged one would otherwise make the wallet allocate gigabytes.
 const MAX_VAULT_ASSETS: u32 = 16;
 
-/// Checks that `total` is within the `MAX_VAULT_ASSETS` bound.
-///
-/// Returns `Ok(())` when `total <= MAX_VAULT_ASSETS`, and
-/// `Err(VaultStorageFetchError::TooManyAssets)` otherwise.
-///
-/// # Errors
-///
-/// Returns [`VaultStorageFetchError::TooManyAssets`] when `total > MAX_VAULT_ASSETS`.
 fn check_asset_count(total: u32) -> Result<(), VaultStorageFetchError> {
     if total > MAX_VAULT_ASSETS {
         return Err(VaultStorageFetchError::TooManyAssets {
@@ -92,71 +32,58 @@ fn check_asset_count(total: u32) -> Result<(), VaultStorageFetchError> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultStorageFetchError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by vault storage read operations.
+/// Failure to read a vault. No message contains the vault's address in full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VaultStorageFetchError {
-    /// The vault address is not a valid Stellar C-strkey.
+    /// The vault address is not a `C...` address.
     #[error("invalid vault address: {reason}")]
     InvalidAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
-    /// The `getLedgerEntries` RPC call failed.
+    /// The request failed.
     #[error("RPC getLedgerEntries failed: {reason}")]
     LedgerFetchFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
-    /// The vault contract instance entry was not found on the ledger.
+    /// The ledger has no contract at this address.
     #[error("vault contract instance not found on ledger")]
     InstanceNotFound,
-    /// The instance does not run the pinned vault code.
+    /// The contract does not run the pinned vault code.
     #[error(transparent)]
     Pin(DefindexPinError),
-    /// An XDR encoding or decoding operation failed.
+    /// A value does not decode, is absent or has another type than expected.
     #[error("XDR encode/decode error: {reason}")]
     XdrError {
-        /// Non-sensitive reason.
+        /// Which value, and what is wrong with it.
         reason: String,
     },
-    /// The `TotalAssets` key is absent from instance storage (vault not initialized).
+    /// The vault stores no asset count, so it is not initialized.
     #[error("vault DataKey::TotalAssets absent from instance storage (vault not initialized)")]
     TotalAssetsAbsent,
-    /// The on-chain `TotalAssets` count exceeds the safety bound `MAX_VAULT_ASSETS`.
-    ///
-    /// A forged or corrupt `TotalAssets = u32::MAX` would otherwise trigger a
-    /// multi-GB `Vec::with_capacity` OOM.
+    /// The vault reports more assets than the wallet accepts.
     #[error(
         "vault reports {count} assets which exceeds the safety maximum of {max}; \
          refusing to allocate (possible corrupt/hostile storage)"
     )]
     TooManyAssets {
-        /// The on-chain value.
+        /// The reported number.
         count: u32,
-        /// The configured maximum (`MAX_VAULT_ASSETS`).
+        /// The accepted number.
         max: u32,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// read_vault_upgradable_flag
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads the `DataKey::Upgradable` flag from the vault's instance storage.
+/// Returns whether the vault's code can be replaced.
 ///
-/// Returns `true` when the vault is upgradable (either explicitly set or
-/// absent; the contract's `.unwrap_or(true)` means "absent = upgradable").
+/// An absent flag gives `true`, as in the vault contract itself.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError::XdrError`] when the value is not a bool.
+/// [`VaultStorageFetchError::XdrError`] when the flag is not a boolean.
 pub fn read_vault_upgradable_flag(storage_map: &ScMap) -> Result<bool, VaultStorageFetchError> {
-    // Find DataKey::Upgradable in the instance storage map.
     let upgradable_key = build_unit_variant_scval_key("Upgradable")?;
 
     for entry in storage_map.0.iter() {
@@ -173,62 +100,25 @@ pub fn read_vault_upgradable_flag(storage_map: &ScMap) -> Result<bool, VaultStor
         }
     }
 
-    // Key absent from map → upgradable:true (fail-safe).
     Ok(true)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// read_vault_assets
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads the vault's asset+strategy set from contract instance storage.
+/// Reads the assets and their strategies, in the vault's order.
 ///
-/// Returns `Vec<WalletAssetStrategySet>` with `is_blend_strategy = false` on
-/// every strategy.  Blend-strategy detection (WASM-hash match) is performed
-/// by the caller after this function returns, to avoid coupling a network call
-/// to storage decoding.
-///
-/// # Algorithm
-///
-/// All assets are stored in contract **instance** storage.  The function
-/// locates `DataKey::TotalAssets` (a `ScVal::U32`) and iterates `DataKey::AssetStrategySet(i)` for each index
-/// `i` in `0..total`, decoding each value as an `AssetStrategySet` ScMap.
-///
-/// `DataKey::TotalAssets` encodes as `ScVal::Vec([Symbol("TotalAssets")])`.
-/// `DataKey::AssetStrategySet(i)` encodes as
-/// `ScVal::Vec([Symbol("AssetStrategySet"), U32(i)])` per the
-/// soroban-sdk-macros 22.0.3 1-tuple-variant enum encoding.
-///
-/// # Safety bound
-///
-/// The `TotalAssets` count is untrusted (read from a user-configured RPC server).
-/// A forged value of `u32::MAX` would trigger a multi-GB `Vec::with_capacity`
-/// allocation.  The count is checked against `MAX_VAULT_ASSETS` before
-/// allocating; values above the bound return [`VaultStorageFetchError::TooManyAssets`].
-///
-/// # `AssetStrategySet` XDR encoding
-///
-/// `AssetStrategySet` is a `#[contracttype]` struct with fields sorted
-/// alphabetically by the soroban-sdk-macros 22.0.3 struct derive:
-///
-/// ```text
-/// ScMap([
-///   { key: Symbol("address"),    val: ScVal::Address(...) },
-///   { key: Symbol("strategies"), val: ScVal::Vec([...Strategy ScMaps...]) },
-/// ])
-/// ```
-///
-/// `Strategy` likewise encodes with fields sorted alphabetically:
-/// `address`, `name`, `paused`.
+/// `is_blend_strategy` is `false` for each strategy. The caller sets it after a
+/// lookup of the strategy's code.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on missing `TotalAssets`, oversized asset
-/// count, or XDR decoding errors.
+/// - [`VaultStorageFetchError::TotalAssetsAbsent`] when the vault stores no asset
+///   count.
+/// - [`VaultStorageFetchError::TooManyAssets`] when the count is above the limit
+///   of the wallet. The check comes before the asset list is allocated, so the
+///   count cannot exhaust the memory.
+/// - [`VaultStorageFetchError::XdrError`] when an asset is absent or malformed.
 pub fn read_vault_assets(
     storage_map: &ScMap,
 ) -> Result<Vec<WalletAssetStrategySet>, VaultStorageFetchError> {
-    // ── Read TotalAssets count ───────────────────────────────────────────────
     let total_assets_key = build_unit_variant_scval_key("TotalAssets")?;
     let mut total: u32 = 0;
     let mut found_total = false;
@@ -255,9 +145,6 @@ pub fn read_vault_assets(
         return Err(VaultStorageFetchError::TotalAssetsAbsent);
     }
 
-    // ── Clamp total against DoS bound, then decode each AssetStrategySet ─────
-    // `total` is from an untrusted RPC response; u32::MAX would trigger a
-    // multi-GB Vec::with_capacity OOM before any bounds check in the loop.
     check_asset_count(total)?;
     let mut assets: Vec<WalletAssetStrategySet> = Vec::with_capacity(total as usize);
     for i in 0..total {
@@ -283,27 +170,25 @@ pub fn read_vault_assets(
     Ok(assets)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches and decodes a vault's contract-instance storage map from RPC.
+/// Fetches the instance storage of a vault from one endpoint.
 ///
-/// The storage is returned only when the entry is the one of `vault_address` and the
-/// executable of the same instance is the pinned vault Wasm.
+/// The entry must be the one of `vault_address`, and the same instance must run the
+/// pinned code. A vault that is upgraded between two reads is therefore refused.
+/// The answer is the word of one endpoint. Before the wallet relies on it, the
+/// caller compares it with the answer of a second one.
 ///
-/// An instance without a storage map yields an empty one, in which every key
-/// is absent.
+/// An instance without storage gives an empty map.
 ///
 /// # Errors
 ///
-/// - [`VaultStorageFetchError::InvalidAddress`]: `vault_address` is not a C-strkey.
-/// - [`VaultStorageFetchError::LedgerFetchFailed`]: the request fails.
-/// - [`VaultStorageFetchError::InstanceNotFound`]: the endpoint returns no entry
-///   under the requested key.
-/// - [`VaultStorageFetchError::XdrError`]: the entry does not decode, belongs to
-///   another key, or holds no contract instance.
-/// - [`VaultStorageFetchError::Pin`]: the instance runs other code.
+/// - [`VaultStorageFetchError::Pin`] when the vault runs other code.
+/// - [`VaultStorageFetchError::InstanceNotFound`] when the endpoint returns no entry
+///   for the vault.
+/// - [`VaultStorageFetchError::XdrError`] when the entry does not decode, belongs to
+///   another contract, or holds no contract instance.
+/// - [`VaultStorageFetchError::InvalidAddress`] or
+///   [`VaultStorageFetchError::LedgerFetchFailed`] when the address is invalid or
+///   the request fails.
 pub async fn fetch_vault_instance_storage(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
@@ -364,50 +249,20 @@ fn fixed_scval_vec(items: Vec<ScVal>) -> ScVal {
     ScVal::Vec(Some(ScVec(vec_m)))
 }
 
-/// Builds the `ScVal::Vec([Symbol(variant_name)])` key for any unit variant
-/// of a `#[contracttype]` enum stored in instance storage.
+/// Builds the storage key of an enum variant without a value.
 ///
 /// # Errors
 ///
-/// Returns `VaultStorageFetchError::XdrError` if `variant_name` exceeds
-/// the `ScSymbol` 32-byte limit.
+/// [`VaultStorageFetchError::XdrError`] when the name is longer than 32 bytes.
 pub fn build_unit_variant_scval_key(variant_name: &str) -> Result<ScVal, VaultStorageFetchError> {
     let sym = build_sym_scval(variant_name)?;
     Ok(fixed_scval_vec(vec![sym]))
 }
 
-/// Builds the `ScVal::Vec([Symbol("AssetStrategySet"), U32(index)])` key for
-/// the `DataKey::AssetStrategySet(u32)` 1-tuple variant.
-///
-/// Per the soroban-sdk-macros 22.0.3 enum derive, a 1-tuple variant encodes
-/// as `ScVec([Symbol(name), value])` → `ScVal::Vec(...)`.
-/// The `u32` field encodes as `ScVal::U32(index)`.
 fn build_asset_strategy_set_key(index: u32) -> ScVal {
     fixed_scval_vec(vec![fixed_sym_scval("AssetStrategySet"), ScVal::U32(index)])
 }
 
-/// Decodes an `AssetStrategySet` ScMap value from instance storage into
-/// `WalletAssetStrategySet`.
-///
-/// # `AssetStrategySet` XDR layout (alphabetically sorted by field name)
-///
-/// ```text
-/// ScMap([
-///   { key: Symbol("address"),    val: ScVal::Address(...) },
-///   { key: Symbol("strategies"), val: ScVal::Vec([...]) },
-/// ])
-/// ```
-///
-/// Per the soroban-sdk-macros 22.0.3 struct derive, fields in a
-/// `#[contracttype]` struct are sorted alphabetically on encode/decode.
-///
-/// All `WalletStrategy` entries have `is_blend_strategy = false`.
-/// The caller sets this field via WASM-hash lookup after this function returns.
-///
-/// # Errors
-///
-/// Returns `VaultStorageFetchError::XdrError` when the ScVal does not match
-/// the expected `AssetStrategySet` layout.
 fn decode_asset_strategy_set_scval(
     val: &ScVal,
 ) -> Result<WalletAssetStrategySet, VaultStorageFetchError> {
@@ -425,7 +280,6 @@ fn decode_asset_strategy_set_scval(
 
     let address = find_address_in_scmap(map, "address")?;
 
-    // Decode strategies: Vec<Strategy>
     let strategies_key = fixed_sym_scval("strategies");
     let strategies_val = map.0.iter().find(|e| e.key == strategies_key);
     let strategies_val = strategies_val.ok_or_else(|| VaultStorageFetchError::XdrError {
@@ -435,7 +289,6 @@ fn decode_asset_strategy_set_scval(
     let strategy_vec = match &strategies_val.val {
         ScVal::Vec(Some(v)) => v,
         ScVal::Vec(None) => {
-            // Empty strategies vector.
             return Ok(WalletAssetStrategySet {
                 address,
                 strategies: Vec::new(),
@@ -460,21 +313,6 @@ fn decode_asset_strategy_set_scval(
     })
 }
 
-/// Decodes a single `Strategy` ScMap entry.
-///
-/// # `Strategy` XDR layout (alphabetically sorted)
-///
-/// ```text
-/// ScMap([
-///   { key: Symbol("address"), val: ScVal::Address(...) },
-///   { key: Symbol("name"),    val: ScVal::String("...") },
-///   { key: Symbol("paused"),  val: ScVal::Bool(b) },
-/// ])
-/// ```
-///
-/// # Errors
-///
-/// Returns `VaultStorageFetchError::XdrError` on layout mismatch.
 fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetchError> {
     let map = match val {
         ScVal::Map(Some(m)) => m,
@@ -490,7 +328,6 @@ fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetc
 
     let address = find_address_in_scmap(map, "address")?;
 
-    // Validate name type: Soroban String encodes as ScVal::String.
     let name_key = fixed_sym_scval("name");
     let name_entry = map.0.iter().find(|e| e.key == name_key);
     if let Some(other) = name_entry
@@ -505,7 +342,6 @@ fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetc
         });
     }
 
-    // Validate paused type: bool. Absent means not paused (strategy is active).
     let paused_key = fixed_sym_scval("paused");
     let paused_entry = map.0.iter().find(|e| e.key == paused_key);
     if let Some(other) = paused_entry
@@ -526,11 +362,6 @@ fn decode_strategy_scval(val: &ScVal) -> Result<WalletStrategy, VaultStorageFetc
     })
 }
 
-/// Looks up a `ScVal::Address` by `Symbol(key_name)` in a `ScMap`.
-///
-/// # Errors
-///
-/// Returns `XdrError` when the key is absent or the value is not an address.
 fn find_address_in_scmap(
     map: &stellar_xdr::ScMap,
     key_name: &'static str,
@@ -551,7 +382,6 @@ fn find_address_in_scmap(
     }
 }
 
-/// Builds a `ScVal::Symbol(name)` for use as a ScMap key.
 fn build_sym_scval(name: &str) -> Result<ScVal, VaultStorageFetchError> {
     let sym_str: StringM<32> = name
         .try_into()
@@ -569,10 +399,6 @@ fn fixed_sym_scval(name: &'static str) -> ScVal {
     build_sym_scval(name).expect("fixed symbol fits ScSymbol")
 }
 
-/// Converts an `ScAddress` to a Stellar strkey string.
-///
-/// Used by both `storage.rs` (asset decoding) and `roles.rs` (role address
-/// decoding).
 pub(crate) fn sc_address_to_strkey(sc_addr: &ScAddress) -> Result<String, VaultStorageFetchError> {
     stellar_agent_core::sc_address::scaddress_to_strkey(sc_addr).map_err(|_| {
         VaultStorageFetchError::XdrError {
@@ -580,10 +406,6 @@ pub(crate) fn sc_address_to_strkey(sc_addr: &ScAddress) -> Result<String, VaultS
         }
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

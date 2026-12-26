@@ -1,28 +1,8 @@
-//! Channel keypair re-derivation from the pool master seed.
+//! Channel keys, derived on demand from the pool master seed.
 //!
-//! Channel secrets are NEVER persisted; they are re-derived on demand from the
-//! pool master BIP-39 seed held in the OS keyring.  This module provides both
-//! the raw derivation step and a keyring-read helper that ensures both the
-//! base64 password string and the decoded seed bytes are wrapped in `Zeroizing`
-//! so they are zeroed on drop.
-//!
-//! # Secret lifecycle
-//!
-//! 1. Load the 64-byte BIP-39 seed from the keyring via
-//!    [`load_pool_master_seed_from_keyring`] (this module) OR load manually and
-//!    pass to [`derive_channel_signer`].
-//! 2. Use the returned [`SoftwareSigningKey`] for one signing operation.
-//! 3. Drop the `SoftwareSigningKey` immediately; the `SecretBox` inside
-//!    zeroizes on drop.
-//!
-//! # Byte-layout citations
-//!
-//! The derivation path `m/44'/148'/index'` is SLIP-0010 ed25519 hardened CKD
-//! over a BIP-39 seed.  Channel indices start at 1; index 0 is reserved for
-//! the wallet's primary account.
-//!
-//! Cited from `stellar-agent-sep5` which cites SLIP-0010 §"Hardened child
-//! key derivation" + SEP-5 §"Multi-Account Hierarchy for Deterministic Wallets".
+//! Read the master seed once per batch with
+//! [`load_pool_master_seed_from_keyring`], derive each key with
+//! [`derive_channel_signer`], and drop the key as soon as it has signed.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -35,38 +15,20 @@ use zeroize::Zeroizing;
 
 use crate::error::PoolError;
 
-/// Loads the pool master 64-byte BIP-39 seed from the OS keyring, with both
-/// the base64 password string and the decoded bytes wrapped in [`Zeroizing`].
+/// Reads the 64-byte pool master seed from the OS keyring.
 ///
-/// This is the canonical keyring-read path for the pool master.  It ensures:
-///
-/// - `get_password()` result is immediately wrapped in `Zeroizing<String>` so
-///   the base64 representation is zeroed when the function returns.
-/// - The base64 decode output is wrapped in `Zeroizing<Vec<u8>>` so the
-///   intermediate byte buffer is zeroed before the caller's `[u8; 64]` copy
-///   is returned.
-/// - The error arm on decode failure carries NO secret-derived bytes.
-///
-/// The caller receives a `Zeroizing<[u8; 64]>` sized to exactly 64 bytes.
-/// The seed is read ONCE; call [`derive_channel_signer`] in a loop to derive
-/// multiple channels from the result rather than re-reading the keyring per
-/// channel, to minimise the live window.
+/// The entry holds the seed as unpadded URL-safe base64. The base64 text, the
+/// decoded bytes and the returned seed are each wiped when dropped.
 ///
 /// # Errors
 ///
-/// Returns [`PoolError::InitFailed`] if the keyring entry cannot be opened or
-/// read, or if the base64 decode fails.
-///
-/// # Panics
-///
-/// Never panics.  A decoded length other than 64 bytes returns `PoolError::InitFailed`.
+/// [`PoolError::InitFailed`] when the entry cannot be read, is not base64 or
+/// does not decode to 64 bytes. The message carries no byte of the seed.
 pub fn load_pool_master_seed_from_keyring(
     service: &str,
     account: &str,
 ) -> Result<Zeroizing<[u8; 64]>, PoolError> {
     let entry = KeyringEntry::new(service, account).map_err(|e| {
-        // PoolError::InitFailed carries the classified cause in its detail
-        // and in the debug diagnostic.
         let classified = classify_keyring_operation_error(&e, KeyringOperation::Construct, service);
         tracing::debug!(
             cause = ?classified,
@@ -77,7 +39,6 @@ pub fn load_pool_master_seed_from_keyring(
         }
     })?;
 
-    // Wrap the returned password string immediately to ensure it zeroizes on drop.
     let pw = Zeroizing::new(entry.get_password().map_err(|e| {
         let classified = classify_keyring_operation_error(&e, KeyringOperation::Read, service);
         tracing::debug!(
@@ -89,16 +50,13 @@ pub fn load_pool_master_seed_from_keyring(
         }
     })?);
 
-    // Decode into a Zeroizing<Vec<u8>> so the intermediate buffer is zeroed
-    // before we copy into the fixed-size array.
     let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(pw.as_bytes()).map_err(|_| {
         PoolError::InitFailed {
-            // Do NOT include any derived bytes in the error message.
+            // Some decoder errors contain a byte of the secret, so none is passed on.
             detail: format!("pool master seed base64-decode failed ({service}/{account})"),
         }
     })?);
 
-    // Copy into a fixed-size Zeroizing array.
     let mut seed = Zeroizing::new([0u8; 64]);
     if decoded.len() != 64 {
         return Err(PoolError::InitFailed {
@@ -113,43 +71,15 @@ pub fn load_pool_master_seed_from_keyring(
     Ok(seed)
 }
 
-/// Re-derives the channel keypair at `m/44'/148'/index'` from a 64-byte BIP-39
-/// pool master seed.
+/// Derives the signing key of one channel at `m/44'/148'/index'`.
 ///
-/// The returned [`SoftwareSigningKey`] is ready for use with
-/// `ClassicOpBuilder::build_and_sign_multi` (via `&dyn Signer`).  Drop it
-/// as soon as signing is complete.
+/// The seed is taken by value and wiped when this function returns. A caller that
+/// needs the seed again passes a copy. The wipe does not reach bytes that a move
+/// leaves on the stack.
 ///
 /// # Errors
 ///
-/// Returns [`PoolError::DeriveFailed`] if `Sep5Wallet::derive_account` fails
-/// (e.g. `index >= 2^31`).
-///
-/// # Secret discipline
-///
-/// - `seed` is consumed by value, and this function wipes its own value on
-///   return.
-/// - The intermediate `DerivedAccount` extracts its `SecretBox<[u8; 32]>` into
-///   a `Zeroizing<[u8; 32]>` for the `SoftwareSigningKey` constructor.
-/// - After this function returns, the only live copy of the secret is inside
-///   the `SoftwareSigningKey`'s `SecretBox`; it is zeroed when the key is
-///   dropped.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_pool::derive::derive_channel_signer;
-/// use zeroize::Zeroizing;
-///
-/// // In production: load from keyring.
-/// let seed = Zeroizing::new([0u8; 64]);
-/// let signer = derive_channel_signer(seed, 1).unwrap();
-/// // Use signer for one signing operation, then drop it.
-/// ```
+/// [`PoolError::DeriveFailed`] when `index` is 2^31 or more.
 #[allow(
     clippy::needless_pass_by_value,
     reason = "ownership of `seed` lets this function wipe its own value"
@@ -158,18 +88,15 @@ pub fn derive_channel_signer(
     seed: Zeroizing<[u8; 64]>,
     index: u32,
 ) -> Result<SoftwareSigningKey, PoolError> {
-    // from_bip39_seed_zeroizing consumes the Zeroizing<[u8;64]> by value so no
-    // bare [u8;64] stack temporary forms (prevents the master-seed copy escaping
-    // zeroize).  `seed` is moved into the wallet's internal Zeroizing storage;
-    // the wallet zeroizes it on drop at the end of this function.
+    // Moving the wrapper keeps the seed from passing through an unwrapped
+    // `[u8; 64]`, which nothing would wipe.
     let wallet = Sep5Wallet::from_bip39_seed_zeroizing(seed);
     let account = wallet
         .derive_account(index)
         .map_err(|_| PoolError::DeriveFailed)?;
 
-    // Copy the secret seed from the DerivedAccount's SecretBox into a zeroed
-    // Zeroizing buffer for the SoftwareSigningKey constructor. Copying from the
-    // borrowed bytes forms no bare [u8; 32] temporary outside a wrapper.
+    // Copied straight into a wiping buffer, so that no plain `[u8; 32]` with
+    // the secret forms.
     let mut raw = Zeroizing::new([0u8; 32]);
     raw.copy_from_slice(account.secret_seed().expose_secret());
 

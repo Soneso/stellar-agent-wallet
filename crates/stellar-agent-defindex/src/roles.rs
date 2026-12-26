@@ -1,38 +1,4 @@
-//! DeFindex vault role getter reads and self-managed detection.
-//!
-//! # What this module does
-//!
-//! Provides [`read_vault_roles`], which reads all four role addresses from the vault's instance storage and
-//! constructs a [`VaultRolesSnapshot`].
-//!
-//! # Role data keys
-//!
-//! `RolesDataKey` is a `#[contracttype]` enum with four unit variants
-//! defined by the DeFindex vault access module:
-//!
-//! ```text
-//! enum RolesDataKey {
-//!     EmergencyManager, // Role: 0
-//!     VaultFeeReceiver, // Role: 1
-//!     Manager,          // Role: 2
-//!     RebalanceManager, // Role: 3
-//! }
-//! ```
-//!
-//! Each variant encodes as `ScVal::Vec([Symbol("EmergencyManager")])`, etc.,
-//! per the `soroban-sdk-macros 22.0.3` unit-variant encoding (same as
-//! `DataKey::Upgradable`).
-//!
-//! All four are stored in instance storage (same as `DataKey::Upgradable`).
-//!
-//! # Self-managed detection
-//!
-//! A vault is **self-managed** when the `depositor` address (`from` arg) equals
-//! `Manager` AND neither `EmergencyManager` nor `RebalanceManager` holds a
-//! DIFFERENT address.  `VaultFeeReceiver` is disclose-only.
-//!
-//! If the vault has a third-party `EmergencyManager` or `RebalanceManager`,
-//! it is **delegated** and the wallet emits a disclosure warning.
+//! The roles of a vault, and what they mean for the user.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::scval::scval_variant_name;
@@ -40,68 +6,61 @@ use stellar_xdr::{ScMap, ScVal};
 
 use crate::storage::{VaultStorageFetchError, build_unit_variant_scval_key, sc_address_to_strkey};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultRolesSnapshot
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of the four DeFindex vault roles, read after the ordered gate passes.
+/// The holders of the four vault roles.
 ///
-/// Holds first-5-last-5 redacted versions of each role address for display,
-/// plus the raw C-strkey for self-managed comparison.
+/// Each address exists in full, for comparison, and shortened, for display.
+/// `None` means that the vault stores no such role.
 #[derive(Debug, Clone)]
 pub struct VaultRolesSnapshot {
-    /// C-strkey address of the Manager role.
+    /// Address that manages the vault.
     pub manager: Option<String>,
-    /// First-5-last-5 redacted Manager address for display.
+    /// Shortened `manager`.
     pub manager_redacted: Option<String>,
-    /// C-strkey address of the EmergencyManager role.
+    /// Address with the EmergencyManager role.
     pub emergency_manager: Option<String>,
-    /// First-5-last-5 redacted EmergencyManager address for display.
+    /// Shortened `emergency_manager`.
     pub emergency_manager_redacted: Option<String>,
-    /// C-strkey address of the RebalanceManager role.
+    /// Address with the RebalanceManager role.
     pub rebalance_manager: Option<String>,
-    /// First-5-last-5 redacted RebalanceManager address for display.
+    /// Shortened `rebalance_manager`.
     pub rebalance_manager_redacted: Option<String>,
-    /// C-strkey address of the VaultFeeReceiver role (disclose-only).
+    /// Address that receives the vault's fees. It does not affect the management
+    /// mode.
     pub vault_fee_receiver: Option<String>,
-    /// First-5-last-5 redacted VaultFeeReceiver address for display.
+    /// Shortened `vault_fee_receiver`.
     pub vault_fee_receiver_redacted: Option<String>,
 }
 
-/// Whether the vault is self-managed or has third-party role holders.
+/// Who controls a vault, seen from the user's address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultManagementMode {
-    /// The depositor is the Manager and no third-party holds EmergencyManager
-    /// or RebalanceManager.
+    /// The user is the Manager, and no other address holds the EmergencyManager
+    /// or RebalanceManager role.
     SelfManaged,
-    /// A third-party address holds EmergencyManager, RebalanceManager, or both.
+    /// The user is the Manager, but another address holds one of these roles.
     Delegated {
-        /// Whether EmergencyManager is held by a third party.
+        /// Another address is EmergencyManager.
         third_party_emergency_manager: bool,
-        /// Whether RebalanceManager is held by a third party.
+        /// Another address is RebalanceManager.
         third_party_rebalance_manager: bool,
     },
-    /// The depositor address does not match the Manager role.
+    /// The user is not the Manager.
     NotManager,
 }
 
 impl VaultRolesSnapshot {
-    /// Determines the management mode for `depositor_address`.
+    /// Returns who controls the vault, seen from `depositor_address`.
     ///
-    /// Returns [`VaultManagementMode::NotManager`] when the depositor is not
-    /// the Manager.  Returns [`VaultManagementMode::SelfManaged`] when the
-    /// depositor is the Manager and neither EmergencyManager nor
-    /// RebalanceManager is held by a different address.
+    /// An absent EmergencyManager or RebalanceManager counts as no other party.
+    /// An absent Manager gives [`VaultManagementMode::NotManager`].
     #[must_use]
     pub fn management_mode(&self, depositor_address: &str) -> VaultManagementMode {
-        // Check if depositor is Manager.
         let is_manager = self.manager.as_deref() == Some(depositor_address);
 
         if !is_manager {
             return VaultManagementMode::NotManager;
         }
 
-        // Check for third-party EmergencyManager or RebalanceManager.
         let third_party_em = self
             .emergency_manager
             .as_deref()
@@ -121,9 +80,7 @@ impl VaultRolesSnapshot {
         }
     }
 
-    /// Returns a human-readable summary of the roles snapshot.
-    ///
-    /// Uses first-5-last-5 redacted addresses so full addresses never appear.
+    /// Returns the four roles as one line, with shortened addresses.
     #[must_use]
     pub fn disclosure_summary(&self) -> String {
         format!(
@@ -142,24 +99,17 @@ impl VaultRolesSnapshot {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// read_vault_roles
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads all four vault role addresses from the vault's instance storage.
+/// Reads the four roles from the instance storage of a vault.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError::XdrError`] when a role value is not an
-/// address.
+/// [`VaultStorageFetchError::XdrError`] when a role is not an address.
 pub fn read_vault_roles(storage_map: &ScMap) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
-    // ── Extract each role from the instance storage map ──────────────────────
     let manager = extract_address_from_map(storage_map, "Manager")?;
     let emergency_manager = extract_address_from_map(storage_map, "EmergencyManager")?;
     let rebalance_manager = extract_address_from_map(storage_map, "RebalanceManager")?;
     let vault_fee_receiver = extract_address_from_map(storage_map, "VaultFeeReceiver")?;
 
-    // ── Build snapshot with redacted displays ─────────────────────────────
     Ok(VaultRolesSnapshot {
         manager_redacted: manager.as_deref().map(redact_strkey_first5_last5),
         emergency_manager_redacted: emergency_manager.as_deref().map(redact_strkey_first5_last5),
@@ -174,13 +124,6 @@ pub fn read_vault_roles(storage_map: &ScMap) -> Result<VaultRolesSnapshot, Vault
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts an `Address` ScVal from an instance storage map by unit-variant key name.
-///
-/// Returns `None` if the key is absent.
 fn extract_address_from_map(
     storage_map: &ScMap,
     variant_name: &str,
@@ -204,10 +147,6 @@ fn extract_address_from_map(
     }
     Ok(None)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

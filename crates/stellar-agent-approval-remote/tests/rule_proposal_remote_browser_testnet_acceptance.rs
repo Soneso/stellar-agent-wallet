@@ -150,7 +150,7 @@ const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const TESTNET_CHAIN_ID: &str = "stellar:testnet";
 
-/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.2;
+/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.3 and §5.1.4;
 /// IP literals are rejected by browsers. Both the bridge (plain HTTP) and the
 /// remote-approval listener (TLS) bind `127.0.0.1`, which resolves from
 /// `localhost` on any standard host — the SAME virtual authenticator serves

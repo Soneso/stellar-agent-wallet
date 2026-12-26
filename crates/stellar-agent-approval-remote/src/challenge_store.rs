@@ -1,65 +1,44 @@
-//! Bounded, memory-only, single-use challenge stores for the two WebAuthn
-//! ceremonies the remote-approval listener runs.
+//! Single-use challenges for the login and for each standard-testnet decision.
 //!
-//! Both stores are capped so a network-exposed, pre-authentication mint
-//! endpoint cannot be used to exhaust process memory: the 16 KiB request-body
-//! limit bounds a single request's cost, but does not bound how many
-//! outstanding challenges accumulate across many requests. Neither store is
-//! ever persisted to disk, so a process restart invalidates every outstanding
-//! challenge and an in-flight ceremony restarts.
+//! Both stores live in memory, so a restart invalidates every outstanding challenge.
+//! The request-body limit bounds the cost of one request, but not how many challenges accumulate.
+//! Each store therefore has a cap of its own.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore as _};
 
-/// Hard cap on outstanding login challenges (pre-authentication, so this
-/// bounds the network-exposed mint endpoint's memory cost). When full, minting
-/// a new login challenge fails closed. The pre-auth path has no session
-/// context to evict by, so a flood of mint requests cannot evict a
-/// legitimate operator's in-flight challenge.
+/// A full store refuses a new login challenge. Evicting the oldest instead would let an
+/// unauthenticated flood cancel the operator's login.
 const LOGIN_CHALLENGE_STORE_CAP: usize = 256;
 
-/// Hard cap on outstanding per-action challenges. These are minted only after
-/// a successful login (session-scoped), so when full the oldest entry is
-/// evicted rather than failing closed, so an already-authenticated session
-/// is not locked out by its own past activity.
+/// A full store evicts the oldest. Only a session creates decision challenges, so refusing
+/// would lock the operator out through their own activity.
 const ACTION_CHALLENGE_STORE_CAP: usize = 256;
 
-/// Time-to-live for a minted challenge before it is treated as expired.
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 
-/// One outstanding login challenge: the 32 random bytes handed to the
-/// browser as the WebAuthn `challenge`, plus its mint time.
 struct LoginChallengeEntry {
     challenge: [u8; 32],
     minted_at: Instant,
 }
 
-/// Memory-only, single-use, capped store of outstanding login challenges.
-///
-/// # Fail-closed capacity
-///
-/// [`Self::mint`] returns `None` when the store is already at
-/// [`LOGIN_CHALLENGE_STORE_CAP`] non-expired entries, because the
-/// pre-authentication mint endpoint is network-exposed.
 #[derive(Default)]
 pub(super) struct LoginChallengeStore {
     entries: VecDeque<LoginChallengeEntry>,
 }
 
 impl LoginChallengeStore {
-    /// Constructs an empty store.
     #[must_use]
     pub(super) fn new() -> Self {
         Self::default()
     }
 
-    /// Prunes expired entries, then mints and stores a fresh 32-byte
-    /// challenge, returning it.
+    /// Creates and stores a random challenge.
     ///
-    /// Returns `None` if the store is at capacity after pruning; the caller
-    /// then rejects the mint request (fail closed).
+    /// Returns `None` when the store is full; the caller then refuses the request.
+    /// It panics when the operating system supplies no randomness.
     pub(super) fn mint(&mut self) -> Option<[u8; 32]> {
         self.mint_at(Instant::now())
     }
@@ -78,11 +57,9 @@ impl LoginChallengeStore {
         Some(challenge)
     }
 
-    /// Consumes (removes) `challenge` if it is present and not expired.
+    /// Removes `challenge` and returns whether it was outstanding and unexpired.
     ///
-    /// Returns `true` iff the challenge was found and unexpired. This is
-    /// the single-use check: a second call with the same bytes always
-    /// returns `false`.
+    /// A second call with the same bytes returns `false`, so the caller refuses a replayed login.
     pub(super) fn consume(&mut self, challenge: &[u8; 32]) -> bool {
         self.consume_at(challenge, Instant::now())
     }
@@ -97,16 +74,12 @@ impl LoginChallengeStore {
         }
     }
 
-    /// Removes entries older than [`CHALLENGE_TTL`].
     fn prune_at(&mut self, now: Instant) {
         self.entries
             .retain(|e| now.duration_since(e.minted_at) < CHALLENGE_TTL);
     }
 }
 
-/// One outstanding per-action challenge: the full derived 32-byte challenge,
-/// the approval nonce it is bound to (for a defense-in-depth cross-check at
-/// consume time), the view digest it was minted over, and its mint time.
 struct ActionChallengeEntry {
     challenge: [u8; 32],
     approval_nonce: String,
@@ -114,50 +87,25 @@ struct ActionChallengeEntry {
     minted_at: Instant,
 }
 
-/// What consuming a per-action challenge yields: the view digest of the
-/// page that requested it, which an approve compares with the entry it
-/// attests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ConsumedActionChallenge {
-    /// The view digest the challenge was minted over; `None` for a challenge
-    /// minted without one, which can reject but not approve.
+    /// The view digest the challenge covers. A challenge with `None` can reject but not approve.
     pub(super) shown_view_digest: Option<[u8; 32]>,
 }
 
-/// Memory-only, single-use, capped store of outstanding per-action approve/
-/// reject challenges.
-///
-/// Each entry binds `challenge = SHA-256(rand32 || view_digest ||
-/// approval_nonce)` (computed by the caller with
-/// [`derive_action_challenge`]; this store only holds the result plus its
-/// own bookkeeping) to the specific approval nonce it was minted for and to
-/// the view digest it was derived from. [`Self::consume`] requires the
-/// caller to also pass the nonce it expects, so a challenge minted for
-/// entry A is consumed only under entry A's nonce, and returns the view
-/// digest, so the passkey assertion over the challenge fixes the digest the
-/// decision compares.
-///
-/// # Bounded capacity
-///
-/// Session-scoped (minted only after login), so [`Self::mint`] evicts the
-/// oldest entry when at [`ACTION_CHALLENGE_STORE_CAP`] rather than failing
-/// closed, and an authenticated operator's own activity does not lock them
-/// out.
 #[derive(Default)]
 pub(super) struct ActionChallengeStore {
     entries: VecDeque<ActionChallengeEntry>,
 }
 
 impl ActionChallengeStore {
-    /// Constructs an empty store.
     #[must_use]
     pub(super) fn new() -> Self {
         Self::default()
     }
 
-    /// Prunes expired entries, evicts the oldest if at capacity, then stores
-    /// `challenge` bound to `approval_nonce` and to the view digest it was
-    /// derived from (`None` for a challenge derived without one).
+    /// `shown_view_digest` must be the digest that [`derive_action_challenge`] hashed, or `None`
+    /// when it hashed zeros.
     pub(super) fn mint(
         &mut self,
         challenge: [u8; 32],
@@ -186,14 +134,10 @@ impl ActionChallengeStore {
         });
     }
 
-    /// Consumes (removes) the entry matching BOTH `challenge` and
-    /// `approval_nonce`, if present and unexpired, and returns the view
-    /// digest it was minted over.
+    /// Removes the challenge of `approval_nonce` and returns the view digest it covers.
     ///
-    /// Returns `None` iff no such entry existed. A challenge minted for a
-    /// different nonce than the one presented here never matches, whatever
-    /// its 32 bytes, so the cross-entry binding does not rest on the bytes
-    /// being unique.
+    /// Returns `None` when it is unknown, expired, already consumed or stored for another entry.
+    /// The caller then refuses the decision, so a challenge of one entry never decides another.
     pub(super) fn consume(
         &mut self,
         challenge: &[u8; 32],
@@ -220,7 +164,6 @@ impl ActionChallengeStore {
             })
     }
 
-    /// Removes entries older than [`CHALLENGE_TTL`].
     fn prune_at(&mut self, now: Instant) {
         self.entries
             .retain(|e| now.duration_since(e.minted_at) < CHALLENGE_TTL);
@@ -233,13 +176,11 @@ impl ActionChallengeStore {
     }
 }
 
-/// Derives the per-action challenge: `SHA-256(rand32 || view_digest ||
-/// approval_nonce)`.
+/// The challenge of one decision: `SHA-256(rand32 || view_digest || approval_nonce)`.
 ///
-/// `view_digest` is the view digest the requesting page rendered, after the
-/// caller checked that it is the digest of the current entry, or 32 zero
-/// bytes for a challenge minted without one. A passkey assertion over the
-/// challenge therefore commits to the terms the page showed.
+/// The passkey signs the challenge, so the assertion commits to the entry and to `view_digest`.
+/// The caller first checks that `view_digest` is that of the current entry, or passes 32 zero bytes
+/// for a decision without one.
 #[must_use]
 pub(super) fn derive_action_challenge(
     rand32: &[u8; 32],
@@ -254,8 +195,7 @@ pub(super) fn derive_action_challenge(
     hasher.finalize().into()
 }
 
-/// Generates a fresh 32-byte random value for [`derive_action_challenge`]'s
-/// `rand32` input.
+/// Panics when the operating system supplies no randomness.
 #[must_use]
 pub(super) fn random_32() -> [u8; 32] {
     let mut bytes = [0u8; 32];

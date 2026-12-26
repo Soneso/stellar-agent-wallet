@@ -1,56 +1,4 @@
-//! Wallet-authored DeFindex vault ABI types.
-//!
-//! # ABI provenance
-//!
-//! All type names and field orderings are derived from the canonical DeFindex
-//! vault interface at
-//! `vault/src/interface.rs` (GPL-3.0, interface-bind only).
-//!
-//! ## `deposit` signature
-//!
-//! ```text
-//! fn deposit(
-//!     e: Env,
-//!     amounts_desired: Vec<i128>,
-//!     amounts_min: Vec<i128>,
-//!     from: Address,
-//!     invest: bool,
-//! ) -> Result<(Vec<i128>, i128, Option<Vec<Option<AssetInvestmentAllocation>>>), ContractError>
-//! ```
-//!
-//! Source: the DeFindex vault `interface.rs` `deposit` declaration.
-//!
-//! ## `withdraw` signature
-//!
-//! ```text
-//! fn withdraw(
-//!     e: Env,
-//!     df_amount: i128,       // trait: df_amount; impl: withdraw_shares
-//!     min_amounts_out: Vec<i128>,
-//!     from: Address,
-//! ) -> Result<Vec<i128>, ContractError>
-//! ```
-//!
-//! Source: the DeFindex vault `interface.rs` `withdraw` declaration (trait) and
-//! the `lib.rs` implementation (parameter name `withdraw_shares`). The
-//! POSITIONAL order is what matters for ScVal arg vector construction, not the
-//! parameter name difference between trait and impl.
-//!
-//! ## `AssetStrategySet` model
-//!
-//! ```text
-//! struct AssetStrategySet { address: Address, strategies: Vec<Strategy> }
-//! struct Strategy { address: Address, name: String, paused: bool }
-//! ```
-//!
-//! Source: the DeFindex `common/src/models.rs` model definitions.
-//!
-//! # `min_out` required field
-//!
-//! The `min_amounts_out` field on withdraw args (and `amounts_min` on deposit)
-//! MUST be provided by the caller. Length MUST equal the number of assets
-//! in the vault (PIN-VERIFIED on-chain count). Absence or length mismatch is
-//! a structural pre-sign refuse; the wallet NEVER defaults to zero slippage.
+//! Arguments of the vault calls and their checks.
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::policy::v1::ValueLeg;
@@ -60,183 +8,121 @@ use crate::inspection::VaultInspection;
 use crate::preview::VaultOperationPreview;
 use crate::value::{vault_deposit_value_legs, vault_withdraw_value_leg};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultCall
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What a vault deposit and a vault withdrawal do differently on the path they
-/// share: the CLI pipeline, the MCP pipeline, the inspection and the submission.
+/// What a deposit and a withdrawal do differently on the path that they share:
+/// the CLI, the MCP server, the inspection and the submission.
 pub trait VaultCall: std::any::Any + Send + Sync {
-    /// The tool name the policy gate, the audit context and the submission
-    /// record carry.
+    /// Tool name in the policy gate, the audit log and the submission record.
     const TOOL: &'static str;
-    /// The verb the CLI policy gate and submission record carry.
+    /// Verb in the policy gate and the submission record of the CLI.
     const VERB: &'static str;
-    /// The `action` of the success data, the logs and the refusal texts.
+    /// Name of the operation in results, logs and refusals.
     const ACTION: &'static str;
-    /// Whether [`Self::value_legs`] names the vault's assets, which only an
-    /// inspection knows.
+    /// Whether [`Self::value_legs`] needs the vault's assets, which only an
+    /// inspection gives.
     const LEGS_NAME_ASSETS: bool;
 
-    /// C-strkey address of the vault contract.
+    /// `C...` address of the vault.
     fn vault_address(&self) -> &str;
 
-    /// C-strkey address of the smart account that calls the vault.
+    /// `C...` address of the smart account that calls the vault.
     fn source_address(&self) -> &str;
 
-    /// Whether the caller accepts an upgradable vault it does not manage.
+    /// Whether the user accepts an upgradable vault that they do not manage.
     fn override_upgradable(&self) -> bool;
 
-    /// Validates the structural constraints the arguments satisfy without the
-    /// vault's asset count.
+    /// Checks the arguments without knowledge of the vault.
     ///
     /// # Errors
     ///
-    /// Returns [`VaultAbiError`] when a constraint is violated.
+    /// [`VaultAbiError`] names the rule that the arguments break.
     fn validate_structure(&self) -> Result<(), VaultAbiError>;
 
-    /// Validates the lengths of the amount vectors against the PIN-VERIFIED
-    /// on-chain vault asset count.
+    /// Checks that the call holds one amount for each asset of the vault.
+    ///
+    /// The count must come from a vault that runs the pinned code.
     ///
     /// # Errors
     ///
-    /// Returns [`VaultAbiError`] when a length differs from
-    /// `expected_asset_count`.
+    /// [`VaultAbiError`] when a list has another length.
     fn validate_against_asset_count(
         &self,
         expected_asset_count: usize,
     ) -> Result<(), VaultAbiError>;
 
-    /// The value legs the policy gate sizes, from the arguments the adapter
-    /// submits and the inspected `assets`.
+    /// Returns the value that the policy gate judges. `assets` comes from the
+    /// inspection.
     fn value_legs(&self, assets: &[WalletAssetStrategySet]) -> Vec<ValueLeg>;
 
-    /// The preview of the call against the inspected vault.
+    /// Returns the preview of the call for the inspected vault.
     fn preview(&self, chain_id: &str, inspection: &VaultInspection) -> VaultOperationPreview;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultDepositArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed arguments for the DeFindex vault `deposit` function.
-///
-/// Corresponds to `VaultTrait::deposit` in the DeFindex vault `interface.rs`.
-///
-/// # Field order (positional ScVal encoding)
-///
-/// The `InvokeContractArgs.args` vector is positional (NOT sorted).
-/// Deposit call argument order:
-///   1. `amounts_desired: Vec<i128>`
-///   2. `amounts_min: Vec<i128>`
-///   3. `from: Address`
-///   4. `invest: bool`
-///
-/// The `Env` parameter is implicit and not encoded in the call args.
-///
-/// # `amounts_min` required
-///
-/// Length MUST equal the number of assets in the vault.  The wallet refuses
-/// to sign if this constraint is violated.
+/// Arguments of a deposit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultDepositArgs {
-    /// C-strkey address of the vault contract.
+    /// `C...` address of the vault.
     pub vault_address: String,
-    /// Desired deposit amounts, one per vault asset, in asset-native units.
-    /// Index order matches `get_assets()` asset order.
+    /// Amount to deposit of each asset, in base units of that asset and in the
+    /// vault's order. No more than this leaves the wallet.
     pub amounts_desired: Vec<i128>,
-    /// Minimum accepted deposit amounts (slippage floor), one per vault asset.
-    /// REQUIRED; must have same length as `amounts_desired`.
+    /// Least amount of each asset that the vault must take, in the same order.
+    ///
+    /// The caller must give it. A missing list does not parse, and the wallet fills
+    /// in no zero. An explicit zero is accepted and gives no protection.
     pub amounts_min: Vec<i128>,
-    /// Depositing account address (smart-account C-strkey).
+    /// `C...` address of the smart account that deposits.
     pub from_address: String,
-    /// Whether to immediately invest the deposited funds into strategies.
+    /// Whether the vault invests the funds at once.
     pub invest: bool,
-    /// Whether to allow proceeding when the vault is marked upgradable:true
-    /// (posture override; off by default).
+    /// Accepts an upgradable vault that `from_address` does not manage alone.
     #[serde(default)]
     pub override_upgradable: bool,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultWithdrawArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed arguments for the DeFindex vault `withdraw` function.
-///
-/// Corresponds to `VaultTrait::withdraw` in the DeFindex vault `interface.rs`
-/// (trait uses `df_amount`; the implementation uses `withdraw_shares`).
-///
-/// # Field order (positional ScVal encoding)
-///
-/// The `InvokeContractArgs.args` vector is positional (NOT sorted).
-/// Withdraw call argument order:
-///   1. `df_amount (withdraw_shares): i128`
-///   2. `min_amounts_out: Vec<i128>`
-///   3. `from: Address`
-///
-/// The `Env` parameter is implicit and not encoded in the call args.
-///
-/// # `min_amounts_out` required
-///
-/// Length MUST equal the number of assets in the vault.  The wallet refuses
-/// to sign if this constraint is violated.
+/// Arguments of a withdrawal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultWithdrawArgs {
-    /// C-strkey address of the vault contract.
+    /// `C...` address of the vault.
     pub vault_address: String,
-    /// Number of vault shares (dfTokens) to burn and redeem.
-    /// Named `df_amount` in the trait, `withdraw_shares` in the impl.
+    /// Number of vault shares to redeem.
     pub withdraw_shares: i128,
-    /// Minimum accepted out-amounts, one per vault asset.
-    /// REQUIRED; must have same length as the vault's asset count.
+    /// Least amount of each asset to receive, in base units of that asset and in
+    /// the vault's order. The rule of [`VaultDepositArgs::amounts_min`] applies.
     pub min_amounts_out: Vec<i128>,
-    /// Withdrawing account address (smart-account C-strkey).
+    /// `C...` address of the smart account that withdraws.
     pub from_address: String,
-    /// Whether to allow proceeding when the vault is marked upgradable:true
-    /// (posture override; off by default).
+    /// Accepts an upgradable vault that `from_address` does not manage alone.
     #[serde(default)]
     pub override_upgradable: bool,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletAssetStrategy / WalletAssetStrategySet
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wallet-side representation of a single vault strategy entry.
-///
-/// Mirrors `common::models::Strategy` from the DeFindex `common/src/models.rs`.
-/// Used in the typed preview display.
+/// A strategy that invests an asset of the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletStrategy {
-    /// C-strkey address of the strategy contract.
+    /// Address of the strategy.
     pub address: String,
-    /// Whether this strategy was detected as a Blend strategy via WASM-hash match.
+    /// Whether the strategy runs the pinned Blend code. Only
+    /// [`crate::inspection::inspect_vault`] determines it.
+    ///
+    /// `false` is no proof of other code: the lookup can also have failed, or the
+    /// two endpoints disagreed. Do not use it to clear a strategy.
     pub is_blend_strategy: bool,
 }
 
-/// Wallet-side representation of a vault asset + strategy set entry.
-///
-/// Mirrors `common::models::AssetStrategySet` from the DeFindex
-/// `common/src/models.rs`.
+/// An asset of the vault and its strategies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletAssetStrategySet {
-    /// C-strkey address of the asset contract (Stellar Asset Contract).
+    /// Address of the asset's token contract.
     pub address: String,
-    /// Strategies managing this asset.
+    /// Strategies that invest the asset.
     pub strategies: Vec<WalletStrategy>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultAbiError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned when validating vault ABI types.
+/// Refusal of the arguments of a vault call.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum VaultAbiError {
-    /// `amounts_min` length does not match `amounts_desired` length on a
-    /// pure structural check (before on-chain asset count is known).
+    /// The two lists of a deposit differ in length.
     #[error(
         "deposit: amounts_min length {amounts_min_len} != amounts_desired length {amounts_desired_len} (structural refuse)"
     )]
@@ -247,10 +133,7 @@ pub enum VaultAbiError {
         amounts_min_len: usize,
     },
 
-    /// `amounts_desired` or `amounts_min` length does not match the
-    /// PIN-VERIFIED on-chain vault asset count.
-    ///
-    /// Both vectors must have exactly one entry per vault asset.
+    /// A deposit does not hold one amount for each asset of the vault.
     #[error(
         "deposit: amounts_desired length {amounts_desired_len} or amounts_min length \
          {amounts_min_len} != expected vault asset count {expected_asset_count} (structural refuse)"
@@ -260,40 +143,39 @@ pub enum VaultAbiError {
         amounts_desired_len: usize,
         /// Length of `amounts_min`.
         amounts_min_len: usize,
-        /// PIN-VERIFIED on-chain vault asset count.
+        /// Number of assets of the vault.
         expected_asset_count: usize,
     },
 
-    /// `min_amounts_out` length does not match expected vault asset count.
+    /// A withdrawal does not hold one minimum for each asset of the vault.
     #[error(
         "withdraw: min_amounts_out length {actual_len} != vault asset count {expected_len} (structural refuse)"
     )]
     WithdrawMinLengthMismatch {
-        /// Expected length (vault asset count from on-chain).
+        /// Number of assets of the vault.
         expected_len: usize,
-        /// Actual length provided by caller.
+        /// Length of `min_amounts_out`.
         actual_len: usize,
     },
 
-    /// `amounts_desired` or `amounts_min` is empty.
+    /// A deposit holds no amount.
     #[error("deposit: amounts_desired must not be empty")]
     DepositAmountsEmpty,
 
-    /// An entry of `amounts_desired` is negative, or all of them are zero. A zero
-    /// beside a positive amount is valid; the vault decides about it.
+    /// An entry of `amounts_desired` is negative, or all are zero. A zero next to
+    /// a positive amount is valid.
     #[error("deposit: amounts_desired must hold a positive amount and no negative one")]
     DepositAmountsNotPositive,
 
-    /// An entry of `amounts_min` or `min_amounts_out` is negative. A zero floor
-    /// is valid and gives no slippage protection.
+    /// A minimum amount is negative.
     #[error("the minimum amounts must not be negative")]
     NegativeFloor,
 
-    /// `withdraw_shares` is zero or negative.
+    /// The number of shares is not positive.
     #[error("withdraw: withdraw_shares must be positive")]
     WithdrawSharesNotPositive,
 
-    /// `min_amounts_out` is empty.
+    /// A withdrawal holds no minimum.
     #[error("withdraw: min_amounts_out must not be empty")]
     WithdrawMinAmountsEmpty,
 }
@@ -323,8 +205,6 @@ impl VaultCall for VaultDepositArgs {
         self.override_upgradable
     }
 
-    /// One leg per asset, zipping the asset addresses 1:1 against the
-    /// `amounts_desired` the adapter submits.
     fn value_legs(&self, assets: &[WalletAssetStrategySet]) -> Vec<ValueLeg> {
         let asset_addresses: Vec<String> = assets.iter().map(|a| a.address.clone()).collect();
         vault_deposit_value_legs(&self.amounts_desired, &asset_addresses, &self.vault_address)
@@ -433,10 +313,6 @@ impl VaultCall for VaultWithdrawArgs {
         Ok(())
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

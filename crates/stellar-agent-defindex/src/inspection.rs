@@ -1,17 +1,9 @@
-//! The one inspection of a vault: code hash, upgradable flag, roles, assets.
+//! Reads a vault: its code, its upgradable flag, its roles and its assets.
 //!
-//! The callers of the `vault` verb run [`inspect_vault`] as the first inspection.
-//! It supplies the preview and the assets that the policy sizes for a deposit; the
-//! policy of a withdrawal sees only the shares.
-//! [`crate::adapter::DefindexVaultAdapter`] reads the vault again before it signs,
-//! because the vault's manager can change the vault between the two.
-//!
-//! One `getLedgerEntries` request returns the contract instance, so the flag,
-//! the roles and the assets of one answer come from one ledger. Both endpoints
-//! answer it, and both must report the same flag, roles, assets and strategies.
-//! The code hash does not cover these values, because the instance storage is not
-//! part of it. Each answer also names the code of the vault at its ledger, and only
-//! an answer that names the pinned code gives values.
+//! One request returns the whole contract instance, so the values of one answer
+//! come from one ledger. The code hash does not cover these values. They count
+//! only when the same answer names the pinned code. With a secondary endpoint,
+//! both must report the same values.
 
 use std::time::Duration;
 
@@ -31,34 +23,31 @@ use crate::storage::{
 };
 use stellar_agent_defi::adapter::phase_timeout;
 
-/// The wire code of [`VaultInspectionError::Divergent`], the same at the preview
-/// and before the signature.
+/// Stable code of [`VaultInspectionError::Divergent`].
 pub const DIVERGENCE_CODE: &str = "vault.rpc_divergence";
 
-/// What one inspection read from a vault that runs the pinned code.
+/// The values of a vault that runs the pinned code.
 #[derive(Debug, Clone)]
 pub struct VaultInspection {
-    /// The upgradable flag. An absent flag reads as `true`.
+    /// Whether the code can be replaced. An absent flag reads as `true`.
     pub is_upgradable: bool,
-    /// The four role addresses.
+    /// The holders of the four roles.
     pub roles: VaultRolesSnapshot,
-    /// The management mode of the call's source address under `roles`.
+    /// What the roles mean for the source address of the call.
     pub management_mode: VaultManagementMode,
-    /// The assets with their strategies, in the vault's order. Their count
-    /// matches the call's amounts.
+    /// The assets with their strategies, in the vault's order.
     pub assets: Vec<WalletAssetStrategySet>,
 }
 
 impl VaultInspection {
-    /// Refuses a vault that `call` may not enter while it is upgradable.
+    /// Applies the rule for upgradable vaults for the caller of the adapter.
     ///
-    /// The callers run it after the policy gate. It logs nothing: the submission
-    /// evaluates the vault it signs for and logs an accepted override there, once
-    /// per call.
+    /// Run it after the policy gate. It logs no accepted override, because the
+    /// submission does that for the vault it signs for.
     ///
     /// # Errors
     ///
-    /// Returns [`UpgradableDenialReason`] as [`UpgradableEvalExt::evaluate`] does.
+    /// The refusal of [`UpgradableEvalExt::evaluate`].
     pub fn refuse_upgradable<C: VaultCall>(&self, call: &C) -> Result<(), UpgradableDenialReason> {
         if call.override_upgradable() {
             return Ok(());
@@ -67,33 +56,33 @@ impl VaultInspection {
     }
 }
 
-/// The step an inspection failed at.
+/// The step at which an inspection failed.
 #[derive(Debug, thiserror::Error)]
 pub enum VaultInspectionError {
-    /// The context names no chain, or one this wallet does not know.
+    /// The context names no chain, or one that this wallet does not know.
     #[error(
         "chain_id must be stellar:testnet or stellar:mainnet; choose a profile of one of \
          these networks."
     )]
     UnknownChain,
-    /// The code hash is not the pinned one, or could not be read.
+    /// The vault does not run the pinned code, or its code could not be read.
     #[error("vault WASM pin-verify failed: {0}")]
     Pin(DefindexPinError),
     /// The contract instance could not be read, or its flag is malformed.
     #[error("vault upgradable-flag read failed: {0}")]
     UpgradableFlag(VaultStorageFetchError),
-    /// A role value is malformed.
+    /// A role is malformed.
     #[error("vault roles read failed: {0}")]
     Roles(VaultStorageFetchError),
-    /// The asset set is absent or malformed, or the time ended during the lookup
-    /// of a strategy.
+    /// The assets are absent or malformed, or the time ran out while a strategy
+    /// was looked up.
     #[error("vault assets read failed: {0}")]
     Assets(VaultStorageFetchError),
-    /// The endpoints reported different values twice, one ledger apart. The text
-    /// names the values that differ and gives the answer of neither endpoint.
+    /// The endpoints disagreed in both tries, with an estimated ledger interval
+    /// between them. The text names the values that differ and gives neither answer.
     #[error("the two RPC endpoints disagree on this vault: {0}")]
     Divergent(String),
-    /// The call's amounts do not match the vault's asset count.
+    /// The call does not hold one amount for each asset.
     #[error("amounts length mismatch: {0}")]
     AssetCount(VaultAbiError),
 }
@@ -117,18 +106,18 @@ impl From<VaultInspectionError> for DefiAdapterError {
     }
 }
 
-/// Inspects the vault of `call` for the caller's checks and the preview.
+/// Inspects the vault of `call` for the policy gate and the preview.
 ///
-/// The timeout of `ctx` bounds the whole sequence of requests. Each strategy is
-/// compared with the pinned Blend hash of the chain in `ctx`. A strategy whose lookup fails counts as no
-/// Blend strategy. When the timeout elapses during a lookup, the inspection fails
-/// with [`VaultInspectionError::Assets`], so the preview hides no strategy.
+/// The time limit of `ctx` covers all requests together. A strategy whose lookup
+/// fails, or on which the endpoints disagree, counts as no Blend strategy. See
+/// [`crate::abi::WalletStrategy::is_blend_strategy`]. If the time runs out instead,
+/// the whole inspection fails.
 ///
 /// # Errors
 ///
 /// [`VaultInspectionError::UnknownChain`] before any request when `ctx` names no
-/// chain or an unknown one, otherwise [`VaultInspectionError`] for the first step
-/// that fails.
+/// chain or an unknown one. Otherwise the [`VaultInspectionError`] of the first
+/// step that fails.
 pub async fn inspect_vault<C: VaultCall>(
     call: &C,
     ctx: &DefiAdapterCtx<'_>,
@@ -161,12 +150,11 @@ pub async fn inspect_vault<C: VaultCall>(
     Ok(inspection)
 }
 
-/// Confirms the vault's code hash, then reads its flag, roles and assets.
+/// Checks the vault's code, then reads its flag, roles and assets.
 ///
-/// No storage value is read before the code hash matches the pin. The vault can be
-/// upgraded after that request, so each answer that gives values must name the pinned
-/// code too. The amounts of the call are compared with the asset count last, so a
-/// count that only one endpoint reports is a disagreement.
+/// The asset count is compared with the call last. With two endpoints, persistently
+/// different valid counts produce a disagreement, not a mistake of the user. Both
+/// answers must decode for that. Otherwise the read itself fails.
 pub(crate) async fn read_vault<C: VaultCall>(
     call: &C,
     ctx: &DefiAdapterCtx<'_>,
@@ -201,8 +189,8 @@ pub(crate) async fn read_vault<C: VaultCall>(
 /// Reads the instance from both endpoints and returns what they agree on.
 ///
 /// Honest endpoints can stand at different ledgers, so a disagreement gets one
-/// more pair of answers a ledger interval later. Without a secondary endpoint the
-/// primary's answer stands.
+/// more try after an estimated ledger interval. Without a secondary endpoint the primary
+/// one is trusted alone.
 async fn read_agreed_instance<C: VaultCall>(
     call: &C,
     ctx: &DefiAdapterCtx<'_>,
@@ -229,8 +217,6 @@ async fn read_agreed_instance<C: VaultCall>(
     }
 }
 
-/// Reads and decodes the instance as one endpoint reports it. An instance under
-/// other code fails as the pin step does.
 async fn read_instance<C: VaultCall>(
     call: &C,
     rpc: &StellarRpcClient,
@@ -253,7 +239,6 @@ async fn read_instance<C: VaultCall>(
     })
 }
 
-/// Names the values that two answers for one vault report differently.
 fn differing_values(primary: &VaultInspection, secondary: &VaultInspection) -> Vec<&'static str> {
     let (left, right) = (&primary.roles, &secondary.roles);
     [

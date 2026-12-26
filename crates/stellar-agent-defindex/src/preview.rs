@@ -1,61 +1,39 @@
-//! Typed vault operation preview for DeFindex.
-//!
-//! # What this module does
-//!
-//! Produces the [`VaultOperationPreview`] struct used to build the
-//! `DefiPreview` summary string.  The preview includes:
-//!
-//! - Operation (deposit or withdraw), vault address (redacted), network.
-//! - Amount(s) with slippage floors.
-//! - Four role disclosures (first-5-last-5 redacted) with self-managed /
-//!   delegated label.
-//! - Per-strategy Blend-strategy annotation (via WASM-hash match).
-//! - Upgradable flag status.
+//! The preview of a vault call.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
 use crate::abi::{VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet};
 use crate::roles::{VaultManagementMode, VaultRolesSnapshot};
 
-/// Operation kind for the vault preview.
+/// The kind of a vault call.
 #[derive(Debug, Clone)]
 pub enum VaultOperation {
-    /// Deposit operation.
+    /// A deposit.
     Deposit,
-    /// Withdraw operation.
+    /// A withdrawal.
     Withdraw,
 }
 
-/// Typed vault operation preview.
-///
-/// Built from verified on-chain data (roles + assets) plus the caller args.
-/// Used to populate the `DefiPreview` summary string.
+/// What a call does to an inspected vault, for display.
 #[derive(Debug, Clone)]
 pub struct VaultOperationPreview {
-    /// Operation kind.
+    /// The kind of the call.
     pub operation: VaultOperation,
-    /// First-5-last-5 redacted vault address.
     vault_redacted: String,
-    /// Network identifier.
     network: String,
-    /// Whether the vault is upgradable.
     is_upgradable: bool,
-    /// Role disclosure.
     roles: VaultRolesSnapshot,
-    /// Management mode relative to the depositor/withdrawer address.
     management_mode: VaultManagementMode,
-    /// Asset/strategy set from on-chain (with Blend detection applied).
     assets: Vec<WalletAssetStrategySet>,
-    /// For deposit: amounts_desired.
+    /// Desired amounts of a deposit. Empty for a withdrawal.
     pub amounts: Vec<i128>,
-    /// For deposit: amounts_min / for withdraw: min_amounts_out.
     amounts_floor: Vec<i128>,
-    /// For withdraw: the share count to burn (`0` for deposit).
+    /// Shares that a withdrawal redeems. Zero for a deposit.
     pub withdraw_shares: i128,
 }
 
 impl VaultOperationPreview {
-    /// Builds a deposit preview.
+    /// Builds the preview of a deposit from its arguments and the inspected vault.
     #[must_use]
     pub fn from_deposit(
         args: &VaultDepositArgs,
@@ -79,7 +57,8 @@ impl VaultOperationPreview {
         }
     }
 
-    /// Builds a withdraw preview.
+    /// Builds the preview of a withdrawal from its arguments and the inspected
+    /// vault.
     #[must_use]
     pub fn from_withdraw(
         args: &VaultWithdrawArgs,
@@ -103,16 +82,11 @@ impl VaultOperationPreview {
         }
     }
 
-    /// Returns a human-readable one-line summary of the preview.
-    ///
-    /// Uses first-5-last-5 redacted addresses throughout.  Full addresses
-    /// NEVER appear.
+    /// Returns the preview as one line, with shortened addresses.
     #[must_use]
     pub fn summary(&self) -> String {
-        // The preview is built only on the proceeding path (after the gate's
-        // upgradable eval passed), so an `upgradable:true` vault here is either
-        // self-managed (exempt) or proceeded under a per-invocation
-        // override, not refused. Label it by which, never "REFUSED".
+        // The callers build a preview only for a vault that passed the check for
+        // upgradable vaults, so the label says why it passed.
         let upgradable_label = if self.is_upgradable {
             match &self.management_mode {
                 VaultManagementMode::SelfManaged => "upgradable=true(self-managed:exempt)",
@@ -188,10 +162,6 @@ impl VaultOperationPreview {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

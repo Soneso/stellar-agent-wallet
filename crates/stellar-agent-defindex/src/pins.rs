@@ -1,113 +1,45 @@
-//! DeFindex contract WASM hash pins and factory addresses.
+//! The pinned code of DeFindex vaults and Blend strategies.
 //!
-//! # Pin provenance
-//!
-//! ## Authoritative source for vault WASM hash
-//!
-//! The canonical DeFindex vault WASM hash is `f345228d…016be`, confirmed by:
-//! 1. `public/testnet.contracts.json` `hashes.defindex_vault` (root-level file in
-//!    the DeFindex contracts repository), which is the hash deployed on testnet.
-//! 2. On-chain verification: `stellar contract invoke --id CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32 \
-//!    --network testnet -- vault_wasm_hash` returns
-//!    `"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be"` (factory-blessed).
-//! 3. `stellar contract fetch --id CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN \
-//!    --network testnet` confirms the vault binary matches.
-//!
-//! ## Testnet
-//!
-//! Source: `public/testnet.contracts.json` (root-level in the DeFindex contracts repository clone).
-//!
-//! Vault factory address: `CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32`
-//! (from `public/testnet.contracts.json` `ids.defindex_factory`).
-//!
-//! | Contract         | WASM hash (hex)                                                          |
-//! |------------------|--------------------------------------------------------------------------|
-//! | `defindex_vault` | `f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be` |
-//! | `blend_strategy` | `0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1` |
-//!
-//! Testnet vault addresses (for acceptance tests):
-//! - `usdc_paltalabs_vault`: `CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN`
-//!   (from `public/testnet.contracts.json` `ids.usdc_paltalabs_vault`)
-//!
-//! ## Pubnet
-//!
-//! The Blend strategy has its own pin, from
-//! `apps/contracts/public/mainnet.contracts.json`. The vault has none: the hash above
-//! applies to every network and is verified on testnet only.
-//!
-//! ## ABI note: GPL-3.0
-//!
-//! DeFindex contracts are GPL-3.0.
-//! This crate binds the interface only (no source vendored), which keeps the
-//! GPL boundary clear.
+//! The testnet hashes come from `public/testnet.contracts.json` in the root of
+//! the DeFindex contracts repository. The file of the same name under
+//! `apps/contracts` holds a hash from before the deployment.
 
 use stellar_agent_core::hex::decode_hex32_const;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_network::{StellarRpcClient, WasmHashFetch, fetch_contract_wasm_hash};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Vault WASM hash constant
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// DeFindex vault WASM hash (factory-blessed).
+/// SHA-256 hash of the vault's Wasm code.
 ///
-/// Source: `public/testnet.contracts.json` `hashes.defindex_vault` in
-/// the DeFindex contracts repository (root-level).
-/// Confirmed by `stellar contract invoke -- vault_wasm_hash` against the
-/// testnet factory `CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32`.
-/// On-chain result: `"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be"`.
+/// It is `hashes.defindex_vault` in the testnet file. The factory on testnet
+/// (`CDSCWE4GLNBYYTES2OCYDFQA2LLY4RBIAX6ZI32VSUXD7GO6HRPO4A32`) reports the same
+/// value from `vault_wasm_hash`. It is used for every network and was not
+/// checked against mainnet.
 pub const DEFINDEX_VAULT_WASM_HASH: [u8; 32] =
     decode_hex32_const(b"f345228dca59c6605789620e9ec62ff4847a0927c33dac7581a955fe746016be");
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Blend strategy WASM hash constants (network-specific)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// DeFindex Blend strategy WASM hash on testnet.
-///
-/// Source: `public/testnet.contracts.json` `hashes.blend_strategy`
-/// (root-level in the DeFindex contracts repository).
-///
-/// Used for Blend-strategy detection via WASM-hash match.
-/// The strategy `name` field is caller-supplied/untrusted and MUST NOT be
-/// used for detection.  Only WASM-hash match is authoritative.
+/// From `hashes.blend_strategy` in the testnet file.
 pub(crate) const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
     decode_hex32_const(b"0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1");
 
-/// DeFindex Blend strategy WASM hash on pubnet.
-///
-/// Source: `apps/contracts/public/mainnet.contracts.json`
-/// `hashes.blend_strategy` (the DeFindex contracts repository).
-///
-/// Used for Blend-strategy detection via WASM-hash match.
+/// From `hashes.blend_strategy` in `apps/contracts/public/mainnet.contracts.json`
+/// of the DeFindex contracts repository.
 pub(crate) const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
     decode_hex32_const(b"11329c2469455f5a3815af1383c0cdddb69215b1668a17ef097516cde85da988");
 
-// ─────────────────────────────────────────────────────────────────────────────
-// verify_defindex_vault_wasm
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies a DeFindex vault's on-chain WASM hash against the pinned hash
-/// using a two-RPC cross-check.
+/// Checks that the contract at `vault_address` runs the pinned vault code.
 ///
-/// This is **step 1** of the ordered trust gate (pin-verify → read flag,
-/// roles and assets), which must complete before any vault storage
-/// value is consumed (ordered trust invariant). It covers the code at its own
-/// request. [`crate::storage::fetch_vault_instance_storage`] checks the code of
-/// each instance whose storage it returns.
+/// It covers the code at its own request only. A vault can be upgraded right
+/// after it, so [`crate::storage::fetch_vault_instance_storage`] checks the code
+/// of each instance again.
+///
+/// With a `secondary_rpc`, both endpoints must agree. Without one, the primary
+/// endpoint is trusted alone.
 ///
 /// # Errors
 ///
-/// Returns [`DefindexPinError`] when:
-/// - The vault address is invalid.
-/// - The on-chain WASM hash does not match the pinned hash (Drift).
-/// - The vault is a SAC, absent, or runs an owner-managed external-reference
-///   executable (fail-closed by type; an external reference is refused
-///   whatever hash it currently resolves to, because the owner can repoint
-///   it).
-/// - The primary or secondary RPC is unavailable.
-/// - Primary and secondary RPC disagree (Divergent).
+/// [`DefindexPinError`] for any other code, an absent contract, and a failed or
+/// contradictory read.
 pub async fn verify_defindex_vault_wasm(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
@@ -130,14 +62,13 @@ pub async fn verify_defindex_vault_wasm(
         WasmHashFetch::Sac => Err(DefindexPinError::SacNotVault),
         WasmHashFetch::ExternalRef(_) => Err(DefindexPinError::ExternalRef),
         WasmHashFetch::Absent => Err(DefindexPinError::Absent),
-        // #[non_exhaustive]: any future WasmHashFetch variants are also refused.
         _ => Err(DefindexPinError::FetchFailed {
             reason: "unexpected WasmHashFetch variant (future extension)".to_owned(),
         }),
     }
 }
 
-/// The adapter-context pin of the vault at `vault_address` on `network`.
+/// Returns the pin of the vault at `vault_address` on `network`.
 #[must_use]
 pub fn vault_contract_pin(vault_address: &str, network: &str) -> DefiContractPin {
     DefiContractPin::new(
@@ -151,15 +82,10 @@ pub fn vault_contract_pin(vault_address: &str, network: &str) -> DefiContractPin
     )
 }
 
-/// Returns `true` if the strategy WASM hash matches the pinned Blend strategy
-/// hash for `chain`. A chain without a pinned hash has no Blend strategy.
+/// Returns `true` when a strategy's code hash is the pinned Blend hash of `chain`.
 ///
-/// # Blend-strategy detection
-///
-/// Detection MUST use WASM-hash match only.  The strategy `name` field is
-/// caller-supplied and untrusted; it MUST NOT be used for detection.
-///
-/// The returned bool is used to set [`crate::abi::WalletStrategy::is_blend_strategy`].
+/// Decide by this hash only. The name of a strategy is free text that anyone can
+/// choose. A chain without a pinned hash gives `false`.
 #[must_use]
 pub fn is_blend_strategy(strategy_wasm_hash: &[u8; 32], chain: Caip2) -> bool {
     match chain {
@@ -169,56 +95,44 @@ pub fn is_blend_strategy(strategy_wasm_hash: &[u8; 32], chain: Caip2) -> bool {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DefindexPinError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by [`verify_defindex_vault_wasm`], and for an instance under other
-/// code by [`crate::storage::fetch_vault_instance_storage`].
-///
-/// `Display` states the rule a refused vault failed and holds no address or
-/// hash; `FetchFailed` carries the classified fetch reason.
+/// Refusal of a vault's code. Only `FetchFailed` carries a cause, and the other
+/// messages state the rule without an address or a hash.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DefindexPinError {
-    /// The on-chain WASM hash does not match the pinned DeFindex vault hash.
+    /// The contract runs other code than the pinned vault code.
     #[error(
         "vault_address must identify a DeFindex vault with the supported WASM hash; choose a \
          supported vault on the selected network."
     )]
     HashMismatch,
 
-    /// The contract is a Stellar Asset Contract, not a DeFindex vault.
+    /// The contract is a Stellar Asset Contract.
     #[error(
         "vault_address must identify a DeFindex vault contract; choose a vault rather than a \
          Stellar Asset Contract."
     )]
     SacNotVault,
 
-    /// The vault's executable is a CAP-85 external reference: the owner named
-    /// in the instance decides, and can change at any time, which Wasm runs.
+    /// The executable is an external reference (CAP-85). Its owner can change
+    /// the code at any time, also after this check.
     #[error(
         "vault_address must identify a DeFindex vault with immutable supported code; choose a \
          vault without an external executable reference."
     )]
     ExternalRef,
 
-    /// The contract address is absent from the ledger.
+    /// The ledger has no contract at this address.
     #[error("vault_address must identify a deployed DeFindex vault on the selected network.")]
     Absent,
 
-    /// The WASM-hash fetch failed (RPC unavailable, malformed ledger entry, or
-    /// divergent).
+    /// The code hash could not be read, or the two endpoints disagree.
     #[error("DeFindex vault WASM-hash fetch failed: {reason}")]
     FetchFailed {
-        /// Non-sensitive reason string.
+        /// The cause.
         reason: String,
     },
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

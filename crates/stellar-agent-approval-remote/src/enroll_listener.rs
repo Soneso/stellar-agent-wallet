@@ -1,39 +1,25 @@
-//! The TLS listener of a protected approval credential enrollment at a signed
-//! origin.
+//! The TLS listener that enrolls an approval credential for a policy that is not yet signed.
 //!
-//! [`start_signed_enrollment`] serves the enrollment ceremony of
-//! `stellar_agent_approval_ui::operator_enroll` at the `approval_origin` of
-//! an unsigned policy body, for the RP that origin's host names. The caller
-//! validates the body and passes its origin and its certificate pin; this
-//! module reads neither a signed policy nor any request header for them.
+//! The owner adds the confirmed credential to the policy and signs it; enrollment alone grants nothing.
+//! The listener writes no profile, policy, credential store or keyring item.
+//! `stellar_agent_approval_ui::operator_enroll` runs the ceremony.
 //!
-//! Startup refuses before it binds, in this order:
+//! The origin and the certificate pin come from the caller, never from the profile or a request.
 //!
-//! The profile name must reconcile (`profile.name_mismatch`), and its protected
-//! scope must agree with its passphrase (`approval.presence_policy_unavailable`).
-//! After these bootstrap scope checks:
+//! # Order of the startup checks
 //!
-//! 1. The profile has no enabled `[remote_approval]` table:
+//! Every check precedes the bind, and the first failure decides the refusal:
+//!
+//! 1. The requested profile name is not the name stored in the profile: `profile.name_mismatch`.
+//! 2. The profile is not protected, or its passphrase is not that of its chain:
+//!    `approval.presence_policy_unavailable`.
+//! 3. The profile has no enabled `[remote_approval]` table:
 //!    `internal.unexpected_state` naming `approve.remote_not_configured`.
-//! 2. The profile `rp_id` is not the signed host:
-//!    `approval.origin_profile_mismatch`.
-//! 3. The configured `bind` or `rp_id` is invalid:
-//!    `internal.unexpected_state` naming `approve.remote_config_invalid`.
-//! 4. The configured TLS pair fails [`crate::tls::select_tls`] with the pin.
-//!    A missing or unusable file names its field under
-//!    `approve.remote_tls_unavailable`. A key looser than `0600` keeps its
-//!    permission refusal, and another leaf key returns
-//!    `approval.cert_pin_mismatch`. No certificate is generated.
+//! 4. The profile's `rp_id` is not the host of the origin: `approval.origin_profile_mismatch`.
+//! 5. `bind` or `rp_id` is invalid: `internal.unexpected_state` naming `approve.remote_config_invalid`.
+//! 6. [`crate::tls::select_tls`] refuses the configured TLS pair or its pin. No certificate is generated.
 //!
-//! Then it binds the configured socket. A held socket returns
-//! `approval.listener_busy` and nothing else is tried. The router admits
-//! only the signed `Host` authority and, on every state-changing request,
-//! the exact signed `Origin`.
-//!
-//! After the bind, a startup callback receives the enrollment code once, for
-//! the terminal. The handle's `Debug` output and the release API carry no
-//! code. The listener writes no profile, policy, credential store or keyring
-//! item; the confirmed credential is only exported by its caller.
+//! An occupied socket then refuses with `approval.listener_busy`; no other port is tried.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -54,26 +40,21 @@ use crate::{
 /// What [`start_signed_enrollment`] serves.
 #[non_exhaustive]
 pub struct SignedEnrollmentConfig {
-    /// The profile name, which also names the default TLS paths that a
-    /// signed origin never uses.
     profile_name: String,
-    /// The protected profile with its `[remote_approval]` table.
     profile: Profile,
-    /// The validated `approval_origin` of the unsigned policy body.
     origin: ApprovalOrigin,
-    /// The body's `approval_cert_spki_sha256` pin.
     cert_spki_sha256: [u8; 32],
-    /// The ceremony timeout; the enrollment code lives at most ten minutes
-    /// of it.
     timeout: Duration,
-    /// Optional pre-fill of the page's label field.
     label_prefill: Option<String>,
-    /// The identity the pages announce.
     page_identity: PageIdentity,
 }
 
 impl SignedEnrollmentConfig {
     /// A configuration with no label pre-fill and the neutral page identity.
+    ///
+    /// `origin` and `cert_spki_sha256` must come from one validated policy body.
+    /// The enrollment code lives for `timeout`, but at most ten minutes.
+    /// The wait has its own limit, the `deadline` of [`SignedEnrollmentHandle::await_completion_until`].
     #[must_use]
     pub fn new(
         profile_name: impl Into<String>,
@@ -93,7 +74,7 @@ impl SignedEnrollmentConfig {
         }
     }
 
-    /// Sets the label pre-fill.
+    /// Sets the text that the page's label field starts with.
     #[must_use = "builder setters return the updated configuration by value"]
     pub fn with_label(mut self, label_prefill: Option<String>) -> Self {
         self.label_prefill = label_prefill;
@@ -108,11 +89,10 @@ impl SignedEnrollmentConfig {
     }
 }
 
-/// Handle to a running signed-origin enrollment listener.
+/// Handle to a running enrollment listener.
 ///
-/// `Debug` shows the public origin and the bound address only. Dropping the
-/// handle, also through the cancellation of the task that owns it, stops
-/// the listener at once and releases its socket.
+/// Dropping it stops the listener, which then releases its socket. A canceled task that owns it does the same.
+/// `Debug` omits the enrollment code.
 pub struct SignedEnrollmentHandle {
     local_addr: SocketAddr,
     public_origin: String,
@@ -137,7 +117,7 @@ impl SignedEnrollmentHandle {
         [self.server.abort_handle()]
     }
 
-    /// The bound backend socket.
+    /// The bound socket address, with the assigned port when the configured port is 0.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -150,7 +130,7 @@ impl SignedEnrollmentHandle {
         &self.public_origin
     }
 
-    /// The page URL: the signed origin and `/enroll`, without any secret.
+    /// The page URL, which carries no secret.
     #[must_use]
     pub fn enroll_url(&self) -> String {
         self.ceremony.enroll_url().to_owned()
@@ -177,13 +157,11 @@ impl SignedEnrollmentHandle {
         self.ceremony.code_lifetime()
     }
 
-    /// Await the verified registration until `deadline`.
+    /// Waits for the verified registration until `deadline`, or until the unused enrollment code expires.
     ///
     /// # Errors
     ///
-    /// The errors of [`SignedEnrollmentCeremony::await_completion_until`]:
-    /// a timeout or code expiry, code exhaustion, a second call, or a
-    /// stopped server.
+    /// Returns the errors of [`SignedEnrollmentCeremony::await_completion_until`].
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
@@ -192,25 +170,30 @@ impl SignedEnrollmentHandle {
         self.ceremony.await_completion_until(deadline).await
     }
 
-    /// Stops the listener and waits for its task, releasing the socket.
+    /// Stops the listener and waits for its task, which releases the socket.
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic string when the task does not stop within the
-    /// deadline or ends in a panic.
+    /// Returns a diagnostic string when the task does not end within the
+    /// shutdown deadline or panicked.
     pub async fn shutdown(self) -> Result<(), String> {
         self.server.shutdown().await
     }
 }
 
-/// Starts the signed-origin enrollment listener and hands the enrollment
-/// code to `on_code` once, after the bind succeeds.
+/// Starts the enrollment listener and passes the enrollment code to `on_code` once.
+///
+/// The code opens the enrollment session, so the caller shows it only at its own terminal.
+/// A refused start never calls `on_code`.
 ///
 /// # Errors
 ///
-/// Every refusal happens before the bind, in the order of the module
-/// documentation; a held socket returns `approval.listener_busy`.
-/// [`RemoteServeStartError::into_wallet_error`] renders each one.
+/// Refuses before the bind in the order of the module documentation, or when the socket cannot be bound or set up.
+///
+/// # Panics
+///
+/// Panics when the operating system supplies no randomness, or outside a Tokio runtime
+/// when it reaches the spawn of the server task.
 pub async fn start_signed_enrollment(
     config: SignedEnrollmentConfig,
     on_code: impl FnOnce(&str),

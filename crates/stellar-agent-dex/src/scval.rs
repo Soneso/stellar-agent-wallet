@@ -1,113 +1,46 @@
-//! ScVal encoding for Soroswap router ABI types.
+//! Encodes the arguments of the router calls.
 //!
-//! # What this module does
-//!
-//! Converts Rust-typed swap and quote arguments into the
-//! `stellar_xdr::ScVal` forms expected
-//! by the Soroswap router on-chain contract.
-//!
-//! # Byte-layout claim
-//!
-//! The `swap_exact_tokens_for_tokens` function arguments are positional
-//! (NOT a `#[contracttype]` struct), so they encode as an ordered
-//! `InvokeContractArgs.args` vector, NOT a sorted `ScVal::Map`.
-//!
-//! Arg order: `[amount_in, amount_out_min, path, to, deadline]`.
-//!
-//! Cited from `soroban-sdk-macros src/derive_fn.rs`:
-//! parameters in a `#[contractimpl]` fn are passed as `ScVal` items in
-//! **declaration order** in `InvokeContractArgs.args`.  The trait signature at
-//! `soroswap-core contracts/router/src/lib.rs`:
-//!
-//! ```text
-//! fn swap_exact_tokens_for_tokens(
-//!   e: Env,
-//!   amount_in: i128,
-//!   amount_out_min: i128,
-//!   path: Vec<Address>,
-//!   to: Address,
-//!   deadline: u64,
-//! ) -> Result<Vec<i128>, ...>
-//! ```
-//!
-//! ScVal encoding per type:
-//! - `amount_in: i128`       → `ScVal::I128(Int128Parts { hi, lo })`.
-//! - `amount_out_min: i128`  → `ScVal::I128(Int128Parts { hi, lo })`.
-//! - `path: Vec<Address>`    → `ScVal::Vec(Some([ScVal::Address(...), ...]))`.
-//! - `to: Address`           → `ScVal::Address(ScAddress::Contract(...))`.
-//! - `deadline: u64`         → `ScVal::U64(value)`.
-//!
-//! `router_get_amounts_out` args: `[amount_in, path]` (same encoding rules).
-//! Trait at `soroswap-core contracts/router/src/lib.rs`.
-//!
-//! # Behaviour
-//!
-//! An absolute `amount_out_min` is required in the encoded call. Path addresses
-//! must be canonicalised before encoding.
+//! A contract function takes its arguments by position, in the order of its
+//! declaration in `soroswap-core` (`contracts/router/src/lib.rs`).
 
 use stellar_agent_defi::scval::{contract_strkey_to_sc_address, encode_i128};
 use stellar_xdr::{ScVal, ScVec, VecM};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DexScValError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned when encoding Soroswap ABI arguments to `ScVal`.
-///
-/// All variants carry non-sensitive diagnostic information.  The `Display`
-/// impl never leaks a full `C…` address or hash.
+/// Failure to encode the arguments. No message contains an address.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DexScValError {
-    /// A contract address in the swap path is not a valid C-strkey.
-    ///
-    /// The message carries only a generic strkey-parse reason; it never echoes
-    /// any portion of the supplied address.
+    /// A token of the path is not a `C...` address.
     #[error("invalid path address (not a C-strkey): {reason}")]
     InvalidPathAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// The `to` (recipient) address is not a valid C-strkey.
+    /// The recipient is not a `C...` address.
     #[error("invalid 'to' address (not a C-strkey): {reason}")]
     InvalidToAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// A `VecM` collection exceeded the XDR maximum length.
+    /// The path is longer than an XDR list can be.
     #[error("XDR VecM overflow: {detail}")]
     VecTooLong {
-        /// Non-sensitive description.
+        /// Which list.
         detail: &'static str,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Encode swap_exact_tokens_for_tokens args
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes the positional arguments for `swap_exact_tokens_for_tokens`.
+/// Encodes the arguments of `swap_exact_tokens_for_tokens`.
 ///
-/// Returns a `Vec<stellar_xdr::ScVal>` in declaration order:
-/// `[amount_in, amount_out_min, path, to, deadline]`.
-///
-/// The caller MUST ensure:
-/// - All path addresses are already canonicalised to C-strkeys (via
-///   [`crate::sac::canonicalise_path`]).
-/// - `to_address` is a C-strkey.
-/// - `amount_in > 0`, `deadline > now` (validated upstream by the adapter).
-///
-/// # Byte-layout claim
-///
-/// Positional args, declaration order.  Cited from
-/// `soroban-sdk-macros src/derive_fn.rs`.
-/// Trait at `soroswap-core contracts/router/src/lib.rs`.
+/// The router takes them as `amount_in`, `amount_out_min`, `path`, `to`,
+/// `deadline`. The caller has checked the amounts and the deadline.
 ///
 /// # Errors
 ///
-/// Returns [`DexScValError`] if any address is invalid or VecM overflow occurs.
+/// [`DexScValError`] when an address is not a `C...` address or the path is too
+/// long.
 pub fn encode_swap_args(
     amount_in: i128,
     amount_out_min: i128,
@@ -133,20 +66,6 @@ pub fn encode_swap_args(
     ])
 }
 
-/// Encodes the positional arguments for `router_get_amounts_out`.
-///
-/// Returns a `Vec<stellar_xdr::ScVal>` in declaration order:
-/// `[amount_in, path]`.
-///
-/// # Byte-layout claim
-///
-/// Positional args, declaration order.  Cited from
-/// `soroban-sdk-macros src/derive_fn.rs`.
-/// Trait at `soroswap-core contracts/router/src/lib.rs`.
-///
-/// # Errors
-///
-/// Returns [`DexScValError`] if any path address is invalid or VecM overflow occurs.
 pub(super) fn encode_get_amounts_out_args(
     amount_in: i128,
     path: &[String],
@@ -156,16 +75,6 @@ pub(super) fn encode_get_amounts_out_args(
     Ok(vec![amount_in_scval, path_scval])
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Encode individual types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes a path of C-strkey addresses as `stellar_xdr::ScVal::Vec`.
-///
-/// # Errors
-///
-/// Returns [`DexScValError::InvalidPathAddress`] on an invalid address, or
-/// [`DexScValError::VecTooLong`] on VecM overflow.
 fn encode_path_as_stellar_scval(path: &[String]) -> Result<ScVal, DexScValError> {
     let mut vals: Vec<ScVal> = Vec::with_capacity(path.len());
     for addr in path {
@@ -177,11 +86,6 @@ fn encode_path_as_stellar_scval(path: &[String]) -> Result<ScVal, DexScValError>
     Ok(ScVal::Vec(Some(ScVec(vec_m))))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes a C-strkey as `stellar_xdr::ScVal::Address(Contract(...))`.
 fn stellar_c_strkey_to_sc_val(address: &str) -> Result<ScVal, DexScValError> {
     let sc_addr =
         contract_strkey_to_sc_address(address).map_err(|e| DexScValError::InvalidPathAddress {
@@ -189,10 +93,6 @@ fn stellar_c_strkey_to_sc_val(address: &str) -> Result<ScVal, DexScValError> {
         })?;
     Ok(ScVal::Address(sc_addr))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

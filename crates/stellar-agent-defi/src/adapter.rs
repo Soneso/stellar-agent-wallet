@@ -1,35 +1,4 @@
-//! DeFi adapter trait surface and typed-preview type.
-//!
-//! # What this module does
-//!
-//! Defines the thin substrate that the DeFi protocol crates implement:
-//!
-//! - [`DefiPreview`]: the typed, JSON-default, human-renderable preview
-//!   produced at approval. No raw-vector or opaque-calldata signing is
-//!   representable; this is a type-level guarantee (no `raw: Vec<Val>` field,
-//!   no `extra: serde_json::Value` escape hatch).
-//!
-//! - [`DefiAdapterCtx`]: the context handle passed to adapters at preview and
-//!   submit time. Carries the resolved `DefiContractPin` for the verb and an
-//!   RPC accessor. `#[non_exhaustive]` so further fields grow additively
-//!   without a breaking trait change.
-//!
-//! - [`DefiAdapter`]: the adapter trait. Declares verb identity, produces a
-//!   `DefiPreview`, and hands off to submit. Guards are existing `Criterion`
-//!   impls (no new policy engine added).
-//!
-//! # No-opaque-calldata discipline
-//!
-//! `DefiPreview` has NO escape-hatch field.  This is a TYPE-LEVEL guarantee,
-//! not a convention.  A `DefiPreview` instance is safe to present to a user for
-//! approval because every field is typed and human-renderable; there is no
-//! opaque byte vector or raw JSON blob that could hide contract call data.
-//!
-//! # EvalContext views
-//!
-//! No concrete `EvalContext` view is added in this substrate.  Protocol crates
-//! add their views via the existing `EvalContext` extension pattern in
-//! `stellar-agent-core`'s policy engine.
+//! The adapter trait of the DeFi protocol crates, its context and its preview.
 
 use crate::dispatch::SubmitWitness;
 use crate::pins::DefiContractPin;
@@ -43,76 +12,27 @@ use stellar_agent_network::signing::ledger_witness::{
 };
 use stellar_agent_network::{Signer, StellarRpcClient, refuse_mainnet_write};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DefiPreview (typed, serde, no escape hatch)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed preview produced by a `DefiAdapter` at approval time.
+/// Preview of a call, for display and for JSON output.
 ///
-/// All fields are typed; there is **no escape-hatch field** (`raw: Vec<Val>`,
-/// `extra: serde_json::Value`, or any opaque byte blob).  This is a type-level
-/// guarantee of the no-opaque-calldata discipline.
-///
-/// Every field is human-renderable and JSON-serializable, making the preview
-/// safe to present to a user for approval without risk of hidden calldata.
-///
-/// Protocol-specific fields are added by each protocol crate.  This type
-/// defines the common identity fields only.
-///
-/// Protocol crates add `schemars::JsonSchema` on their MCP wrapper types when
-/// they consume `rmcp` (which activates the schemars derive).  This substrate
-/// type is serde-only to avoid the rmcp transitive dep at the foundational
-/// layer.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_defi::adapter::DefiPreview;
-///
-/// let preview = DefiPreview::new(
-///     "defindex", "deposit", "stellar:testnet",
-///     "CAAAA\u{2026}AAAAB", "Deposit 100 USDC into a DeFindex vault",
-/// );
-/// assert_eq!(preview.verb, "deposit");
-/// ```
+/// It has no field for raw call data. The text of `summary` comes from the
+/// adapter, which must name every amount and party the user has to judge.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct DefiPreview {
-    /// Protocol identifier (e.g. `"defindex"`, `"soroswap"`).
+    /// Protocol identifier, such as `defindex` or `soroswap`.
     pub protocol: String,
-    /// Verb identifier (e.g. `"deposit"`, `"withdraw"`, `"trade"`).
+    /// Operation, such as `deposit`, `withdraw` or `trade`.
     pub verb: String,
-    /// Network (e.g. `"stellar:testnet"`, `"stellar:pubnet"`).
+    /// Network identifier of the pin, such as `stellar:testnet`.
     pub network: String,
-    /// First-5-last-5 redacted contract address for display.
-    ///
-    /// The full address is NOT included in `DefiPreview` to avoid leaking it
-    /// into approval UI surfaces per the redaction rules.
+    /// Contract address, first five and last five characters.
     pub contract_address_redacted: String,
-    /// Human-readable one-line summary for display in the approval UI.
+    /// One line that describes the operation.
     pub summary: String,
 }
 
 impl DefiPreview {
-    /// Constructs a `DefiPreview` with all required fields.
-    ///
-    /// Provided because `DefiPreview` is `#[non_exhaustive]`; external callers
-    /// cannot use struct-literal syntax and must use this constructor.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_defi::adapter::DefiPreview;
-    ///
-    /// let p = DefiPreview::new(
-    ///     "defindex",
-    ///     "deposit",
-    ///     "stellar:testnet",
-    ///     "CAAAA\u{2026}AAAAB",
-    ///     "Deposit 100 USDC",
-    /// );
-    /// assert_eq!(p.protocol, "defindex");
-    /// ```
+    /// Builds a preview. The caller shortens the contract address.
     #[must_use]
     pub fn new(
         protocol: impl Into<String>,
@@ -131,94 +51,61 @@ impl DefiPreview {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DefiAdapterCtx (context handle for adapters)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Context passed to [`DefiAdapter::preview`] and [`DefiAdapter::submit`].
+/// What an adapter needs for a preview or a submission.
 ///
-/// Carries the structural context required by protocol adapters: the resolved
-/// `DefiContractPin` for the verb, primary RPC accessor, and the submission
-/// context, including its signer, network, witness endpoint, timeout, and
-/// checked recorder.
+/// A preview context may leave the optional fields at `None`, except where the
+/// adapter reads one. A submission needs the signer, the passphrase, the chain
+/// id, the secondary endpoint and the recorder. A missing one refuses before
+/// any request.
 ///
-/// `#[non_exhaustive]` so further fields grow additively without breaking
-/// the trait signature.
-///
-/// # Submit context fields
-///
-/// The signer, network passphrase, chain identifier, secondary endpoint,
-/// timeout, and submission recorder supply the shared signing flow.
-/// The recorder provides checked admission before any signature.
-///
-/// Preview calls can omit submission fields. A missing recorder or secondary
-/// refuses with [`DefiAdapterError::SigningRefusal`] before network access.
-/// Other missing required fields return [`DefiAdapterError::InvalidArguments`]. If the call has
-/// a second fault, in its arguments, its network or its mainnet target, `submit`
-/// can report that fault instead.
+/// The caller makes the parts belong together. The pin must name the contract in
+/// the arguments, on the network of the chain id, and the policy gate must have
+/// judged this same call. The adapters do not compare the pin with the arguments.
 #[non_exhaustive]
 pub struct DefiAdapterCtx<'a> {
-    /// Resolved contract pin for the verb being previewed or submitted.
+    /// The contract to call, with the code hash it must have.
     pub pin: &'a DefiContractPin,
-    /// Primary Stellar RPC client for on-chain reads and submit.
+    /// Client for reads and for the submission.
     pub primary_rpc: &'a StellarRpcClient,
-    /// Signer for the smart-account auth-digest and source-account envelope.
-    ///
-    /// `None` during preview-only calls where signing is not performed.
-    /// `submit` requires `Some`. It returns `InvalidArguments` otherwise, or the
-    /// error of a second fault in the call.
+    /// Signs the smart-account authorization and the transaction envelope.
     pub signer: Option<&'a (dyn Signer + Send + Sync)>,
-    /// Stellar network passphrase (e.g. `"Test SDF Network ; September 2015"`).
-    ///
-    /// Required by `submit_signed_invoke`; `None` during preview-only calls.
+    /// Passphrase of the target network.
     pub network_passphrase: Option<&'a str>,
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`, `"stellar:mainnet"`).
-    ///
-    /// Required by `submit_signed_invoke`; `None` during preview-only calls.
+    /// CAIP-2 chain id. It must belong to `network_passphrase`.
     pub chain_id: Option<&'a str>,
-    /// Optional secondary Stellar RPC for the two-RPC cross-check.
+    /// Second endpoint, on another host, that must agree with the primary one.
     ///
-    /// A read with `None` uses the primary RPC for both sides of a two-RPC
-    /// check. A smart-account submit requires a secondary on a host other than
-    /// the primary's and refuses with [`DefiAdapterError::SigningRefusal`]
-    /// otherwise.
+    /// A submission refuses without it. A read without it trusts the primary
+    /// endpoint alone.
     pub secondary_rpc: Option<&'a StellarRpcClient>,
-    /// Phase timeout for vault and swap reads and submission. The default is
-    /// 60 seconds. Authorization lifetime and swap expiry can shorten it.
+    /// Time limit for each phase, see [`phase_timeout`].
     pub timeout: Option<std::time::Duration>,
-    /// Audit writer for the `sa_raw_invocation` row a failed submit writes.
+    /// Writes the `sa_raw_invocation` audit row of a failed submission.
     ///
-    /// `None` for preview-only calls and any caller that does not record
-    /// audit rows. A confirmed submit writes no row, because the recorder owns
-    /// the submission's rows. The writer MUST have been opened with the
-    /// profile's audit chain-root HMAC key so `audit verify` covers the row.
+    /// A confirmed submission writes its rows through `submission_recorder`.
+    /// Open the writer with the profile's audit chain key, so that
+    /// `audit verify` covers the row.
     pub audit_writer:
         Option<std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>>,
-    /// Confirmed-sequence floor hook, threaded through to
-    /// `SubmitInvokeArgs::sequence_floor` at the adapter's `submit_signed_invoke`
-    /// call site.
+    /// Floor for the source account's sequence number, shared between calls.
     ///
-    /// `Some` for MCP tool call sites (wired to the server's process-local
-    /// `SequenceFloorTracker`): the adapter's own account fetch inside
-    /// `submit_signed_invoke` benefits from the bounded catch-up poll, and a
-    /// confirmed submit records its consumed sequence back into the tracker.
-    /// `None` for CLI call sites and preview-only contexts, because CLI
-    /// processes are short-lived and hold no cross-call history to track
-    /// against, matching `stellar_agent_mcp::sequence_floor`'s CLI discipline
-    /// for the classic commit verbs.
+    /// A submission waits a bounded time for the endpoint to reach the floor, then
+    /// goes on with what it reports. When `submit_signed_invoke` confirms a
+    /// submission, it records its sequence number here. This reduces stale
+    /// reads.
+    /// The MCP server sets the floor. The CLI passes `None`, because its processes
+    /// keep no history between calls.
     pub sequence_floor: Option<&'a dyn stellar_agent_network::SequenceFloorHook>,
-    /// Checked admission and durable submission recorder for smart-account signing.
-    ///
-    /// Adapters pass this recorder through `SubmitInvokeArgs::admission`.
-    /// A missing recorder refuses before signing with `submission.intent_record_unavailable`.
-    /// The recorder owns value-action rows and the retained intent charge.
+    /// Admits the signature before it is made and records the submission.
     pub submission_recorder: Option<&'a dyn stellar_agent_network::SubmissionRecorder>,
 }
 
 impl<'a> DefiAdapterCtx<'a> {
-    /// Binds the operation's pin and endpoints to the selected network and profile timeout.
+    /// Builds a context without signer, writer and recorder, with the profile's
+    /// timeout.
     ///
-    /// The caller refuses a protected profile before this call.
+    /// It checks no profile. The caller refuses a protected profile before this
+    /// call, because DeFi calls support standard profiles only.
     #[must_use]
     pub fn for_profile(
         pin: &'a DefiContractPin,
@@ -238,30 +125,10 @@ impl<'a> DefiAdapterCtx<'a> {
         )
     }
 
-    /// Constructs a `DefiAdapterCtx` with optional submit context.
+    /// Builds a context without audit writer, sequence floor and recorder.
     ///
-    /// Pass `None` for submit-only fields when building a preview-only context.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    /// use stellar_agent_defi::adapter::DefiAdapterCtx;
-    /// use stellar_agent_defi::pins::DefiContractPin;
-    /// use stellar_agent_network::{Signer, StellarRpcClient};
-    ///
-    /// // (signer obtained from signer_from_keyring in production)
-    /// # fn example(pin: &DefiContractPin, rpc: &StellarRpcClient, signer: &(dyn Signer + Send + Sync)) {
-    /// let ctx = DefiAdapterCtx::new_with_submit_ctx(
-    ///     pin, rpc,
-    ///     Some(signer),
-    ///     Some("Test SDF Network ; September 2015"),
-    ///     Some("stellar:testnet"),
-    ///     None, // secondary_rpc
-    ///     Some(Duration::from_secs(60)),
-    /// );
-    /// # }
-    /// ```
+    /// A caller that submits must set the recorder afterwards. Without the audit
+    /// writer, a failed submission leaves no `sa_raw_invocation` row.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_submit_ctx(
@@ -288,16 +155,20 @@ impl<'a> DefiAdapterCtx<'a> {
     }
 }
 
-/// How long the authorization of a call stays valid if every ledger takes the
-/// estimated close time. The authorization counts ledgers, so faster ledgers end
-/// it earlier. The envelope itself carries no time bound.
+/// How long a signed authorization stays valid if every ledger takes the
+/// estimated close time.
+///
+/// The authorization counts ledgers, so faster ledgers end it earlier. The
+/// envelope itself carries no time bound.
 const AUTHORIZATION_LIFETIME: Duration =
     Duration::from_secs(AUTH_VALIDITY_LEDGERS as u64 * ESTIMATED_LEDGER_CLOSE_SECONDS as u64);
 
-/// Returns the signer, passphrase, chain id and bounded phase timeout.
+/// Returns the signer, passphrase, chain id and phase timeout of a submission.
 ///
 /// # Errors
-/// Returns invalid arguments if a required submission field is absent.
+///
+/// [`DefiAdapterError::InvalidArguments`] when the signer, the passphrase or the
+/// chain id is absent.
 pub fn extract_submit_ctx<'a>(
     ctx: &'a DefiAdapterCtx<'_>,
 ) -> Result<(&'a (dyn Signer + Send + Sync), &'a str, &'a str, Duration), DefiAdapterError> {
@@ -320,12 +191,12 @@ pub fn extract_submit_ctx<'a>(
     Ok((signer, network_passphrase, chain_id, phase_timeout(ctx)))
 }
 
-/// The time each phase of a call may take: the inspection, the second read, the
-/// steps before the send, and the send with the confirmation poll.
+/// Returns the time limit of each phase of a call: the inspection, the second
+/// read, the steps before the send, and the send with its confirmation.
 ///
-/// It is the context's timeout, at most the estimated authorization lifetime. Each phase
-/// counts from its own start, so the poll can wait beyond the end of the
-/// authorization.
+/// It is the context's timeout, or the default submit timeout. It is at most the
+/// estimated authorization lifetime. Each phase counts from its own start, so the
+/// wait for confirmation can go past the end of the authorization.
 #[must_use]
 pub fn phase_timeout(ctx: &DefiAdapterCtx<'_>) -> Duration {
     ctx.timeout
@@ -333,10 +204,19 @@ pub fn phase_timeout(ctx: &DefiAdapterCtx<'_>) -> Duration {
         .min(AUTHORIZATION_LIFETIME)
 }
 
-/// Checks the network binding and witness endpoints without a request.
+/// Refuses a submission that the wallet can judge without a request.
+///
+/// Call it before the first request of a submission.
 ///
 /// # Errors
-/// Refuses a mainnet target, a foreign chain id or a missing, invalid or same-host witness.
+///
+/// - [`DefiAdapterError::MainnetWriteForbidden`] for the mainnet passphrase
+///   or when one of the two endpoints is recognized as mainnet.
+/// - [`DefiAdapterError::InvalidArguments`] when the chain id is absent or
+///   belongs to another network than the passphrase.
+/// - [`DefiAdapterError::SigningRefusal`] when the secondary endpoint is absent,
+///   when either URL is not usable, or when both name the same host. One host
+///   would then confirm its own answers.
 pub fn refuse_request(ctx: &DefiAdapterCtx<'_>) -> Result<(), DefiAdapterError> {
     let passphrase = ctx.network_passphrase.unwrap_or_default();
     refuse_mainnet_write(passphrase, ctx.primary_rpc.url())
@@ -359,55 +239,43 @@ pub fn refuse_request(ctx: &DefiAdapterCtx<'_>) -> Result<(), DefiAdapterError> 
     refuse_mainnet_write(passphrase, secondary).map_err(|_| DefiAdapterError::MainnetWriteForbidden)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DefiAdapter (the adapter trait)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The DeFi adapter trait implemented by each protocol crate.
-///
-/// Declares verb identity, produces a [`DefiPreview`] from typed arguments and
-/// a [`DefiAdapterCtx`], and hands off to submit via the [`SubmitWitness`] seam.
-/// Guards are existing `Criterion` impls (no new policy engine).
-///
-/// # Context handle
-///
-/// The `&DefiAdapterCtx<'_>` parameter carries the structural context required
-/// by protocol adapters (pin, RPC accessor, submit context) without forcing a
-/// trait-signature change as adapters are added.
+/// A DeFi protocol as the CLI and the MCP server call it.
 #[async_trait::async_trait]
 pub trait DefiAdapter: Send + Sync + std::fmt::Debug {
-    /// The verb identifier this adapter handles (e.g. `"vault"`, `"trade"`).
-    ///
-    /// Must be a stable, snake_case identifier unique within the dispatch
-    /// registry.
+    /// Verb of this adapter: a stable `snake_case` name that no other adapter uses
+    /// and that [`crate::dispatch::dispatch_gate`] knows.
     fn verb(&self) -> &'static str;
 
-    /// Produces a typed [`DefiPreview`] from the supplied typed arguments and
-    /// context.
+    /// Describes the call. It can send read requests, but signs nothing and submits
+    /// no transaction.
     ///
-    /// Called at the simulate step before the sign-time gate runs.  The preview
-    /// is presented to the user for approval.
+    /// The type behind `args` is the one the adapter names.
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] when preview construction fails (e.g. RPC
-    /// error fetching oracle price, invalid argument combination).
+    /// [`DefiAdapterError`] when the arguments are invalid or a read that the
+    /// preview needs fails.
     async fn preview(
         &self,
         args: &(dyn std::any::Any + Send + Sync),
         ctx: &DefiAdapterCtx<'_>,
     ) -> Result<DefiPreview, DefiAdapterError>;
 
-    /// Executes the adapter's submit logic, consuming the [`SubmitWitness`].
+    /// Signs and submits the call.
     ///
-    /// The `witness` was constructed by the dispatch seam from a
-    /// `GateOutcome::Allow`; its existence proves that the gate ran.
-    /// Skip-the-gate is structurally unrepresentable because `SubmitWitness`
-    /// is only constructible by the seam.
+    /// The caller runs the policy gate before this call. The witness proves only
+    /// that some verb is registered, so the caller must have checked the verb of
+    /// this adapter.
+    ///
+    /// The implementation declares the complete invocation tree that it expects
+    /// and refuses any other before signing. A signed authorization entry is not
+    /// bound to one transaction, so the signed tree is what limits its use.
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] when the submit step fails.
+    /// [`DefiAdapterError`] when the call is refused, fails or has an unknown
+    /// outcome. In the last case the call can still execute. Look up its receipt
+    /// before you submit it again.
     async fn submit(
         &self,
         args: &(dyn std::any::Any + Send + Sync),
@@ -415,10 +283,6 @@ pub trait DefiAdapter: Send + Sync + std::fmt::Debug {
         witness: SubmitWitness,
     ) -> Result<(), DefiAdapterError>;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

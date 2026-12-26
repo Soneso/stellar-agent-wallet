@@ -1,14 +1,6 @@
-//! Session and CSRF primitives for the remote-approval HTTP surface.
+//! The session of the remote-approval pages, created by a verified passkey login.
 //!
-//! An opaque, constant-time-compared session id travels in an `HttpOnly`
-//! cookie, and every state-changing request carries a per-nonce CSRF HMAC.
-//! The token and CSRF primitives are the ones the loopback approval servers
-//! use ([`OpaqueToken`], [`compute_csrf`],
-//! [`verify_csrf`]). The passkey login
-//! ceremony establishes the session; there is no bootstrap-URL token.
-//!
-//! The session cookie is `HttpOnly; Secure; SameSite=Strict`. `Secure` keeps
-//! the cookie off plain HTTP; the listener serves HTTPS.
+//! The token and CSRF primitives are those of the loopback approval servers.
 
 use std::time::{Duration, Instant};
 
@@ -16,38 +8,42 @@ use rand_core::{OsRng, RngCore as _};
 pub(super) use stellar_agent_approval_ui::verify_csrf;
 pub use stellar_agent_approval_ui::{OpaqueToken, compute_csrf};
 
-/// Name of the session cookie set after a successful login ceremony.
+/// Name of the session cookie.
+///
+/// A browser sends a cookie to every port of a host, so another HTTPS service on the
+/// `rp_id` host can receive it. The cookie opens every page behind the login, but an approve or
+/// a reject also needs a passkey assertion.
 pub const SESSION_COOKIE_NAME: &str = "stellar_agent_remote_approval_session";
 
-/// Request header carrying the per-nonce CSRF value on state-changing POSTs.
+/// Request header with the CSRF value of a decision on standard testnet.
 pub(super) const CSRF_HEADER_NAME: &str = "x-stellar-remote-approval-csrf";
 
-/// Absolute session lifetime, independent of activity.
+/// Lifetime of a session from its login.
 ///
-/// A session older than this is treated exactly like no session at all.
-/// The operator must complete a fresh passkey login ceremony to keep
-/// approving or rejecting actions. There is no idle-timeout renewal: the
-/// clock starts at [`SessionState::generate`] and never resets.
+/// Activity does not extend it; the operator logs in again after it ends.
 pub const SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// A live session minted after a successful login ceremony.
+/// A session after a verified login.
 #[derive(Clone)]
 pub struct SessionState {
-    /// Session id compared against the cookie value in constant time.
+    /// The cookie value. Compare it with [`OpaqueToken::ct_eq`], which takes constant time.
     pub session_id: OpaqueToken,
-    /// Per-session key for the per-nonce CSRF HMAC.
+    /// Key of this session's CSRF values, so a value from an earlier session is refused.
     pub csrf_key: [u8; 32],
-    /// Credential ID (base64url) of the operator this session authenticated
-    /// as, threaded into `ApproverIdentity::PasskeyCredential` and the
-    /// audit pseudonym for every action taken under this session.
+    /// The credential that logged in, as base64url.
+    ///
+    /// A route behind the login serves a request only while this credential is still authorized.
+    /// It becomes the approver identity of a standard-testnet decision, and the audit row records its pseudonym.
     pub credential_id_b64url: String,
-    /// When this session was minted, the anchor for [`Self::is_expired`].
     created_at: Instant,
 }
 
 impl SessionState {
-    /// Mint a fresh session bound to `credential_id_b64url`, anchored at the
-    /// current time.
+    /// Creates a session for `credential_id_b64url` with fresh random secrets.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the operating system supplies no randomness.
     #[must_use]
     pub fn generate(credential_id_b64url: impl Into<String>) -> Self {
         Self::new_at(credential_id_b64url, Instant::now())
@@ -76,8 +72,6 @@ impl SessionState {
         }
     }
 
-    /// Returns `true` once [`SESSION_ABSOLUTE_TTL`] has elapsed since this
-    /// session was minted.
     #[must_use]
     pub(super) fn is_expired(&self) -> bool {
         self.is_expired_at(Instant::now())
@@ -88,17 +82,15 @@ impl SessionState {
     }
 }
 
-/// Extracts the session-cookie value from a `Cookie` request header, if
-/// present.
 #[must_use]
 pub(super) fn session_cookie_value(headers: &axum::http::HeaderMap) -> Option<String> {
     stellar_agent_approval_ui::session_cookie_value(headers, SESSION_COOKIE_NAME)
 }
 
-/// Renders the `Set-Cookie` header value for a freshly-minted session.
+/// Renders the `Set-Cookie` value of a new session.
 ///
-/// `HttpOnly` (no JS access), `Secure` (sent over HTTPS only),
-/// `SameSite=Strict` (never sent on cross-site navigation), `Path=/`.
+/// `HttpOnly` hides the cookie from page scripts, `Secure` keeps it off plain HTTP,
+/// and `SameSite=Strict` keeps it out of requests that another site starts.
 #[must_use]
 pub(super) fn session_set_cookie_header(session_id_hex: &str) -> String {
     format!("{SESSION_COOKIE_NAME}={session_id_hex}; HttpOnly; Secure; SameSite=Strict; Path=/")

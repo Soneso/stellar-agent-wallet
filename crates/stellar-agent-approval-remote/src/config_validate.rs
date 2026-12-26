@@ -1,23 +1,16 @@
-//! Fail-closed validation of [`stellar_agent_core::profile::schema::RemoteApprovalConfig`]
-//! at `approve serve --remote` start time.
+//! Validation of `bind` and `rp_id` before a listener binds or generates a certificate.
 //!
-//! `RemoteApprovalConfig.rp_id` and `.bind` deserialize as free-form strings.
-//! The profile schema itself does not (and should not; it has no network
-//! concept) validate that `rp_id` is a usable WebAuthn Relying Party ID or
-//! that `bind` is a parseable socket address. This module is the single place
-//! that rejects a malformed config BEFORE the process attempts to bind a
-//! TLS listener or provision a certificate for it.
+//! The profile schema stores both as free-form strings and does not check them.
 
 use std::net::SocketAddr;
 
 use stellar_agent_core::policy::v1::approval_origin::is_canonical_host;
 
-/// A `RemoteApprovalConfig` value failed validation for remote-approval start.
+/// Why the `bind` or `rp_id` of a `RemoteApprovalConfig` cannot serve remote approval.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RemoteConfigValidationError {
-    /// `bind` does not parse as a `SocketAddr` (e.g. `"host:port"` form
-    /// without a numeric IP, or a malformed address).
+    /// `bind` is not an IP address with a port; a host name is refused too.
     #[error("remote_approval.bind must be an IP address and port")]
     InvalidBindAddress,
 
@@ -25,30 +18,29 @@ pub enum RemoteConfigValidationError {
     #[error("remote_approval.rp_id must not be empty")]
     EmptyRpId,
 
-    /// `rp_id` is an IP literal (IPv4 or IPv6). WebAuthn Level 2 §5.1.2
-    /// forbids IP-literal Relying Party IDs: a passkey bound to an IP
-    /// address cannot be verified by a browser, which requires the RP-ID to
-    /// be a registrable domain suffix of the page's origin hostname.
+    /// `rp_id` is an IP address, or any text in square brackets.
+    ///
+    /// WebAuthn accepts only a domain name, so a browser refuses the ceremony on an IP address.
     #[error("remote_approval.rp_id must be a DNS hostname, not an IP literal")]
     RpIdIsIpLiteral,
 
-    /// `rp_id` is no host name that a browser keeps unchanged. A browser sends
-    /// the host in lowercase and reads a numeric last label (`127.1`) as an
-    /// IPv4 address, so a login under any other spelling never matches.
+    /// `rp_id` is not a DNS hostname in the form that browsers send; see [`is_canonical_host`].
+    ///
+    /// A browser lowercases a host, and it reads a numeric last label, as in `127.1`, as an IPv4 address.
+    /// A login under such a name cannot succeed.
     #[error(
         "remote_approval.rp_id must be a lowercase DNS hostname whose last label is not a number"
     )]
     RpIdNotAHostname,
 }
 
-/// Validates `bind` and `rp_id` for remote-approval start, fail-closed.
+/// Checks `bind` and `rp_id` and returns the parsed socket address.
 ///
-/// Returns the parsed [`SocketAddr`] on success so the caller does not need
-/// to re-parse `bind`.
+/// The check is syntactic. The operator makes `rp_id` resolve to the wallet host on the approving device.
 ///
 /// # Errors
 ///
-/// See [`RemoteConfigValidationError`] variants.
+/// Returns the [`RemoteConfigValidationError`] of the first check that fails, `bind` first.
 pub fn validate_remote_config(
     bind: &str,
     rp_id: &str,
@@ -62,16 +54,6 @@ pub fn validate_remote_config(
     Ok(addr)
 }
 
-/// Validates that `rp_id` is a canonical DNS hostname and not an IP literal.
-///
-/// The check is syntactic. The operator is responsible for making `rp_id`
-/// resolve from the approving device (internal DNS or a hosts-file entry).
-///
-/// # Errors
-///
-/// See [`RemoteConfigValidationError::EmptyRpId`],
-/// [`RemoteConfigValidationError::RpIdIsIpLiteral`],
-/// [`RemoteConfigValidationError::RpIdNotAHostname`].
 fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
     if rp_id.is_empty() {
         return Err(RemoteConfigValidationError::EmptyRpId);
@@ -80,8 +62,8 @@ fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
     if rp_id.parse::<std::net::IpAddr>().is_ok() {
         return Err(RemoteConfigValidationError::RpIdIsIpLiteral);
     }
-    // Bracketed IPv6 literals (`"[::1]"`) do not parse as `IpAddr` directly;
-    // reject the bracket form explicitly too.
+    // Brackets mark an IPv6 literal in a URL, and `IpAddr` does not parse them.
+    // The text between them is not checked.
     if rp_id.starts_with('[') && rp_id.ends_with(']') {
         return Err(RemoteConfigValidationError::RpIdIsIpLiteral);
     }

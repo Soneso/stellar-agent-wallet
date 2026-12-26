@@ -1,42 +1,7 @@
-//! Read-only Soroban simulate primitives shared by DeFi protocol crates.
+//! Read-only contract calls through `simulateTransaction`.
 //!
-//! # What this module does
-//!
-//! Provides:
-//! - [`simulate_invoke_returning_scval`]: builds a read-only simulate call
-//!   to an arbitrary contract function and returns the raw `ScVal` result.
-//! - [`decode_i128_scval`]: decodes `ScVal::I128(Int128Parts {hi, lo})` to
-//!   `i128`.
-//!
-//! # Design rationale
-//!
-//! Both `stellar-agent-defindex::storage` and `stellar-agent-dex::quote`
-//! use identical read-only simulate scaffolds (dummy source account,
-//! `DEFAULT_CLASSIC_FEE_STROOPS`, no signatures, no auth,
-//! `simulate_transaction_envelope`) and the same `i128` reconstruction from
-//! `Int128Parts`. This module is the single authoritative implementation; both
-//! call sites delegate here.
-//!
-//! Error messages name an unexpected `ScVal` by its variant through
-//! [`stellar_agent_core::scval::scval_variant_name`] and never render the
-//! value itself.
-//!
-//! # ABI provenance
-//!
-//! `i128` return values encode as `ScVal::I128(Int128Parts { hi: i64, lo: u64 })`
-//! per the `Int128Parts` definition in `Stellar-contract.x`; reconstruction
-//! matches the soroban-env-common `int128_helpers::i128_from_pieces`.
-//!
-//! The dummy source account for read-only simulate is the all-zeros G-strkey
-//! `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`; its 32-byte
-//! public key payload is all-zeros.
-//!
-//! # HTTP scheme
-//!
-//! `stellar-rpc-client` accepts both `http://` and `https://` URLs natively;
-//! no `allow_http` flag or production-code weakening is required.
-//! Test servers (wiremock loopback) are reached via `http://`, which is permitted
-//! by the upstream client without any opt-in.
+//! Error messages name an unexpected `ScVal` by its variant and never print
+//! its value.
 
 use stellar_agent_core::protocol_consts::{
     DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
@@ -51,82 +16,64 @@ use stellar_xdr::{
     TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SimulateError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by [`simulate_invoke_returning_scval`] and
-/// [`decode_i128_scval`].
-///
-/// No variant carries sensitive data. Contract addresses are not echoed, and
-/// error messages are bounded diagnostic strings.
+/// Errors of the read-only contract calls. No message contains the contract
+/// address in full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SimulateError {
-    /// The contract address is not a valid C-strkey.
+    /// The contract address is not a `C...` address.
     #[error("invalid contract address: {reason}")]
     InvalidAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
-    /// The simulate call could not be built or dispatched.
+    /// The call could not be built, or the request failed.
     #[error("simulate call failed: {reason}")]
     SimulateFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
-    /// The simulate returned a contract-level error.
+    /// The contract or the host refused the call.
     #[error("simulate returned error: {reason}")]
     SimulateError {
-        /// Non-sensitive reason.
+        /// Text of the endpoint, quoted and shortened.
         reason: String,
     },
-    /// The simulate returned no result entry.
+    /// The endpoint returned no result.
     #[error("simulate returned no result value")]
     NoResult,
-    /// The result `ScVal` does not match the expected type.
+    /// The result does not decode, or has another type than expected.
     #[error("ScVal decode failed: {reason}")]
     DecodeFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// simulate_invoke_returning_scval
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Performs a read-only `simulateTransaction` that invokes `fn_name` on
-/// `contract_address` with the given positional `args` and returns the raw
-/// `ScVal` result.
+/// Simulates a call of `fn_name` on a contract and returns its result.
 ///
-/// This is the shared scaffold used by DeFindex vault queries (in
-/// `stellar-agent-defindex::storage`) and Soroswap quote queries (in
-/// `stellar-agent-dex::quote`).
-///
-/// No auth entries and no signing are required; the dummy all-zeros source
-/// account is used. The sequence number is 0, because read-only simulations
-/// are stateless with respect to ledger sequence.
-///
-/// # Arguments
-///
-/// - `contract_address`: C-strkey of the contract to invoke.
-/// - `fn_name`: Function name as a `&str` (max 32 bytes for `ScSymbol`).
-/// - `args`: Positional `ScVal` arguments to pass to the function.
-/// - `rpc_url`: Soroban RPC URL (`https://` for production; `http://`
-///   accepted only on loopback test servers without any production opt-in).
+/// Nothing is signed or submitted for execution. The endpoint can return any value,
+/// so the caller must check the result before it relies on it. The request and its
+/// retries together take at most the 60 seconds of
+/// [`stellar_agent_network::retry::retry_preflight_busy`]. A caller with a shorter
+/// or shared deadline wraps the call.
 ///
 /// # Errors
 ///
-/// Returns [`SimulateError`] on address-parse, construction, dispatch, or
-/// result-extraction failure.
+/// - [`SimulateError::InvalidAddress`] when `contract_address` is not a `C...`
+///   address.
+/// - [`SimulateError::SimulateFailed`] when the call cannot be built or the
+///   request fails. Only an endpoint that reports a full simulation queue is
+///   asked again, while attempts and time remain.
+/// - [`SimulateError::SimulateError`] when the simulation reports an error.
+/// - [`SimulateError::NoResult`] or [`SimulateError::DecodeFailed`] when the
+///   answer holds no result or one that does not decode.
 pub async fn simulate_invoke_returning_scval(
     contract_address: &str,
     fn_name: &str,
     args: Vec<ScVal>,
     rpc_url: &str,
 ) -> Result<ScVal, SimulateError> {
-    // Parse contract address.
     let contract_sc_addr =
         crate::scval::contract_strkey_to_sc_address(contract_address).map_err(|_| {
             SimulateError::InvalidAddress {
@@ -134,8 +81,6 @@ pub async fn simulate_invoke_returning_scval(
             }
         })?;
 
-    // Build function symbol. ScSymbol wraps StringM<32>, so exceeding 32 bytes
-    // is rejected here before any network call.
     let fn_sym: StringM<32> = fn_name
         .try_into()
         .map_err(|_| SimulateError::SimulateFailed {
@@ -144,7 +89,6 @@ pub async fn simulate_invoke_returning_scval(
             ),
         })?;
 
-    // Build args VecM.
     let args_vec: VecM<ScVal> = args.try_into().map_err(|_| SimulateError::SimulateFailed {
         reason: "args VecM conversion failed (unexpected)".to_owned(),
     })?;
@@ -163,9 +107,8 @@ pub async fn simulate_invoke_returning_scval(
         }),
     };
 
-    // Dummy source account for read-only simulate.
-    // G-strkey GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF decodes
-    // to 32 zero bytes; confirmed via stellar-strkey's base32-checksum round-trip.
+    // A placeholder source account and sequence number: the simulation of a
+    // read needs neither.
     let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![operation]
         .try_into()
         .map_err(|_| SimulateError::SimulateFailed {
@@ -187,9 +130,6 @@ pub async fn simulate_invoke_returning_scval(
         signatures: VecM::default(),
     });
 
-    // Construct the RPC client.  stellar-rpc-client::Client::new accepts both
-    // http:// (loopback test servers) and https:// (production) without any
-    // opt-in flag.
     let client = Client::new(rpc_url).map_err(|e| SimulateError::SimulateFailed {
         reason: format!(
             "RPC client construction failed: {}",
@@ -205,23 +145,20 @@ pub async fn simulate_invoke_returning_scval(
         reason: format!("simulate_transaction_envelope failed: {e}"),
     })?;
 
-    // Check for a contract-level error in the response.
     if let Some(err_msg) = &simulate_response.error {
         return Err(SimulateError::SimulateError {
             reason: quote_server_text(err_msg),
         });
     }
 
-    // Extract the first result entry (NoResult when results is empty).
     let raw_result = simulate_response
         .results
         .into_iter()
         .next()
         .ok_or(SimulateError::NoResult)?;
 
-    // Decode the XDR base64 ScVal from the result's `xdr` field.
-    // BOUND with untrusted_decode_limits: the response is from an untrusted
-    // RPC endpoint; depth-bombs and oversized length fields must be rejected.
+    // The endpoint is not trusted. The limits stop deep nesting and forged
+    // lengths from exhausting the stack or memory.
     let xdr_b64 = &raw_result.xdr;
     let limits = untrusted_decode_limits(xdr_b64.len());
     let scval =
@@ -232,22 +169,11 @@ pub async fn simulate_invoke_returning_scval(
     Ok(scval)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// decode_i128_scval
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes `ScVal::I128(Int128Parts {hi, lo})` to `i128`.
-///
-/// # ABI provenance
-///
-/// `i128` return values from Soroban contracts encode as `ScVal::I128` with
-/// `Int128Parts { hi: i64, lo: u64 }` per the `Int128Parts` definition in
-/// `Stellar-contract.x`; reconstruction matches the soroban-env-common
-/// `int128_helpers::i128_from_pieces`.
+/// Decodes an `i128` result.
 ///
 /// # Errors
 ///
-/// Returns [`SimulateError::DecodeFailed`] if the `ScVal` is not `I128`.
+/// [`SimulateError::DecodeFailed`] when the value has another type.
 pub fn decode_i128_scval(val: &ScVal) -> Result<i128, SimulateError> {
     use stellar_xdr::Int128Parts;
 
@@ -258,10 +184,6 @@ pub fn decode_i128_scval(val: &ScVal) -> Result<i128, SimulateError> {
         }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

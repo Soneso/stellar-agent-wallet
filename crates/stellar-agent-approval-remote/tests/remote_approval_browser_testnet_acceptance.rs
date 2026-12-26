@@ -126,7 +126,7 @@ const TESTNET_CHAIN_ID: &str = "stellar:testnet";
 const FEE_STROOPS: u32 = 100_000;
 const PAYMENT_STROOPS: i64 = 10_000_000; // 1 XLM
 
-/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.2;
+/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.3 and §5.1.4;
 /// IP literals are rejected by browsers (and by
 /// `config_validate::validate_rp_id`). The listener binds `127.0.0.1`, which
 /// resolves from `localhost` on any standard host.

@@ -1,29 +1,4 @@
-//! Multi-auth-entry guard for the Soroswap ROUTER-DIRECT swap submit path.
-//!
-//! # What this module does
-//!
-//! After a simulate and before signing, counts the
-//! `SorobanAuthorizationEntry` values whose
-//! `SorobanCredentials::Address(c).address` matches the wallet smart-account
-//! [`ScAddress`], and refuses (fail-closed) unless the count is EXACTLY 1.
-//!
-//! # Rationale
-//!
-//! The swap is submitted ROUTER-DIRECT: `InvokeContract(router,
-//! "swap_exact_tokens_for_tokens", [amount_in, amount_out_min, path,
-//! to=wallet, deadline])`.  The router calls `to.require_auth()` in
-//! `soroswap-core contracts/router/src/lib.rs`.  The SAC
-//! `transfer(from=wallet, to=pair, amount_in)` is a sub-invocation
-//! COVERED by that single root entry, identical to the DeFindex auth
-//! model.  This guard verifies the expected 1-entry shape before signing:
-//!
-//! - 0 entries → `Err(AuthGuardError::NoWalletEntry)` (cannot sign).
-//! - 1 entry  → `Ok(1)` (proceed).
-//! - >1 entries → `Err(AuthGuardError::UnexpectedMultipleEntries)` (refuse).
-//!
-//! A multi-entry result would indicate an unexpected contract shape change that
-//! is outside the scope of `submit_signed_invoke`; the guard enforces the
-//! invariant fail-closed before any signing occurs.
+//! Checks how many authorizations a swap asks of the wallet.
 
 use stellar_agent_core::protocol_consts::{
     DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
@@ -42,123 +17,81 @@ use tracing::{debug, warn};
 
 use crate::abi::SWAP_FN;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AuthGuardError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by the multi-auth-entry guard.
-///
-/// All variants carry non-sensitive diagnostic information.  The `Display`
-/// impl never leaks a full `C…` address.
+/// Refusal of [`count_wallet_auth_entries`]. No message contains an address in
+/// full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthGuardError {
-    /// The wallet smart-account address is not a valid C-strkey.
+    /// The address of the wallet is not a `C...` address.
     #[error("multi-auth guard: wallet address is not a valid C-strkey: {reason}")]
     InvalidWalletAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// The router address is not a valid C-strkey.
+    /// The address of the router is not a `C...` address.
     #[error("multi-auth guard: router address is not a valid C-strkey: {reason}")]
     InvalidRouterAddress {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// The simulate call failed.
+    /// The simulation could not be built, failed or reported an error.
     #[error("multi-auth guard: simulate failed: {reason}")]
     SimulateFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
 
-    /// The simulate returned no auth entries credentialled against the wallet.
-    ///
-    /// Expected exactly 1 for ROUTER-DIRECT `to.require_auth()`
-    /// (`soroswap-core contracts/router/src/lib.rs`).
+    /// The simulation asks for no authorization of the wallet, or its result
+    /// does not decode.
     #[error(
         "multi-auth guard: simulate returned 0 wallet-credentialled root auth entries; \
          expected exactly 1 for a Soroswap ROUTER-DIRECT swap"
     )]
     NoWalletEntry,
 
-    /// The simulate returned more than 1 wallet-credentialled root auth entry.
-    ///
-    /// The ROUTER-DIRECT path MUST produce exactly 1.  A multi-entry response
-    /// signals an unexpected contract shape; the swap is refused fail-closed.
+    /// The simulation asks for more than one authorization of the wallet.
     #[error(
         "multi-auth guard: simulate returned {count} wallet-credentialled root auth entries; \
          expected exactly 1 for a Soroswap ROUTER-DIRECT swap — refusing (unexpected contract shape)"
     )]
     UnexpectedMultipleEntries {
-        /// Number of wallet-credentialled root entries observed.
+        /// Number of authorization entries of the wallet.
         count: usize,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// count_wallet_auth_entries
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Performs a ROUTER-DIRECT simulate of `router.swap_exact_tokens_for_tokens(
-/// amount_in, amount_out_min, path, to=wallet, deadline)` and counts the root
-/// `SorobanAuthorizationEntry` values whose credentials address the wallet
-/// smart-account, then enforces the count == 1 invariant.
+/// Simulates the swap and refuses unless it asks for exactly one authorization
+/// of the wallet.
 ///
-/// The ROUTER-DIRECT pattern: the router calls `to.require_auth()` in
-/// `soroswap-core contracts/router/src/lib.rs`.  The SAC
-/// `transfer(from=wallet, to=pair, amount_in)` is a sub-invocation
-/// COVERED by that single root entry.  This produces exactly 1
-/// wallet-credentialled root auth entry in simulate (same as DeFindex).
-///
-/// Returns `Ok(1)` when exactly one wallet-credentialled root entry is present.
-///
-/// # Arguments
-///
-/// - `wallet_address`: the wallet smart-account C-strkey (`to` arg in the swap).
-/// - `router_address`: the Soroswap router C-strkey (invocation target).
-/// - `swap_args`: the encoded `ScVal` argument list (positional, already built
-///   by `encode_swap_args` with `to=wallet_address`).
-/// - `rpc_url`: primary Soroban RPC URL.
+/// The router authorizes the wallet once, and the token transfer hangs below
+/// that entry. Another number means that the router behaves differently from what
+/// this wallet expects. `swap_args` comes from
+/// [`crate::scval::encode_swap_args`].
 ///
 /// # Errors
 ///
-/// Returns [`AuthGuardError`] when:
-/// - `wallet_address` or `router_address` is not a valid C-strkey.
-/// - The simulate call fails.
-/// - The auth-entry count is not exactly 1.
+/// [`AuthGuardError`] when an address is invalid, the simulation fails or the
+/// number of entries is not one.
 pub async fn count_wallet_auth_entries(
     wallet_address: &str,
     router_address: &str,
     swap_args: &[ScVal],
     rpc_url: &str,
 ) -> Result<usize, AuthGuardError> {
-    // Parse wallet address to ScAddress for comparison (used to identify the
-    // wallet-credentialled auth entry in the simulate response).
     let wallet_sc_addr = contract_strkey_to_sc_address(wallet_address).map_err(|e| {
         AuthGuardError::InvalidWalletAddress {
             reason: format!("wallet address parse failed: {e}"),
         }
     })?;
 
-    // Parse router address (invocation target for ROUTER-DIRECT).
     let router_sc_addr = contract_strkey_to_sc_address(router_address).map_err(|e| {
         AuthGuardError::InvalidRouterAddress {
             reason: format!("router address parse failed: {e}"),
         }
     })?;
 
-    // Build InvokeContractArgs for ROUTER-DIRECT:
-    //   router.swap_exact_tokens_for_tokens(amount_in, amount_out_min, path, to=wallet, deadline)
-    //
-    // The router calls `to.require_auth()`; that is the single
-    // wallet-credentialled root auth entry the guard expects.  The SAC
-    // `transfer(from=wallet)` is a sub-invocation covered by the
-    // root entry and does NOT appear as a separate root entry.
-    //
-    // Cited: soroswap-core contracts/router/src/lib.rs.
     let swap_fn_sym: StringM<32> =
         SWAP_FN
             .try_into()
@@ -166,7 +99,6 @@ pub async fn count_wallet_auth_entries(
                 reason: "SWAP_FN symbol too long (unexpected)".to_owned(),
             })?;
 
-    // swap args are already positional-encoded with to=wallet_address.
     let swap_args_vecm: VecM<ScVal> =
         swap_args
             .to_vec()
@@ -195,7 +127,7 @@ pub async fn count_wallet_auth_entries(
             reason: "operations VecM conversion failed (unexpected)".to_owned(),
         })?;
 
-    // A zero source account, since simulate needs none.
+    // The simulation needs no real source account.
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
         fee: DEFAULT_CLASSIC_FEE_STROOPS,
@@ -232,8 +164,8 @@ pub async fn count_wallet_auth_entries(
         });
     }
 
-    // Absent results and results that do not decode yield an empty auth list,
-    // which the count check refuses.
+    // A result that is absent or does not decode gives an empty list, which the
+    // count check refuses.
     let auth_entries: Vec<_> = decode_simulation_results(&simulate_response)
         .ok()
         .and_then(|rs| rs.into_iter().next())
@@ -265,12 +197,6 @@ pub async fn count_wallet_auth_entries(
     result
 }
 
-/// Counts the root auth entries whose credentials address the wallet
-/// smart-account.
-///
-/// An entry counts only when its credentials are
-/// `SorobanCredentials::Address` and the credential address equals
-/// `wallet_sc_addr`.
 fn count_wallet_credentialled_entries(
     entries: &[stellar_xdr::SorobanAuthorizationEntry],
     wallet_sc_addr: &ScAddress,
@@ -279,11 +205,8 @@ fn count_wallet_credentialled_entries(
         .iter()
         .filter(|entry| match &entry.credentials {
             SorobanCredentials::Address(creds) => &creds.address == wallet_sc_addr,
-            // Exhaustive (no wildcard) so a future stellar-xdr credential variant
-            // forces a decision here.  Only `Address` credentials are countable:
-            // the smart-account submit path signs `Address`-credentialled entries
-            // only and rejects `AddressV2`/`AddressWithDelegates`, so counting
-            // those here would admit an entry the submit path cannot sign.
+            // The submission signs `Address` credentials only. Counting another
+            // kind would accept an entry that it cannot sign.
             SorobanCredentials::SourceAccount
             | SorobanCredentials::AddressV2(_)
             | SorobanCredentials::AddressWithDelegates(_) => false,
@@ -291,12 +214,6 @@ fn count_wallet_credentialled_entries(
         .count()
 }
 
-/// Enforces the ROUTER-DIRECT count invariant: exactly 1 wallet-credentialled
-/// root auth entry.
-///
-/// - `0` → [`AuthGuardError::NoWalletEntry`]
-/// - `1` → `Ok(1)`
-/// - `n > 1` → [`AuthGuardError::UnexpectedMultipleEntries`]
 fn classify_auth_entry_count(count: usize) -> Result<usize, AuthGuardError> {
     match count {
         0 => Err(AuthGuardError::NoWalletEntry),
@@ -304,10 +221,6 @@ fn classify_auth_entry_count(count: usize) -> Result<usize, AuthGuardError> {
         n => Err(AuthGuardError::UnexpectedMultipleEntries { count: n }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

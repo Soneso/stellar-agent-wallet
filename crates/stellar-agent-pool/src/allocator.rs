@@ -1,27 +1,8 @@
-//! Pool allocator: credit-as-capability channel acquisition and release.
+//! Leases and releases channels with an audit row.
 //!
-//! The allocator exposes the `acquire` / `release` semantics for the
-//! channel-account pool.  It is a thin coordination layer over the
-//! [`ChannelPool`] that adds:
-//!
-//! - **Immediate exhaustion**: `acquire` returns [`PoolError::PoolExhausted`]
-//!   IMMEDIATELY when no free channel is available; it NEVER queues.
-//! - **Audit emission**: `acquire` emits `ChannelAcquired` and `release` emits
-//!   `ChannelReleased` into the caller-supplied optional audit writer.
-//!
-//! # Credit-as-capability accounting
-//!
-//! The allocator enforces local credit-as-capability accounting: a "credit"
-//! is a free channel slot.  Acquiring a channel consumes one credit; releasing
-//! it replenishes one credit.  No centralised credit ledger is used; the
-//! accounting is purely in-memory.
-//!
-//! # Audit writer threading
-//!
-//! Both `acquire` and `release` accept an optional `Arc<Mutex<AuditWriter>>`
-//! by reference.  When `None` the emit is skipped silently.  The writer is
-//! locked for the minimal duration of appending the entry.  This follows the same
-//! optional-writer threading pattern used in `stellar-agent-smart-account`.
+//! Both functions skip the row when the writer is `None`. A failed audit write is
+//! logged at `warn` and does not change the result. A lease that is dropped
+//! instead of released writes no `ChannelReleased` row.
 
 use std::sync::{Arc, Mutex};
 
@@ -32,33 +13,14 @@ use stellar_agent_core::observability::redact_strkey_first5_last5;
 use crate::error::PoolError;
 use crate::pool::{ChannelLease, ChannelPool, TerminalOutcome};
 
-/// Acquires a free channel from the pool, optionally emitting a `ChannelAcquired`
-/// audit event.
+/// Leases a free channel and records a `ChannelAcquired` audit row.
 ///
-/// This is a thin wrapper around [`ChannelPool::acquire`] that returns
-/// [`PoolError::PoolExhausted`] IMMEDIATELY when no free channel is available.
-///
-/// `audit_writer`: when `Some`, a `ChannelAcquired` entry is appended to the
-/// writer after the channel is marked `InFlight`.  A write error is logged at
-/// `warn` level and does NOT abort the acquire, because the pool allocation is
-/// already committed and rolling back is not possible.
-///
-/// `request_id`: opaque caller-supplied idempotency key written into the audit
-/// entry.  Pass the enclosing submission's request ID for correlation.
+/// `request_id` is the ID of the submission that uses the channel, so that its
+/// audit rows can be matched. [`ChannelLease`] states how the lease ends.
 ///
 /// # Errors
 ///
-/// Returns [`PoolError::PoolExhausted`] if all channels are in-flight.
-///
-/// # Examples
-///
-/// ```no_run
-/// # use stellar_agent_pool::{ChannelPool, allocator};
-/// # use stellar_agent_pool::ChannelRecord;
-/// # let channels = vec![ChannelRecord::new(1, "GABC...XYZ")];
-/// # let pool = ChannelPool::from_records(channels, vec![100]).unwrap();
-/// let lease = allocator::acquire(&pool, None, "req-001").unwrap();
-/// ```
+/// [`PoolError::PoolExhausted`] when no channel is free. The call does not wait.
 pub fn acquire(
     pool: &ChannelPool,
     audit_writer: Option<&Arc<Mutex<AuditWriter>>>,
@@ -66,8 +28,6 @@ pub fn acquire(
 ) -> Result<ChannelLease, PoolError> {
     let lease = pool.acquire()?;
 
-    // Emit ChannelAcquired after the channel is marked InFlight.
-    // Write errors are non-fatal: the allocation is already committed.
     if let Some(writer) = audit_writer {
         let entry = AuditEntry::new_channel_acquired(
             redact_strkey_first5_last5(lease.public_key()),
@@ -80,14 +40,10 @@ pub fn acquire(
     Ok(lease)
 }
 
-/// Releases a channel lease back to the pool, optionally emitting a
-/// `ChannelReleased` audit event.
+/// Returns a lease to the pool and records a `ChannelReleased` audit row.
 ///
-/// See [`ChannelPool::release`] for the effect of `outcome` on the channel.
-///
-/// `audit_writer`: when `Some`, a `ChannelReleased` entry is appended after the
-/// channel transitions back to `Free`.  Write errors are logged at `warn` and
-/// do NOT abort the release.
+/// Pass the `request_id` that [`acquire`] got. [`TerminalOutcome`] states the
+/// effect of `outcome` on the channel, which is free before the row is written.
 pub fn release(
     pool: &ChannelPool,
     lease: ChannelLease,
@@ -100,7 +56,6 @@ pub fn release(
 
     pool.release(lease, outcome);
 
-    // Emit ChannelReleased after the channel transitions back to Free.
     if let Some(writer) = audit_writer {
         let entry = AuditEntry::new_channel_released(
             redact_strkey_first5_last5(&public_key),
@@ -112,10 +67,9 @@ pub fn release(
     }
 }
 
-/// Appends `entry` to `writer`, logging at `warn` level on failure.
-///
-/// Write failures are non-fatal: a failed audit write must not abort a pool
-/// operation whose pool state transition has already committed.
+/// Logs a failed write instead of returning it, because the channel has already
+/// changed state when the row is written. The function is synchronous, so the
+/// writer lock is never held across an `.await`.
 fn emit_audit(writer: &Arc<Mutex<AuditWriter>>, entry: AuditEntry) {
     match writer.lock() {
         Ok(mut w) => {
@@ -132,10 +86,7 @@ fn emit_audit(writer: &Arc<Mutex<AuditWriter>>, entry: AuditEntry) {
     }
 }
 
-/// Maps a [`TerminalOutcome`] to the stable string used in `ChannelReleased.outcome`.
-///
-/// Matches the string values documented in the schema rustdoc for
-/// `EventKind::ChannelReleased` (`stellar-agent-core/src/audit_log/schema.rs`).
+/// The values are part of the audit log format.
 fn terminal_outcome_str(outcome: TerminalOutcome) -> &'static str {
     match outcome {
         TerminalOutcome::Success => "success",
@@ -143,10 +94,6 @@ fn terminal_outcome_str(outcome: TerminalOutcome) -> &'static str {
         TerminalOutcome::Failed => "failed",
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Unit tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
