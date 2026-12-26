@@ -45,7 +45,7 @@ pub enum ClaimError {
     #[error("claim.predicate_not_satisfied: {hint}")]
     PredicateNotSatisfied {
         /// Human-readable description of the claimability window, e.g.
-        /// `"claimable once unix time reaches 1750000000"`
+        /// `"not claimable before unix time 1750000000"`
         /// or `"this balance is not currently claimable"` when no window
         /// bound is exactly derivable.
         hint: String,

@@ -1983,6 +1983,8 @@ enum ClaimCase {
     FullTrustline,
     ValidTrustline,
     DivergingTrustline,
+    /// The source issues the balance's asset, so it holds no trustline.
+    Issuer,
     WrongIdPrepare,
     WrongIdCommit,
 }
@@ -2025,6 +2027,13 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         .set_password(&sstrkey_for_seed([0x74; 32]))
         .unwrap();
     crate::common::store_signer_identity("svc", &account, [0x74; 32]);
+    let issuer = if case == ClaimCase::Issuer {
+        source.as_str()
+    } else {
+        OTHER_G
+    };
+    let line_key =
+        stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(&source, "USD", issuer);
     let id = test_balance_id();
     let mut entries = vec![
         (
@@ -2048,15 +2057,14 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
             | ClaimCase::FullTrustline
             | ClaimCase::ValidTrustline
             | ClaimCase::DivergingTrustline
+            | ClaimCase::Issuer
     ) {
-        use stellar_agent_test_support::xdr_fixtures::{
-            trustline_entry_xdr, trustline_ledger_key_xdr,
-        };
+        use stellar_agent_test_support::xdr_fixtures::trustline_entry_xdr;
         use stellar_xdr::{
             Asset, LedgerEntryData, Limits, ReadXdr as _, TrustLineAsset, WriteXdr as _,
         };
         let mut line = LedgerEntryData::from_xdr_base64(
-            trustline_entry_xdr(&source, "USD", OTHER_G, 0),
+            trustline_entry_xdr(&source, "USD", issuer, 0),
             Limits::none(),
         )
         .unwrap();
@@ -2073,10 +2081,12 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         };
         entry.asset = Asset::CreditAlphanum4(asset.clone());
         entries[1].1 = balance.to_xdr_base64(Limits::none()).unwrap();
-        entries.push((
-            trustline_ledger_key_xdr(&source, "USD", OTHER_G),
-            line.to_xdr_base64(Limits::none()).unwrap(),
-        ));
+        if case != ClaimCase::Issuer {
+            entries.push((
+                line_key.clone(),
+                line.to_xdr_base64(Limits::none()).unwrap(),
+            ));
+        }
     }
     let primary = MockServer::start().await;
     Mock::given(method("POST"))
@@ -2249,7 +2259,7 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     let commit = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
         balance_id: Some("ab".repeat(32)),
-        source_account: Some(source),
+        source_account: Some(source.clone()),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
@@ -2361,6 +2371,15 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     assert_eq!(pending.len(), 1);
     assert!(submitted.is_empty());
     if expected == "passed" {
+        for endpoint in [&primary, &oracle] {
+            let asked = endpoint
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| String::from_utf8_lossy(&request.body).contains(&line_key));
+            assert_eq!(asked, case == ClaimCase::ValidTrustline, "{case:?}");
+        }
         assert_eq!(pending[0]["witness"]["provider"], oracle.uri());
         assert_eq!(pending[0]["witness"]["ledger"], 1001);
         assert_eq!(
@@ -2437,6 +2456,14 @@ async fn legacy_claim_commit_rechecks_trustline_before_signing() {
     witness_claim_case(ClaimCase::FullTrustline, "claim.trustline_limit").await;
     witness_claim_case(ClaimCase::ValidTrustline, "passed").await;
     witness_claim_case(ClaimCase::Pass, "passed").await;
+}
+
+/// The network needs no trustline for an issuer that receives its own asset,
+/// so neither endpoint is asked for one.
+#[tokio::test]
+#[serial]
+async fn an_issuer_claims_its_own_asset_without_a_trustline() {
+    witness_claim_case(ClaimCase::Issuer, "passed").await;
 }
 
 #[tokio::test]

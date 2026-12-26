@@ -883,7 +883,7 @@ x402 authorization signing is the exception to the row kind and to the timing. I
 
 The ordinary path, `exact::create_payment`, receives its clients from the host. Its `validate_requirements` refuses a mainnet passphrase or a mainnet-pattern endpoint before any request. `exact::create_payment_authorized` takes proofs for the checked chain and returns the payment with its release authorization. It builds its primary client from the checked context and uses the network library to obtain any required witness. Both paths share the checks below.
 
-Before signing, the payment flow requires the first simulation to return one unsigned legacy `Address` entry for the payer. Its root invocation must equal the built SAC `transfer` and carry no nested calls; any other answer returns `UnexpectedAuthEntries` before a signing primitive or the transmit gate runs. After the re-simulation, it requires a decodable first result whose authorization entries are empty or equal to the signed entries. A missing or undecodable result returns `RpcSimulateFailed`, other entries return `UnexpectedAuthEntries`, and no payload is returned.
+Before signing, the payment flow requires the first simulation to return one unsigned legacy `Address` entry for the payer. Its root invocation must equal the built SAC `transfer` and carry no nested calls; any other answer returns `UnexpectedAuthEntries` before a signing primitive or the transmit gate runs. After the re-simulation, it requires exactly one decodable result, whose authorization entries are empty or equal to the signed entries. A missing, additional or undecodable result returns `RpcSimulateFailed`, other entries return `UnexpectedAuthEntries`, and no payload is returned.
 
 The library uses one primary client for both simulations. Before the first simulation, it calls `getNetwork` to check the endpoint. The ordinary path checks the profile passphrase and refuses mainnet. The authorized path checks the chain and protocol required by the checked context. If the probe fails, the library returns `EndpointIdentity` with the underlying error code. Both simulations must carry no restore preamble, a `minResourceFee` between 1 and 10,000,000 stroops, and transaction data that lists no archived entries and embeds a resource fee no larger than that minimum. The signed window is `ceil(min(maxTimeoutSeconds, 300) / 5)` ledgers after the first simulation's ledger, and an overflow refuses. A `getHealth` read on the same client must report `healthy` at a ledger before expiration. The first simulation lies at most one ledger ahead of it, and the re-simulation at most one ledger behind it and before expiration. These are consistency checks against one endpoint.
 
@@ -892,7 +892,7 @@ On the ordinary path, the tool prepares the cross-check witness before the signe
 The checked Soroban library retains an oracle ledger observation below threshold and returns `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
-That ledger bounds the signed authorization's validity. After the signed simulation starts, each protected x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
+That ledger bounds the signed authorization's validity. After the signed simulation starts, each protected x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing, additional or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
 A failure to consume a pending approval after child consumption uses `terminal_approval`.
 The withheld row is best-effort. The wallet logs a write failure at `error`.
 
@@ -2007,8 +2007,8 @@ the witness. Recovery includes seed and receipt settlement writes.
 | CLI `trustline` | Source, issuer presence and flags | Unvalued |
 | CLI `pool init`, every send | Funder, absent channels | Unvalued |
 | MCP `stellar_trustline_commit` | Source, fresh issuer flags | Unvalued |
-| MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline | Unvalued |
-| MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline | Unvalued |
+| MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline unless the source is the issuer | Unvalued |
+| MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline unless the source is the issuer | Unvalued |
 
 Payment observations cover the source account and destination presence, home
 domain, and flags. They also cover the SEP-29 flag when read and the source
@@ -2018,7 +2018,9 @@ For a C address they cover the source account, the trustline the payer needs, an
 a simulation of the transfer.
 
 A full claim compares the source account and the complete claimable-balance
-record. For an issued asset, it also compares the source trustline.
+record. For an issued asset, it also compares the source trustline, unless the
+source issues the asset. An issuer has no trustline for its own asset, so
+neither endpoint is asked for one.
 
 The source debit leg is the send amount of a payment or strict-send path
 payment, and the send maximum of a strict-receive path payment. A muxed staged
@@ -4069,7 +4071,7 @@ and renaming while the lock handle lives, so none of the windows exists there.
   then passes reads, and the replay records written after it are lost.
 - Between the check before the atomic replacement and the rename, a stale
   writer's snapshot can overwrite a newer committed one. Reads refuse it as
-  rolled back, a reset carries it without a stale flag, and the newer writer's
+  rolled back, a reset carries it with the stale flag, and the newer writer's
   replay records are lost.
 - Between the check before a state-key rotation, in a discarding reset or in
   the key mint on first open, and the rotation, a stale writer can replace the

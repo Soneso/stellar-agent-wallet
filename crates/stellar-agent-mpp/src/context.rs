@@ -1,5 +1,6 @@
 //! Request-context normalization and cryptographic binding.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -11,6 +12,14 @@ use crate::{
     json::canonical_json,
     limits::MAX_FIELD_BYTES,
 };
+
+/// Length in bytes of a SHA-256 digest. Two hexadecimal characters encode one
+/// byte.
+const SHA256_DIGEST_BYTES: usize = SHA256_HEX_LEN / 2;
+
+/// Length of the padded base64 of a SHA-256 digest. Base64 encodes each started
+/// group of three bytes as four characters.
+const SHA256_BASE64_LEN: usize = SHA256_DIGEST_BYTES.div_ceil(3) * 4;
 
 /// Normalized HTTP request context bound into an MPP authorization.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, schemars::JsonSchema, Serialize)]
@@ -53,7 +62,9 @@ impl HttpRequestContext {
 
         let method = normalize_http_method(http_method)?;
         let digest = content_digest.map(validate_content_digest).transpose()?;
-        let key_hash = idempotency_key_hash.map(validate_hex_digest).transpose()?;
+        let key_hash = idempotency_key_hash
+            .map(|hash| validate_hex_digest(hash, "invalid idempotency-key digest"))
+            .transpose()?;
 
         Ok(Self {
             origin: origin_url.origin().ascii_serialization(),
@@ -202,7 +213,7 @@ impl McpRequestContext {
     pub(crate) fn validate(&self) -> Result<(), MppError> {
         validate_field(&self.server_identity)?;
         validate_field(&self.target)?;
-        validate_hex_digest(&self.params_digest)?;
+        validate_hex_digest(&self.params_digest, "invalid parameters digest")?;
         Ok(())
     }
 }
@@ -291,24 +302,23 @@ pub(crate) const fn is_token_byte(byte: u8) -> bool {
         )
 }
 
+/// Requires `sha-256=` and the padded standard base64 of a SHA-256 digest. The
+/// encoded length is checked first, which bounds the decoding.
 fn validate_content_digest(value: &str) -> Result<String, MppError> {
-    let Some(encoded) = value.strip_prefix("sha-256=") else {
-        return Err(context_error("invalid content digest"));
-    };
-    if encoded.is_empty()
-        || encoded.len() > MAX_FIELD_BYTES
-        || !encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
-    {
+    let digest = value
+        .strip_prefix("sha-256=")
+        .filter(|encoded| encoded.len() == SHA256_BASE64_LEN)
+        .and_then(|encoded| STANDARD.decode(encoded).ok());
+    if digest.is_none_or(|digest| digest.len() != SHA256_DIGEST_BYTES) {
         return Err(context_error("invalid content digest"));
     }
     Ok(value.to_owned())
 }
 
-fn validate_hex_digest(value: &str) -> Result<String, MppError> {
+/// Requires a lowercase hex SHA-256 digest; `message` names the refused field.
+fn validate_hex_digest(value: &str, message: &'static str) -> Result<String, MppError> {
     if !is_lower_hex(value, SHA256_HEX_LEN) {
-        return Err(context_error("invalid idempotency-key digest"));
+        return Err(context_error(message));
     }
     Ok(value.to_owned())
 }
@@ -335,6 +345,9 @@ mod tests {
     )]
 
     use super::*;
+
+    /// The content digest of an empty body.
+    const SHA256_OF_EMPTY: &str = "sha-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 
     #[test]
     fn normalizes_http_context() {
@@ -433,7 +446,10 @@ mod tests {
             "params_digest": "not-a-sha256-digest"
         }))
         .expect("wire shape");
-        assert!(context.validate().is_err());
+        assert_eq!(
+            context.validate().expect_err("malformed digest").message(),
+            "invalid parameters digest"
+        );
     }
 
     #[test]
@@ -556,16 +572,42 @@ mod tests {
     }
 
     #[test]
+    fn a_content_digest_is_the_padded_base64_of_32_bytes() {
+        let unpadded = SHA256_OF_EMPTY.trim_end_matches('=');
+        let url_safe = SHA256_OF_EMPTY.replace('+', "-").replace('/', "_");
+        let oversized = format!("sha-256={}", STANDARD.encode([0; MAX_FIELD_BYTES]));
+        for digest in [
+            // Four bytes, 33 bytes, and padding in the middle.
+            "sha-256=YWJjZA==",
+            "sha-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sha-256====A",
+            unpadded,
+            &url_safe,
+            &oversized,
+        ] {
+            let error = HttpRequestContext::new(
+                "https://example.com",
+                "POST",
+                "https://example.com/pay",
+                Some(digest),
+                None,
+            )
+            .expect_err(digest);
+            assert_eq!(error.message(), "invalid content digest", "{digest}");
+        }
+    }
+
+    #[test]
     fn accepts_canonical_optional_http_digests() {
         let context = HttpRequestContext::new(
             "https://example.com",
             "PATCH",
             "https://example.com/pay",
-            Some("sha-256=YWJjZA=="),
+            Some(SHA256_OF_EMPTY),
             Some(&"a".repeat(64)),
         )
         .expect("canonical optional digests");
-        assert_eq!(context.content_digest(), Some("sha-256=YWJjZA=="));
+        assert_eq!(context.content_digest(), Some(SHA256_OF_EMPTY));
         assert!(format!("{context:?}").contains("PATCH"));
     }
 

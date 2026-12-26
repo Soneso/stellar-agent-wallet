@@ -449,7 +449,10 @@ impl fmt::Debug for AuthorizationRecord {
             .field("updated_at", &self.updated_at)
             .field("expires_at", &self.expires_at)
             .field("prepared", &"[redacted]")
-            .field("approval_nonce", &self.approval_nonce)
+            .field(
+                "approval_nonce",
+                &self.approval_nonce.as_ref().map(|_| "[redacted]"),
+            )
             .field(
                 "credential_digest",
                 &self.credential_digest.map(hex::encode),
@@ -605,6 +608,9 @@ mod tests {
             .require_approval(nonce.clone(), now + 1)
             .expect("pending");
         assert_eq!(record.approval_nonce(), Some(nonce.as_str()));
+        let debug = format!("{record:?}");
+        assert!(debug.contains("approval_nonce: Some(\"[redacted]\")"));
+        assert!(!debug.contains(&nonce));
         record.validate().expect("pending record");
         record.allow_commit(now + 2).expect("ready");
         record

@@ -488,6 +488,7 @@ After constructing the envelope and evaluating policy, the command checks that
 the source is a claimant, its predicate holds and any issued asset has an
 authorized trustline with room for the claim after subtracting the current
 balance and buying liabilities from the limit.
+An issuer that claims its own asset needs no trustline.
 The respective refusals are `claim.not_claimant`, `claim.predicate_not_satisfied`, and
 `claim.trustline_missing` / `claim.trustline_not_authorized` /
 `claim.trustline_limit`.
@@ -537,8 +538,8 @@ before reservation or submission.
   witnessing and stage canonical consent only after comparison succeeds.
   Other claim stages check audit readiness after witnessing. A claim credits the source,
   so the witness is unvalued. The full pipeline compares the source account,
-  the claimable-balance record as a whole, and, for a non-native asset, the
-  source's trustline. Decoded stages compare the source account they
+  the claimable-balance record as a whole, and, for an asset that the source
+  does not issue, the source's trustline. Decoded stages compare the source account they
   re-read; a muxed source is witnessed on its G account. The refusal codes
   are those of `pay`. `--build-only` obtains no witness.
 - Canonical consent: Balance ID, asset and amount are labeled as ledger-entry

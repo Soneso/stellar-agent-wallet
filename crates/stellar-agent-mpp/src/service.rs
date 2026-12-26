@@ -1,6 +1,6 @@
 //! Shared durable orchestration used by the CLI and MCP host boundaries.
 
-use std::sync::Mutex;
+use std::{fmt, sync::Mutex};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -36,8 +36,11 @@ pub enum ApprovalDisposition {
     RequireApproval,
 }
 
-/// Non-secret prepare result shared by CLI and MCP.
-#[derive(Clone, Debug, Serialize)]
+/// Prepare result shared by CLI and MCP.
+///
+/// The serialized form carries the approval identifier, because the caller
+/// needs it. `Debug` hides it, because it can release the approved charge.
+#[derive(Clone, Serialize)]
 pub struct AuthorizationPreview {
     /// Opaque durable authorization identifier.
     pub authorization_id: String,
@@ -68,6 +71,31 @@ pub struct AuthorizationPreview {
     /// Approval identifier when operator consent is required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
+}
+
+impl fmt::Debug for AuthorizationPreview {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthorizationPreview")
+            .field("authorization_id", &self.authorization_id)
+            .field("status", &self.status)
+            .field("authorization_fingerprint", &self.authorization_fingerprint)
+            .field("prepared_artifact_hash", &self.prepared_artifact_hash)
+            .field("amount", &self.amount)
+            .field("currency", &self.currency)
+            .field("recipient", &self.recipient)
+            .field("payer", &self.payer)
+            .field("transport", &self.transport)
+            .field("authority", &self.authority)
+            .field("target", &self.target)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("simulated_fee_stroops", &self.simulated_fee_stroops)
+            .field(
+                "approval_id",
+                &self.approval_id.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// Redacted durable status. It never exposes challenge, XDR, credential,
@@ -421,6 +449,8 @@ pub fn accounting_error(
 /// # Errors
 ///
 /// Returns `mpp.network_forbidden` for any passphrase other than testnet.
+/// Returns the refusals of a challenge too close to its expiry and of a failed
+/// ledger read before the claim, which leaves the authorization usable.
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
 /// signing/re-simulation, state persistence, or delivery-audit failure. The
 /// error is the one that stopped the commit: a transition that fails while
@@ -463,6 +493,10 @@ where
     )?;
 
     let prepared = checked.prepared_charge()?;
+    // The read precedes the claim, so a failed request leaves the
+    // authorization usable and books nothing.
+    let (latest_ledger, remaining_secs) =
+        crate::sponsored::latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
     let payer = prepared.payer().to_owned();
     let mut record = state_store.claim(
         authorization_id,
@@ -522,7 +556,8 @@ where
     // the sign call to just before the send, and `resimulation` at or after it.
     let (credential, request) = match crate::sponsored::commit_sponsored_staged(
         prepared,
-        now_unix,
+        latest_ledger,
+        remaining_secs,
         network_passphrase,
         signer,
         rpc,
@@ -953,13 +988,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        ReceiptInput,
+        CredentialOutput, ReceiptInput,
         challenge::tests::{mcp_challenge, mcp_input, request},
         limits::MAX_CHALLENGE_LIFETIME_SECS,
         parse_receipt, select_and_validate,
         sponsored::tests::{
-            prepared_fixture, prepared_fixture_expiring, prepared_fixture_for_resource,
-            prepared_fixture_for_selected, rfc3339,
+            PREPARED_LEDGER, prepared_fixture, prepared_fixture_expiring,
+            prepared_fixture_for_resource, prepared_fixture_for_selected, rfc3339,
+            signed_expiration,
         },
     };
 
@@ -1115,6 +1151,7 @@ mod tests {
                         AuthorizationStatus::ApprovalPending
                     );
                 }
+                assert_eq!(rpc.ledger_read_count(), 0, "both refusals send no request");
                 commit_at(&approvals, &binding, now + 1)
                     .await
                     .expect("commit must accept the attested binding");
@@ -1392,7 +1429,12 @@ mod tests {
         assert_eq!(preview.target, "https://merchant.example/checkout");
         assert!(!preview.target.contains('?'));
 
+        let debug = format!("{preview:?}");
+        let serialized = serde_json::to_value(&preview).expect("preview JSON");
         let nonce = preview.approval_id.expect("approval required");
+        assert!(debug.contains("approval_id: Some(\"[redacted]\")"));
+        assert!(!debug.contains(&nonce));
+        assert_eq!(serialized["approval_id"], nonce.as_str());
         let entry = approvals.get(&nonce).expect("pending entry");
         let summary = format!("{:?}", entry.kind);
         assert!(!summary.contains("order=42"), "approval kind leaks query");
@@ -1905,6 +1947,74 @@ mod tests {
             AuthorizationStatus::Authorizing
         );
     }
+
+    /// A charge that the owner approves late: 240 of the 300 seconds have
+    /// passed, and with them 48 ledgers. A failed read of the ledger books
+    /// nothing and leaves the authorization usable; the commit after it signs
+    /// an entry that is valid past the ledger of now.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_commit_signs_an_entry_valid_past_the_current_ledger() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let directory = TempDir::new().expect("tempdir");
+        let state = store(&directory);
+        let (prepared, signer, mut rpc) = prepared_fixture_expiring(NOW, NOW + 300).await;
+        let id = persist_prepared_authorization(
+            "late-commit",
+            TESTNET_PASSPHRASE,
+            &prepared,
+            ApprovalDisposition::Allow,
+            "424242",
+            NOW,
+            &state,
+            None,
+        )
+        .expect("persist")
+        .authorization_id;
+        let ledger_now = PREPARED_LEDGER + 48;
+        let mut bookings = 0;
+        let mut withheld = 0;
+        for latest_ledger in [None, Some(ledger_now)] {
+            rpc.latest_ledger = latest_ledger;
+            let before = state.load(&id).expect("record").status();
+            let result = commit_authorization(
+                &state,
+                None,
+                None,
+                &AttestationBinding::new("default", "stellar:testnet"),
+                &id,
+                NOW + 240,
+                TESTNET_PASSPHRASE,
+                &signer,
+                &rpc,
+                |_record, _prepared, _effects| {
+                    bookings += 1;
+                    Ok(())
+                },
+                |_authorized| Ok(()),
+                |_event| withheld += 1,
+            )
+            .await;
+            if latest_ledger.is_none() {
+                assert_eq!(
+                    result.expect_err("the ledger is unknown").code(),
+                    "mpp.simulation_failed"
+                );
+                assert_eq!(state.load(&id).expect("record").status(), before);
+                assert_eq!(bookings, 0, "a failed read books nothing");
+            } else {
+                let CredentialOutput::Http { authorization } =
+                    result.expect("the authorization stays usable")
+                else {
+                    unreachable!("the fixture challenge is HTTP")
+                };
+                assert!(signed_expiration(&authorization) > ledger_now);
+                assert_eq!(bookings, 1);
+            }
+        }
+        assert_eq!(withheld, 0);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn policy_refusal_withholds_without_consuming_budget() {
@@ -2186,6 +2296,10 @@ mod tests {
                 ));
             }
             self.inner.simulate(envelope).await
+        }
+
+        async fn latest_ledger(&self) -> Result<u32, MppError> {
+            self.inner.latest_ledger().await
         }
     }
 

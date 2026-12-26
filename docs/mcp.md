@@ -1312,6 +1312,7 @@ For a closed claim whose terms cannot be compared, check `stellar_transaction_st
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record and the current issued-asset trustline.
+An issuer that claims its own asset needs no trustline, and none is read.
 Both canonical and legacy commits check trustline existence, authorization and
 headroom before signing and before legacy nonce consumption.
 Claim preparation and commit subtract the balance and buying liabilities from

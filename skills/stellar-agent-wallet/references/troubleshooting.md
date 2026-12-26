@@ -576,7 +576,7 @@ transmission or exposure (invalidating the unconsumed authorization).
 | `claim.invalid_balance_id` | The balance id is not the 72-hex V0 form, the bare 64-hex hash, or a `B...` strkey. | Correct the id; it is checked before any request. |
 | `claim.balance_not_found` | No claimable balance exists for this id; it may be claimed or the id may be incorrect. | Verify the balance id and network. Do not retry an already claimed balance. |
 | `claim.not_claimant` | The source account is not a claimant on the balance. | Use a claimant account as the source. |
-| `claim.predicate_not_satisfied` | The claimant's predicate does not hold now; the message names the claimability window. | Retry inside the window. |
+| `claim.predicate_not_satisfied` | The claimant's predicate does not hold now; the message names the outer limits of the claimability window when they are known. | Retry inside the window. Do not retry when the message says that the conditions can never be met. |
 
 ## Submission codes (unresolved outcomes)
 
@@ -1210,6 +1210,11 @@ MPP codes are closed and redacted. Input/selection failures include
 the approval again. A missing, expired, rejected or replaced approval returns
 `mpp.approval_invalid`. The same code covers a different transport, authority,
 target or simulated fee. Check the approval and prepared charge before proceeding.
+
+A commit that cannot read the latest ledger returns `mpp.simulation_failed`
+before it claims the authorization, so the authorization stays usable. A failed
+simulation after the claim returns the same code and leaves the charge
+`indeterminate`. Check the authorization status before you retry.
 
 `mpp.authorization_not_found` means no authorization matches the identifier
 you supplied, including on a profile that has never prepared a charge. It is a

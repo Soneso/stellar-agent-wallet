@@ -637,7 +637,7 @@ pub struct CheckedIdentityInputs<'a, C: CheckedChain = Mainnet> {
 
 impl<C: CheckedChain> std::fmt::Debug for CheckedIdentityInputs<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetIdentityInputs")
+        f.debug_struct("CheckedIdentityInputs")
             .field("profile", &self.context.profile_name())
             .finish_non_exhaustive()
     }
@@ -660,7 +660,7 @@ impl<C: CheckedChain> CheckedCounterpartySession<C> {
 
 impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetCounterpartySession")
+        f.debug_struct("CheckedCounterpartySession")
             .field("session", &self.session)
             .field("receipt", &self.receipt)
             .finish()

@@ -291,7 +291,7 @@ SEP-1 `ACCOUNTS`; C, W, and empty account lists give `unknown`.
 - Shared operational readiness (`getHealth` healthy and latest ledger closed within 60 seconds of the host clock) runs again before signing under the preparation budget. The unsigned simulation's ledger is above zero and at most one ledger ahead of the readiness ledger, and the re-simulation's ledger at most one behind it. The readiness and re-simulation ledgers lie before the expiration ledger. For authorized payments, the library checks for at least six ledgers of headroom before authorization and again after signing. It counts from the highest ledger observed, including the oracle and any earlier readiness ledger supplied by the caller. With exactly six ledgers left before authorization, the send deadline has already arrived. The library checks `send_by_ms` before the first signed transmission and every busy retry. It reads no further ledger after exposure. The oracle's ledger trails the primary's by at most two and lies before the expiration ledger, checking height agreement (not primary wall-clock freshness, which comes from the operational readiness close-time check). On protected profiles, bound Soroban checks require this for every payment: the oracle's simulation carries the ledger at or above the threshold, and its `getLatestLedger` answer below it. On standard testnet it holds when the witness is required. The nonce, the resource data, and the fee still come from the primary.
 - Both simulations' `minResourceFee` lies between 1 and 10,000,000 stroops, and the embedded resource fee lies between zero and that minimum. The ceiling is a local sanity bound, separate from facilitator fee policy.
 - A restore preamble, or archived entries in the transaction data, in either simulation refuses. On this path they come from an archived asset contract instance or the archived balance of a contract-address recipient. The wallet has no restore path; a restoration made elsewhere unblocks the payment. The reference client checks only the preamble.
-- Before signing, `create_payment` refuses a simulation whose authorization is not one unsigned legacy `Address` entry for the payer, with a root invocation equal to the built SAC `transfer` and no nested calls. After the signed re-simulation, it refuses authorization entries other than the signed entry, and a missing or undecodable result.
+- Before signing, `create_payment` refuses a simulation whose authorization is not one unsigned legacy `Address` entry for the payer, with a root invocation equal to the built SAC `transfer` and no nested calls. After the signed re-simulation, it refuses authorization entries other than the signed entry. It also refuses an answer that does not hold exactly one decodable result.
 
 ### x402 owner approval
 
@@ -357,7 +357,9 @@ Flow: prepare with the exact HTTP or native MCP request context, wait for
 operator approval when required, commit once, then give the returned credential
 to the trusted host. The host sends the exact bound paid request over TLS and the
 server sponsors/submits. Record its receipt separately and reconcile the final
-transaction for ledger proof.
+transaction for ledger proof. The outcome `failed` speaks about the named
+transaction, not about the charge. The server can still settle the charge with
+another transaction until the signature expires.
 
 Unsupported: mainnet, unsponsored, push, smart-account payer, automatic
 transport/retry, channels, and toolset routing. The wallet never sends the paid

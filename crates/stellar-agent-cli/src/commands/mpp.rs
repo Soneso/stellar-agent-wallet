@@ -1007,8 +1007,8 @@ pub(in crate::commands) mod tests {
     use clap::Parser;
     use stellar_agent_mpp::service::accounting_error;
     use stellar_agent_test_support::signed_envelope::{
-        MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH, MPP_TX_HASH_REDACTED, mpp_server_envelope,
-        sha256_hex,
+        MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED, mpp_server_envelope, sha256_hex,
+        transaction_hash_hex,
     };
     use tempfile::TempDir;
 
@@ -1421,9 +1421,10 @@ pub(in crate::commands) mod tests {
     const TRANSACTION_DATA: &str = "AAAAAAAAAAIAAAAGAAAAAcwD/nT9D7Dc2LxRdab+2vEUF8B+XoN7mQW21oxPT8ALAAAAFAAAAAEAAAAHy8vNUZ8vyZ2ybPHW0XbSrRtP7gEWsJ6zDzcfY9P8z88AAAABAAAABgAAAAHMA/50/Q+w3Ni8UXWm/trxFBfAfl6De5kFttaMT0/ACwAAABAAAAABAAAAAgAAAA8AAAAHQ291bnRlcgAAAAASAAAAAAAAAAAg4dbAxsGAGICfBG3iT2cKGYQ6hK4sJWzZ6or1C5v6GAAAAAEAHfKyAAAFiAAAAIgAAAAAAAAAAw==";
     const SIGNER_SERVICE: &str = "cli-mpp-stage-svc";
 
-    /// Simulate endpoint for the sponsored charge: the unsigned simulate is
-    /// answered with the payer's authorization entry, the signed one by
-    /// `on_signed` and then, unless `fail_signed`, with no entries.
+    /// Endpoint for the sponsored charge: the latest ledger is 1000, the
+    /// unsigned simulate is answered with the payer's authorization entry, the
+    /// signed one by `on_signed` and then, unless `fail_signed`, with no
+    /// entries.
     struct Simulate {
         payer: ScAddress,
         fail_signed: bool,
@@ -1436,6 +1437,12 @@ pub(in crate::commands) mod tests {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).expect("JSON-RPC body");
             let id = body["id"].clone();
+            if body["method"] == "getLatestLedger" {
+                return wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"id": "ab".repeat(32), "protocolVersion": 27, "sequence": 1000},
+                }));
+            }
             let envelope = TransactionEnvelope::from_xdr_base64(
                 body["params"]["transaction"].as_str().expect("envelope"),
                 Limits::none(),
@@ -2177,13 +2184,17 @@ pub(in crate::commands) mod tests {
         )
         .await
         .expect("server signature");
+        let hash = transaction_hash_hex(
+            &signed,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        );
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::body_partial_json(
                 json!({"method": "getTransaction"}),
             ))
             .respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
                 "status": "SUCCESS",
-                "txHash": MPP_TX_HASH,
+                "txHash": hash,
                 "ledger": 1_234,
                 "envelopeXdr": signed,
             })))
@@ -2191,7 +2202,7 @@ pub(in crate::commands) mod tests {
             .mount(&case._mock)
             .await;
         let reference_file = case._home.path().join("reference.txt");
-        fs::write(&reference_file, MPP_TX_HASH).expect("write reference");
+        fs::write(&reference_file, &hash).expect("write reference");
         let refused = refused_then_repeated(&case.profile, &state, &record, async || {
             reconcile(MppReconcileArgs {
                 profile: Some(NAME.to_owned()),
@@ -2214,7 +2225,10 @@ pub(in crate::commands) mod tests {
             row["authorization_id_hash"],
             sha256_hex(record.authorization_id().as_bytes())
         );
-        assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+        assert_eq!(
+            row["transaction_reference_redacted"],
+            stellar_agent_core::hex::redact_hex_first8_last8(&hash)
+        );
         assert_eq!(row["ledger"], 1_234);
         assert_eq!(row["verified_outcome"], "settled");
     }

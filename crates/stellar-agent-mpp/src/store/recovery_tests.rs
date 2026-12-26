@@ -519,12 +519,16 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     assert_eq!(outcome.discarded_generation, Some(2));
     assert_eq!(outcome.carried_records, 4);
     assert_eq!(outcome.carried_generation, Some(1));
-    assert!(
-        outcome.stale_carry.is_none(),
-        "a gap of one is an interrupted commit"
+    assert_eq!(
+        outcome.stale_carry,
+        Some(StaleCarry {
+            carried_generation: 1,
+            committed_generation: 2,
+        }),
+        "one generation below the counter has lost records"
     );
     assert_eq!(fx.generation(), Some(3));
-    assert_eq!(fx.watermark(), 0, "a current carry keeps the watermark");
+    assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);
     assert_eq!(*load_hmac_key_32(&fx.key_ref).expect("key"), *key);
     let carried = fx.open().expect("carried history");
     for (index, record) in fx.records.iter().enumerate() {
@@ -560,7 +564,7 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     assert_eq!(rows[0]["profile"], fx.name);
     assert_eq!(rows[0]["discarded_generation"], 2);
     assert_eq!(rows[0]["carried_generation"], 1);
-    assert!(rows[0].get("stale_carry").is_none());
+    assert_eq!(rows[0]["stale_carry"], true);
     assert_eq!(rows[0]["reason"], "operator recovery");
     fs::write(&fx.path, snapshot).expect("restore pre-reset snapshot");
     assert!(
@@ -571,8 +575,8 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     );
 }
 
-/// A file more than one generation below the committed counter was rolled
-/// back. The reset carries it, reports it as stale, and refuses challenges
+/// A file below the committed counter has lost the records written after it. The
+/// reset carries it, reports it as stale, and refuses challenges
 /// expiring within the challenge lifetime cap, whose markers it may have lost.
 #[tokio::test]
 #[serial_test::serial]
@@ -979,8 +983,14 @@ async fn reset_closes_a_ready_record() {
         })
         .expect("one record");
     store.mark_ready(id, NOW + 10).expect("ready");
-    write_generation(&mpp_generation_entry(&fx.key_ref), 4).expect("counter-only commit");
-    assert_eq!(fx.reset().expect("reset").carried_records, 1);
+    let outcome = fx.reset().expect("reset");
+    assert_eq!(outcome.carried_records, 1);
+    assert_eq!(outcome.carried_generation, outcome.discarded_generation);
+    assert!(outcome.stale_carry.is_none(), "the file is current");
+    assert_eq!(fx.watermark(), 0, "a current carry keeps the watermark");
+    let rows = fx.rows("mpp_state_reset");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("stale_carry").is_none());
     assert_eq!(
         store
             .claim_ready(id, NOW + 10)

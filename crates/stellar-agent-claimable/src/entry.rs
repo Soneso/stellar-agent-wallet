@@ -23,6 +23,7 @@
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::account::extract_trustline_liabilities;
+use stellar_agent_network::{Asset, payment::payer_line};
 use stellar_xdr::{
     ClaimableBalanceEntry, ClaimableBalanceId, Hash, TrustLineAsset, TrustLineEntry,
 };
@@ -138,6 +139,9 @@ impl TrustlineState {
 }
 
 /// Checks the preview in refusal order, retaining the issued trustline for the witness.
+/// Reads no trustline for XLM, or when `source` issues the asset: an issuer
+/// receives its own asset without one.
+///
 /// The caller must probe `client` first and build `preview` for the same `source`.
 ///
 /// # Errors
@@ -154,6 +158,13 @@ pub async fn guard_claim(
         preview.asset_code.as_deref(),
         preview.asset_issuer.as_deref(),
     ) {
+        let asset = Asset::Credit {
+            code: code.to_owned(),
+            issuer: issuer.to_owned(),
+        };
+        if payer_line(&asset, source).is_none() {
+            return Ok(None);
+        }
         let (state, entry) = fetch_trustline_state(client, source, code, issuer).await?;
         check_trustline(&state, Some(code), Some(issuer), preview.amount_stroops)?;
         Ok(entry)
@@ -180,7 +191,7 @@ fn code_issuer_to_trust_line_asset(code: &str, issuer: &str) -> Result<TrustLine
         )));
     }
 
-    let asset = stellar_agent_network::builder::Asset::Credit {
+    let asset = Asset::Credit {
         code: code.to_owned(),
         issuer: issuer.to_owned(),
     };

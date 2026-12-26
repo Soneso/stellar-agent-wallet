@@ -24,8 +24,8 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mpp::{ChallengeInput, HttpRequestContext};
 use stellar_agent_test_support::signed_envelope::{
-    MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH, MPP_TX_HASH_REDACTED, mpp_server_envelope,
-    sha256_hex,
+    MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED, mpp_server_envelope, sha256_hex,
+    transaction_hash_hex,
 };
 use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 use stellar_xdr::{
@@ -144,6 +144,11 @@ impl Respond for SponsoredSimulateResponder {
                     "oldestLedgerCloseTime": 1,
                     "cursor": "1000",
                     "ledgers": [],
+                }));
+            }
+            Some("getLatestLedger") => {
+                return answer(serde_json::json!({
+                    "id": "ab".repeat(32), "protocolVersion": 27, "sequence": 1000,
                 }));
             }
             Some("simulateTransaction") => {}
@@ -666,7 +671,8 @@ async fn mpp_accounting_cap_refusal_withholds_the_credential() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(SponsoredSimulateResponder::new(payer_sc_address(&payer)))
-        .expect(1)
+        // The simulation of the prepare and the ledger read of the commit.
+        .expect(2)
         .mount(&mock)
         .await;
     let mut profile =
@@ -1394,6 +1400,10 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
     )
     .await
     .expect("server signature");
+    let hash = transaction_hash_hex(
+        &signed,
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    );
     Mock::given(method("POST"))
         .and(wiremock::matchers::body_partial_json(
             serde_json::json!({"method": "getTransaction"}),
@@ -1401,7 +1411,7 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
         .respond_with(stellar_agent_test_support::EchoIdResponder::new(
             serde_json::json!({
                 "status": "SUCCESS",
-                "txHash": MPP_TX_HASH,
+                "txHash": hash,
                 "ledger": 1_234,
                 "envelopeXdr": signed,
             }),
@@ -1414,7 +1424,7 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
         &fixture,
         NAME,
         "stellar_mpp_reconcile_transaction",
-        serde_json::json!({"authorization_id": id, "transaction_hash": MPP_TX_HASH}),
+        serde_json::json!({"authorization_id": id, "transaction_hash": hash}),
     )
     .await;
     assert!(matches!(
@@ -1426,7 +1436,10 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
     assert_eq!(row["tool"], "stellar_mpp_reconcile_transaction");
     assert_eq!(row["chain_id"], "stellar:testnet");
     assert_eq!(row["authorization_id_hash"], sha256_hex(id.as_bytes()));
-    assert_eq!(row["transaction_reference_redacted"], MPP_TX_HASH_REDACTED);
+    assert_eq!(
+        row["transaction_reference_redacted"],
+        stellar_agent_core::hex::redact_hex_first8_last8(&hash)
+    );
     assert_eq!(row["ledger"], 1_234);
     assert_eq!(row["verified_outcome"], "settled");
 }

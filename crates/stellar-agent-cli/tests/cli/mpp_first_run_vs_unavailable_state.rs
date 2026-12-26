@@ -800,8 +800,8 @@ fn mpp_state_tag(key: &[u8; 32], body: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// A snapshot more than one generation below the committed counter was
-/// rolled back. The reset carries it and names the stale carry in one
+/// A snapshot below the committed counter has lost the records written after
+/// it. The reset carries it and names the stale carry in one
 /// warning line, in the result and in the audit row.
 #[test]
 #[serial]

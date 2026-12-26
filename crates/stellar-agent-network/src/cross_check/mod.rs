@@ -130,7 +130,8 @@ pub(crate) struct WitnessedClaim {
 }
 
 /// Builds the issued-asset trustline observation of a claim witness from the
-/// balance's ledger asset and fetched trustline entry; native assets need none.
+/// balance's ledger asset and fetched trustline entry. XLM and an asset that
+/// `source` issues need none.
 ///
 /// # Errors
 ///
@@ -143,10 +144,10 @@ pub fn claim_trustline_observation(
 ) -> Result<Option<TrustlineObservation>, WalletError> {
     match crate::checked::canonical::require_exact_claim_asset(asset)? {
         stellar_agent_core::approval::IntentAsset::Issued { code, issuer } => {
-            let asset = crate::Asset::Credit { code, issuer }.to_canonical()?;
-            Ok(Some(TrustlineObservation::from_entry(
-                source, asset, entry,
-            )?))
+            let asset = crate::Asset::Credit { code, issuer };
+            crate::payment::payer_line(&asset, source)
+                .map(|line| TrustlineObservation::from_entry(source, line.to_canonical()?, entry))
+                .transpose()
         }
         stellar_agent_core::approval::IntentAsset::Native => Ok(None),
     }

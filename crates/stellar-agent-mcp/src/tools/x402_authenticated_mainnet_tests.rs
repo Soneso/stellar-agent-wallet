@@ -2343,7 +2343,7 @@ async fn the_identity_inputs_print_the_profile_only() {
     assert_eq!(
         printed,
         format!(
-            "MainnetIdentityInputs {{ profile: {:?}, .. }}",
+            "CheckedIdentityInputs {{ profile: {:?}, .. }}",
             guard.context().profile_name()
         )
     );
@@ -2389,7 +2389,7 @@ async fn the_identity_inputs_print_the_profile_only() {
     assert_eq!(
         printed,
         format!(
-            "MainnetIdentityInputs {{ profile: {:?}, .. }}",
+            "CheckedIdentityInputs {{ profile: {:?}, .. }}",
             guard.context().profile_name()
         )
     );
@@ -2447,7 +2447,7 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
     assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
-        format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
+        format!("CheckedCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
     );
     let jwt = b
         .double
@@ -2512,7 +2512,7 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
     assert_eq!(verified.home_domain, HOME);
     assert_eq!(
         printed,
-        format!("MainnetCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
+        format!("CheckedCounterpartySession {{ session: {verified:?}, receipt: {receipt:?} }}")
     );
     let envelope = b.double.control.last_served().envelope;
     for hidden in [verified.jwt.clone(), envelope] {
