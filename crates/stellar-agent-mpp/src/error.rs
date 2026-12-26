@@ -1,6 +1,5 @@
 //! Stable, redacted MPP errors.
 
-use stellar_agent_core::approval::ApprovalError;
 use thiserror::Error;
 
 /// Stable MPP error code used by CLI and MCP adapters.
@@ -189,16 +188,6 @@ impl MppError {
             MppErrorCode::StateUnavailable,
             "The MPP state or the approval store is locked",
         )
-    }
-
-    /// The refusal for `error` from opening the approval store:
-    /// [`Self::state_locked`] for a held lock, and `fallback` otherwise.
-    #[must_use]
-    pub fn approval_store_refusal(error: &ApprovalError, fallback: Self) -> Self {
-        match error {
-            ApprovalError::WriterLocked => Self::state_locked(),
-            _ => fallback,
-        }
     }
 
     /// The refusal when MPP charge is invoked on a network other than Stellar

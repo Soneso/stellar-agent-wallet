@@ -525,9 +525,8 @@ impl From<PreparationError> for ToolError {
                     Some(json!({ "code": e.code() })),
                 ));
             }
-            PreparationError::Ledger(e) => return Self::Business(ledger_err_result(&e)),
-            PreparationError::Endpoint(e) => {
-                return Self::Business(super::common::wallet_error_result(&e));
+            PreparationError::Ledger(e) | PreparationError::Endpoint(e) => {
+                return Self::Business(ledger_err_result(&e));
             }
             PreparationError::ChangeTrust(e) => format!("envelope_build_error: change_trust: {e}"),
             PreparationError::Build(e) => format!("envelope_build_error: {e}"),

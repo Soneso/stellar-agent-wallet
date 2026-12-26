@@ -43,7 +43,7 @@
 //! reads the approval and before it loads the signing key, so the consent row
 //! is in the log before the key is touched, unless the drain defers the batch;
 //! a protected commit then refuses. `stellar_mpp_charge_commit` makes that
-//! acquisition after `verify_pending_approval`, and its delivery gate
+//! acquisition after `open_and_verify_approval`, and its delivery gate
 //! writes through [`audit_acquisition::write_strict`] inside
 //! [`stellar_agent_mpp::service::commit_with_audit`].
 

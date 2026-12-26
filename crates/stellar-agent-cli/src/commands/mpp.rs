@@ -11,10 +11,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
-    approval::{
-        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
-        store::PendingApprovalStore, user_id::process_uid_for_attestation,
-    },
+    approval::user_id::process_uid_for_attestation,
     audit_log::{
         AuditEntry, BindingCheck, NewToolInvocation, PolicyDecision, verify::read_bounded,
     },
@@ -35,10 +32,9 @@ use stellar_agent_mpp::{
     mpp_value_effects, parse_receipt, persist_prepared_authorization, prepare_sponsored,
     reconcile_transaction, select_and_validate,
     service::{
-        ApprovalStoreOpener, CommitError, commit_with_audit, write_receipt_row,
-        write_settlement_row,
+        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, commit_with_audit,
+        open_and_verify_approval, open_mpp_approval_store, write_receipt_row, write_settlement_row,
     },
-    verify_pending_approval,
 };
 use stellar_agent_network::{
     NetworkContext, audit_acquisition, init_platform_keyring_store,
@@ -390,7 +386,7 @@ async fn prepare_and_authorize_without_state(
         context,
         engine.as_ref(),
         profile,
-        &["stellar_mpp_charge_prepare", "stellar_mpp_charge_commit"],
+        &[PREPARE_TOOL, COMMIT_TOOL],
         &mpp_value_effects(prepared.selected()),
         now_ms,
     ) {
@@ -406,7 +402,7 @@ async fn prepare_and_authorize_without_state(
         Err(error) => return render_error(&error),
     };
     let mut approvals = if disposition == ApprovalDisposition::RequireApproval {
-        match approval_store(profile_name) {
+        match open_mpp_approval_store(default_approval_dir(), profile_name) {
             Ok(store) => Some(store),
             Err(error) => return render_error(&error),
         }
@@ -456,8 +452,9 @@ async fn prepare_and_authorize_without_state(
 ///
 /// The checks use the time after the observation of open submissions, which
 /// waits for the network. The commit reads the clock again right before it
-/// starts, because a key store call can wait for a person. An older time would
-/// let an expired approval pass and the signature outlive the challenge.
+/// starts, because a key store call before it can wait for a person. An older
+/// time would let an expired approval pass and the signature outlive the
+/// challenge.
 async fn commit_cli(
     context: &NetworkContext,
     profile_name: &str,
@@ -484,7 +481,7 @@ async fn commit_cli(
         context,
         engine.as_ref(),
         profile,
-        &["stellar_mpp_charge_commit"],
+        &[COMMIT_TOOL],
         &mpp_value_effects(prepared.selected()),
         now_ms,
     ) {
@@ -494,7 +491,7 @@ async fn commit_cli(
     if disposition == ApprovalDisposition::RequireApproval && record.approval_nonce().is_none() {
         return render_error(&MppError::approval_invalid());
     }
-    let open_store = || approval_store(profile_name);
+    let open_store = || open_mpp_approval_store(default_approval_dir(), profile_name);
     let mut open_approvals: Option<&ApprovalStoreOpener<'_>> = None;
     let mut approval_key = None;
     if record.approval_nonce().is_some() {
@@ -508,21 +505,14 @@ async fn commit_cli(
         profile_name,
         context.chain_id.caip2_str(),
     );
-    // The store closes after this check, before any further key or network read.
-    let verified = open_approvals
-        .map(|open| open())
-        .transpose()
-        .and_then(|approvals| {
-            verify_pending_approval(
-                state,
-                approvals.as_ref(),
-                approval_key.as_deref(),
-                &binding,
-                record.authorization_id(),
-                now_unix,
-            )
-        });
-    if let Err(error) = verified {
+    if let Err(error) = open_and_verify_approval(
+        state,
+        open_approvals,
+        approval_key.as_deref(),
+        &binding,
+        record.authorization_id(),
+        now_unix,
+    ) {
         return render_error(&error);
     }
     // The approval has been read. Acquiring the keyed writer drains the audit
@@ -550,7 +540,7 @@ async fn commit_cli(
         Ok(rpc) => rpc,
         Err(error) => return render_error(&error),
     };
-    let descriptor = policy_descriptor(context, "stellar_mpp_charge_commit");
+    let descriptor = policy_descriptor(context, COMMIT_TOOL);
     let commit_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,
         Err(error) => return render_wallet_error(&error),
@@ -903,16 +893,6 @@ fn render_profile_error(error: &MppProfileError) -> i32 {
     }
 }
 
-fn approval_store(profile_name: &str) -> Result<PendingApprovalStore, MppError> {
-    let root = default_approval_dir().map_err(|_| MppError::state_unavailable())?;
-    open_with_retry(
-        &root.join(format!("{profile_name}.toml")),
-        DEFAULT_RETRY_ATTEMPTS,
-        DEFAULT_RETRY_BACKOFF,
-    )
-    .map_err(|error| MppError::approval_store_refusal(&error, MppError::state_unavailable()))
-}
-
 fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppError> {
     let bytes = read_selected_input(args.input_file.as_deref(), MAX_INPUT_BYTES)?;
     let value = stellar_agent_mpp::json::parse_strict_json(&bytes)?;
@@ -1073,6 +1053,7 @@ pub(in crate::commands) mod tests {
     };
 
     use clap::Parser;
+    use stellar_agent_core::approval::PendingApprovalStore;
     use stellar_agent_mpp::service::accounting_error;
     use stellar_agent_test_support::signed_envelope::{
         MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED, mpp_server_envelope, sha256_hex,
@@ -1918,8 +1899,7 @@ pub(in crate::commands) mod tests {
     }
 
     fn log_rows(profile: &Profile) -> Vec<serde_json::Value> {
-        fs::read_to_string(&profile.audit_log_path)
-            .unwrap_or_default()
+        stellar_agent_test_support::read_or_empty(&profile.audit_log_path)
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str(line).expect("JSON row"))
@@ -2189,8 +2169,9 @@ pub(in crate::commands) mod tests {
         );
     }
 
-    /// The commit counts from the time after the key store calls. A challenge that
-    /// expires while a key store call waits is refused and nothing is signed.
+    /// The commit counts from the time after the key store calls that precede it.
+    /// A challenge that expires while one of them waits is refused and nothing is
+    /// signed.
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
@@ -2327,10 +2308,10 @@ pub(in crate::commands) mod tests {
         let case = stage_case(NAME, [0x66; 32], true, |simulate, log| {
             let log = log.to_path_buf();
             simulate.on_signed = Some(Arc::new(move || {
-                let approvals = approval_store(NAME).expect("the commit holds no approval store");
+                let approvals = open_mpp_approval_store(default_approval_dir(), NAME)
+                    .expect("the commit holds no approval store");
                 seen_in_handler.lock().expect("seen").push((
-                    fs::read_to_string(&log)
-                        .unwrap_or_default()
+                    stellar_agent_test_support::read_or_empty(&log)
                         .contains(r#""kind":"approval_attested""#),
                     approvals
                         .snapshot(0)
@@ -2349,7 +2330,8 @@ pub(in crate::commands) mod tests {
         .expect("Entry::new")
         .set_password(&URL_SAFE_NO_PAD.encode(attestation_key))
         .expect("seed attestation key");
-        let mut approvals = approval_store(NAME).expect("approval store");
+        let mut approvals =
+            open_mpp_approval_store(default_approval_dir(), NAME).expect("approval store");
         let (state, record) = prepare_charge(&case.profile, NAME, 5, Some(&mut approvals)).await;
         let nonce = record
             .approval_nonce()

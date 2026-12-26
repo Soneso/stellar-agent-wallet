@@ -1393,7 +1393,8 @@ fn memo_required_entry(account: &str) -> (String, String) {
 
 /// M0 and M17 without a memo skip the SEP-29 lookup at
 /// prepare and commit, though their base sets the flag; the G base without
-/// a memo refuses with `validation.memo_required`, and with a memo passes.
+/// a memo refuses with `validation.memo_required`, which shortens the address,
+/// and with a memo passes.
 #[tokio::test]
 #[serial]
 async fn muxed_sep29_exception() {
@@ -1419,23 +1420,26 @@ async fn muxed_sep29_exception() {
     let rpc = endpoint(&[g(key)], vec![(data_key.clone(), data_entry)], &[]).await;
     let approvals = tempfile::TempDir::new().unwrap();
     let server = fx.server(&rpc, approvals.path());
-    let refused = server.call_stellar_pay(pay_args(&g(key))).await.unwrap();
-    assert_eq!(
-        json_of(&refused)["error"]["code"],
-        "validation.memo_required",
-        "{}",
-        json_of(&refused)
-    );
+    let assert_short_refusal = |result: rmcp::model::CallToolResult| {
+        let (code, message, text) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, "validation.memo_required");
+        assert_eq!(
+            message,
+            format!(
+                "destination '{}' requires a memo but none was provided",
+                stellar_agent_core::observability::RedactedStrkey::from_full(&g(key)).as_str()
+            )
+        );
+        assert!(!text.contains(&g(key)), "{text}");
+    };
+    assert_short_refusal(server.call_stellar_pay(pay_args(&g(key))).await.unwrap());
     assert!(read_keys(&rpc).await.contains(&data_key));
     let mut with_memo = pay_args(&g(key));
     with_memo.memo_id = Some(7);
     let data = prepare(&server, &with_memo).await;
     let mut commit = commit_args(&with_memo, &data);
     commit.memo_text = Some("".try_into().unwrap());
-    assert_eq!(
-        refusal_code(server.call_stellar_pay_commit(commit).await),
-        "validation.memo_required"
-    );
+    assert_short_refusal(server.call_stellar_pay_commit(commit).await.unwrap());
 }
 
 /// The prepare preview and the pending approval carry the

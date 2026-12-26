@@ -515,9 +515,10 @@ impl StellarRpcClient {
     /// The retries follow the classification of
     /// [`Self::endpoint_identity`]: a transport failure or a JSON-RPC error
     /// object is retried with bounded exponential backoff under `deadline`,
-    /// the caller's own deadline. An answer whose body does not deserialize,
+    /// the caller's own deadline. An answer whose JSON does not deserialize,
     /// for example one without `ledgerRetentionWindow`, is not retried, and
-    /// neither is an HTTP 401 or 403 answer. The answer is returned as
+    /// neither is an HTTP 401 or 403 answer. A body that starts with neither
+    /// `{` nor `[` counts as a transport failure and is retried. The answer is returned as
     /// received; judging its `status` is the caller's part.
     ///
     /// # Errors
@@ -960,10 +961,11 @@ impl StellarRpcClient {
     /// are retried with bounded exponential backoff under `deadline`, the
     /// caller's own deadline, using the classification of `sendTransaction`
     /// (`is_retryable_send_error`)
-    /// with two exceptions: an answer whose body does not deserialize, for
+    /// with two exceptions: an answer whose JSON does not deserialize, for
     /// example one without `protocolVersion`, is not retried, and neither is
-    /// an HTTP 401 or 403 answer, which no retry changes. A passphrase
-    /// mismatch is not retried either.
+    /// an HTTP 401 or 403 answer, which no retry changes. A body that starts
+    /// with neither `{` nor `[` counts as a transport failure and is retried.
+    /// A passphrase mismatch is not retried either.
     ///
     /// The checks run in this order: an endpoint reporting the mainnet
     /// passphrase is refused whatever `expected_passphrase` is, then a

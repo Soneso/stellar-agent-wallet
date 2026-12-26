@@ -176,8 +176,7 @@ impl X402Rpc {
     }
 
     fn authorized_rows_in_log(&self) -> usize {
-        std::fs::read_to_string(&self.log_path)
-            .unwrap_or_default()
+        stellar_agent_test_support::read_or_empty(&self.log_path)
             .lines()
             .filter(|line| line.contains(r#""kind":"x402_payment_authorized""#))
             .count()

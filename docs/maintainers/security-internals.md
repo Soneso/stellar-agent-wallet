@@ -1445,7 +1445,7 @@ The domain constant versions the preimage layout, so a tag computed over any oth
 
 `ReplayWindow` is a `HashMap`-backed single-use tracker, held per `WalletServer` instance. It keeps a consumed nonce for its lifetime and one more day. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
 
-A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the nonces that expired a day or more before that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. A consumed nonce that is valid again because the clock stepped back by up to a day is still in the window, so it is refused with `nonce.replayed`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
+A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the nonces that expired a day or more before that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. A consumed nonce that is valid again because the clock stepped back by up to a day is still in the window, so it is refused with `nonce.replayed`. An unreadable clock refuses with `wallet.clock_error` and records nothing. `stellar_mpp_charge_commit` checks the tag and the expiry once more at its entry, before it reads the state of the charge, and makes this call before it claims the charge. Its commit counts from the clock reading of this call.
 
 ### Key residency and rotation
 
@@ -2147,7 +2147,7 @@ envelope they return.
 
 ### Endpoint identity is authoritative
 
-The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with one exception. An answer whose body does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` and `fetch_account_signers` share this classification. The probe is fail closed: it never falls back to the declaration.
+The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with two exceptions. An answer whose JSON does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A body that starts with neither `{` nor `[`, such as HTML or an empty body, is a transport error in `jsonrpsee` and is sent up to five times. These requests are reads; neither send path retries such an answer to `sendTransaction`. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` and `fetch_account_signers` share this classification. The probe is fail closed: it never falls back to the declaration.
 
 The outcomes, in the order the check reaches them:
 
@@ -2871,8 +2871,10 @@ Authorization operations share `stellar_agent_network::clock::now_ms`. Clock fai
 `wallet.clock_error`. Every MPP command and tool, `profile reset-mpp-state`
 included, reads that clock before its first effect. Every MPP check of the call
 uses that time, except in a charge commit. The commit reads the clock again
-after its key store calls, and its last approval check, claim and signature
-count from there. The MCP dispatch gate and the window store read their own.
+after the key store calls before the claim, and its last approval check, claim
+and signature count from there. The payer key loads after these checks, so a wait
+for that key is not counted. The MCP dispatch gate and the window store read
+their own.
 A witness bound to another envelope or intent reports
 `network.witness_unavailable` with `WitnessUnavailableReason::EnvelopeMismatch { part }`.
 The message contains "cross-check refused: the transaction's {part} does not

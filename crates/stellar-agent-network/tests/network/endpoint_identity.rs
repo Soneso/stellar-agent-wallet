@@ -238,7 +238,7 @@ async fn requirements_probe_preserves_passphrase_and_transport_refusals() {
         expect_unavailable(result, &server);
         assert_eq!(
             rpc_request_count(&server, "getNetwork").await,
-            5,
+            DEFAULT_POLICY_ATTEMPTS,
             "{status}"
         );
     }
@@ -281,6 +281,10 @@ async fn oracle_read_identity_remains_available_without_write_capability() {
 
 /// A network whose passphrase names neither testnet nor mainnet.
 const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+
+/// The requests of the default retry policy: the first one and four retries.
+/// The policy's own constant is private to the crate.
+const DEFAULT_POLICY_ATTEMPTS: usize = 5;
 
 /// Long enough for every retry the default policy allows: at most 7.5 s of
 /// sleeps across five attempts against a local server.
@@ -458,7 +462,7 @@ async fn a_mainnet_endpoint_under_a_testnet_expectation_is_a_mainnet_write() {
     );
 }
 
-/// An answer that does not deserialize is answered once and not retried,
+/// A JSON answer that does not deserialize is requested once and not retried,
 /// although the deadline leaves room for every retry.
 #[tokio::test]
 async fn an_answer_that_does_not_parse_is_not_retried() {
@@ -480,6 +484,26 @@ async fn an_answer_that_does_not_parse_is_not_retried() {
             rpc_request_count(&server, "getNetwork").await,
             1,
             "{case}: one request, no retry"
+        );
+    }
+}
+
+/// A body that starts with neither `{` nor `[` is a transport error of the
+/// JSON-RPC client, so it is retried to the policy's five attempts.
+#[tokio::test]
+async fn a_body_that_is_not_json_is_retried() {
+    for body in ["<html>busy</html>", ""] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getNetwork"})))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        expect_unavailable(identity(&server, TESTNET_PASSPHRASE).await, &server);
+        assert_eq!(
+            rpc_request_count(&server, "getNetwork").await,
+            DEFAULT_POLICY_ATTEMPTS,
+            "{body:?}"
         );
     }
 }
@@ -550,7 +574,7 @@ async fn identity_429_and_500_are_still_retried() {
         expect_unavailable(identity(&server, TESTNET_PASSPHRASE).await, &server);
         assert_eq!(
             rpc_request_count(&server, "getNetwork").await,
-            5,
+            DEFAULT_POLICY_ATTEMPTS,
             "{status}"
         );
     }

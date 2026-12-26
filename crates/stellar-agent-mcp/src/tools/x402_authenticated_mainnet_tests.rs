@@ -1579,7 +1579,7 @@ async fn a_challenge_expired_before_the_mint_spends_no_approval() {
     let run = Run::new().await;
     let approval = run.prepare().await;
     *run.double.control.challenge_lifetime_secs.lock().unwrap() = Some(LIFETIME_SECS);
-    // The fetch reads the system clock, and the mint reads this one.
+    // The fetch reads the wall clock, and the mint reads this one.
     let clock = stellar_agent_network::clock::set_now_ms_for_test(
         stellar_agent_core::timefmt::now_unix_ms().unwrap() + 2 * LIFETIME_SECS * 1_000,
     );

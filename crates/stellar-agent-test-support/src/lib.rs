@@ -48,6 +48,8 @@
 //!   `https://` endpoint.
 //! - `webauthn::TestAuthenticator` signs real ES256 WebAuthn assertions
 //!   with a fixed P-256 key, for tests of the assertion verifiers.
+//! - [`read_or_empty`] reads a file that may not exist yet and fails the test
+//!   on every other read error.
 //! - `window_file` reads the JSON body of a policy window file without what
 //!   native coverage sets, for tests that compare whole files.
 //! - [`source_order`] asserts that one call sits between two others inside a
@@ -161,6 +163,26 @@ pub use signed_envelope::{
 )]
 pub fn file_sha256(path: &std::path::Path) -> String {
     signed_envelope::sha256_hex(&std::fs::read(path).expect("fixture file is readable"))
+}
+
+/// Returns the text of a file that the code under test creates on its first
+/// write, such as an audit log. A missing file is empty.
+///
+/// # Panics
+///
+/// Panics on every other read error, so a test that asserts the absence of a
+/// row cannot pass on a log it did not read.
+#[must_use]
+#[allow(
+    clippy::panic,
+    reason = "a file that cannot be read fails the calling test"
+)]
+pub fn read_or_empty(path: &std::path::Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("{} cannot be read: {error}", path.display()),
+    }
 }
 
 const ACCEPTANCE_PROVIDERS_ENV: &str = "STELLAR_AGENT_ACCEPTANCE_PROVIDERS";

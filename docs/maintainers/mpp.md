@@ -81,14 +81,24 @@ ledger. An expired challenge sends no request. A failed read returns
 The approval store is closed during the ledger read, so the owner can still
 reject the charge. After the read, commit opens the store and verifies the
 approval a second time. The second check, the claim and the lifetime of the
-signature use one time: the start time plus the seconds the read took. The CLI
-and the MCP tool read this start time directly before `commit_with_audit`. The
-policy gate and the key store calls before it can wait, for example for a person.
-The checks before it keep the time from the start of the commit. A
-challenge that comes too close to its expiry during the read returns
-`mpp.challenge_expired`. A rejected or expired approval returns
-`mpp.approval_invalid`, and a store that another process holds returns
-`mpp.state_unavailable`. Each of these leaves the charge unclaimed.
+signature use one time: the start time plus the seconds the read took. The
+policy gate and the key store calls before `commit_with_audit` can wait, for
+example for a person, so the start time is read after them. The CLI reads the
+clock directly before `commit_with_audit`. The MCP tool uses the clock reading
+at which `commit_envelope_and_verify_nonce` records the nonce, because that call
+reads the key store too. It also reads the clock directly before that call, so a
+nonce that expired during a wait is refused without a read of its key. A clock
+that cannot be read spends no nonce. The checks
+before it keep the time from the start of the commit.
+
+Over MCP the nonce ends no later than its challenge, so `nonce.expired` comes
+first: a commit after the end of both returns it at the first check and after a
+wait alike. It means that the caller prepares again. `mpp.challenge_expired`
+means that the challenge has less than `MIN_CHALLENGE_LIFETIME_SECS` left, also
+when it comes that close to its expiry during the read. A rejected or expired
+approval returns `mpp.approval_invalid`. A store that another process holds, or
+that cannot be read, returns `mpp.state_unavailable`. Each of these leaves the
+charge unclaimed.
 
 The claim spends the approval under the same store lock, before the policy
 books the charge. The `Consumed` entry holds the approval's subject digest with
@@ -101,6 +111,10 @@ The signature counts its lifetime from the later of the ledger read before the
 claim and the ledger of the preparation.
 The lifetime is at most `MAX_CHALLENGE_LIFETIME_SECS`, also when the clock was
 set back after the preparation.
+
+The payer key loads at the signing call, after the last check of the approval.
+An approval that ends while that key store call waits does not stop the charge.
+The wait does not extend the signature, because its last ledger is already set.
 
 Commit records policy usage, opens the payer key, signs the authorization,
 re-simulates and checks the final envelope. It stores only the credential digest,

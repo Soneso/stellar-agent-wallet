@@ -238,7 +238,7 @@ fn mpp_charge_authorize_acquires_the_writer_between_the_approval_read_and_the_si
         "commands/mpp.rs",
         include_str!("../../src/commands/mpp.rs"),
         "async fn commit_cli(",
-        "verify_pending_approval(",
+        "open_and_verify_approval(",
         "drain_consent_rows_before_signing(",
         "lazy_signer_from_keyring(",
     );

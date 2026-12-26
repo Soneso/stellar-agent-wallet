@@ -79,16 +79,8 @@ const INCLUDE_EXPIRED: &str = "include_expired=1";
 /// The query pair that leaves expired entries out. `web/app.js` sends it.
 const EXCLUDE_EXPIRED: &str = "include_expired=0";
 
-/// Whether the raw query string carries [`INCLUDE_EXPIRED`].
-fn include_expired_flag(raw_query: Option<&str>) -> bool {
-    let Some(q) = raw_query else {
-        return false;
-    };
-    q.split('&').any(|pair| pair == INCLUDE_EXPIRED)
-}
-
-/// Whether the inbox page lists expired entries: the last [`INCLUDE_EXPIRED`]
-/// or [`EXCLUDE_EXPIRED`] of the raw query, else `default`.
+/// Whether the inbox page or its poll lists expired entries: the last
+/// [`INCLUDE_EXPIRED`] or [`EXCLUDE_EXPIRED`] of the raw query, else `default`.
 fn inbox_includes_expired(raw_query: Option<&str>, default: bool) -> bool {
     raw_query
         .into_iter()
@@ -331,7 +323,7 @@ async fn pending_json(
     if let Err(resp) = require_session(&state.auth, &headers) {
         return resp;
     }
-    let include_expired = include_expired_flag(raw_query.as_deref());
+    let include_expired = inbox_includes_expired(raw_query.as_deref(), false);
     match take_snapshot(&state.ctx.store_path, include_expired) {
         SnapshotResult::Ok {
             pending,

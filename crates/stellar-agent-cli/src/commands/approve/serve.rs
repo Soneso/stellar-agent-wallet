@@ -814,7 +814,7 @@ pub(crate) mod tests {
             stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
                 fixture.name(),
             );
-        let entry = fixture.payment(600_000);
+        let entry = fixture.payment(WAITING_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
             .insert(
@@ -1282,6 +1282,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// The lifetime of an approval that still waits when a test reads it, well
+    /// above the time a test takes.
+    const WAITING_TTL_MS: u64 = 10 * 60 * 1_000;
+
+    /// The shortest lifetime: the approval has expired when the inbox shows it.
+    const EXPIRED_TTL_MS: u64 = 1;
+
     /// Runs the command on a protected profile whose store holds one approval
     /// that waits and one that expired, whose nonce goes to stderr behind
     /// `label`. The caller ends the process.
@@ -1296,9 +1303,9 @@ pub(crate) mod tests {
         let key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
             .unwrap();
-        let expired = fixture.payment(1);
+        let expired = fixture.payment(EXPIRED_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        for entry in [fixture.payment(600_000), expired.clone()] {
+        for entry in [fixture.payment(WAITING_TTL_MS), expired.clone()] {
             store
                 .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
                 .unwrap();

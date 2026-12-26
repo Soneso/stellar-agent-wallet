@@ -171,6 +171,23 @@ or context fields. Terms cannot be replaced between prepare and commit. The
 receipt and transaction hash remain required inputs at their respective tools;
 the durable state retains only their digests.
 
+The commit nonce is valid for 120 seconds, or until the challenge expires if
+that is sooner. A commit before the operator approves returns
+`mpp.approval_invalid` and leaves the nonce usable, so repeat the commit with it
+after the approval. If the approval takes longer than the nonce lives, prepare
+the same challenge again. The answer names the same authorization with a new
+nonce, and the approval stands.
+
+The commit records its nonce directly before it claims the authorization. From
+then on the same nonce returns `nonce.replayed`, or the code of an earlier check
+such as `mpp.authorization_replayed` after a success.
+
+A nonce that expires before the commit records it returns `nonce.expired`, and
+nothing is signed. The nonce never outlives its challenge, so this code comes
+first when both have ended. It means that you prepare again.
+`mpp.challenge_expired` means that the challenge has too little time left for a
+commit, less than 30 seconds. Ask the service for a new challenge.
+
 ## Credential delivery
 
 The CLI and MCP results carry the credential in a `credential` member, tagged
@@ -271,10 +288,12 @@ operator problems. Retrying will not clear them.
 Two refusals are exceptions, and each has its own
 message: a concurrent update says that the state changed during this update, and
 a held lock says that the MPP state or the approval store is locked. After
-either one refuses a commit, check the status of the authorization first. Over
-MCP the nonce of that commit is spent. Prepare the same challenge again only for
-a live authorization that is not claimed. Reconcile every uncertain or withheld
-outcome without signing again.
+either one refuses a commit, check the status of the authorization first. For a
+live authorization that is not claimed, repeat the MCP commit with the same
+nonce. A refusal before the commit records its nonce leaves it usable, for
+example while `approve` holds the approval store. If the repeat returns
+`nonce.replayed` or `nonce.expired`, prepare the same challenge again. Reconcile
+every uncertain or withheld outcome without signing again.
 The call cause is a malformed
 identifier: the call was wrong, so correct it and retry. A malformed identifier
 answers this way on every store state, including a profile with no MPP state,
@@ -283,9 +302,9 @@ so the answer never reveals whether a profile has one.
 `wallet.clock_error` means the host clock cannot be read. Every MPP command and
 tool reads it before it opens the store, and that refusal changes no MPP state.
 `mpp charge authorize` and `stellar_mpp_charge_commit` read it again before they
-sign. A refusal there signs nothing and leaves the charge usable. Correct the
-host clock and retry. Over MCP the nonce of that commit is spent, so prepare the
-same challenge again.
+sign. A refusal there signs nothing and leaves the charge and the commit nonce
+usable. Correct the host clock and retry. If the MCP commit then returns
+`nonce.expired`, prepare the same challenge again.
 
 Verified version 1 MPP history, which carries no generation, is adopted once on
 open, with an audit row naming the profile and generation. An invalid file or a

@@ -1698,9 +1698,19 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
         "async fn stellar_mpp_charge_commit(",
-        "verify_pending_approval(",
+        "open_and_verify_approval(",
         "require_value_audit_writer(",
         "lazy_signer_from_keyring(",
+    );
+    // The nonce is recorded after every refusal that leaves it usable and
+    // before the call that claims and signs.
+    assert_called_between(
+        "mpp.rs",
+        include_str!("../../src/tools/mpp.rs"),
+        "async fn stellar_mpp_charge_commit(",
+        "lazy_signer_from_keyring(",
+        "commit_envelope_and_verify_nonce(",
+        "commit_with_audit(",
     );
     assert_called_between(
         "rule_create.rs",

@@ -1876,6 +1876,16 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         // The poll of the page names its choice, so it needs no default.
         (true, "/pending.json", false),
         (false, "/pending.json", false),
+        (
+            false,
+            "/pending.json?include_expired=1&include_expired=0",
+            false,
+        ),
+        (
+            false,
+            "/pending.json?include_expired=0&include_expired=1&include_expired=2",
+            true,
+        ),
     ] {
         assert_eq!(
             page(default, uri).await.contains(&nonce),

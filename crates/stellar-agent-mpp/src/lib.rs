@@ -33,7 +33,8 @@ pub use reconcile::{
 pub use service::{
     ApprovalDisposition, ApprovalStoreOpener, AuthorizationPreview, AuthorizationStatusView,
     AuthorizedCharge, BeforeSignError, WithheldCharge, authorization_status, commit_authorization,
-    persist_prepared_authorization, verify_pending_approval,
+    open_and_verify_approval, open_mpp_approval_store, persist_prepared_authorization,
+    verify_pending_approval,
 };
 pub use sponsored::{
     PreparedSponsoredCharge, SponsoredRpc, StellarSponsoredRpc, commit_sponsored, prepare_sponsored,

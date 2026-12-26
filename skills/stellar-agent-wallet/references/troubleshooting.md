@@ -398,7 +398,7 @@ Setup and policy cannot admit excluded signing surfaces.
 | `wallet.clock_error` | The authorization clock cannot provide a valid time. |
 | `network.witness_unavailable`: `cross-check refused: the transaction's {part} does not match the observations the witness compares` | The witness binds another envelope or intent. The message names `source`, `sequence`, `operation`, `memo`, `value`, `envelope`, or `authorization` as `{part}`. The wallet refuses signing and sending. Build the action again. |
 | `validation.protected_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
-| `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
+| `wallet.process_hardening_failed` | On Linux the CLI or the MCP server could not mark its process non-dumpable; the command did not run or the server did not start. The message names the `errno`. The CLI prints an envelope on stdout; the server prints one line on stderr and exits `1`. A sandbox that blocks `prctl` causes it. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
 | `sep10.challenge_request_mismatch` | The server's challenge names another account or memo than the wallet requested. Nothing is signed. The identity gate reports it as `identity.sep10_auth_failed`. Report it to the operator of the server. |
 | `sep10.network_passphrase_mismatch` | The server answers for another Stellar network. The identity gate reports it as `identity.sep10_auth_failed`. Check the profile's network and the `home_domain`. |
@@ -543,7 +543,7 @@ the signed SEP-10 challenge. A payment refusal alone cannot tell you that.
 | Code | Meaning | Agent action |
 |---|---|---|
 | `network.endpoint_network_mismatch` | The endpoint serves a different network than the one declared (an RPC URL and a `chain_id` / network passphrase that disagree). | Do not retry as-is. Report to the operator: the profile's `rpc_url` and its network do not name the same chain. |
-| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
+| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer with broken JSON or wrong fields is not retried. A body that starts with neither `{` nor `[`, such as HTML or an empty body, counts as a transport failure. The probe never falls back to the declared network. | Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
 | `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise check signature expiry before retrying; report a persistent refusal to the operator. Do not switch endpoints on your own. |
 | `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. Classic MCP prepares and commits, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, and both x402 payment tools run this check before operating reads, SEP-10/admission, and signing; protected/mainnet x402 can also return it on an in-budget endpoint failure during the post-sign `getLatestLedger` headroom read (before transmission or exposure). | No classic transaction or payment payload was sent. On protected/mainnet x402, the post-sign headroom check can return this code after local signing (before transmission or exposure, invalidating the unconsumed authorization); on authenticated x402, a post-SEP-10 refusal can occur after the server received the signed challenge. Check its expiration before retrying; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
 | `network.rpc_credential_refused` | RPC credential invalid or rejected. | See below. |
@@ -973,10 +973,13 @@ and `stellar_pay_commit` actions after setup; every other action refuses.
 Other startup failures (an unloadable profile, a duplicate tool registration,
 a V1 profile without a keyring backend, a registered backend that refuses the
 enrolled-owner read) also cause the process to exit 1 before serving any
-request. A refused argument or an unusable profile name exits 2. Without a
-keyring backend, a profile that does not select the V1 engine starts, and its
-signing tools refuse at call time. These are operator-side environment problems, not
-agent-recoverable at runtime.
+request. So does `wallet.process_hardening_failed` on Linux, before the server
+reads its arguments. A refused argument or an unusable profile name exits 2.
+Without a keyring backend, a profile that does not select the V1 engine starts.
+Its signing tools refuse at call time, and so do the previews that return a
+commit nonce: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and
+`stellar_claim` with `nonce.mint_failed`, and `stellar_mpp_charge_prepare`. These
+are operator-side environment problems, not agent-recoverable at runtime.
 
 ## Halted-profile codes
 
@@ -1243,10 +1246,12 @@ operator problems that retrying will not clear.
 Two refusals are exceptions, and each has its own
 message: a concurrent update says that the state changed during this update, and
 a held lock says that the MPP state or the approval store is locked. After
-either one refuses a commit, check the status of the authorization first. Over
-MCP the nonce of that commit is spent. Prepare the same challenge again only for
-a live authorization that is not claimed. Reconcile every uncertain or withheld
-outcome without signing again.
+either one refuses a commit, check the status of the authorization first. For a
+live authorization that is not claimed, repeat the MCP commit with the same
+nonce. A refusal before the commit records its nonce leaves it usable, for
+example while `approve` holds the approval store. If the repeat returns
+`nonce.replayed` or `nonce.expired`, prepare the same challenge again. Reconcile
+every uncertain or withheld outcome without signing again.
 Its call cause is a malformed
 identifier: the call was wrong. Correct it and retry. A malformed identifier
 answers this way on every store state, so it never reveals whether a profile has
@@ -1256,8 +1261,9 @@ MPP state.
 read. The call refuses before it opens the store and changes no MPP state.
 `stellar-agent mpp charge authorize` and `stellar_mpp_charge_commit` read the
 clock again before they sign. A refusal there signs nothing and leaves the charge
-usable. Ask the operator to
-correct the host clock, then retry.
+and the commit nonce usable. Ask the operator to correct the host clock, then
+retry. If the MCP commit then returns `nonce.expired`, prepare the same challenge
+again.
 
 The MPP verbs that write an audit row before returning (charge commit, record
 receipt, reconcile, prune) answer an audit-log problem under its own `audit.*`

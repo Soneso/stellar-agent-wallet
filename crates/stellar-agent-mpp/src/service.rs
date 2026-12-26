@@ -1,13 +1,15 @@
 //! Shared durable orchestration used by the CLI and MCP host boundaries.
 
-use std::{fmt, sync::Mutex};
+use std::{fmt, path::PathBuf, sync::Mutex};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
     approval::{
-        AttestationBinding, ConsumedOutcome,
+        ApprovalError, AttestationBinding, ConsumedOutcome, DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
         mpp::approval_subject,
+        open_with_retry,
         store::{PendingApproval, PendingApprovalStore},
     },
     audit_log::{AuditEntry, BindingCheck, PolicyDecision, ValueLegRecord},
@@ -17,7 +19,10 @@ use stellar_agent_core::{
         PolicyEngine, ToolDescriptor,
         v1::{ValueClass, ValueEffects},
     },
-    profile::{protections::refuse_unsupported_write, schema::Profile},
+    profile::{
+        protections::refuse_unsupported_write,
+        schema::{Profile, StateDirError},
+    },
 };
 use stellar_agent_network::{audit_acquisition, signing::Signer};
 
@@ -26,6 +31,19 @@ use crate::{
     PreparedSponsoredCharge, ReceiptInput, ReconciliationResult, RequestContext, TESTNET_NETWORK,
     error::replay_error,
 };
+
+/// The tool that prepares a charge.
+///
+/// The preparation policy of both surfaces names it. The tool attributes of the
+/// MCP server need the literal name.
+pub const PREPARE_TOOL: &str = "stellar_mpp_charge_prepare";
+
+/// The tool that commits a charge.
+///
+/// The commit policy of both surfaces and the authorization audit row name it,
+/// and the MCP server binds the nonce of a prepared charge to it. The tool
+/// attributes of the MCP server need the literal name.
+pub const COMMIT_TOOL: &str = "stellar_mpp_charge_commit";
 
 /// Policy result that controls whether a prepared authorization is immediately
 /// committable or must enter the wallet-owned approval spine.
@@ -468,6 +486,65 @@ pub fn accounting_error(
 pub type ApprovalStoreOpener<'a> =
     dyn Fn() -> Result<PendingApprovalStore, MppError> + Send + Sync + 'a;
 
+/// Opens the approval store of `profile_name` in `approval_dir`, the folder as
+/// the calling surface resolved it. It retries while another holder has the
+/// lock, because `approve` holds it only briefly.
+///
+/// # Errors
+///
+/// Returns `mpp.state_unavailable`, with a message of its own for a lock that
+/// is still held after the retries. A folder or a store that cannot be read is
+/// no invalid approval, because nobody could read the approval.
+pub fn open_mpp_approval_store(
+    approval_dir: Result<PathBuf, StateDirError>,
+    profile_name: &str,
+) -> Result<PendingApprovalStore, MppError> {
+    let approval_dir = approval_dir.map_err(|error| {
+        tracing::debug!(%error, "mpp approval folder not found");
+        MppError::state_unavailable()
+    })?;
+    open_with_retry(
+        &approval_dir.join(format!("{profile_name}.toml")),
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    )
+    .map_err(|error| match error {
+        ApprovalError::WriterLocked => MppError::state_locked(),
+        error => {
+            tracing::debug!(%error, "mpp approval store open failed");
+            MppError::state_unavailable()
+        }
+    })
+}
+
+/// Runs [`verify_pending_approval`] and closes the approval store before it
+/// returns, so no later key or network read runs under the store's lock.
+///
+/// `open_approvals` is `None` when the charge carries no approval.
+///
+/// # Errors
+///
+/// Returns the error of `open_approvals` and those of
+/// [`verify_pending_approval`].
+pub fn open_and_verify_approval(
+    state_store: &MppAuthorizationStore,
+    open_approvals: Option<&ApprovalStoreOpener<'_>>,
+    approval_key: Option<&[u8; 32]>,
+    binding: &AttestationBinding<'_>,
+    authorization_id: &str,
+    now_unix: i64,
+) -> Result<AuthorizationRecord, MppError> {
+    let approvals = open_approvals.map(|open| open()).transpose()?;
+    verify_pending_approval(
+        state_store,
+        approvals.as_ref(),
+        approval_key,
+        binding,
+        authorization_id,
+        now_unix,
+    )
+}
+
 /// Claims, accounts, signs, audits, and releases one credential.
 ///
 /// `open_approvals` is `None` when the charge carries no approval. The approval
@@ -526,19 +603,14 @@ where
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
     crate::sponsored::require_testnet(network_passphrase)?;
-    let open = || open_approvals.map(|open| open()).transpose();
-    let verify = |approvals: Option<&PendingApprovalStore>, now_unix| {
-        verify_pending_approval(
-            state_store,
-            approvals,
-            approval_key,
-            binding,
-            authorization_id,
-            now_unix,
-        )
-    };
-    // The store closes with this statement: no request runs under its lock.
-    let checked = verify(open()?.as_ref(), now_unix)?;
+    let checked = open_and_verify_approval(
+        state_store,
+        open_approvals,
+        approval_key,
+        binding,
+        authorization_id,
+        now_unix,
+    )?;
 
     let prepared = checked.prepared_charge()?;
     // The read precedes the claim, so a failed request leaves the
@@ -547,8 +619,15 @@ where
     let payer = prepared.payer().to_owned();
     // The owner can reject the approval during the read, so it is verified
     // again, and one open store covers this check, the claim and the spending.
-    let approvals = open()?;
-    let checked = verify(approvals.as_ref(), read.finished_unix)?;
+    let approvals = open_approvals.map(|open| open()).transpose()?;
+    let checked = verify_pending_approval(
+        state_store,
+        approvals.as_ref(),
+        approval_key,
+        binding,
+        authorization_id,
+        read.finished_unix,
+    )?;
     let mut record = state_store.claim(
         authorization_id,
         read.finished_unix,
@@ -794,8 +873,8 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 /// - `engine`, `state_store`, `binding`, `profile` and `profile_name` belong to
 ///   one profile. The name selects the window file, so a wrong name books the
 ///   charge into the window of another profile.
-/// - `descriptor` is the one of `stellar_mpp_charge_commit`, the tool the
-///   authorization row names.
+/// - `descriptor` is the one of [`COMMIT_TOOL`], the tool the authorization row
+///   names.
 /// - `audit_binding` is [`BindingCheck::Enforce`] for a persisted profile and
 ///   [`BindingCheck::CheckOnly`] for a synthesized one.
 ///
@@ -860,7 +939,7 @@ pub async fn commit_with_audit(
         },
         |authorized| {
             let entry = AuditEntry::new_mpp_charge_authorized(
-                "stellar_mpp_charge_commit",
+                COMMIT_TOOL,
                 TESTNET_NETWORK,
                 authorization_id_hash(authorized.record.authorization_id()),
                 hex::encode(authorized.record.fingerprint()),
@@ -1122,9 +1201,26 @@ mod tests {
         AttestationBinding::new("mpp-profile", "stellar:testnet")
     }
 
+    /// Opens the store at `path`, which is `<folder>/<name>.toml`, as both
+    /// surfaces do.
     fn open_approvals(path: &Path) -> Result<PendingApprovalStore, MppError> {
-        PendingApprovalStore::open(path.to_path_buf())
-            .map_err(|error| MppError::approval_store_refusal(&error, MppError::approval_invalid()))
+        open_mpp_approval_store(
+            Ok(path.parent().expect("folder").to_path_buf()),
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("name"),
+        )
+    }
+
+    /// A store that nobody can read is no invalid approval, and it is not busy.
+    #[test]
+    fn an_unreadable_approval_store_is_unavailable_state() {
+        let directory = TempDir::new().expect("tempdir");
+        let path = directory.path().join("approvals.toml");
+        std::fs::write(&path, "no approval store").expect("damaged store");
+        let error = open_approvals(&path).expect_err("a damaged store does not open");
+        assert_eq!(error.code(), "mpp.state_unavailable");
+        assert_eq!(error.message(), "MPP authorization state is unavailable");
     }
 
     /// Attests the pending approval `nonce` in the store at `path` as

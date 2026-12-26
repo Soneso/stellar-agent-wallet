@@ -214,6 +214,16 @@ pub enum BuildRegistryError {
     )]
     PolicyDirResolutionFailed,
 
+    /// The OS-conventional profile directory could not be resolved.
+    ///
+    /// Returned when [`crate::profile::schema::default_profile_dir`] fails,
+    /// for the cause [`Self::PolicyDirResolutionFailed`] names.
+    #[error(
+        "cannot determine OS-conventional data directory for profile files; \
+         ensure HOME is set in the process environment"
+    )]
+    ProfileDirResolutionFailed,
+
     /// The policy file could not be loaded or its signature verification
     /// failed.
     ///

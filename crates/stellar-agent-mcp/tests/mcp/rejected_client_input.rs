@@ -1227,6 +1227,78 @@ async fn a_result_stays_out_of_the_log_and_a_found_resource_keeps_its_uri() {
     assert!(!logs.contains(&account), "{logs}");
 }
 
+/// The account resources are those of the served profile alone. Beside a saved
+/// mainnet profile, a testnet server lists its own signer account, reads it by
+/// an M address, and answers `resource_not_found` for the mainnet account. A
+/// profile without an enrolled signer lists no account.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn account_resources_cover_only_the_served_profile() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let account_uri = |account: &str| format!("mcp-resource://accounts/{account}");
+    let served = stellar_agent_test_support::signed_envelope::account_id_for_seed([6; 32]);
+    let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+    stellar_agent_core::profile::loader::save(
+        "other-mainnet",
+        &Profile::builder_mainnet_named(
+            "other-mainnet",
+            "https://rpc.example",
+            "s2",
+            &other,
+            "n2",
+            "a",
+        )
+        .build(),
+    )
+    .unwrap();
+    let muxed = stellar_strkey::ed25519::MuxedAccount {
+        ed25519: stellar_strkey::ed25519::PublicKey::from_string(&served)
+            .unwrap()
+            .0,
+        id: 17,
+    }
+    .to_string();
+    let read = |id: u8, account: &str| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "resources/read",
+            "params": { "uri": account_uri(account) } })
+    };
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" });
+    let listed_accounts = |answers: &[Value]| -> Vec<Value> {
+        answer_to(answers, 2)["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .iter()
+            .map(|resource| resource["uri"].clone())
+            .filter(|uri| uri.as_str().unwrap().starts_with(&account_uri("")))
+            .collect()
+    };
+
+    let server = WalletServer::new(
+        Profile::builder_testnet_named("served-testnet", "s", &served, "n", "a")
+            .with_noop_engine()
+            .build(),
+    )
+    .unwrap();
+    let frames = session(&lines(&[list.clone(), read(3, &other), read(4, &muxed)]));
+    let (answers, _) = all_answers(server, &frames).await;
+    assert_eq!(listed_accounts(&answers), [json!(account_uri(&served))]);
+    assert_eq!(
+        answer_to(&answers, 3)["error"],
+        json!({ "code": -32002, "message": "resource_not_found" })
+    );
+    let text = answer_to(&answers, 4)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("account directory entry");
+    let entry: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(entry["account_id"], muxed.as_str());
+    assert_eq!(entry["chain_id"], "stellar:testnet");
+
+    let (answers, _) = all_answers(testnet_server(), &session(&lines(&[list]))).await;
+    assert_eq!(listed_accounts(&answers), [] as [Value; 0]);
+}
+
 /// A client response as the first message exits 1, and the binary's final
 /// startup log states the refusal without the payload.
 #[test]

@@ -1997,6 +1997,8 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 ///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
 /// - [`LedgerError::DestinationInvalid`]: `destination` field may be a full
 ///   G-strkey; redacted to first-5-last-5.
+/// - [`ValidationError::MemoRequired`]: `destination` field is a full
+///   G-strkey; redacted to first-5-last-5.
 ///
 /// All other variants are rendered verbatim via `Envelope::err`, which uses the
 /// error's `Display` implementation.  Those display strings must not contain
@@ -2008,7 +2010,7 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 pub(super) fn redacted_wallet_error_envelope(
     err: &stellar_agent_core::WalletError,
 ) -> stellar_agent_core::Envelope<()> {
-    use stellar_agent_core::error::{LedgerError, NetworkError};
+    use stellar_agent_core::error::{LedgerError, NetworkError, ValidationError};
     let envelope = match err.inner() {
         stellar_agent_core::WalletError::Network(NetworkError::AccountNotFound { account_id }) => {
             stellar_agent_core::Envelope::err_raw(
@@ -2035,6 +2037,15 @@ pub(super) fn redacted_wallet_error_envelope(
             err.code(),
             format!(
                 "destination '{}' is not a valid destination for this operation",
+                redact_account_id_value(destination)
+            ),
+        ),
+        stellar_agent_core::WalletError::Validation(ValidationError::MemoRequired {
+            destination,
+        }) => stellar_agent_core::Envelope::err_raw(
+            err.code(),
+            format!(
+                "destination '{}' requires a memo but none was provided",
                 redact_account_id_value(destination)
             ),
         ),
@@ -4155,7 +4166,7 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
 ///
 /// # Steps
 ///
-/// 1. Spawn-blocking call to [`NonceMint::verify_hmac_only`] (keyring-sync I/O).
+/// 1. [`verify_nonce_hmac`]: [`NonceMint::verify_hmac_only`] on a blocking thread.
 ///    On failure (indistinguishability), `Expired`/`HmacMismatch` collapse
 ///    to a single generic message; other variants use `wire_code()` + Display.
 /// 2. Acquire the `replay_window` lock briefly (no I/O inside the lock) and
@@ -4170,6 +4181,9 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
 /// 3. Evict the nonces that expired a day or more before that reading and
 ///    record this one, still under the lock. A nonce the window holds refuses
 ///    `nonce.replayed`, also when the clock stepped back into its lifetime.
+///
+/// Returns that reading in Unix milliseconds. It follows every wait of this
+/// call, so a caller that checks another end after it uses this time.
 ///
 /// The caller keeps ownership of the restriction for the signing that follows.
 ///
@@ -4193,11 +4207,7 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
 ///
 /// # Design notes
 ///
-/// `verify_hmac_only` performs keyring IPC (synchronous; tens to hundreds of ms
-/// on D-Bus / macOS Keychain).  It MUST run inside `spawn_blocking` to avoid
-/// blocking the Tokio executor.
-///
-/// The lock is acquired **after** `spawn_blocking` returns, so that no request
+/// The lock is acquired **after** the HMAC check returns, so that no request
 /// holds it during a keyring call.  Between the HMAC check and the lock,
 /// another request can record the same nonce, and this one then fails with
 /// `Replayed`.  The nonce can also expire in that time, and another request can
@@ -4219,7 +4229,7 @@ pub(super) async fn commit_envelope_and_verify_nonce(
     tool_name: &'static str,
     now_ms: u64,
     restriction: Option<&stellar_agent_network::checked::restriction::ToolsetRestriction>,
-) -> Result<(), ToolError> {
+) -> Result<u64, ToolError> {
     commit_envelope_and_verify_nonce_with_candidate(
         nonce_mint,
         replay_window,
@@ -4239,7 +4249,8 @@ pub(super) async fn commit_envelope_and_verify_nonce(
 /// timing after the replay wait. The candidate contains no replacement nonce facts.
 /// `subject` holds the bytes the nonce was minted for: the envelope text, or the
 /// subject of [`stellar_agent_network::sac_payment::sac_payment_nonce_subject`]
-/// for a contract payment.
+/// for a contract payment. Returns the clock reading, as
+/// [`commit_envelope_and_verify_nonce`] does.
 #[allow(
     clippy::too_many_arguments,
     reason = "original proof plus checked candidate timing"
@@ -4255,32 +4266,18 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     now_ms: u64,
     restriction: Option<&stellar_agent_network::checked::restriction::ToolsetRestriction>,
     candidate: Option<(u64, u64)>,
-) -> Result<(), ToolError> {
-    // Phase 1: HMAC + expiry + chain check inside spawn_blocking (keyring sync I/O;
-    // must not block the Tokio executor).
-    let nonce_mint_clone = Arc::clone(nonce_mint);
-    let nonce_for_hmac = nonce.clone();
-    let subject_bytes = subject.to_vec();
-    let expires_at = expires_at_unix_ms;
-    let chain_id_for_hmac = chain_id.to_owned();
-
-    let hmac_result = tokio::task::spawn_blocking(move || {
-        nonce_mint_clone.verify_hmac_only(NonceVerifyHmacOnlyRequest {
-            nonce: &nonce_for_hmac,
-            envelope_xdr: &subject_bytes,
-            expiry_unix_ms: expires_at,
-            tool_name,
-            chain_id: &chain_id_for_hmac,
-            now_unix_ms: now_ms,
-        })
-    })
-    .await
-    .map_err(|error| ToolError::Protocol(nonce_task_error(&error)))?;
-
-    if let Err(err) = hmac_result {
-        tracing::debug!(error = %err, "nonce HMAC/expiry verification failed");
-        return Err(ToolError::Business(nonce_verification_error_result(&err)));
-    }
+) -> Result<u64, ToolError> {
+    // Phase 1: HMAC + expiry + chain check, without the replay window lock.
+    verify_nonce_hmac(
+        nonce_mint,
+        nonce,
+        subject,
+        expires_at_unix_ms,
+        chain_id,
+        tool_name,
+        now_ms,
+    )
+    .await?;
 
     // Phase 2: the replay window lock is held for the clock read, the checks
     // below, evict_expired and record_verified_nonce (no I/O).
@@ -4320,7 +4317,53 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
         return Err(ToolError::Business(nonce_replayed_error_result()));
     }
 
-    Ok(())
+    Ok(now)
+}
+
+/// Verifies a nonce's expiry at `now_ms`, chain binding and HMAC without
+/// recording it, so the same nonce passes again.
+///
+/// `subject` holds the bytes the nonce was minted for, as in [`mint_nonce`].
+/// The check runs on a blocking thread, since the keyring read can wait for a
+/// prompt or D-Bus.
+///
+/// A caller that signs still needs [`commit_envelope_and_verify_nonce`], which
+/// records the nonce and makes it single-use.
+///
+/// # Errors
+///
+/// The `nonce.*` refusals of [`commit_envelope_and_verify_nonce`] except
+/// `nonce.replayed`, and `internal_error` when the blocking task does not
+/// complete.
+pub(super) async fn verify_nonce_hmac(
+    nonce_mint: &Arc<NonceMint>,
+    nonce: &Nonce,
+    subject: &[u8],
+    expires_at_unix_ms: u64,
+    chain_id: &str,
+    tool_name: &'static str,
+    now_ms: u64,
+) -> Result<(), ToolError> {
+    let nonce_mint = Arc::clone(nonce_mint);
+    let nonce = nonce.clone();
+    let subject = subject.to_vec();
+    let chain_id = chain_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        nonce_mint.verify_hmac_only(NonceVerifyHmacOnlyRequest {
+            nonce: &nonce,
+            envelope_xdr: &subject,
+            expiry_unix_ms: expires_at_unix_ms,
+            tool_name,
+            chain_id: &chain_id,
+            now_unix_ms: now_ms,
+        })
+    })
+    .await
+    .map_err(|error| ToolError::Protocol(nonce_task_error(&error)))?
+    .map_err(|err| {
+        tracing::debug!(error = %err, "nonce HMAC/expiry verification failed");
+        ToolError::Business(nonce_verification_error_result(&err))
+    })
 }
 
 /// Builds the nonce-verification business-error envelope.
@@ -9907,6 +9950,30 @@ pub(crate) mod tests {
             "redacted destination strkey missing: {wire}"
         );
         assert!(wire.contains("ledger.destination_invalid"));
+    }
+
+    /// Wire-redaction regression: `ValidationError::MemoRequired` must never
+    /// emit a full G-strkey over the MCP wire.
+    #[test]
+    fn redacted_wallet_error_envelope_redacts_memo_required_strkey() {
+        let destination = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY".to_owned();
+        let err = stellar_agent_core::WalletError::Validation(
+            stellar_agent_core::error::ValidationError::MemoRequired {
+                destination: destination.clone(),
+            },
+        );
+        let envelope = redacted_wallet_error_envelope(&err);
+        let wire = envelope.to_json_compact().unwrap();
+
+        assert!(
+            !wire.contains(&destination),
+            "full destination strkey leaked: {wire}"
+        );
+        assert!(
+            wire.contains("destination 'GAQAA...QSTVY' requires a memo but none was provided"),
+            "redacted message missing: {wire}"
+        );
+        assert!(wire.contains("validation.memo_required"));
     }
 
     fn envelope_gate_entry(
@@ -21927,19 +21994,14 @@ pub(crate) mod tests {
             assert_eq!(run.simulations(), 1, "no signed simulation");
         }
 
-        /// Every row of the fixture's audit log, in order. The first row creates
-        /// the log, so a missing file holds no rows.
+        /// Every row of the fixture's audit log, in order.
         ///
         /// # Panics
         ///
-        /// Panics on every other read error and on a line that is not JSON.
+        /// Panics if the log exists but cannot be read, or if a line is not JSON.
         pub(crate) fn audit_rows(f: &Fixture) -> Vec<serde_json::Value> {
-            let path = &f.server.security_profile().audit_log_path;
-            let log = match std::fs::read_to_string(path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                read => read.expect("the audit log is readable"),
-            };
-            log.lines()
+            stellar_agent_test_support::read_or_empty(&f.server.security_profile().audit_log_path)
+                .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
         }
@@ -23938,7 +24000,7 @@ pub(super) mod restricted_nonce_tests {
         nonce: &Nonce,
         restriction: Option<&ToolsetRestriction>,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         verify_until(mint, window, nonce, restriction, now + 300_000, now).await
     }
 
@@ -23949,7 +24011,7 @@ pub(super) mod restricted_nonce_tests {
         restriction: Option<&ToolsetRestriction>,
         expiry: u64,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         commit_envelope_and_verify_nonce(
             mint,
             window,
@@ -24157,7 +24219,7 @@ pub(super) mod restricted_nonce_tests {
                 Some((max_time_s, end)),
             )
         };
-        let code = |result: Result<(), ToolError>| match result.unwrap_err() {
+        let code = |result: Result<u64, ToolError>| match result.unwrap_err() {
             ToolError::Business(result) => assert_business_envelope(&result).0,
             ToolError::Protocol(error) => panic!("unexpected protocol error: {error:?}"),
         };
@@ -24292,8 +24354,8 @@ pub(super) mod restricted_nonce_tests {
                 Some((max_time_s, now + 300_000)),
             )
         };
-        let code = |result: Result<(), ToolError>| match result {
-            Ok(()) => panic!("the candidate must refuse"),
+        let code = |result: Result<u64, ToolError>| match result {
+            Ok(_) => panic!("the candidate must refuse"),
             Err(ToolError::Business(result)) => assert_business_envelope(&result).0,
             Err(ToolError::Protocol(error)) => panic!("unexpected protocol error: {error:?}"),
         };
@@ -24345,8 +24407,8 @@ pub(super) mod restricted_nonce_tests {
                 Some((max_time_s, end)),
             )
         };
-        let code = |result: Result<(), ToolError>| match result {
-            Ok(()) => panic!("the candidate must refuse"),
+        let code = |result: Result<u64, ToolError>| match result {
+            Ok(_) => panic!("the candidate must refuse"),
             Err(ToolError::Business(result)) => assert_business_envelope(&result).0,
             Err(ToolError::Protocol(error)) => panic!("unexpected protocol error: {error:?}"),
         };
@@ -24379,6 +24441,22 @@ pub(super) mod restricted_nonce_tests {
         let (live, grants, end) = lease(&sandbox.path().join("toolsets"));
         let window = TokioMutex::new(ReplayWindow::new());
         let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        // Verifies at `now` and moves the clock to `at` while the call waits for
+        // the replay window.
+        let verify_at_lock = async |at: u64| {
+            clock.set(now);
+            let held = window.lock().await;
+            let replay_waiting = Arc::new(tokio::sync::Notify::new());
+            observe_replay_wait(Some(Arc::clone(&replay_waiting)));
+            let (result, ()) =
+                tokio::join!(verify(&mint, &window, &nonce, Some(&live), now), async {
+                    replay_waiting.notified().await;
+                    clock.set(at);
+                    drop(held);
+                });
+            observe_replay_wait(None);
+            result
+        };
         if during_hmac {
             let release = gate.hold_next();
             let (result, ()) =
@@ -24404,18 +24482,10 @@ pub(super) mod restricted_nonce_tests {
             );
         } else {
             // The grant ends while the call waits for the replay window.
-            clock.set(now);
-            let held = window.lock().await;
-            let replay_waiting = Arc::new(tokio::sync::Notify::new());
-            observe_replay_wait(Some(Arc::clone(&replay_waiting)));
-            let (result, ()) =
-                tokio::join!(verify(&mint, &window, &nonce, Some(&live), now), async {
-                    replay_waiting.notified().await;
-                    clock.set(end);
-                    drop(held);
-                });
-            observe_replay_wait(None);
-            assert_eq!(result, Err("toolset.grant_expired".to_owned()));
+            assert_eq!(
+                verify_at_lock(end).await,
+                Err("toolset.grant_expired".to_owned())
+            );
             assert!(window.lock().await.is_empty());
         }
         for _ in 0..2 {
@@ -24428,10 +24498,11 @@ pub(super) mod restricted_nonce_tests {
                 "a repeated expiry records nothing"
             );
         }
-        clock.set(now);
-        verify(&mint, &window, &nonce, Some(&live), now)
-            .await
-            .unwrap();
+        assert_eq!(
+            verify_at_lock(now + 1).await,
+            Ok(now + 1),
+            "the returned time is the reading under the lock"
+        );
         assert_eq!(window.lock().await.len(), 1, "a live grant records once");
         assert_eq!(
             verify(&mint, &window, &nonce, Some(&live), now).await,
