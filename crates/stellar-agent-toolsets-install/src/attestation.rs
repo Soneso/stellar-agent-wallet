@@ -1,52 +1,8 @@
-//! Auditor attestation format, verification, and trust-set for the
-//! install-time attestation gate.
+//! Auditor attestations of key-touching toolsets.
 //!
-//! ## Canonical attestation preimage layout
-//!
-//! ```text
-//! ATTESTATION_DOMAIN_TAG  (36 bytes: b"stellar-agent-toolset-attestation:v1")
-//! || u32_be(len(package))       || package_bytes
-//! || u32_be(len(version))       || version_bytes
-//! || u32_be(len(shasum))        || shasum_bytes   (64 ASCII hex chars)
-//! || u32_be(len(caps_joined))   || caps_joined_bytes  // Capability Ord order, comma-joined
-//! ```
-//!
-//! This layout is CONSTRUCTED by the verifier from a fixed compile-time constant
-//! plus the identity tuple and the capability tokens in `Capability` `Ord` order;
-//! it is NEVER PARSED.  The tag is a fixed constant of the preimage, so a
-//! signature over any other tag does not verify.
-//!
-//! The domain tag (`stellar-agent-toolset-attestation:v1`, 36 bytes) differs from
-//! the publisher signature tag (`stellar-agent-toolset-sig:v1`, 28 bytes) in both
-//! length and content.  This gives structural cross-protocol replay immunity: a
-//! valid publisher signature CANNOT be a valid attestation preimage and vice
-//! versa.
-//!
-//! Length-prefixing all four fields makes the concatenation injective on the
-//! 4-tuple (mirrors `signature.rs` precedent).
-//!
-//! ## Algorithm
-//!
-//! ed25519 (`ed25519-dalek 3.0.0`, `verify_strict`).  `verify_strict` is
-//! mandatory: it rejects small-order / malleable signatures.
-//!
-//! ## Auditor trust set
-//!
-//! The auditor trust set is a local file of G-strkeys at
-//! `<toolsets_dir>/auditor-trust.txt` (DISTINCT from the publisher `trust.txt`).
-//! Parsed by the same ALL-OR-NOTHING parser as the publisher trust set but
-//! loaded from a SEPARATE file via a SEPARATE argument, with no implicit
-//! publisher→auditor bridge.
-//!
-//! An absent or empty auditor trust set refuses a key-touching toolset with
-//! `TrustSetEmpty` (fail-closed).
-//!
-//! ## Capability binding
-//!
-//! The preimage binds the capability tokens emitted in `Capability` `Ord` order
-//! (enum declaration order) and comma-joined.  The auditor's signature provably
-//! covers the exact capability claim:
-//! "I reviewed THIS artefact WITH THESE capabilities."
+//! An attestation is an auditor's ed25519 signature over a package, its version,
+//! its SHA-256 and its capabilities. Auditors have their own trust-set file: a
+//! publisher key is not an auditor key unless the operator lists it there too.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -62,18 +18,10 @@ use stellar_agent_toolsets::CapabilitySet;
 use crate::signature::push_len_prefixed;
 use crate::{AUDITOR_TRUST_SET_FILE_NAME, ToolsetInstallError};
 
-// ── Hex serde helpers for fixed-size byte arrays ──────────────────────────────
-//
-// serde 1.x does not implement Serialize/Deserialize for [u8; 64].
-// We use hex-encoded strings for CLI/file transport (human-readable, auditable).
-
-/// Serialises a byte array as a lowercase hex string.
 fn serialize_hex<S: Serializer, const N: usize>(bytes: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&hex::encode(bytes))
 }
 
-/// Deserialises a hex string into an `N`-byte array; `field` names
-/// the attestation field in the error.
 fn deserialize_hex<'de, D: Deserializer<'de>, const N: usize>(
     d: D,
     field: &str,
@@ -93,88 +41,43 @@ fn deserialize_signature<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D:
     deserialize_hex(d, "signature")
 }
 
-/// Domain tag for the attestation preimage (exact 36-byte constant).
+/// Domain tag that starts the attestation preimage.
 ///
-/// Distinct from the publisher domain tag (`stellar-agent-toolset-sig:v1`,
-/// 28 bytes) in both length and content.  This difference is the structural
-/// cross-protocol replay barrier: the SAME 64-byte ed25519 signature cannot
-/// validate against BOTH preimage layouts simultaneously.
-///
-/// ## Byte layout
-///
-/// ```text
-/// ATTESTATION_DOMAIN_TAG  b"stellar-agent-toolset-attestation:v1"  36 bytes
-/// ```
+/// It differs from the publisher's [`crate::DOMAIN_TAG`], so a publisher
+/// signature does not verify as an attestation, and the reverse.
 pub const ATTESTATION_DOMAIN_TAG: &[u8] = b"stellar-agent-toolset-attestation:v1";
 
-/// An auditor's signed attestation over a toolset artefact.
+/// An auditor's signed statement about one package.
 ///
-/// `ToolsetAttestation` binds `(package, version, shasum, capabilities)` to
-/// a specific auditor public key and ed25519 signature.  The struct is the
-/// carrier from the CLI/file transport layer into the install gate; the gate
-/// performs its membership check and signature verification both against the
-/// `auditor_pubkey` carried in THIS struct (single key source).
-///
-/// ## Serde encoding
-///
-/// `auditor_pubkey` serialises as a lowercase hex string (64 hex chars).
-/// `signature` serialises as a lowercase hex string (128 hex chars).
-/// This keeps the wire format human-readable and auditable.
-///
-/// ## Redacting `Debug`
-///
-/// `Debug` is manually implemented to NEVER emit the raw `auditor_pubkey` bytes
-/// or the raw `signature` bytes.
-/// `Display` of any error involving this struct similarly carries no key/sig bytes.
-///
-/// ## No `Default`
-///
-/// `ToolsetAttestation` has no `Default`.  An all-zero attestation is
-/// structurally invalid (all-zero pubkey is a degenerate curve point; all-zero
-/// signature never verifies against a real preimage).
+/// It can be deserialized from an untrusted file and proves nothing by itself.
+/// [`crate::install_toolset`] checks it. `Debug` shortens the auditor key and
+/// omits the signature.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ToolsetAttestation {
-    /// Package name this attestation covers.
-    ///
-    /// Must equal the install-time `package` argument after the identity
-    /// cross-check.
+    /// Name of the audited package.
     pub package: String,
 
-    /// Version string this attestation covers.
-    ///
-    /// Must equal the install-time `version` argument.
+    /// Version of the audited package.
     pub version: String,
 
-    /// SHA-256 hex digest (`64` lowercase hex chars) this attestation covers.
-    ///
-    /// Must equal the locally-recomputed `signed_shasum` from `hash.rs`.
+    /// SHA-256 of the audited package as 64 lowercase hex characters.
     pub shasum: String,
 
-    /// The set of capabilities this attestation covers.
+    /// Capabilities that the auditor reviewed.
     ///
-    /// Must equal the signature-verified capability set from the parsed manifest.
-    /// Binding the capabilities prevents capability-omission replay: an
-    /// attestation for `sign-payment` cannot be presented for an artefact whose
-    /// pin declares no key-touching capabilities, and vice versa.
+    /// The signature covers them, so an attestation does not carry over to a
+    /// package that declares other capabilities.
     pub capabilities: CapabilitySet,
 
-    /// Auditor ed25519 public key (raw 32 bytes; serialised as 64-char hex).
-    ///
-    /// This is the SINGLE authoritative auditor key: the gate checks trust-set
-    /// membership AND verifies the signature against THESE SAME bytes.
-    /// The CLI `--auditor` flag is used only to populate this field when
-    /// constructing the struct; it does NOT introduce a second key path.
+    /// Auditor's ed25519 public key, as 64 hex characters in JSON.
     #[serde(
         serialize_with = "serialize_hex",
         deserialize_with = "deserialize_auditor_pubkey"
     )]
     pub auditor_pubkey: [u8; 32],
 
-    /// ed25519 signature over the canonical attestation preimage (64 bytes; serialised as 128-char hex).
-    ///
-    /// Built by the auditor over the preimage constructed by
-    /// [`build_attestation_preimage`]; verified by
-    /// [`verify_attestation_signature`] via `verify_strict`.
+    /// Signature over [`build_attestation_preimage`], as 128 hex characters in
+    /// JSON.
     #[serde(
         serialize_with = "serialize_hex",
         deserialize_with = "deserialize_signature"
@@ -182,11 +85,6 @@ pub struct ToolsetAttestation {
     pub signature: [u8; 64],
 }
 
-/// Manually-implemented `Debug` that NEVER emits raw `auditor_pubkey` or
-/// `signature` bytes.
-///
-/// Uses the redacted strkey form (first-5-last-5) for the auditor pubkey
-/// and `[REDACTED]` for the signature bytes.
 impl fmt::Debug for ToolsetAttestation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key_str = redacted_strkey(&self.auditor_pubkey);
@@ -205,50 +103,32 @@ impl fmt::Debug for ToolsetAttestation {
     }
 }
 
-/// The ed25519 public key `bytes` as a G-strkey redacted to its first 5 and
-/// last 5 characters.
 pub(crate) fn redacted_strkey(bytes: &[u8; 32]) -> String {
     stellar_agent_core::observability::redact::redact_strkey_first5_last5(
         &StrPublicKey(*bytes).to_string(),
     )
 }
 
-/// Builds the canonical attestation preimage for the given identity tuple.
+/// Builds the bytes that an auditor signs.
 ///
-/// This function is `pub` so integration tests can verify the canonical byte
-/// layout against `tests/vectors/toolset-attestation-v1.json`.
-///
-/// # Panics
-///
-/// Does not panic for any valid input.  All field lengths are bounded well below
-/// `u32::MAX` by the upstream validation checks in [`crate::install_toolset`]
-/// before this function is called.
-///
-/// Layout (length-prefixed, domain-separated):
 /// ```text
-/// ATTESTATION_DOMAIN_TAG (36 bytes)
-/// || u32_be(len(package))      || package_bytes
-/// || u32_be(len(version))      || version_bytes
-/// || u32_be(len(shasum))       || shasum_bytes  (hex-encoded SHA-256, 64 chars)
-/// || u32_be(len(caps_joined))  || caps_joined_bytes  // Capability Ord order, comma-joined
+/// ATTESTATION_DOMAIN_TAG
+/// || u32_be(len(package))     || package
+/// || u32_be(len(version))     || version
+/// || u32_be(len(shasum_hex))  || shasum_hex
+/// || u32_be(len(caps_joined)) || caps_joined
 /// ```
 ///
-/// `shasum` MUST be the locally-recomputed hex digest from `crate::hash`.
-/// `caps_joined` is built from the **signature-verified** capability set in the
-/// pin record, never from a re-parse of the on-disk `TOOLSET.md`
-/// (capability-source invariant).
-///
-/// Capability tokens are emitted in `Capability` `Ord` order (enum declaration
-/// order) and comma-joined.  Insertion order of the caller's `CapabilitySet` is
-/// irrelevant; `CapabilitySet::iter()` always yields a canonical order.
+/// `caps_joined` holds the capability tokens in the order of
+/// [`CapabilitySet::iter`], separated by commas. The length prefixes keep two
+/// different inputs from giving the same bytes. The layout is fixed by
+/// `tests/vectors/toolset-attestation-v1.json`.
 pub fn build_attestation_preimage(
     package: &str,
     version: &str,
     shasum_hex: &str,
     capabilities: &CapabilitySet,
 ) -> Vec<u8> {
-    // Emit tokens in Capability Ord order (enum declaration order), comma-joined.
-    // `CapabilitySet::iter()` is backed by BTreeSet, yielding the derived Ord order.
     let caps_tokens: Vec<String> = capabilities.iter().map(|c| c.to_string()).collect();
     let caps_joined = caps_tokens.join(",");
 
@@ -259,20 +139,18 @@ pub fn build_attestation_preimage(
     preimage
 }
 
-/// Verifies the ed25519 attestation signature inside `attestation`.
+/// Verifies the signature of an attestation over `capabilities`.
 ///
-/// Uses `ed25519_dalek::VerifyingKey::verify_strict` (cofactor-checked,
-/// no small-subgroup / malleable acceptance).  `verify_strict` is mandatory:
-/// it rejects small-order / malleable signatures.
+/// Success proves only that the holder of the attestation's own key signed it.
+/// The caller must also:
 ///
-/// Both the membership check and the signature verify use `attestation.auditor_pubkey`
-/// (single key source).
+/// - compare the package, version, shasum and capabilities with verified values
+/// - check the same key with [`check_auditor_trusted`]
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::AttestationInvalid`]: `auditor_pubkey` is not a valid
-///   compressed ed25519 point, or `verify_strict` fails.  The error is opaque
-///   (no key/sig bytes).
+/// - [`ToolsetInstallError::AttestationInvalid`]: the key is not a valid ed25519
+///   key, or the signature does not verify.
 pub fn verify_attestation_signature(
     attestation: &ToolsetAttestation,
     capabilities: &CapabilitySet,
@@ -291,21 +169,19 @@ pub fn verify_attestation_signature(
     );
     let sig = Signature::from_bytes(&attestation.signature);
 
-    // verify_strict rejects small-order / malleable signatures.
+    // `verify_strict` also refuses small-order keys, under which one signature
+    // can verify for many messages.
     key.verify_strict(&preimage, &sig)
         .map_err(|_| ToolsetInstallError::AttestationInvalid {
             detail: "ed25519 verify_strict failed for attestation signature",
         })
 }
 
-/// Checks that `auditor_pubkey_bytes` is present in `auditor_trust_set`.
-///
-/// Returns [`ToolsetInstallError::AuditorUntrusted`] with a redacted key string
-/// if the key is not in the set.
+/// Checks that an auditor key is in the auditor trust set.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::AuditorUntrusted`]: key not in the auditor trust set.
+/// - [`ToolsetInstallError::AuditorUntrusted`]: the key is not in the set.
 pub fn check_auditor_trusted(
     auditor_pubkey_bytes: &[u8; 32],
     auditor_trust_set: &BTreeSet<[u8; 32]>,
@@ -317,19 +193,11 @@ pub fn check_auditor_trusted(
     Err(ToolsetInstallError::AuditorUntrusted)
 }
 
-/// Loads the auditor trust set from `path`.
-///
-/// Uses the same shared file-read prelude as the publisher trust set
-/// (`crate::signature::load_trust_set_file`) but is called with a DISTINCT
-/// path; no fall-back to the publisher `trust.txt` exists.
-/// An absent or empty auditor trust set fails closed (`TrustSetEmpty`).
+/// Loads the auditor trust set under the file rules of [`crate::load_trust_set`].
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: trust-set file is no regular file, or cannot be
-///   opened or read.
-/// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
-/// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or duplicate.
+/// The errors of [`crate::load_trust_set`].
 pub fn load_auditor_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     crate::signature::load_trust_set_file(path, "auditor", AUDITOR_TRUST_SET_FILE_NAME)
 }

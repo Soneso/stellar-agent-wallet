@@ -1,22 +1,8 @@
-//! The digests mainnet authorization shares, by the names its consumers use.
+//! The digests of an authorization and the names its consumers use for the
+//! shared approval subjects and labels.
 //!
-//! - [`soroban_intent_digest`] and [`root_invocation_digest`]: the Soroban
-//!   intent and root digests, defined in core beside the approval subjects.
-//! - [`approval_subject_classic`], [`approval_subject_x402`], and
-//!   [`approval_subject_x402_authenticated`]: the approval subjects.
-//! - [`envelope_hash_hex`]: the submission envelope identity, SHA-256 of the
-//!   envelope's base64 text bytes, never of the decoded XDR.
-//! - `content_digest`: the crate-internal domain-tagged content digest of an
-//!   authorization record, which keys the duplicate-open rule.
-//! - `entries_digest`: the crate-internal digest of the window entries an
-//!   authorization holds, in order.
-//! - `bindings_digest`: the crate-internal aggregate digest over the proofs'
-//!   fact digests.
-//! - `policy_authority_digest`: the crate-internal digest of a policy
-//!   authority, which stands for the authority in the bindings when no approval
-//!   does.
-//! - The fact-digest labels of the eight proofs, from
-//!   [`stellar_agent_core::protected::fact`].
+//! These layouts are stored in authorization records and must stay stable. In
+//! all of them `lp(x)` is `u32be(len(x)) || x`.
 //!
 //! # Content digest
 //!
@@ -24,8 +10,8 @@
 //! SHA256("stellar-agent-authz-content:v1" || domain tag || u32be(len(subject)) || subject)
 //! ```
 //!
-//! with the domain tags of [`AuthorizationDomain`]; the subject each domain
-//! names is documented on its variant.
+//! with the domain tags of [`AuthorizationDomain`], whose variants name the
+//! subject.
 //!
 //! # Entries digest
 //!
@@ -34,10 +20,9 @@
 //!     u32be(ordinal) || lp(scope) || lp(bucket) || lp(window) || i128be(amount))
 //! ```
 //!
-//! where `ordinal` is the entry's index, `lp(x)` is `u32be(len(x)) || x`,
-//! `scope` is the one-byte scope specificity, `bucket` the bucket name's
-//! UTF-8 bytes, and `window` the window length in seconds as eight big-endian
-//! bytes. The timestamp and the limit do not enter the digest.
+//! where `ordinal` is the index of the entry, `scope` its one-byte scope
+//! specificity, `bucket` the UTF-8 bucket name, and `window` the window length
+//! in seconds as `u64be`. The timestamp and the limit are not in the digest.
 //!
 //! # Bindings digest
 //!
@@ -47,12 +32,10 @@
 //!     || opt(witness) || opt(reservation) || authority || audit || restriction_suffix)
 //! ```
 //!
-//! The inputs are the proofs' 32-byte fact digests in that order.
-//! `opt(x)` is `0x00` for an absent proof or `0x01 || x` for a present proof.
-//! `restriction_suffix` is empty for an absent restriction or `0x01` followed
-//! by its 32-byte fact digest for a present restriction.
-//! The authority is the approval witness's fact digest under an approval
-//! and the policy authority digest under a policy authority.
+//! The inputs are 32-byte fact digests. `opt(x)` is `0x00` when the proof is
+//! absent and `0x01 || x` otherwise. `restriction_suffix` is empty without a
+//! restriction and `0x01` with its fact digest otherwise. The authority is the
+//! fact digest of the approval, or the policy authority digest.
 //!
 //! # Policy authority digest
 //!
@@ -62,9 +45,8 @@
 //!     || u64be(evaluated_at_ms) || u64be(governing_until_ms) || scope)
 //! ```
 //!
-//! where `scope` is `0x00` for a classic scope, and `0x01 || lp(home_domain)
-//! || lp(tool)` for an authenticated x402 scope, with `lp(x)` the UTF-8 bytes
-//! of `x` behind their length as four big-endian bytes.
+//! where `scope` is `0x00` for a classic scope and `0x01 || lp(home_domain) ||
+//! lp(tool)` for an authenticated x402 scope.
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::policy::v1::criteria::state_store::WindowEntry;
@@ -82,21 +64,18 @@ pub use stellar_agent_core::protected::fact::{
 
 use super::types::AuthorizationDomain;
 
-/// Label of the content digest.
 const CONTENT_LABEL: &[u8] = b"stellar-agent-authz-content:v1";
 
-/// Label of the entries digest.
 const ENTRIES_LABEL: &[u8] = b"stellar-agent-authz-holds:v1";
 
-/// Label of the bindings digest.
 const BINDINGS_LABEL: &[u8] = b"stellar-agent-authz-bindings:v1";
 
-/// Label of the policy authority digest.
 const POLICY_AUTHORITY_LABEL: &[u8] = b"stellar-agent-wallet/policy-authority/v1";
 
 use stellar_agent_core::approval::subject::length_prefixed;
 
-/// The content digest of an authorization of `domain` over `subject`.
+/// The [content digest](self#content-digest), which finds a second open
+/// authorization for the same action.
 #[must_use]
 pub(crate) fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -106,7 +85,7 @@ pub(crate) fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) ->
     hasher.finalize().into()
 }
 
-/// The digest of the window entries an authorization holds, in order.
+/// The [entries digest](self#entries-digest) of the held window entries.
 #[must_use]
 pub(crate) fn entries_digest(entries: &[WindowEntry]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -122,32 +101,30 @@ pub(crate) fn entries_digest(entries: &[WindowEntry]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The fact digests `bindings_digest` aggregates, one per proof.
+/// The fact digests that the [bindings digest](self#bindings-digest) combines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindingFacts {
-    /// The endpoint identity's fact digest; absent for a message.
+    /// The endpoint identity. Absent for a message.
     pub endpoint: Option<[u8; 32]>,
-    /// The signer's fact digest.
+    /// The signer.
     pub signer: [u8; 32],
-    /// The verified policy's fact digest.
+    /// The verified policy.
     pub policy: [u8; 32],
-    /// The enablement record's fact digest.
+    /// The enablement record.
     pub enablement: [u8; 32],
-    /// The cross-check witness's fact digest, when one was required.
+    /// The cross-check witness, when there is one.
     pub witness: Option<[u8; 32]>,
-    /// The window reservation's fact digest, when the record holds entries.
+    /// The window reservation, when the record holds entries.
     pub reservation: Option<[u8; 32]>,
-    /// The authority's digest: the approval witness's fact digest, or the
-    /// policy authority digest.
+    /// The approval, or the policy authority.
     pub authority: [u8; 32],
-    /// The audit readiness's fact digest.
+    /// The audit readiness.
     pub audit: [u8; 32],
-    /// The toolset restriction's fact digest, for a restricted payment.
+    /// The toolset restriction, for a restricted payment.
     pub restriction: Option<[u8; 32]>,
 }
 
-/// Aggregates the proofs' fact digests using the module's
-/// [bindings layout](self#bindings-digest), where an absent restriction appends no bytes.
+/// The [bindings digest](self#bindings-digest) of `facts`.
 #[must_use]
 pub(crate) fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -174,8 +151,7 @@ pub(crate) fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The digest of a policy authority, over its fields in declaration order
-/// with the layout in the module documentation.
+/// The [policy authority digest](self#policy-authority-digest) of `binding`.
 #[must_use]
 pub(crate) fn policy_authority_digest(
     binding: &crate::policy_state::PolicyAuthorityBinding,

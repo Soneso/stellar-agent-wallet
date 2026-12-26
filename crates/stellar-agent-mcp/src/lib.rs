@@ -1,73 +1,32 @@
-//! Stellar agent wallet MCP server library.
+//! The MCP server of the `stellar-agent` executable.
 //!
-//! Provides the process entry point and server modules for both executables.
-//! Integration tests import from `stellar_agent_mcp::*` directly.
-//!
-//! # Module layout
-//!
-//! - [`server`]: `WalletServer` struct, `new()`, `ServerHandler` impl, and
-//!   re-exports of selected tool types.
-//! - [`transport`]: `BoundedStdioTransport`, the `build_server` / `serve`
-//!   startup seam, and the `run()` async entry point that composes them.
-//! - `tools`: per-family tool implementations (see `tools/mod.rs` for the
-//!   authoritative family list); e.g. `tools::balances`, `tools::pay`,
-//!   `tools::sep43_*`, `tools::x402_*`, `tools::toolsets`, and others.
-//!   `tools::common` provides shared constants, `ToolCatalogueAdapter`,
-//!   dispatch helpers, and `build_tool_registry`.
-//!
-//! # Tool registry
-//!
-//! Tool registration metadata is emitted by `#[mcp_tool_item(...)]` annotations
-//! on each tool fn inside the `#[mcp_tool_router]` + `#[tool_router]` impl block.
-//! The `inventory` crate collects `McpToolRegistration` records at link time;
-//! `WalletServer::new` iterates `inventory::iter::<McpToolRegistration>()` to
-//! build the descriptor map consumed by `PolicyEngine::evaluate`.
-//!
-//! # Primary consumers
-//!
-//! - The CLI and compatibility executable — start the server through [`entry`].
-//! - `tests/mcp/integration.rs` — end-to-end MCP JSON-RPC protocol tests.
-//! - `tests/mcp/registry_walk.rs` — inventory registry ↔ rmcp ToolRouter parity
-//!   test.
+//! [`entry`] starts the process, [`transport`] builds and serves the server
+//! over stdio, and [`server`] holds the server and its admission checks.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Maximum line length accepted by the MCP JSON-RPC codec (1 MiB).
+/// Longest JSON-RPC line the server reads from its client, in bytes (1 MiB).
 ///
-/// Mitigation for the `rmcp` default `usize::MAX` line-length DoS surface.
+/// The `rmcp` codec has no limit by default, so a client could make the
+/// server buffer one line without end.
 pub const STELLAR_AGENT_MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
 
-/// Registry iteration for consumers testing their linked server tool set.
+/// The tool registry's iterator, for a test that walks the linked tools.
 #[cfg(feature = "test-helpers")]
 pub use inventory;
 
-/// MCP server process startup, argument parsing, and shutdown.
+/// Process startup, argument parsing and shutdown.
 pub mod entry;
 
-/// MCP server handler, tool registry, and `WalletServer` construction.
+/// The MCP server, its construction and its write admission.
 pub mod server;
 
-/// Bounded stdio transport and server startup.
-///
-/// Separates construction from serving so callers can match typed build errors.
+/// Bounded stdio transport, server startup and shutdown.
 pub mod transport;
 
-/// Bridges `stellar_agent_network::AccountView` to the
-/// `stellar_agent_core::policy::v1::AccountReservesView` trait.
-///
-/// Public so per-tool dispatch sites can construct [`policy_adapter::AccountViewAdapter`]
-/// when populating `EvalContext.account_view`.  Per-tool wiring is deferred.
 pub mod policy_adapter;
 
-/// In-process per-source-account confirmed-sequence floor and bounded
-/// catch-up poll (see the module docs for the propagation-lag problem this
-/// solves and the CLI-out-of-scope rationale).
 pub(crate) mod sequence_floor;
 
-/// MCP tool implementations organised by tool family.
-///
-/// [`server`] re-exports selected tool argument and rule grammar types, the
-/// trustline cap, and the duplicate-registration checker for callers and
-/// integration tests using `stellar_agent_mcp::server`.
 pub(crate) mod tools;

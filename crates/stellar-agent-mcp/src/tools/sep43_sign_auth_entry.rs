@@ -1,16 +1,10 @@
 //! `stellar_sep43_sign_auth_entry` MCP tool: SEP-43 `signAuthEntry`.
 //!
-//! Signs the base64 `HashIdPreimage` of a Soroban authorization entry
-//! (envelope type 9 or 10) and returns the raw signature, which the requester
-//! assembles into the entry, with the signer's address.
+//! Signs the `HashIdPreimage` of a Soroban authorization entry and returns the
+//! raw signature, which the requester assembles into the entry.
 //!
-//! The handler builds one `SuppliedCall`; [`crate::tools::sep43_effects`]
-//! gives the order of the shared sequence. Every protected profile is refused
-//! first. Admission charges the token legs the signer's account authorizes and
-//! the tool's own count limits in one durable batch before the signer is
-//! loaded; a later failure keeps that usage, and every call charges again.
-//!
-//! Per `sep-0043.md` lines :77-89.
+//! [`crate::tools::sep43_effects`] gives the order of the checks. Each
+//! admitted repetition counts against applicable limits.
 
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
@@ -22,27 +16,13 @@ use crate::server::WalletServer;
 use crate::tools::common::ToolError;
 use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_sign_auth_entry` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: CAIP-2 chain identifier.
-/// - `auth_entry_xdr`: the base64 `HashIdPreimage` of the authorization entry
-///   (envelope type 9 or 10).
-/// - `network_passphrase`: optional; if provided must match profile.
-/// - `address`: optional signer address; if provided must match active signer.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignAuthEntryArgs {
     #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    // Envelope type 9 (`SorobanAuthorization`) or 10 (`SorobanAuthorizationWithAddress`). Type 10
-    // must name the account of the signing key.
     #[doc = "The preimage of the authorization entry (`HashIdPreimage`), as base64 XDR; not the \
         entry itself."]
     pub auth_entry_xdr: String,
@@ -56,58 +36,14 @@ pub struct Sep43SignAuthEntryArgs {
     pub address: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs the `HashIdPreimage` of a Soroban authorization entry (SEP-43
-/// `signAuthEntry`).
+/// Router of the `stellar_sep43_sign_auth_entry` tool.
 ///
-/// Loads the signer from the profile's default keyring entry and signs the
-/// SHA-256 of the received preimage bytes. The preimage is envelope type 9
-/// (`SorobanAuthorization`) or type 10 (`SorobanAuthorizationWithAddress`); a
-/// type 10 preimage must be bound to the signing key's account.
+/// The preimage is envelope type 9 (`SorobanAuthorization`) or type 10
+/// (`SorobanAuthorizationWithAddress`). A type 10 preimage must be bound to the
+/// signing key's account, so the wallet signs for no other address.
 ///
-/// Returns `{ "signedAuthEntry": "...", "signerAddress": "G..." }` on success,
-/// where `signedAuthEntry` is the base64 raw 64-byte signature the requester
-/// assembles into the entry.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: creates a signature over the authorization
-///   preimage.
-/// - `destructiveHint = false`: auth-entry signing does not submit.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :77-89: `signAuthEntry(authEntry, opts?)`.
-///
-/// # Errors
-///
-/// Returns a JSON-RPC error when `chain_id` does not match the profile, and a
-/// tool-level error when:
-/// - The profile signer account is not a G-strkey: `sep43.invalid_address`
-///   with an `address`, `policy.engine_required` without one.
-/// - `auth_entry_xdr` is not a valid base64 `HashIdPreimage`.
-/// - The tree holds a call the wallet cannot value and the tool rule does
-///   not set `allow_opaque_signing`, a pay rule denies a token leg, or a
-///   rule requires approval (`policy.approval_required_unsupported`).
-/// - The preimage is neither envelope type 9 nor type 10
-///   (`sep43.malformed_auth_entry`).
-/// - A type 10 preimage is bound to an address other than the signing key's
-///   account (`sep43.invalid_address`).
-/// - `address` is not the signing key's G-strkey (`sep43.invalid_address`).
-/// - `network_passphrase` does not match the profile.
-/// - The keyring entry for the signer cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "auth_entry_xdr": "AAAAAQAA..."
-/// }
-/// ```
+/// A mismatched `chain_id` is a JSON-RPC error. A malformed preimage, a foreign
+/// address and a policy refusal are tool errors.
 #[mcp_tool_router]
 #[tool_router(router = sep43_sign_auth_entry_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -145,10 +81,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
     /// Calls `stellar_sep43_sign_auth_entry` with the given args, bypassing the
@@ -176,10 +108,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

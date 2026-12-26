@@ -1,31 +1,10 @@
-//! The envelope-bound witness producers.
+//! The witness producers that take the transaction the decision is for.
 //!
-//! The unbound producers compare the observations a decision read with the
-//! oracle; they do not know which transaction the decision is for. The bound
-//! producers take that transaction too, and before any requirement decision
-//! they check that it is the transaction the observations describe:
-//!
-//! - classic: the envelope's source is the input's source (or the pool's
-//!   funder), its sequence is the observed sequence plus one, and its
-//!   operations are the ones the input kind builds, naming the observed
-//!   accounts, assets and trustline; a payment's memo observation is `NotRead`
-//!   exactly when the envelope carries a memo or pays a muxed destination; and
-//!   the value of a payment or an account creation is a
-//!   [`CrossCheckValue::Amount`] equal to the payment's asset and amount, or
-//!   to the starting balance in native stroops;
-//! - contract payment: the envelope is the verified transfer the inputs hold,
-//!   from the observed payer, and the trustline observation is the one the
-//!   payer needs; the value is the transfer's asset and amount;
-//! - Soroban: the primary simulation authorizes exactly the payer, for
-//!   exactly the expected root invocation, and the envelope invokes that
-//!   root's contract function.
-//!
-//! A mismatch refuses with `network.witness_unavailable` before any oracle
-//! request, whatever the requirement rule would decide. A passed witness
-//! carries the subject: the network transaction hash of a classic envelope,
-//! which signatures do not change, or the Soroban intent digest of a payment.
-//! A classic witness, except one of a pool creation, also carries the source
-//! account and trustline that both endpoints reported.
+//! The unbound producers compare observations and cannot tell which transaction
+//! those belong to. A bound producer first checks that the transaction matches
+//! the observations, whatever the requirement rule would decide. Its witness
+//! carries that transaction as [`super::CrossCheckWitness::subject`], so it
+//! cannot authorize another one.
 
 use stellar_agent_core::approval::IntentPayload;
 use stellar_agent_core::asset_id::CanonicalAsset;
@@ -78,7 +57,6 @@ fn muxed_of(account: &MuxedAccount) -> String {
     }
 }
 
-/// Whether `op` carries no source of its own or carries `source`.
 fn op_source_is(op: &Operation, source: &str) -> bool {
     op.source_account
         .as_ref()
@@ -101,7 +79,6 @@ fn canonical_asset(asset: &XdrAsset) -> Result<Option<CanonicalAsset>, WalletErr
         .map_err(|_| mismatch("operation"))
 }
 
-/// Checks the envelope's operations against the input kind.
 fn check_operations(
     inputs: &ClassicInputs,
     ops: &[Operation],
@@ -226,8 +203,6 @@ fn check_operations(
     }
 }
 
-/// Decodes the unsigned classic envelope once; the subject, memo, and value
-/// checks read the decoded value.
 fn decode_classic_envelope(envelope_b64: &str) -> Result<TransactionEnvelope, WalletError> {
     TransactionEnvelope::from_xdr_base64(
         envelope_b64,
@@ -236,7 +211,6 @@ fn decode_classic_envelope(envelope_b64: &str) -> Result<TransactionEnvelope, Wa
     .map_err(|_| mismatch("envelope"))
 }
 
-/// The transaction of a classic `Tx` envelope; any other envelope refuses.
 fn classic_transaction(envelope: &TransactionEnvelope) -> Result<&Transaction, WalletError> {
     match envelope {
         TransactionEnvelope::Tx(v1) => Ok(&v1.tx),
@@ -244,8 +218,8 @@ fn classic_transaction(envelope: &TransactionEnvelope) -> Result<&Transaction, W
     }
 }
 
-/// Checks the envelope against the inputs, including a payment's memo
-/// observation, and returns its network transaction hash.
+/// Checks the envelope against the inputs and returns its network transaction
+/// hash.
 fn classic_subject(
     inputs: &ClassicInputs,
     envelope: &TransactionEnvelope,
@@ -279,9 +253,9 @@ fn classic_subject(
     stellar_agent_core::hex::decode_hex32(&hash).map_err(|_| mismatch("envelope"))
 }
 
-/// Compares the threshold value with the envelope's economic value: a
-/// payment's or an account creation's value must be a
-/// [`CrossCheckValue::Amount`] of the operation's asset and amount.
+/// Checks that a threshold value is the envelope's own amount, so a caller
+/// cannot stay below the threshold by naming a smaller one. A trustline, a
+/// claim, and a pool initialization have no such amount and accept any value.
 fn check_classic_value(
     inputs: &ClassicInputs,
     value: CrossCheckValue<'_>,
@@ -315,24 +289,35 @@ fn check_classic_value(
     Ok(())
 }
 
-/// Applies the requirement rule under `thresholds` and compares the
-/// observations with the oracle, as [`super::obtain_classic_witness`] does,
-/// after checking that `unsigned_envelope_b64` is the transaction they
-/// describe and that `value` is its economic value. A passed witness carries
-/// the envelope's network transaction hash.
+/// Obtains a classic witness bound to the transaction in
+/// `unsigned_envelope_b64`, under `thresholds`.
 ///
-/// The envelope check covers the source, the sequence, the operations, a
-/// payment's memo observation, and the value: a payment or an account
-/// creation requires a [`CrossCheckValue::Amount`] equal to the payment's
-/// asset and amount, or to the starting balance in native stroops. The check
-/// runs first, so a mismatch refuses even where no comparison is required. A
-/// signed envelope of the same transaction yields the same hash.
+/// It first checks that the envelope is the transaction the inputs describe:
+///
+/// - its source is the observed source or funder, and its sequence is the
+///   observed sequence plus one;
+/// - its operations are those of the input kind and name the observed
+///   accounts, assets, and trustline. A contract payment is the exact
+///   transaction the inputs hold;
+/// - a classic payment's memo observation is `NotRead` exactly when the
+///   envelope carries a memo or pays a muxed destination;
+/// - `value` is a [`CrossCheckValue::Amount`] of the payment's asset and
+///   amount, or of the starting balance in stroops for an account creation.
+///   The other kinds accept any value.
+///
+/// A mismatch refuses before any oracle request, even where no comparison is
+/// required. A claim's trustline observation must be the source's line for the
+/// asset of the observed record; without a record it refuses.
+///
+/// A passed witness carries the network transaction hash. Signatures do not
+/// change that hash, so a signed envelope gives the same subject.
 ///
 /// # Errors
 ///
 /// `network.witness_unavailable` naming the part that does not match
 /// (`envelope`, `source`, `sequence`, `operation`, `memo`, or `value`), and
-/// every refusal of [`super::obtain_classic_witness`].
+/// the refusals of [`super::obtain_classic_witness`], except that an oracle
+/// that serves mainnet is accepted for a mainnet profile.
 pub async fn obtain_classic_witness_bound(
     profile: &Profile,
     context: &NetworkContext,
@@ -358,7 +343,6 @@ pub async fn obtain_classic_witness_bound(
     .await
 }
 
-/// [`obtain_classic_witness_bound`] under the given timing.
 #[allow(
     clippy::too_many_arguments,
     reason = "the bound producer's inputs and the attempt timing"
@@ -390,7 +374,7 @@ async fn obtain_classic_witness_bound_with_timing(
     let CrossCheckOutcome::Passed(witness) = &mut outcome else {
         return Ok(outcome);
     };
-    // A pool's funder is no source whose policy limits a witness decides.
+    // No balance limit judges a pool's funder, so its witness keeps no source.
     if !matches!(inputs, ClassicInputs::PoolInit(_)) {
         witness.source = Some(Box::new(super::WitnessedSource {
             account: inputs.source().clone(),
@@ -467,43 +451,44 @@ fn soroban_subject(
     crate::checked::digest::soroban_intent_digest(&network_id, bound.expected_root)
 }
 
-/// Outcome of a bound Soroban witness check together with the oracle's
-/// observed ledger, when an oracle was queried.
-///
-/// For [`CrossCheckOutcome::Passed`], `oracle_ledger` is the witness's oracle
-/// ledger. For [`CrossCheckOutcome::NotRequired`] on a protected profile,
-/// `oracle_ledger` is the sequence returned by the oracle's `getLatestLedger`
-/// bound check. Otherwise it is `None`.
+/// A bound Soroban witness outcome with the ledger the oracle reported.
 #[derive(Debug, Clone)]
 pub struct BoundSorobanOutcome {
     /// The cross-check outcome for audit and operator views.
     pub outcome: CrossCheckOutcome,
-    /// The ledger reported by the oracle, when an oracle was queried.
+    /// The oracle's ledger when the outcome passed, or when a protected profile
+    /// below its threshold read the oracle's latest ledger. Otherwise `None`.
     pub oracle_ledger: Option<u32>,
 }
 
-/// Applies the requirement rule under `thresholds` and has the oracle
-/// simulate the payment, as [`SorobanCrossCheck`] does, after checking that
-/// the simulation authorizes exactly the payer for exactly `expected_root`.
-/// A passed witness carries the payment's Soroban intent digest.
+/// Obtains a witness for one Soroban payment under `thresholds`, bound to the
+/// payment's Soroban intent digest.
 ///
-/// The check runs first, so a mismatch refuses even where no comparison is
-/// required.
+/// It first checks that the primary's simulation authorizes only the payer, for
+/// exactly `expected_root`, and that the envelope calls that root's contract
+/// function. A mismatch refuses before any oracle request, even where no
+/// comparison is required.
+///
+/// `value` is not compared with the payment, unlike in
+/// [`obtain_classic_witness_bound`]. The caller derives it from the invocation it
+/// signs, and passes the thresholds that apply to the decision: a smaller value
+/// or a higher threshold can skip the comparison.
 ///
 /// On protected profiles (mainnet and protected testnet) the oracle bounds the
 /// ledger of every payment. A payment whose value requires the witness gets it
 /// from the oracle's simulation. A payment below its threshold gets it from the
 /// oracle's latest ledger: the oracle answers its strict actual-chain identity,
-/// then `getLatestLedger`, and its ledger must trail the primary's simulation
-/// ledger by at most two ledgers and lie before the signature expiration
+/// then `getLatestLedger`. Its ledger must not trail the primary's simulation
+/// ledger by more than two ledgers, and must lie before the signature expiration
 /// ledger. The outcome stays [`CrossCheckOutcome::NotRequired`]. A protected
 /// profile without `oracle_provider_url` refuses every payment. On standard
 /// testnet a payment below its threshold sends no oracle request.
 ///
 /// # Errors
 ///
-/// `network.witness_unavailable` naming the part that does not match, and
-/// every refusal of [`SorobanCrossCheck::prepare`] and
+/// `network.witness_unavailable` naming the part that does not match,
+/// `protocol.xdr_codec_failed` when the primary's simulation does not decode to
+/// one result, and every refusal of [`SorobanCrossCheck::prepare`] and
 /// [`SorobanCrossCheck::witness`]. On protected profiles below threshold:
 /// `network.witness_unavailable` with `OracleNotConfigured` when no oracle is
 /// configured, `simulation.divergence` with `LedgerSkew` or `Expiration` when
@@ -521,9 +506,8 @@ pub async fn obtain_soroban_witness_bound(
         .map(|result| result.outcome)
 }
 
-/// Like [`obtain_soroban_witness_bound`], also returning the oracle's observed
-/// ledger when an oracle was queried, including below-threshold protected
-/// payments that run the oracle latest-ledger bound.
+/// [`obtain_soroban_witness_bound`] that also returns the ledger the oracle
+/// reported.
 ///
 /// # Errors
 /// Same as [`obtain_soroban_witness_bound`].
@@ -550,7 +534,6 @@ pub async fn obtain_soroban_witness_bound_with_ledger(
     .await
 }
 
-/// [`obtain_soroban_witness_bound_with_ledger`] under the given timing.
 async fn obtain_soroban_witness_bound_with_timing(
     profile: &Profile,
     context: &NetworkContext,

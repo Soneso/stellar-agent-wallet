@@ -1,8 +1,8 @@
 //! Committed operation transitions.
 //!
-//! A [`CommittedTransition`] names one state edge whose generation commit
-//! returned success. Recorders collect them in a [`CommittedBatch`] that the
-//! caller drains after the step returns.
+//! Recorders collect the state edges whose generation commit succeeded in a
+//! [`CommittedBatch`]. The caller drains it after the step returns, so it never
+//! reports an edge that was not committed.
 
 use super::operations::{BusinessId, OperationId, OperationState, WireOperation};
 

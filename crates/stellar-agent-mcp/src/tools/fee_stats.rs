@@ -29,7 +29,6 @@ pub struct StellarFeeStatsArgs {
 #[mcp_tool_router]
 #[tool_router(router = fee_stats_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Fetches Stellar RPC `getFeeStats`.
     #[mcp_tool_item(
         name = "stellar_fee_stats",
         destructive_hint = false,
@@ -52,7 +51,7 @@ impl WalletServer {
             "chain_id": &args.chain_id,
             "rpc_url_override": args.rpc_url.is_some(),
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_fee_stats", &args_value, &args.chain_id)
             .await

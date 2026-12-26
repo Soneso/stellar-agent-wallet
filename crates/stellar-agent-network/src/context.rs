@@ -1,4 +1,5 @@
-//! Network identity shared by a command's transaction stages.
+//! The network a command works on: its chain, its endpoints, and the checked
+//! profile snapshot that protected writes require.
 
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::{
@@ -121,9 +122,8 @@ impl NetworkContext {
     /// Builds the client for the primary endpoint, [`Self::rpc_url`].
     ///
     /// The client carries the profile's primary credential only while
-    /// `rpc_url` still equals the profile's `rpc_url` byte for byte; a
-    /// command that overrode the endpoint gets a client without one, and no
-    /// keyring entry is opened.
+    /// `rpc_url` still equals the profile's `rpc_url` byte for byte. For another
+    /// URL the client carries none, and no keyring entry is opened.
     ///
     /// # Errors
     ///
@@ -140,16 +140,12 @@ impl NetworkContext {
         rpc_client(&self.rpc_url, self.primary_credential.as_ref())
     }
 
-    /// Builds the client for the oracle endpoint `profile` names, as the
-    /// cross-check builds it: a host with a test transport route gets the
-    /// routed client, and every other oracle the profile's credential-bound
-    /// client. No request is sent.
+    /// Builds the client for the oracle endpoint `profile` names, for reads only.
+    /// No request is sent.
     ///
-    /// This client serves reads only. Authorized submission takes its oracle
-    /// from [`CheckedWriteContext::oracle_client`], whose signed-host check it
-    /// repeats against the grant before any oracle request.
-    /// Outcome recovery checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
-    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+    /// It applies no provider rule and no signed-host check. A caller that settles
+    /// a protected operation verifies the profile's enablement first.
+    /// A protected write takes its oracle from [`CheckedWriteContext::oracle_client`].
     ///
     /// `Ok(None)` when the profile sets no `oracle_provider_url`.
     ///
@@ -278,10 +274,13 @@ impl CheckedChain for Mainnet {
 ///
 /// Construction checks the actual chain, stored protection, endpoints,
 /// canonical passphrase and credential metadata against the supplied profile.
-/// It performs configuration reads only. Callers must acquire current endpoint
-/// evidence through the protected probe before data requests.
-/// Policy, enablement freshness, signer authority and runtime write admission
-/// remain the caller's obligations.
+/// It reads configuration only and proves nothing about the endpoint, the
+/// policy, a current enablement, or the signer. It admits no write at runtime.
+/// The caller probes the endpoint before data requests, and obtains the other
+/// evidence and the write admission separately.
+///
+/// The value keeps the snapshot of its construction. A later change of the
+/// profile file is seen only by constructing another one.
 ///
 /// `checked_context_fields_private`:
 /// ```compile_fail
@@ -343,16 +342,26 @@ pub struct CheckedWriteContext<C: CheckedChain> {
     test_transport_routes: TestTransportRoutes,
 }
 
-/// Source-compatible specialization for a checked mainnet snapshot.
+/// A checked mainnet snapshot. It has no values without `mainnet-write`.
 pub type MainnetWriteContext = CheckedWriteContext<Mainnet>;
 
 impl NetworkContext {
-    /// Loads the stored mainnet profile after validating its explicit selection.
+    /// Loads the stored mainnet profile the caller selected by name.
+    ///
+    /// `merged` is the profile the caller works with, which can carry environment
+    /// overlays. Its chain, protections, endpoint URLs, and provider credential
+    /// references must equal those of the stored profile, and its passphrase must
+    /// be the chain's. Other fields are not compared. An endpoint override flag
+    /// refuses, even when it repeats the stored URL.
     ///
     /// # Errors
-    /// Returns `network.mainnet_write_forbidden` for a refused selection or
-    /// disabled feature, `validation.profile_not_found` for a missing profile,
-    /// and sanitized `validation.config_invalid` for other loader failures.
+    /// - `network.mainnet_write_forbidden` for a refused selection, a difference
+    ///   in a compared field, or a build without `mainnet-write`, which refuses
+    ///   before it reads the profile.
+    /// - `validation.profile_not_found` for a missing profile.
+    /// - `profile.deletion_pending` when a deletion of the profile is unfinished.
+    /// - `validation.config_invalid`, with paths redacted, for every other load
+    ///   failure.
     pub fn mainnet_write(
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
@@ -363,13 +372,17 @@ impl NetworkContext {
     }
 
     /// Loads an explicitly selected, nondefault protected Stellar Testnet profile.
-    /// Endpoint override flags refuse, including overrides equal to stored URLs.
-    /// The returned snapshot grants no runtime write admission.
+    ///
+    /// `merged` is compared with the stored profile, and an endpoint override flag
+    /// refuses, as for [`Self::mainnet_write`].
     ///
     /// # Errors
-    /// Mainnet claims return `network.mainnet_write_forbidden`. Missing profiles
-    /// return `validation.profile_not_found`; other invalid selections, profiles,
-    /// snapshot disagreements and standard protections return `validation.config_invalid`.
+    /// - `network.mainnet_write_forbidden` when the flags, `merged`, or the stored
+    ///   profile name mainnet and no selection rule refused before.
+    /// - `validation.profile_not_found` for a missing profile.
+    /// - `profile.deletion_pending` when a deletion of the profile is unfinished.
+    /// - `validation.config_invalid` for any other refused selection, any other
+    ///   load failure, a difference in a compared field, or standard protections.
     pub fn testnet_write(
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
@@ -582,27 +595,19 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
         rpc_client(&self.snapshot.rpc_url, self.primary_credential.as_ref())
     }
 
-    /// Builds a write-evidence client for the stored profile's oracle endpoint.
-    /// No request is sent.
+    /// Builds the oracle client for a protected write. No request is sent.
     ///
-    /// The authorized submit path, on Mainnet and protected Testnet, consults
-    /// this oracle about a `FAILED` confirmation of the primary endpoint. It
-    /// checks the client again against the grant's signed oracle host and the
-    /// profile's provider rules before any oracle request. The reservation
-    /// stands whatever the oracle answers.
-    ///
-    /// The stored oracle URL must name the owner-signed oracle host of
-    /// `enablement`, normalized as the enablement normalizes it. The enablement
-    /// must name this selected profile, so the result is a client whenever it is `Ok`.
-    /// Protected provider preflight runs after that binding check and before
-    /// credential reads or client construction.
+    /// `enablement` must name this profile, and the stored oracle URL must have
+    /// the oracle host the owner signed there, so an edited profile cannot choose
+    /// another oracle. That check and then the provider rules run before the
+    /// credential is read. An `Ok` result always holds a client.
     ///
     /// # Errors
     ///
     /// `network.protected_authorization_refused`, logged with the precondition
     /// `witness_oracle_unbound`, when the stored oracle URL is absent or names
-    /// another host or profile; otherwise write-evidence provider, URL, and
-    /// credential errors are preserved.
+    /// another host, or `enablement` names another profile. Otherwise the build
+    /// guard's, provider, URL, and credential errors.
     pub fn oracle_client(
         &self,
         enablement: &stellar_agent_core::protected::enablement::EnablementRecord,

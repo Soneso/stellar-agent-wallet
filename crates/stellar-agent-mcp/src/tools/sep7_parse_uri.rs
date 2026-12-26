@@ -1,18 +1,8 @@
-//! `stellar_sep7_parse_uri` MCP tool: SEP-7 inbound URI parse and verify.
+//! `stellar_sep7_parse_uri` MCP tool: parses a SEP-7 URI and verifies its
+//! origin.
 //!
-//! Parses a `web+stellar:tx/pay?<params>` URI into a structured preview and,
-//! when `origin_domain` and `signature` are present, performs a **fresh**
-//! (non-cached) stellar.toml fetch + ed25519 signature verification.
-//!
-//! # Parse-and-verify-only guarantee
-//!
-//! This tool NEVER signs a URI, NEVER auto-POSTs to a `callback` endpoint,
-//! and NEVER submits a transaction.  The `will_auto_submit` and
-//! `will_auto_post_callback` fields in the preview are always `false`.
-//!
-//! # SEP-7 reference
-//!
-//! `sep-0007.md`.
+//! The tool never signs, never posts to a `callback` and never submits. The
+//! preview says so in `will_auto_submit` and `will_auto_post_callback`.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -27,23 +17,7 @@ use stellar_agent_sep7::{parse_and_verify_uri, parse_uri, preview::build_preview
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep7_parse_uri` MCP tool.
-///
-/// # Schema
-///
-/// - `uri` — the `web+stellar:` URI to parse (required).
-/// - `chain_id` — CAIP-2 chain identifier (required for dispatch-gate; SEP-7
-///   parsing itself is chain-agnostic but the preview may carry a
-///   `network_passphrase` from the URI).
-/// - `verify_origin` — if `true` (default), performs the fresh stellar.toml
-///   fetch and signature verification when `origin_domain` + `signature` are
-///   present.  Set to `false` to parse without network I/O (the
-///   `signature_status` is then `absent`, `missing_required` or
-///   `not_checked`, based on parameter presence alone).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(super) struct Sep7ParseUriArgs {
@@ -62,55 +36,12 @@ fn default_verify_origin() -> bool {
     true
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses a `web+stellar:` URI and returns a structured preview.
+/// Router of the `stellar_sep7_parse_uri` tool.
 ///
-/// Implements `stellar_sep7_parse_uri`. Parse-and-verify-only; no signing,
-/// no callback POST, no transaction submission.
-///
-/// Returns a JSON object with:
-/// - `operation`: `"tx"` or `"pay"`.
-/// - Parsed fields for the operation.
-/// - `callback`: authority host for SSRF inspection (never auto-posted).
-/// - `origin_domain`: the sender's domain when `signature_status` is
-///   `verified`, otherwise `null`.
-/// - `origin_verified`: `true` only when verification passed.
-/// - `signature_status`: one of `verified`, `failed`, `missing_required`,
-///   `absent`, `not_checked`.
-/// - `will_auto_submit`: always `false`.
-/// - `will_auto_post_callback`: always `false`.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = true`: no keyring access; signature verification is
-///   read-only (stellar.toml fetch is the only I/O, and it is a GET).
-/// - `destructiveHint = false`: does not modify any state.
-///
-/// # SEP-7 reference
-///
-/// `sep-0007.md`.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile (dispatch-gate check).
-/// - The URI is not a valid `web+stellar:` URI.
-/// - Required parameters are missing (`xdr` for `tx`, `destination` for `pay`).
-/// - Parameter values are invalid (bad XDR, bad G-strkey, oversized `msg`, etc.).
-/// - `verify_origin=true` and the stellar.toml fetch fails (TOML URL redacted).
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "uri": "web+stellar:pay?destination=GCALNQ...&amount=100",
-///   "verify_origin": false
-/// }
-/// ```
+/// A well-formed signature that does not verify is no error: the preview reports
+/// `failed`. It shows `origin_domain` only when `signature_status` is
+/// `verified`, so an unproven sender is never named. A stellar.toml that cannot
+/// be read, or that names no signing key, is an error.
 #[mcp_tool_router]
 #[tool_router(router = sep7_parse_uri_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -134,14 +65,14 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep7ParseUriArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // The policy gate sees the URI length only; the URI can carry
-        // sensitive paths.
+        // The policy gate sees the length only, because the URI can carry a
+        // sensitive path.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "uri_len": args.uri.len(),
             "verify_origin": args.verify_origin,
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep7_parse_uri", &args_value, &args.chain_id)
             .await
@@ -149,14 +80,9 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Parse the URI and determine signature status. A parse/verify failure
-        // is a business refusal on the caller-supplied URI content, not a
-        // JSON-RPC protocol fault; it surfaces through the documented result
-        // envelope with a `sep7.*` wire code, matching every other normalised
-        // tool.
         let (request, status) = if args.verify_origin {
-            // `parse_and_verify_uri` performs its own bounded HTTPS fetch of
-            // `stellar.toml` for the origin domain (HTTPS-only, no-redirect).
+            // Each verification that needs the stellar.toml fetches it again, so
+            // a revoked signing key is not accepted from a cache.
             match parse_and_verify_uri(&args.uri).await {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -184,15 +110,8 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error mapping
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maps a `Sep7Error` to a wire-safe (dotted code, detail) pair.
-///
-/// The code is in the `sep7.*` namespace, matching the dotted wire-code
-/// taxonomy every other normalised tool uses. The `detail` field never leaks
-/// the full fetch URL.
+/// Maps a [`stellar_agent_sep7::Sep7Error`] to a `sep7.*` code and a detail that never names the
+/// full fetch URL.
 fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, String) {
     use stellar_agent_sep7::Sep7Error;
     use stellar_agent_sep7::parse::{MAX_CHAIN_DEPTH, MSG_MAX_CHARS};
@@ -233,23 +152,12 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
         Sep7Error::SignatureVerificationFailed { detail } => {
             ("sep7.signature_verification_failed", detail.clone())
         }
-        // Non-exhaustive match arm for future variants.
         _ => ("sep7.error", err.to_string()),
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_sep7_parse_uri` by value, bypassing the rmcp transport.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_sep7_parse_uri`].
+    /// Runs `stellar_sep7_parse_uri` for the dispatch of `stellar_toolset_invoke`.
     pub(super) async fn invoke_stellar_sep7_parse_uri(
         &self,
         args: Sep7ParseUriArgs,
@@ -257,10 +165,6 @@ impl WalletServer {
         self.stellar_sep7_parse_uri(Parameters(args)).await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

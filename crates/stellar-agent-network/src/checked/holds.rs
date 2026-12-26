@@ -1,13 +1,11 @@
-//! Classified hold sizing for evaluations of one classic payment or intent.
-//! Both checked-chain builds retain each rule's evaluated recipient effects.
+//! Sizes the window entries that an authorization holds.
 
 use stellar_agent_core::policy::v1::criteria::state_store::{WindowEntry, compose_window_entries};
 use stellar_agent_core::policy::v1::{PolicyEngineV1, ValueClass};
 use stellar_agent_core::policy::{Evaluation, PolicyError, ToolDescriptor};
 use stellar_agent_core::profile::schema::Profile;
 
-/// The value an evaluation permits: its evaluated effects, or read-only
-/// when it carries none. Checking and sizing both read it.
+/// The value an evaluation permits: its effects, or read-only without effects.
 #[must_use]
 pub(in crate::checked) fn value_class(evaluation: &Evaluation) -> ValueClass {
     evaluation
@@ -16,15 +14,19 @@ pub(in crate::checked) fn value_class(evaluation: &Evaluation) -> ValueClass {
         .map_or(ValueClass::ReadOnly, ValueClass::Value)
 }
 
-/// Sizes each descriptor with its own evaluated effects before composing holds.
+/// Sizes the evaluation of the called tool and, for a toolset call, the outer
+/// one, and composes both into the entries to hold.
 ///
-/// The caller must check that each evaluation permits the same payment and
-/// comes from the same engine and captured policy instant. Recipient classes
-/// stay attached to their evaluation. `None` preserves singleton accounting.
-/// The result is input to atomic mint admission and conveys no authority.
+/// Each evaluation keeps its own recipient classes, so a rule that lists the
+/// recipient in one tool does not lower what the other tool holds.
+///
+/// The caller must check that both evaluations permit the same payment and come
+/// from the same engine and policy instant. The result grants no authority.
 ///
 /// # Errors
-/// Returns the criterion sizing error or an inconsistent-composition error.
+///
+/// The sizing error of a criterion, or an error for entries that cannot be
+/// composed.
 pub(crate) fn size_evaluated_holds(
     engine: &PolicyEngineV1,
     profile: &Profile,

@@ -15,9 +15,8 @@ rand_core = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
-# HMAC-SHA256 tag of the pin record under the installation's pin key.
 hmac = { workspace = true }
-# Wipes the pin key bytes on drop.
+# Wipes the pin key bytes on drop. Never hold them in a plain buffer.
 zeroize = { workspace = true }
 subtle = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -28,11 +27,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 stellar-agent-toolsets = { workspace = true }
 stellar-agent-core = { workspace = true }
-# Gzip decompression (pure-Rust miniz_oxide backend; never enable zlib/zlib-ng C backends).
+# The default backend is miniz_oxide in pure Rust. Never enable a zlib or
+# zlib-ng backend: they parse untrusted archives in C.
 flate2 = { workspace = true }
-# Tar entry iteration (entry-by-entry; NEVER Archive::unpack).
+# Archives are read entry by entry. Never call `Archive::unpack`, which writes
+# untrusted entries before they are checked.
 tar = { workspace = true }
-# SemVer parse + precedence ordering for version downgrade check.
 semver = { workspace = true }
 
 [dev-dependencies]
@@ -45,17 +45,13 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 serde_json = { workspace = true }
 stellar-strkey = { workspace = true }
-# For building adversarial tarballs programmatically in tests.
 flate2 = { workspace = true }
 tar = { workspace = true }
-# For parse_capability_value_pub in pin tests.
 stellar-agent-toolsets = { path = "../stellar-agent-toolsets", features = ["test-helpers"] }
 
 [features]
-# Exposes `ToolsetPinRecord::build_for_test` and `write_pin_for_test` for
-# sibling-crate tests.
-# Must NOT be enabled in production builds.
-# `read_pin` is part of the always-public API and is unaffected by this feature.
+# Exposes writers of pin records, such as `write_pin_for_test`, to cross-crate
+# tests. Must not be enabled in production builds.
 test-helpers = []
 
 [lints]

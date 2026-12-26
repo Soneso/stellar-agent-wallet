@@ -1,21 +1,8 @@
-//! SEP-29 memo-required enforcement via on-chain `config.memo_required` data entry.
+//! Refuses a payment without a memo when its destination account requires one
+//! (SEP-29).
 //!
-//! Exposes [`check_memo_required`], which looks up the `config.memo_required`
-//! data entry on the destination account. If the entry exists and its value
-//! equals ASCII `"1"`, the account requires a memo. Callers that have not
-//! supplied a memo receive [`WalletError::Validation`] wrapping
-//! [`ValidationError::MemoRequired`].
-//!
-//! # Error propagation
-//!
-//! Transient RPC errors propagate to the caller (fail-closed). An absent
-//! `config.memo_required` entry is fail-open: no memo is required.
-//!
-//! # Scope boundary
-//!
-//! Only on-chain `LedgerKey::Data` lookup is implemented here. The
-//! `stellar.toml` home-domain SEP-29 hint path is not implemented; callers
-//! relying on that signal must handle it separately.
+//! An account requires a memo when its `config.memo_required` data entry equals
+//! ASCII `1`.
 
 use crate::cross_check::MemoObservation;
 use stellar_agent_core::error::{ValidationError, WalletError};
@@ -24,55 +11,44 @@ use stellar_agent_core::payment_accounts::PaymentAccount;
 use crate::account::fetch_data_entry;
 use crate::client::StellarRpcClient;
 
-/// Returns `true` if the raw `config.memo_required` bytes signal memo-required.
-///
-/// Only ASCII `"1"` (`b"1"`) signals required per SEP-29; any other value
-/// (absent, unexpected bytes) is treated as not-required.
+/// Reports whether the value of a `config.memo_required` entry requires a memo.
 pub(crate) fn normalise_memo_required(value: &Option<Vec<u8>>) -> bool {
     matches!(value, Some(bytes) if bytes.as_slice() == b"1")
 }
 
-/// Checks whether the destination account requires a memo per SEP-29.
+/// Checks whether `destination` requires a memo that the payment lacks.
 ///
-/// Reads the flag on the primary when the envelope carries no memo and the
-/// destination is a plain `G...` account. A muxed `M...` destination returns
-/// [`MemoObservation::NotRead`] without a read. The returned observation lets a commit witness compare the same decision.
+/// A payment with a memo and a muxed `M...` destination return
+/// [`MemoObservation::NotRead`] without a read. The returned observation lets a
+/// commit witness compare its own answer to the same question.
+///
+/// `memo_present` must describe the memo that [`crate::memo::parse_memo_fields`]
+/// returned and not the caller's fields, because an empty text is no memo.
+///
+/// An absent entry and an absent account both require no memo, so a caller that
+/// needs the account must check that it exists.
 ///
 /// # Errors
-/// Refuses a required missing memo and propagates primary read or decode failures.
 ///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::{StellarRpcClient, sep29::check_memo_required};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// check_memo_required(&client, "GABC...XYZ", false).await?;
-/// # Ok(()) }
-/// ```
+/// - [`WalletError::Validation`] with [`ValidationError::MemoRequired`] when
+///   the account requires a memo.
+/// - The read and decode errors of the endpoint. The payment then must not
+///   proceed, because the requirement is unknown.
 pub async fn check_memo_required(
     client: &StellarRpcClient,
     destination: &str,
     memo_present: bool,
 ) -> Result<MemoObservation, WalletError> {
-    // Fast-path: if a memo is already supplied, no check is needed regardless
-    // of the data entry value.
     if memo_present {
         return Ok(MemoObservation::NotRead);
     }
 
-    // The payment carries the mux ID of a muxed destination, including ID
-    // zero, and the recipient interprets it. SEP-29 lookup is skipped for M
-    // destinations, so no data entry is read. Signed memo bindings still
-    // apply in policy evaluation.
+    // The muxed ID, zero included, already tells the recipient whom to credit.
+    // Memo bindings of a policy still apply to it.
     if PaymentAccount::parse(destination).is_ok_and(|account| account.muxed_id().is_some()) {
         return Ok(MemoObservation::NotRead);
     }
 
-    // `fetch_data_entry` returns `None` for absent entries including absent
-    // accounts. The caller's own `fetch_account` call in the payment build
-    // path surfaces the typed `AccountNotFound` error.
     let primary_value = fetch_data_entry(client, destination, "config.memo_required").await?;
 
     if normalise_memo_required(&primary_value) {
@@ -81,11 +57,8 @@ pub async fn check_memo_required(
         }));
     }
     if let Some(ref bytes) = primary_value {
-        // Warn when the entry exists with an unexpected value.
-        // Aids ops debugging of mis-configured counterparties without
-        // silently bypassing SEP-29 (the spec is strict: only b"1" triggers).
-        // The value is bytes the RPC endpoint chose, so the line carries
-        // only its length and the entry kind, never the bytes.
+        // The endpoint chose these bytes, so the line carries only their
+        // length.
         tracing::warn!(
             destination = %stellar_agent_core::observability::redact_strkey_first5_last5(destination),
             entry_kind = "data",
@@ -96,10 +69,6 @@ pub async fn check_memo_required(
     }
     Ok(MemoObservation::Read(false))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

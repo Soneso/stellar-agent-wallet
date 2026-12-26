@@ -1,20 +1,12 @@
-//! Shared constants, helpers, and infrastructure for MCP tool handlers.
+//! What the tool handlers share: the policy gate, the approval gate, the nonce
+//! check of a commit, and the rendering of refusals.
 //!
-//! This module contains items used by two or more tool implementation modules:
-//! nonce TTL and fee constants, the `ToolCatalogueAdapter` bridge, the
-//! link-time tool-registry builder, and the centralized dispatch helpers:
-//!
-//! - [`WalletServer::dispatch_gate`]: the gated-handler preamble performs
-//!   registry lookup, validates the call chain, and evaluates policy with the
-//!   profile-bound descriptor. Returns [`DispatchOutcome`] so simulate handlers
-//!   can observe `Decision::RequireApproval` and persist the pending-approval
-//!   entry.
-//! - [`mint_nonce`]: the nonce mint shared by every tool whose commit call
-//!   presents a nonce, run off the async worker.
-//! - [`commit_envelope_and_verify_nonce`]: the nonce HMAC verify + replay-window
-//!   record block shared by every `*_commit` MCP tool handler.
-//! - [`approval_required_indistinguishable`]: the uniform wire error for
-//!   all approval-gate failure modes (undecided, altered, expired, hash-mismatch).
+//! A classic commit that presents an envelope checks its arguments, the
+//! endpoint, policy and the approval before it uses its nonce. A refusal of
+//! these leaves the nonce usable, so the caller can repeat the call. The steps
+//! after the nonce, such as the authorization of a protected send, can still
+//! refuse, and then the nonce is spent. A direct commit from a stored intent
+//! has no nonce.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -46,40 +38,18 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DispatchOutcome: returned by dispatch_gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Outcome returned by [`WalletServer::dispatch_gate`].
+/// A permitting outcome of the policy gate.
 ///
-/// `dispatch_gate` returns this type instead of `()` so simulate handlers can
-/// observe `Decision::RequireApproval` and persist the pending-approval entry
-/// before returning the MCP response.
-///
-/// Commit handlers map `RequireApproval` to an attestation-verification block.
-///
-/// Single-shot sign tools, such as the SEP-43 auth-entry and message verbs and
-/// SEP-53 `sign_message`, have no second call, and neither has
-/// `stellar_sep24_interactive_url`. Each rejects every
-/// `RequireApproval` fail-closed via
-/// [`single_shot_require_approval_error`] rather than silently proceeding.
-/// The SEP-43 transaction tools take two calls: the first returns a pending
-/// approval, and the repeat with `approval_nonce` signs.
+/// `RequireApproval` obliges the handler: a preparation queues a pending
+/// approval, a commit verifies the recorded one, and an action without an
+/// approval route answers [`single_shot_require_approval_error`]. Only a tool
+/// that signs nothing and moves no value of the wallet may go on as after an
+/// `Allow`. The value effects of either variant are the ones the criteria sized,
+/// and the handler records exactly these.
 #[must_use]
 #[derive(Debug)]
 pub(super) enum DispatchOutcome {
-    /// Policy engine returned `Decision::Allow`; proceed with the tool logic.
-    ///
-    /// Carries the value descriptor the gate sized on the allow path
-    /// (`Some` only for a permitted value-moving call; `None` for read-only /
-    /// opaque tools and the no-op engine), so the value-verb handlers record
-    /// exactly what the gate evaluated without re-deriving.
     Allow(AllowOutcome),
-    /// Policy engine returned `Decision::RequireApproval`; the simulate handler
-    /// must persist a `PendingApproval` entry and embed `approval_nonce` in the
-    /// response.  The commit handler must verify the recorded attestation before
-    /// proceeding. The effects are the same descriptor the criteria evaluated
-    /// and must be recorded when an attested submission proceeds.
     RequireApproval(ApprovalOutcome),
 }
 
@@ -115,14 +85,13 @@ impl DispatchOutcome {
         }
     }
 
-    /// Writes the protected policy lifetime `ttl_ms` into an approval requirement: its
-    /// request and its governing lifetime both take it. An `Allow` keeps its
-    /// own lifetime.
+    /// Writes the protected lifetime `ttl_ms` into an approval requirement, as
+    /// the request's lifetime and as the governing one. An `Allow` keeps its own.
     ///
     /// # Errors
     ///
     /// `policy.unexpected_decision` when the lifetime is under one second or
-    /// does not fit the request's seconds.
+    /// does not fit the request's `u32` seconds.
     fn write_approval_lifetime(self, ttl_ms: u64) -> Result<Self, ToolError> {
         let Self::RequireApproval(mut approval) = self else {
             return Ok(self);
@@ -141,7 +110,7 @@ impl DispatchOutcome {
         Ok(Self::RequireApproval(approval))
     }
 
-    /// The decision of a protected evaluation, absent on ordinary evaluations.
+    /// The decision of a protected evaluation, absent for an ordinary one.
     pub(super) fn protected_decision(&self) -> Option<&ProtectedDecision> {
         match self {
             Self::Allow(allowed) => allowed.decision.as_ref(),
@@ -149,8 +118,8 @@ impl DispatchOutcome {
         }
     }
 
-    /// The instant the evaluation that produced this outcome read; `None`
-    /// for an outcome no evaluation produced.
+    /// The instant that the evaluation read; `None` for an outcome without an
+    /// evaluation.
     fn now_ms(&self) -> Option<u64> {
         match self {
             Self::Allow(allowed) => allowed.now_ms,
@@ -158,8 +127,6 @@ impl DispatchOutcome {
         }
     }
 
-    /// Lowers the governing lifetime of the carried protected decision to at
-    /// most `ttl_ms`.
     fn bound_governing_ttl(&mut self, ttl_ms: u64) {
         let decision = match self {
             Self::Allow(allowed) => allowed.decision.as_mut(),
@@ -170,7 +137,6 @@ impl DispatchOutcome {
         }
     }
 
-    /// The policy decision retained by submission audit rows.
     pub(super) fn audit_decision(&self) -> stellar_agent_core::audit_log::PolicyDecision {
         match self {
             Self::Allow(_) => stellar_agent_core::audit_log::PolicyDecision::Allow,
@@ -181,7 +147,9 @@ impl DispatchOutcome {
     }
 }
 
-/// State, cache and policy time retained by every side of a paired gate.
+/// What one gate evaluated against: the window state, the counterparty cache
+/// and one instant. A paired evaluation reads the same frame, so two rules of
+/// one call never see different spending or times.
 #[derive(Debug)]
 pub(super) struct GateSnapshot {
     policy: PolicyEvaluationSnapshot,
@@ -189,16 +157,13 @@ pub(super) struct GateSnapshot {
 }
 
 impl GateSnapshot {
-    /// The policy instant every evaluation in this frame reads.
     pub(super) fn now_ms(&self) -> u64 {
         self.policy.now_ms()
     }
 }
 
-/// Effects and governing lifetime captured from one allowed evaluation.
-///
-/// `now_ms` is the instant the evaluation read and `decision` the
-/// provenance-bearing decision of a protected evaluation, absent for ordinary policy.
+/// An allowed evaluation. `now_ms` is the instant it read, and `decision` is
+/// present for a protected evaluation only.
 #[derive(Debug)]
 pub(super) struct AllowOutcome {
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
@@ -208,9 +173,7 @@ pub(super) struct AllowOutcome {
     pub(super) snapshot: Option<Arc<GateSnapshot>>,
 }
 
-/// An approval request together with the effects its policy criteria sized,
-/// the instant the evaluation read and, for a protected evaluation, the
-/// provenance-bearing decision.
+/// An approval requirement, with the fields of [`AllowOutcome`].
 #[derive(Debug)]
 pub(super) struct ApprovalOutcome {
     pub(super) request: ApprovalRequest,
@@ -223,8 +186,8 @@ pub(super) struct ApprovalOutcome {
 
 impl From<ApprovalRequest> for ApprovalOutcome {
     fn from(request: ApprovalRequest) -> Self {
-        // Only excluded rule-commit overrides use this conversion in production.
-        // Admitted writes capture the lifetime from their actual evaluations.
+        // Only the excluded rule-commit overrides use this conversion in
+        // production. Every other approval takes its lifetime from an evaluation.
         Self {
             governing_ttl_ms: u64::from(request.ttl_seconds) * 1_000,
             request,
@@ -236,9 +199,6 @@ impl From<ApprovalRequest> for ApprovalOutcome {
     }
 }
 
-/// One gate evaluation: the decision, the effects its criteria sized, its
-/// governing lifetime and, for a protected evaluation, the provenance-bearing
-/// decision.
 #[derive(Debug)]
 pub(super) struct GateEvaluation {
     pub(super) decision: Decision,
@@ -248,7 +208,6 @@ pub(super) struct GateEvaluation {
 }
 
 impl GateEvaluation {
-    /// An ordinary engine evaluation.
     fn engine(evaluation: stellar_agent_core::policy::Evaluation) -> Self {
         Self {
             governing_ttl_ms: stellar_agent_core::approval::governing_ttl_ms(&evaluation),
@@ -258,8 +217,6 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a protected decision; the effects move out of
-    /// the decision into the evaluation.
     fn protected(mut decision: ProtectedDecision) -> Self {
         Self {
             decision: decision.decision().clone(),
@@ -269,7 +226,6 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a protected denial.
     fn denied(reason: DenyReason) -> Self {
         Self {
             decision: Decision::Deny(reason),
@@ -292,57 +248,32 @@ fn engine_required(err: &stellar_agent_core::policy::PolicyError) -> ToolError {
     ))
 }
 
-/// The refusal of a policy evaluation whose instant cannot be read:
-/// `wallet.clock_error`, rendered as the network clock renders.
+/// The `wallet.clock_error` refusal of an evaluation whose instant cannot be
+/// read.
 fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
     ToolError::Business(policy_clock_result(error))
 }
 
-/// The tool result of [`policy_clock_refusal`]. The clock reads of the
-/// classic operations, the DeFi submissions and the toolsets return it for an
-/// unreadable core clock.
 pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
     )))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ToolError: split error channel (business envelope vs protocol fault)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Failure from a shared tool-substrate helper that can fail in two ways which
-/// surface differently on the wire.
+/// A failure of a shared helper, on the channel that the client must see it on.
 ///
-/// - **Business**: a domain refusal or policy/nonce/approval outcome the agent
-///   is expected to branch on (`policy.deny.<reason>`, `policy.engine_required`,
-///   `nonce.*`, …). These surface through the documented result envelope
-///   (`is_error = true`, `ok: false`, `error.code`) like every other business
-///   error, carried here as a ready-to-return `CallToolResult`.
-/// - **Protocol**: a genuine protocol fault or internal invariant (malformed
-///   arguments via the dangerous-key guard, `tool.registry_missing`,
-///   `chain_id mismatch`, a `spawn_blocking` join failure). These stay JSON-RPC
-///   [`ErrorData`] because they indicate a protocol-contract violation or an
-///   internal fault rather than a domain refusal.
-///
-/// Returned by [`WalletServer::dispatch_gate`] and
-/// [`commit_envelope_and_verify_nonce`]. A tool handler folds it back into its
-/// `Result<CallToolResult, ErrorData>` return type with
-/// [`ToolError::into_result`].
+/// `Business` is an outcome that the agent branches on, such as a policy denial
+/// or an expired nonce: a tool result with `is_error` and a stable
+/// `error.code`. `Protocol` is a malformed call or a broken invariant: a
+/// JSON-RPC error. A handler returns either through [`Self::into_result`].
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ToolError {
-    /// A refusal to surface as a business-error result envelope.
     Business(rmcp::model::CallToolResult),
-    /// A protocol fault or internal invariant to surface as a JSON-RPC error.
     Protocol(ErrorData),
 }
 
 impl ToolError {
-    /// Folds the split channel back into a tool handler's
-    /// `Result<CallToolResult, ErrorData>` return type: a `Business` failure
-    /// becomes `Ok(result)` (an `is_error` envelope) and a `Protocol` failure
-    /// becomes `Err(error_data)`.
     pub(super) fn into_result(self) -> Result<rmcp::model::CallToolResult, ErrorData> {
         match self {
             ToolError::Business(result) => Ok(result),
@@ -370,21 +301,12 @@ impl ToolError {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Default nonce TTL (30 s–5 min window; 120 s chosen)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default TTL for nonces minted by simulate-step tools (2 minutes).
-///
-/// The value is within the `[MIN_TTL_MS, MAX_TTL_MS]` window (30 s lower bound,
-/// 5 min upper bound).  Two minutes covers normal agent reasoning latency
-/// without providing an attacker a long window.
+/// The lifetime of a nonce unless the prepared action ends earlier: two minutes.
+/// That covers the reasoning of an agent and leaves a leaked nonce little time.
 pub(super) const DEFAULT_NONCE_TTL_MS: u64 = 120_000;
 
-// Compile-time assertion that DEFAULT_NONCE_TTL_MS stays within the
-// NonceMint-enforced bounds.  Prevents drift where the constant is changed
-// without checking the runtime-enforced bounds, which would cause every nonce
-// mint to fail at startup with TtlTooShort / TtlExceeded.
+// `NonceMint::mint` refuses a lifetime outside these bounds, so a constant
+// outside them would fail every preparation.
 const _: () = {
     assert!(
         DEFAULT_NONCE_TTL_MS >= NonceMint::MIN_TTL_MS,
@@ -396,31 +318,21 @@ const _: () = {
     );
 };
 
-/// Asks the RPC endpoint which network it serves and which protocol it runs,
-/// and requires the network to be the profile's.
+/// Requires that the endpoint serves the profile's network, before any answer
+/// of it is used.
 ///
-/// After entry admission, classic prepare and commit tools run this on their
-/// client before its first read. Without `mainnet-write`, classic prepares
-/// refuse a mainnet profile before reaching this probe. The fee, the sequence,
-/// the claim entry, and the account
-/// views they read feed the envelope that is signed or the policy gate, so an
-/// endpoint serving a different network answers none of them. A commit tool's
-/// client is also the one it submits with. Refusing there consumes no nonce,
-/// so the caller can correct the endpoint and retry with the same approval.
+/// The sequence, the fee and the account views feed the envelope and the policy
+/// gate, so an endpoint of another network must answer none of them. A refusal
+/// here consumes no nonce: the caller can correct the endpoint and repeat the
+/// call. The submit layer checks the same client again before the send.
 ///
-/// The submit layer runs the same check on the same client before the send;
-/// a refusal there comes after the nonce is consumed. This adapter preserves
-/// the absolute deadline from Server. `stellar_pay` reaches it through Server
-/// under its shared pay deadline. An ordinary mainnet context retains the
-/// endpoint-identity mainnet refusal; protected testnet enforces the protocol range.
+/// On mainnet this check refuses every mainnet endpoint, because it carries no
+/// write admission. Protected testnet also requires a supported protocol.
 ///
 /// # Errors
 ///
-/// Returns the check's own refusal:
-/// [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`],
-/// [`stellar_agent_core::error::NetworkError::EndpointNetworkMismatch`],
-/// [`stellar_agent_core::error::NetworkError::EndpointIdentityUnavailable`] or
-/// [`stellar_agent_core::error::NetworkError::UnsupportedProtocolVersion`].
+/// The refusals of [`stellar_agent_network::StellarRpcClient::endpoint_identity`]
+/// and [`stellar_agent_network::StellarRpcClient::probe_endpoint`].
 pub(crate) async fn probe_endpoint_network(
     client: &stellar_agent_network::StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
@@ -438,12 +350,10 @@ pub(crate) async fn probe_endpoint_network(
     Ok(())
 }
 
-/// Holds one lazily built primary RPC client for a single tool call, while
-/// local refusals and no-read approval preparations construct none.
+/// The primary RPC client of one tool call, built at its first use. A call
+/// that refuses locally, or parks an approval without a read, builds none.
 ///
-/// W-payee eligibility, payer preparation, entry readiness, and the payment
-/// library share it in an x402 payment; the account reads and the send share
-/// it in a SEP-43 submission.
+/// A failed build is final: later calls of `get` answer `RpcUnreachable`.
 pub(super) struct LazyPrimaryClient<F> {
     build: Option<F>,
     client: Option<stellar_agent_network::StellarRpcClient>,
@@ -476,12 +386,10 @@ where
     }
 }
 
-/// A lazily started readiness deadline shared across early x402 RPCs
-/// (W-payee eligibility, payer preparation, and execution entry).
+/// The readiness deadline that the early reads of one x402 payment share.
 ///
-/// The 30-second budget starts on the first required RPC and never restarts
-/// for subsequent early-phase calls; local no-read approval preparation never
-/// starts it.
+/// It starts at the first `get` and never restarts, so the reads before the
+/// payment cannot add up to more than one readiness budget.
 #[derive(Default)]
 pub(super) struct LazyReadinessDeadline(Option<tokio::time::Instant>);
 
@@ -497,12 +405,8 @@ impl LazyReadinessDeadline {
     }
 }
 
-/// Checks W eligibility before a payment enters policy or persistent state.
-/// Other payee forms need no additional endpoint request.
-///
-/// Shares the payment's lazily started early readiness budget (30 seconds)
-/// rather than the profile submit timeout, and reuses the payment's lazy
-/// primary client.
+/// Checks that the network supports a `W...` payee, before the payment enters
+/// policy or stored state. Another form of payee needs no request.
 pub(super) async fn check_x402_payee_protocol<F>(
     pay_to: &str,
     profile: &Profile,
@@ -528,8 +432,9 @@ where
         .map_err(|error| x402_error_to_tool_result(&error))
 }
 
-/// Enforces the shared x402 entry gate on `client`: endpoint identity probe,
-/// W-payee protocol check, and shared operational readiness under `deadline`.
+/// The entry gate of an x402 payment on `client`: the endpoint's identity, the
+/// protocol that the payee needs, and operational readiness, all before
+/// `deadline`.
 pub(super) async fn check_x402_entry_ready(
     server: &WalletServer,
     client: &stellar_agent_network::StellarRpcClient,
@@ -562,40 +467,31 @@ pub(super) fn envelope_error_result(
     result
 }
 
-/// Renders a [`stellar_agent_core::error::WalletError`] as an `is_error`
-/// [`rmcp::model::CallToolResult`] carrying its unredacted JSON error envelope.
+/// Renders `err` with its own text. For a variant that
+/// [`redacted_wallet_error_envelope`] rebuilds use [`ledger_err_result`], which
+/// redacts the account.
 pub(crate) fn wallet_error_result(
     err: &stellar_agent_core::error::WalletError,
 ) -> rmcp::model::CallToolResult {
     envelope_error_result(&stellar_agent_core::envelope::Envelope::err(err))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// APPROVAL_TTL_MS: 24-hour pending-approval TTL
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default pending-approval lifetime when a rule supplies no TTL: 24 hours.
+/// The lifetime of a pending approval whose rule gives none: 24 hours.
 pub(super) const APPROVAL_TTL_MS: u64 = stellar_agent_core::approval::store::DEFAULT_TTL_MS;
 
-/// Returns the first 8 base64 characters of a nonce for use as a tracing
-/// correlation prefix. Saturating: if the base64 encoding is shorter than 8
-/// characters, the full string is returned.
-///
-/// Used in tracing spans where the full nonce is too long to display but a
-/// stable prefix is useful for correlating log lines.
+/// The first 8 base64 characters of a nonce, to match the log lines of one
+/// call.
 #[must_use]
 pub(super) fn nonce_id_prefix(nonce: &Nonce) -> String {
     let b64 = nonce.to_base64();
     b64[..b64.len().min(8)].to_owned()
 }
 
-/// Validates that `value` is a well-formed G-strkey, naming `field_label` in
-/// the refusal.
+/// Requires a `G...` address, naming `field_label` in the refusal.
 ///
 /// # Errors
 ///
-/// Returns `rmcp::ErrorData::invalid_params` naming `field_label` and the
-/// underlying strkey parse error when `value` is not a valid G-strkey.
+/// `invalid_params` with the parse error.
 pub(super) fn validate_g_strkey(value: &str, field_label: &str) -> Result<(), ErrorData> {
     if let Err(err) = stellar_strkey::ed25519::PublicKey::from_string(value) {
         return Err(ErrorData::invalid_params(
@@ -606,14 +502,12 @@ pub(super) fn validate_g_strkey(value: &str, field_label: &str) -> Result<(), Er
     Ok(())
 }
 
-/// Validates a payment destination as a `G...`, `M...` or `C...` strkey,
-/// naming `field_label` in the refusal.
+/// Requires a `G...`, `M...` or `C...` payment destination.
 ///
 /// # Errors
 ///
-/// Returns `rmcp::ErrorData::invalid_params` for any other input. The refusal
-/// carries the [`validate_g_strkey`] text and states that an M-strkey and a
-/// C-strkey are also accepted. The input itself never appears in the refusal.
+/// `invalid_params` that names `field_label` and the accepted forms. It never
+/// repeats the input.
 pub(super) fn validate_payment_destination(
     value: &str,
     field_label: &'static str,
@@ -632,13 +526,13 @@ pub(super) fn validate_payment_destination(
     })
 }
 
-/// Decodes the authoritative arguments of a commit of `tool`. A payment to a
-/// contract address decodes only as the verified transfer of `contract`.
+/// Decodes the arguments of a commit from the envelope that will be signed. A
+/// payment to a contract decodes only as the verified transfer of `contract`.
 ///
 /// # Errors
 ///
-/// The outer error is the business refusal of a contract call, which ends the
-/// call on every profile. The inner error is an envelope that does not decode.
+/// The outer error refuses a contract call and ends the call on every profile.
+/// The inner error is an envelope that does not decode.
 pub(super) fn decode_commit_args(
     envelope_xdr: &str,
     tool: &'static str,
@@ -651,11 +545,8 @@ pub(super) fn decode_commit_args(
     Ok(decode_authoritative_args(envelope_xdr, tool))
 }
 
-/// The text of an asset refusal at the MCP boundary: `"<prefix>: <code>"`,
-/// followed by the base-account reason when the issuer is a muxed address.
-///
-/// The asset refusal text holds only fixed sentences, so the rejected input
-/// never appears.
+/// The text of an asset refusal: `"<prefix>: <code>"`, with the reason for a
+/// muxed issuer. It never repeats the input.
 pub(super) fn asset_refusal_text(prefix: &str, error: &WalletError) -> String {
     let muxed_issuer = matches!(
         error,
@@ -673,13 +564,12 @@ pub(super) fn asset_refusal_text(prefix: &str, error: &WalletError) -> String {
     }
 }
 
-/// Validates a field that the protocol types as `AccountId`, naming
-/// `field_label` in the refusal.
+/// Requires an address for a field that the protocol types as `AccountId`.
 ///
 /// # Errors
 ///
-/// Returns `rmcp::ErrorData::invalid_params` with the `AccountId` reason for a
-/// valid `M...` input, and the [`validate_g_strkey`] refusal for other input.
+/// `invalid_params`: the `AccountId` reason for a valid `M...` address, and the
+/// refusal of [`validate_g_strkey`] for other input.
 pub(super) fn validate_plain_account(
     value: &str,
     field_label: &'static str,
@@ -693,19 +583,14 @@ pub(super) fn validate_plain_account(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Classic-op fee constant (re-exported from stellar-agent-core)
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(crate) use stellar_agent_network::CLASSIC_SINGLE_OPERATION_COUNT;
 
-/// Extracts the per-operation fee from authoritative single-operation classic
-/// commit arguments produced by `decode_authoritative_args`.
+/// The fee per operation of a decoded commit with one operation.
 ///
 /// # Errors
 ///
-/// Returns a `simulation.divergence` business error result if `total_fee_stroops`
-/// is missing, not a non-negative integer, or exceeds `u32::MAX`.
+/// `simulation.divergence` when `total_fee_stroops` is missing or is not a
+/// `u32`.
 pub(super) fn single_op_fee_per_op_stroops(
     authoritative_args: &Value,
 ) -> Result<u32, rmcp::model::CallToolResult> {
@@ -722,39 +607,26 @@ pub(super) fn single_op_fee_per_op_stroops(
     Ok(total_fee / CLASSIC_SINGLE_OPERATION_COUNT)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ledger_err_result: shared error-envelope helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wraps a [`stellar_agent_core::WalletError`] in an error envelope and returns
-/// a `CallToolResult` with `is_error = Some(true)`.
-///
-/// Shared error-envelope renderer for pre-flight and ledger failure arms across
-/// MCP tool handlers.
-///
-/// # Panics
-///
-/// Never panics.
+/// Renders `err` as a business error, with the account addresses redacted as in
+/// [`redacted_wallet_error_envelope`].
 pub(super) fn ledger_err_result(
     err: &stellar_agent_core::WalletError,
 ) -> rmcp::model::CallToolResult {
     envelope_error_result(&redacted_wallet_error_envelope(err))
 }
 
-/// Validates the deadline a protected commit copies into its rebuilt envelope
-/// and returns its `max_time` in Unix seconds.
+/// Checks the deadline that a protected commit copies into its rebuilt
+/// envelope, and returns it in Unix seconds.
+///
+/// It runs before any signature or pre-send record. A deadline within
+/// [`PROTECTED_SEND_MARGIN_SECONDS`] of the clock is refused, because a send
+/// that starts then may not reach the network in time.
 ///
 /// # Errors
 ///
-/// `simulation.deadline_invalid` naming `envelope_shape` for an envelope that
-/// does not decode as a classic `Tx` envelope, and naming the deadline's own
-/// label (`deadline_missing`, `deadline_elapsed`, `deadline_within_margin` or
-/// `deadline_too_far`) for an envelope whose deadline
-/// [`check_classic_deadline`] refuses; the wallet error of the common clock
-/// that cannot be read. A deadline within
-/// [`PROTECTED_SEND_MARGIN_SECONDS`] of the clock is refused as
-/// `deadline_within_margin`, before any signature or pre-send record, because a send
-/// that starts then may not reach the network before the deadline.
+/// `simulation.deadline_invalid` with a label: `envelope_shape` for bytes that
+/// do not decode as a `Tx` envelope, or the label of [`check_classic_deadline`].
+/// An unreadable clock refuses with its own error.
 ///
 /// [`check_classic_deadline`]: stellar_agent_network::checked::resolve::check_classic_deadline
 /// [`PROTECTED_SEND_MARGIN_SECONDS`]: stellar_agent_network::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS
@@ -777,9 +649,11 @@ fn deadline_invalid(label: &str) -> rmcp::model::CallToolResult {
     )
 }
 
-/// Extracts exact classic preconditions without validation or a clock read.
+/// Reads the preconditions of a `Tx` envelope without checking them.
 ///
-/// Malformed XDR and non-Tx envelopes refuse with `envelope_shape` before validation.
+/// # Errors
+///
+/// `simulation.deadline_invalid` with `envelope_shape`.
 fn presented_classic_bounds(
     envelope_xdr: &str,
 ) -> Result<stellar_xdr::Preconditions, rmcp::model::CallToolResult> {
@@ -796,7 +670,8 @@ fn presented_classic_bounds(
     Ok(tx.tx.cond)
 }
 
-/// Selects the presented deadline for an envelope commit's protection requirements.
+/// The deadline to rebuild with: the presented one on a protected profile, and
+/// none on a standard one.
 fn commit_classic_deadline(
     envelope_xdr: &str,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -808,7 +683,7 @@ fn commit_classic_deadline(
     }
 }
 
-/// Rebuild facts retain the actual context independently of protection selection.
+/// The facts that a commit rebuilds its envelope from.
 pub(super) struct ClassicCommit<'a> {
     bounds: CommitBounds,
     context: &'a stellar_agent_network::NetworkContext,
@@ -849,7 +724,8 @@ impl<'a> ClassicCommit<'a> {
         })
     }
 
-    /// Copies accepted bounds; standard rebuilds retain absent preconditions.
+    /// Starts the rebuild with the presented deadline. A standard live rebuild
+    /// carries none, so a presented envelope with a deadline cannot match it.
     pub(super) fn builder(
         self,
         envelope_xdr: &str,
@@ -876,7 +752,9 @@ impl<'a> ClassicCommit<'a> {
         Ok(builder)
     }
 
-    /// Exact equality establishes rebuild freshness. The nonce still binds presented bytes.
+    /// Requires the rebuilt envelope to equal the presented one, byte for byte.
+    /// Equality proves that the presented envelope still fits the account and
+    /// the caller's terms.
     pub(super) fn finish(
         builder: stellar_agent_network::ClassicOpBuilder,
         envelope_xdr: &str,
@@ -889,8 +767,8 @@ impl<'a> ClassicCommit<'a> {
     }
 }
 
-/// The refusal of a presented envelope the account's sequence or the caller's
-/// terms no longer give.
+/// The refusal of a presented envelope that no longer fits the account's
+/// sequence or the caller's terms.
 pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.divergence",
@@ -899,34 +777,11 @@ pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// business_error_result: documented business-error envelope
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds the documented result envelope `{ ok: false, error: { code, message },
-/// request_id }` for a **business error** and returns a `CallToolResult` with
-/// `is_error = Some(true)`.
+/// Renders a refusal that the agent branches on: `ok: false`, a stable `code`
+/// and a new `request_id`, in a tool result with `is_error`.
 ///
-/// A business error is any domain refusal, precondition failure, policy/approval
-/// outcome, keyring/signing failure, submit failure, pin mismatch, quote failure,
-/// or gate refusal, anything the agent should branch on via the documented
-/// `ok`/`error.code` contract (see `SKILL.md` §1).  These are tool-execution
-/// failures and belong in the tool result, not in a JSON-RPC transport error:
-/// this matches the MCP guidance that execution failures are surfaced via
-/// `is_error` in the result while JSON-RPC errors are reserved for protocol
-/// faults (malformed arguments, internal invariant breakage).
-///
-/// Every business error routed through this helper carries a `request_id`
-/// correlating the wire response with the audit log.
-///
-/// `code` is the stable wire code (e.g. `"policy.approval_required"`,
-/// `"nonce.expired"`, `"vault.wasm_pin_failed"`); `message` is the
-/// human-readable, redaction-clean detail.  Callers that move public identifiers
-/// into `message` MUST redact them first (the envelope applies no redaction).
-///
-/// # Panics
-///
-/// Never panics.
+/// `message` reaches the client as it is. The caller must redact an address and
+/// must pass no secret.
 pub(crate) fn business_error_result(
     code: impl Into<String>,
     message: impl Into<String>,
@@ -934,8 +789,8 @@ pub(crate) fn business_error_result(
     envelope_error_result(&stellar_agent_core::Envelope::err_raw(code, message))
 }
 
-/// Refuses W envelopes and full signature lists with the SEP-43 tool code
-/// before persistence or key access.
+/// Refuses an envelope with a `W...` address or a full signature list. It must
+/// run before anything is stored and before key access.
 pub(super) fn check_sep43_envelope_to_sign(
     envelope_xdr: &str,
 ) -> Result<(), rmcp::model::CallToolResult> {
@@ -1994,28 +1849,11 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
     );
 }
 
-/// Wraps a [`stellar_agent_core::WalletError`] in an envelope after applying
-/// MCP wire redaction for sibling error variants whose `Display` includes
-/// public account identifiers.
+/// Renders `err` for the client with account addresses redacted to their first
+/// and last five characters.
 ///
-/// Redacted variants:
-///
-/// - `NetworkError::AccountNotFound`: `account_id` field is a full G-strkey;
-///   redacted to first-5-last-5.
-/// - `LedgerError::TrustlineMissing`: `account` field is a full G-strkey;
-///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
-/// - `LedgerError::DestinationInvalid`: `destination` field may be a full
-///   G-strkey; redacted to first-5-last-5.
-/// - `ValidationError::MemoRequired`: `destination` field is a full
-///   G-strkey; redacted to first-5-last-5.
-///
-/// All other variants are rendered verbatim via `Envelope::err`, which uses the
-/// error's `Display` implementation.  Those display strings must not contain
-/// secret material (see the redaction audit in `error.rs`).
-///
-/// # Panics
-///
-/// Never panics.
+/// The variants below are rebuilt here. Every other one is rendered with its own
+/// text, so a new variant that names an account in full must be added here.
 pub(super) fn redacted_wallet_error_envelope(
     err: &stellar_agent_core::WalletError,
 ) -> stellar_agent_core::Envelope<()> {
@@ -2063,12 +1901,8 @@ pub(super) fn redacted_wallet_error_envelope(
     envelope.after_signed_request(err.signed_request())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// decode_payment_required_input: shared x402 decode helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes a base64-encoded x402 JSON input via `decode_base64`, falling back
-/// to raw JSON deserialization when `input` is not valid standard base64.
+/// Decodes an x402 input given as base64 or as plain JSON. No error repeats a
+/// value of the input.
 pub(super) fn decode_x402_base64_or_json<T>(
     input: &str,
     type_name: &str,
@@ -2080,7 +1914,6 @@ where
 {
     use base64::Engine as _;
 
-    // Try the crate's canonical base64 decode (RFC 4648 §4 standard alphabet).
     let base64_error = match decode_base64(input) {
         Ok(parsed) => return Ok(parsed),
         Err(e) => e,
@@ -2096,9 +1929,8 @@ where
         return Err(base64_error);
     }
 
-    // Fall back: parse as raw JSON string (caller-supplied unencoded JSON).
-    // The detail names the JSON error class and position only, because the
-    // decoder's own text quotes the offending value.
+    // The detail names the class and position of the JSON error only, because
+    // the decoder's own text quotes the offending value.
     serde_json::from_str::<T>(input).map_err(|e| {
         raw_json_error(format!(
             "the {type_name} input {}",
@@ -2107,25 +1939,12 @@ where
     })
 }
 
-/// Decodes a `payment_required` input string to a [`stellar_agent_x402::wire::PaymentRequirements`].
-///
-/// Tries the crate's canonical base64 decode path first
-/// ([`stellar_agent_x402::wire::decode_payment_required`]; RFC 4648 §4 standard
-/// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
-/// direct raw-JSON parse. Returns an x402 error if both paths fail.
-///
-/// Used by `x402_create_payment.rs` for both x402 payment tools.
+/// Decodes a `payment_required` input, given as base64 or as plain JSON.
 ///
 /// # Errors
 ///
-/// - [`stellar_agent_x402::X402Error::InvalidPaymentRequired`] when both
-///   base64+JSON and direct-JSON parsing fail. An input that decodes as
-///   base64 reports the JSON failure of its decoded payload; any other input
-///   reports the raw-JSON failure.
-///
-/// # Panics
-///
-/// Never panics.
+/// [`stellar_agent_x402::X402Error::InvalidPaymentRequired`]. An input that is
+/// valid base64 reports the failure of its decoded payload.
 pub(super) fn decode_payment_required_input(
     input: &str,
 ) -> Result<stellar_agent_x402::wire::PaymentRequirements, stellar_agent_x402::X402Error> {
@@ -2137,19 +1956,9 @@ pub(super) fn decode_payment_required_input(
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// x402 value-descriptor helpers (shared by both x402 payment tools)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds the single x402-payment `ValueLeg` from `requirements` and the
-/// `amount` that [`stellar_agent_x402::exact::validate_requirements`] returned
-/// for them.
-///
-/// The leg's `amount` is the atomic `i128` the SAC transfer carries, parsed
-/// once by the validator over the same immutable requirements object the
-/// payment is built from. `asset` is `requirements.asset` verbatim (a SAC
-/// C-strkey; the value criteria normalise it) and `destination` is
-/// `requirements.pay_to` verbatim.
+/// The value leg of an x402 payment. `amount` must be the one that
+/// [`stellar_agent_x402::exact::validate_requirements`] returned for these
+/// `requirements`, so that policy sizes what the transfer moves.
 pub(super) fn x402_value_leg(
     requirements: &stellar_agent_x402::wire::PaymentRequirements,
     amount: i128,
@@ -2162,13 +1971,13 @@ pub(super) fn x402_value_leg(
     }
 }
 
-/// The canonical identity of an x402 requirement's asset, under which the
-/// cross-check rule looks up its threshold.
+/// The asset under which the cross-check looks up its threshold.
 ///
-/// [`stellar_agent_x402::exact::validate_requirements`] holds the asset to a
-/// contract strkey, and the canonical form parses with the same strict
-/// decoder, so a validated asset converts. A failure answers as the
-/// requirement's own asset refusal.
+/// # Errors
+///
+/// The x402 asset refusal. A validated requirement converts, because
+/// [`stellar_agent_x402::exact::validate_requirements`] requires a contract
+/// address.
 pub(super) fn x402_canonical_asset(
     requirements: &stellar_agent_x402::wire::PaymentRequirements,
 ) -> Result<stellar_agent_core::asset_id::CanonicalAsset, rmcp::model::CallToolResult> {
@@ -2179,56 +1988,21 @@ pub(super) fn x402_canonical_asset(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// x402_error_to_tool_result: shared x402 error-envelope helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wraps an [`stellar_agent_x402::X402Error`] in the documented business-error
-/// envelope and returns a `CallToolResult` with `is_error = Some(true)`.
-///
-/// The x402 tools have no spec-mandated error wire object (SEP-43 defines one;
-/// x402 defines only `PaymentRequirements`), so their errors surface through the
-/// documented envelope `{ ok: false, error: { code, message }, request_id }` like
-/// every other business error. The `error.code` is derived per-variant via
-/// [`stellar_agent_x402::X402Error::wire_code`] (the `x402.<snake_variant>`
-/// taxonomy, with `MainnetSigningForbidden` mapping to the canonical
-/// `network.mainnet_write_forbidden`), so an agent can branch on the specific
-/// failure instead of a single collapsed code.
-///
-/// Used by `x402_create_payment.rs` and `x402_parse_receipt.rs`.
-///
-/// # Redaction
-///
-/// `X402Error::Display` carries no secret material (per the `error.rs` audit).
-///
-/// # Panics
-///
-/// Never panics.
+/// Renders an x402 error under its own
+/// [`wire_code`](stellar_agent_x402::X402Error::wire_code).
 pub(super) fn x402_error_to_tool_result(
     err: &stellar_agent_x402::X402Error,
 ) -> rmcp::model::CallToolResult {
     business_error_result(err.wire_code(), err.to_string())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ToolCatalogueAdapter: bridges tool_registry HashMap to NonceMint::mint
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Adapts the `tool_registry` `HashMap` to the [`ToolCatalogue`] trait.
-///
-/// `NonceMint::mint` validates the target `tool_name` against the registered
-/// catalogue BEFORE engaging key state.  This adapter
-/// provides that validation by delegating to the `WalletServer`'s
-/// `tool_registry` without coupling the nonce crate to the MCP framework types.
-///
-/// The server builds one adapter at startup. It holds the shared registry
-/// rather than a reference, so [`mint_nonce`] can move it to a blocking thread.
+/// The tools that the server's registry holds, as the nonce crate asks for
+/// them. The mint refuses a name outside the registry before it loads its key.
 pub(crate) struct ToolCatalogueAdapter {
     registry: Arc<HashMap<&'static str, ToolDescriptor>>,
 }
 
 impl ToolCatalogueAdapter {
-    /// Constructs the adapter from the server's shared registry.
     pub(crate) fn new(registry: Arc<HashMap<&'static str, ToolDescriptor>>) -> Self {
         Self { registry }
     }
@@ -2240,22 +2014,15 @@ impl ToolCatalogue for ToolCatalogueAdapter {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool registry builder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks a stream of tool registrations for duplicate tool names and returns
-/// the corresponding descriptor map.
+/// Builds the descriptor map and refuses a duplicate tool name.
 ///
-/// This helper is public for integration-test coverage through
-/// `stellar_agent_mcp::server`; production callers should use
-/// [`build_tool_registry`] so the source remains the distributed `inventory`
-/// registry.
+/// Public for the integration tests; production uses `build_tool_registry`,
+/// which reads the linked registrations.
 ///
 /// # Errors
 ///
-/// Returns [`BuildRegistryError::DuplicateRegistration`] when two
-/// `McpToolRegistration` values with the same `name` are present.
+/// [`BuildRegistryError::DuplicateRegistration`] for two registrations of one
+/// name.
 #[doc(hidden)]
 pub fn check_duplicate_registrations<'a, I>(
     registrations: I,
@@ -2267,53 +2034,31 @@ where
     for reg in registrations {
         let descriptor = ToolDescriptor::from_registration(reg);
         if map.insert(reg.name, descriptor).is_some() {
-            // Fail-closed: duplicate names are a fatal startup error.  Do NOT
-            // log-and-continue; return Err immediately.  Library code must not
-            // panic, so Err propagation is the correct mechanism here.
             return Err(BuildRegistryError::DuplicateRegistration { name: reg.name });
         }
     }
     Ok(map)
 }
 
-/// Builds a map from tool name → [`ToolDescriptor`] by iterating the
-/// distributed `inventory` registry populated by `#[mcp_tool_item(...)]`
-/// attributes.
+/// Builds the descriptor map from the registrations linked into the binary.
 ///
-/// Called once at `WalletServer::new` startup.  Returns
-/// `Err(BuildRegistryError::DuplicateRegistration { name })` if two
-/// `McpToolRegistration` values claim the same tool name (**fail-closed**).
-///
-/// # Security rationale
-///
-/// Silent first-registration-wins is rejected because linker order of
-/// `inventory::submit!` items is non-deterministic across builds.  A malicious
-/// contributor could register a second `McpToolRegistration` with the same
-/// `name` but `destructive_hint = false` to shadow the legitimate
-/// `destructive_hint = true` entry, bypassing the mainnet write-tools
-/// gate in a way that would be non-deterministic to reproduce in a review.
-/// Fail-closed eliminates this attack class (logic-level capability
-/// escalation).
+/// A duplicate name refuses the start. The link order differs between builds,
+/// so "the first one wins" would let a second registration with
+/// `destructive_hint = false` replace the real descriptor and pass the mainnet
+/// write gate.
 ///
 /// # Errors
 ///
-/// Returns [`BuildRegistryError::DuplicateRegistration`] when two
-/// `McpToolRegistration` values with the same `name` are collected by the
-/// `inventory` iterator.
+/// [`BuildRegistryError::DuplicateRegistration`] for two registrations of one
+/// name.
 pub(crate) fn build_tool_registry()
 -> Result<HashMap<&'static str, ToolDescriptor>, BuildRegistryError> {
     check_duplicate_registrations(inventory::iter::<McpToolRegistration>())
 }
 
-/// Renders a typed policy denial as the wire error an agent branches on.
-///
-/// The wire code is the reason's `policy.deny.*` or `account.*` code; the message
-/// carries the redacted reason so structured denial detail stays in the result
-/// envelope.
-///
-/// Used by the dispatch gate and by every surface that reports a denial the
-/// spending-window reservation write decided, so one refusal reads the same
-/// whichever step of the call made it.
+/// Renders a policy denial under the reason's own code. The message carries the
+/// redacted reason. A denial of the window reservation renders here too, so one
+/// refusal reads the same at every step of a call.
 pub(super) fn policy_denial_error_result(reason: &DenyReason) -> rmcp::model::CallToolResult {
     envelope_error_result(&policy_denial_envelope(reason))
 }
@@ -2331,20 +2076,8 @@ pub(super) fn policy_denial_message(reason: &DenyReason) -> String {
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// redact_deny_reason: account-ID redaction at the wire boundary
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Applies first-5-last-5 redaction to any account-ID-bearing
-/// fields inside a [`DenyReason`] before the value is serialised into the MCP
-/// wire error envelope.
-///
-/// The account-ID-bearing variants are redacted before crossing the MCP wire
-/// boundary. All other variants are returned unchanged.
-///
-/// The redaction format is `GAAAA...ZZZZZ` (first 5 chars + `...` + last 5 chars).
-/// For any `value` shorter than 11 characters the full value is replaced with
-/// `G...?` (matches the shared observability helper used at other log boundaries).
+/// Redacts the addresses that a denial names, before it reaches the client. A
+/// new variant with an address must be added here.
 pub(super) fn redact_deny_reason(reason: &DenyReason) -> DenyReason {
     match reason {
         DenyReason::CounterpartyDenied { kind, value } => DenyReason::CounterpartyDenied {
@@ -2357,32 +2090,25 @@ pub(super) fn redact_deny_reason(reason: &DenyReason) -> DenyReason {
         DenyReason::Sep45SessionMissing { contract_id } => DenyReason::Sep45SessionMissing {
             contract_id: redact_account_id_value(contract_id),
         },
-        // All other variants carry no account IDs; pass through.
         other => other.clone(),
     }
 }
 
-/// Formats `"{prefix}: {err}"` and routes the result through the shared
-/// authority-only RPC-URL redactor so no scheme/userinfo/path/query/fragment of
-/// the configured RPC endpoint leaks into an MCP wire error.
-///
-/// Used at the RPC client construction-failure sites across the MCP tools
-/// (RPC endpoint redaction).
+/// Formats `"{prefix}: {err}"` with RPC URLs cut to their authority, because a
+/// path, a query or user information can hold a credential.
 pub(super) fn redact_rpc_error_detail(prefix: &str, err: &impl std::fmt::Display) -> String {
     stellar_agent_network::redact_rpc_error(&format!("{prefix}: {err}"))
 }
 
-/// Maps a failed RPC client construction to a tool outcome.
+/// Answers a client that could not be built.
 ///
-/// A credential failure (a missing or unreadable keyring entry, a stored
-/// value the wallet refuses, or a credential the client cannot send) is an
-/// error tool result with its own code, such as `auth.keyring_not_found`,
-/// because only a configuration change fixes it. A transport refusal of the
-/// URL stays the protocol-level `rpc_client_error`.
+/// A credential failure is a tool result with its own code, such as
+/// `auth.keyring_not_found`, because the operator must change the
+/// configuration.
 ///
 /// # Errors
 ///
-/// Returns the `rpc_client_error` internal error for a transport refusal.
+/// `rpc_client_error` as an internal error for a refused URL.
 pub(super) fn rpc_client_failure(
     err: &stellar_agent_core::error::WalletError,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
@@ -2395,23 +2121,17 @@ pub(super) fn rpc_client_failure(
     ))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// approval_required_indistinguishable: uniform wire error
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The wire code of a call that needs an approval it does not have.
 pub(super) const APPROVAL_REQUIRED_CODE: &str = "policy.approval_required";
 
-/// What a call sends to use a recorded approval: the nonce names the record,
-/// and the wallet reads the attestation from it.
+/// The field that names a recorded approval. The wallet reads the attestation
+/// from the record.
 pub(crate) const SENDS_NONCE: &str = "approval_nonce";
 
-/// What `stellar_rule_create_commit` sends: a new authority on the account
+/// The fields of `stellar_rule_create_commit`. A new authority on the account
 /// also needs the string that the owner hands over.
 pub(super) const SENDS_NONCE_AND_ATTESTATION: &str = "approval_nonce and approval_attestation";
 
-/// Tells the caller which approval is missing and what to do. `sends` names
-/// the fields that the repeated call carries.
 pub(super) fn approval_required_message(
     approval_nonce: &str,
     profile_name: &str,
@@ -2424,7 +2144,6 @@ pub(super) fn approval_required_message(
     )
 }
 
-/// The `instructions` of a parked x402 or SEP-43 call.
 pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) -> String {
     format!(
         "Run `{}` in a terminal, then repeat this call with {SENDS_NONCE}",
@@ -2432,27 +2151,18 @@ pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) ->
     )
 }
 
-/// Stands for the approval nonce in a command whose approval the refusal does
-/// not name.
 const NONCE_PLACEHOLDER: &str = "<nonce>";
 
-/// Returns the uniform `policy.approval_required` wire error used at every
-/// approval-gate failure mode. `sends` names what the caller has to send.
+/// The one refusal of an approval that is missing or does not verify. `sends`
+/// names the fields to send.
 ///
-/// Per the indistinguishability rule, **all** of the following
-/// cases produce byte-identical wire errors so an oracle cannot distinguish
-/// which step failed:
+/// The same code and message answer an absent nonce, an unknown, undecided or
+/// expired entry, another envelope, a wrong attestation and an unavailable key. A
+/// caller therefore cannot probe which approvals exist or how far a forged one
+/// came. The cause goes to the debug log only.
 ///
-/// - A required argument is absent.
-/// - The entry is undecided, or its recorded attestation does not decode.
-/// - Approval entry not found in the store.
-/// - Approval entry has expired.
-/// - Envelope SHA-256 does not match the stored hash.
-/// - HMAC-SHA256 verification fails.
-/// - Attestation key cannot be loaded from the keyring.
-///
-/// Internal `tracing::debug!` calls in each failure arm MAY distinguish for
-/// operator forensics; the wire payload is uniform.
+/// A rejected, spent or inconsistent approval has its own code, because the
+/// caller needs another next step.
 pub(super) fn approval_required_indistinguishable(
     profile_name: &str,
     sends: &str,
@@ -2463,15 +2173,8 @@ pub(super) fn approval_required_indistinguishable(
     )
 }
 
-/// Returns the wire error for a live, non-expired `ApprovalKind::Rejected`
-/// tombstone.
-///
-/// Distinct from [`approval_required_indistinguishable`] so the agent can
-/// tell "the operator explicitly declined this request" apart from "no
-/// decision has been made yet" and stop re-simulating a request the operator
-/// already turned down. An expired (but not yet GC'd) tombstone is treated
-/// as absent by the expiry check upstream of this function and still
-/// produces the generic `policy.approval_required`.
+/// The refusal of an approval that the owner rejected. Its own code tells the
+/// agent to stop, where `policy.approval_required` tells it to wait.
 pub(super) fn approval_rejected_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "policy.approval_rejected",
@@ -2481,14 +2184,8 @@ pub(super) fn approval_rejected_error() -> rmcp::model::CallToolResult {
     )
 }
 
-/// Returns the wire error for a live `ApprovalKind::Consumed` tombstone.
-///
-/// Distinct from [`approval_rejected_error`] and
-/// [`approval_required_indistinguishable`] so the agent can tell "this
-/// approval was already spent on a submission" apart from "the operator
-/// declined" and from "no decision yet". The three call for different next
-/// steps: reconcile the transaction the approval was spent on, stop asking,
-/// or wait.
+/// The refusal of an approval that is already spent. The agent must check the
+/// transaction it was spent on before it prepares the action again.
 pub(super) fn approval_consumed_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "policy.approval_consumed",
@@ -2497,12 +2194,8 @@ pub(super) fn approval_consumed_error() -> rmcp::model::CallToolResult {
     )
 }
 
-/// Maps a payment recovery refusal to its wire result.
-///
-/// Expiry and absence keep the uniform `policy.approval_required`; only an
-/// inconsistent recovery binding is `approval.entry_inconsistent`. Rejected and
-/// consumed approvals map to their policy refusals. Other errors return `None`,
-/// and the caller keeps its own refusal for them.
+/// Maps a payment recovery refusal to its wire result. `None` for any other
+/// error: the caller must then refuse on its own.
 pub(super) fn payment_recovery_wire_error(
     error: &stellar_agent_core::approval::ApprovalError,
     profile_name: &str,
@@ -2521,11 +2214,8 @@ pub(super) fn payment_recovery_wire_error(
     }
 }
 
-/// Returns the wire error for a pending approval whose stored payment
-/// destination is not the address its record requires: a G or M address for a
-/// classic payment, a C address for a contract payment.
-///
-/// The entry stays stored; no attestation over it admits a send.
+/// The refusal of an approval whose stored destination does not fit its
+/// payment. The entry stays stored, and no attestation of it admits a send.
 fn approval_inconsistent_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "approval.entry_inconsistent",
@@ -2535,13 +2225,11 @@ fn approval_inconsistent_error() -> rmcp::model::CallToolResult {
     )
 }
 
-/// Returns the wire error for a live `ApprovalKind::Consumed` tombstone of a
-/// rule proposal.
+/// The refusal of a rule approval that is already spent.
 ///
-/// Same code as [`approval_consumed_error`]. A rule-create commit spends its
-/// approval before the install starts, so the tombstone holds the proposal
-/// digest rather than a transaction, and the install may or may not have
-/// landed. The next step is to read the account's rules, not a transaction.
+/// A rule-create commit spends its approval before the install starts, so the
+/// install may or may not have landed. The agent must read the account's rules,
+/// because the record names no transaction.
 pub(super) fn rule_proposal_consumed_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "policy.approval_consumed",
@@ -2550,23 +2238,12 @@ pub(super) fn rule_proposal_consumed_error() -> rmcp::model::CallToolResult {
     )
 }
 
-/// Returns the fail-closed wire error for a `RequireApproval` verdict on a
-/// call without an approval route.
+/// The refusal of a call that policy sends to approval and that has no approval
+/// route: a tool with one call only, or an action that no approval surface can
+/// show.
 ///
-/// The SEP-43 auth-entry and message verbs, SEP-53 `sign_message`, and the DeFi tools refuse approval requirements.
-/// `stellar_sep24_interactive_url` refuses them before it contacts the anchor.
-/// The SEP-43 transaction tools take two calls: the first returns a pending
-/// approval, and the repeat with `approval_nonce` signs. They return this error
-/// for a transaction shape the approval surfaces cannot show. The x402 payment
-/// tools use this error for an address mismatch without proof under
-/// RequireApproval. They queue or verify approval for valid payer arguments.
-///
-/// # Security
-///
-/// Returning this error preserves the policy engine's intent: the operator
-/// configured a rule that requires approval before the action, and the wallet
-/// MUST NOT act without it.  Silently discarding `RequireApproval` would be a
-/// security defect.
+/// The owner's rule demands consent, so such a call must end here. Treating the
+/// requirement as an `Allow` would sign without the owner.
 pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "policy.approval_required_unsupported",
@@ -2575,29 +2252,12 @@ pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResul
     )
 }
 
-/// Returns the structural mainnet-signing refusal for the SEP-43 tools.
+/// The mainnet refusal of the SEP-43 signing tools. It must run before key
+/// access.
 ///
-/// The sign-only tools (`signTransaction`, `signAuthEntry`, `signMessage`)
-/// return a signature the caller uses outside the wallet, so the submit-layer
-/// mainnet gate never fires. On a mainnet profile these tools MUST refuse
-/// structurally, before any key access, so no valid mainnet signature is ever
-/// produced. `stellar_sep43_sign_and_submit_transaction` returns it at entry
-/// too, before the policy gate, any key access, and any RPC request, and for a
-/// submit-layer mainnet refusal. This result is the documented business-error
-/// envelope (`ok:false`, `is_error = true`) carrying the canonical
-/// `network.mainnet_write_forbidden` wire code, so it correlates with the CLI
-/// and submit-layer guards. All four SEP-43 signing tools refuse a protected
-/// testnet profile at entry with
-/// `profile.protected_writes_unavailable`.
-///
-/// # Security
-///
-/// This is the sign-only counterpart to the submit-layer
-/// [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`] guard,
-/// which a signature returned to the caller never reaches. The
-/// `NoopPolicyEngine` mainnet write gate keys on `destructive_hint`, which is
-/// `false` for the sign-only tools, so the policy engine alone does not stop
-/// them.
+/// A signature that is returned to the caller never reaches the mainnet check of
+/// the submit layer. The no-op policy engine does not stop it either: it keys on
+/// `destructive_hint`, which is `false` for the sign-only tools.
 pub(super) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep43::Sep43Error::MainnetSigningForbidden {
         detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
@@ -2608,41 +2268,19 @@ pub(super) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult 
     )
 }
 
-/// Returns the structural mainnet-signing refusal for the x402 authenticated
-/// payment tool.
+/// The mainnet refusal of `stellar_x402_authenticated_payment`. It must run
+/// before key access.
 ///
-/// The x402 payment tools sign a payment authorization the MCP host
-/// broadcasts externally, so the submit-layer mainnet gate never fires.
-/// `stellar_x402_authenticated_payment` refuses with this result, before any
-/// key access, on a mainnet profile whose server holds no mainnet write
-/// context, in a build without mainnet writes, and when a test build stands
-/// a fixed session in for its identity gate. A server with the context
-/// admits it through protected write admission and its two calls, the
-/// approval preparation and the approved payment. The Message authorization
-/// is consumed before the SEP-10 signature. The payment intent is consumed
-/// before the signed simulation, and the submit authorization before the
-/// payload release.
-/// `stellar_x402_create_payment` is admitted on mainnet the same way;
-/// without admission it refuses with the admission's own result instead:
-/// `network.protected_write_refused`, or `network.mainnet_write_forbidden`
-/// in a build without mainnet writes. Surfaced as an
-/// [`stellar_agent_x402::X402Error::MainnetSigningForbidden`] tool result
-/// (`is_error = true`) carrying the canonical `network.mainnet_write_forbidden`
-/// wire code, matching the sign-only SEP-43 refusal in
-/// [`mainnet_signing_forbidden_result`].
+/// The host broadcasts the signed authorization itself, so the mainnet check of
+/// the submit layer never sees it.
 pub(super) fn x402_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     x402_error_to_tool_result(&stellar_agent_x402::X402Error::MainnetSigningForbidden {
         detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     })
 }
 
-/// Returns the structural mainnet-signing refusal for the SEP-53 message-signing
-/// tool.
-///
-/// Protected profiles refuse before key access. On mainnet the envelope
-/// carries `network.mainnet_write_forbidden` and the message from
-/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`].
-/// Protected testnet uses `profile.protected_writes_unavailable`.
+/// The mainnet refusal of the SEP-53 message tool. It must run before key
+/// access, because the signature leaves the wallet.
 pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep53::Sep53Error::MainnetSigningForbidden {
         detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
@@ -2653,17 +2291,8 @@ pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolR
     )
 }
 
-/// Returns the structural mainnet-write refusal for tools that perform
-/// or propose ledger writes.
-///
-/// DeFi trades, vault deposits and withdrawals, rule proposal and commit,
-/// and non-payment signing actions in toolsets return it on mainnet
-/// before the policy gate, any key
-/// access, and any RPC request. It is the business-error envelope
-/// (`is_error = true`) of
-/// [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`], with the
-/// code `network.mainnet_write_forbidden` that the CLI and the submit layer
-/// report for the same refusal.
+/// The refusal of a mainnet write that this build or tool does not support,
+/// under the code that the CLI and the submit layer use for it.
 pub(crate) fn mainnet_write_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_core::error::WalletError::Network(
         stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
@@ -2671,35 +2300,24 @@ pub(crate) fn mainnet_write_forbidden_result() -> rmcp::model::CallToolResult {
     business_error_result(err.code(), err.message())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// load_attestation_key: load HMAC key from keyring
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The attestation key did not load. The log holds the cause. The type carries
 /// none, so that no caller can answer an absent key and a failed keyring
 /// differently; each caller names what its own tool takes.
 #[derive(Debug)]
 pub(super) struct AttestationKeyUnavailable;
 
-/// Loads the per-profile HMAC-SHA256 attestation key from the platform keyring.
+/// Loads the profile's attestation key: 32 bytes, stored as URL-safe base64
+/// without padding. The text and the bytes are zeroized on drop.
 ///
-/// Reads the keyring entry `stellar-agent-attestation-<profile>` / `"default"`
-/// (as established by [`stellar_agent_core::profile::schema::KeyringEntryRef::default_attestation_key`]).
-/// The stored value is URL-safe base64 no-pad-encoded 32 bytes.
-///
-/// A coordinate that names a policy pin, an owner key or the installation's
-/// key is refused before the read, and a key equal to the profile's owner
-/// public key is refused after decoding. Both refusals log their code at
-/// `warn`.
+/// An attestation proves the owner's consent, so its key must not be a value
+/// that others can know. A coordinate of an owner key, a policy pin or the
+/// installation key is refused before the read, and a key equal to the owner
+/// public key after it.
 ///
 /// # Errors
 ///
-/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on a
-/// refused coordinate or key.
-///
-/// # Security
-///
-/// Loaded text, decoded bytes, and the returned key zeroize on drop.
+/// [`AttestationKeyUnavailable`] for each keyring and decode failure and each
+/// of those refusals.
 pub(super) fn load_attestation_key(
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, AttestationKeyUnavailable> {
@@ -2709,8 +2327,8 @@ pub(super) fn load_attestation_key(
 
     let profile_name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let entry_ref = &profile.attestation_key_id;
-    // The classified cause goes to the debug log only. A refused coordinate or
-    // key is the operator's to fix, so its code is logged at warn.
+    // The operator must fix a refused coordinate or key, so it is logged at
+    // `warn`. Every other cause goes to the debug log.
     let key_refusal = |e: &stellar_agent_core::error::WalletError| {
         tracing::warn!(
             profile = %profile_name,
@@ -2781,11 +2399,8 @@ pub(super) fn load_attestation_key(
     Ok(arr)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// dispatch_gate: registry lookup, chain validation, policy evaluation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds a tool descriptor whose policy chain is the bound profile's chain.
+/// The descriptor of `tool` on the profile's chain. Policy matches and accounts
+/// against this chain, also for a tool whose arguments name none.
 pub(super) fn profile_bound_descriptor(
     registry: &HashMap<&'static str, ToolDescriptor>,
     profile: &Profile,
@@ -2797,48 +2412,31 @@ pub(super) fn profile_bound_descriptor(
 }
 
 impl WalletServer {
-    /// Builds the call's policy context from the registry and the bound profile.
-    ///
-    /// Every gated tool matches and accounts against the profile's chain,
-    /// including tools whose arguments require no chain identifier.
+    /// [`profile_bound_descriptor`] of this server; `None` for a tool that the
+    /// registry lacks.
     pub(super) fn policy_descriptor(&self, tool_name: &str) -> Option<ToolDescriptor> {
         profile_bound_descriptor(&self.tool_registry, self.security_profile(), tool_name)
     }
 
-    /// The dispatch gate resolves the tool, validates the call chain, and
-    /// evaluates policy with the profile-bound descriptor.
+    /// The policy gate of a call that needs no account view.
     ///
-    /// # Steps
-    ///
-    /// 1. Look up `tool_name` in `self.tool_registry`. Missing → fail-closed
-    ///    `internal_error("tool.registry_missing: <name> not found in registry")`.
-    /// 2. For tools requiring a chain, validate it against the profile.
-    ///    Mismatch returns `invalid_params("chain_id mismatch: <err>")`.
-    /// 3. Evaluate policy with the profile-bound descriptor, the args,
-    ///    the profile, the optional account/identity views,
-    ///    and a counterparty-cache snapshot.
-    ///    - `Decision::Allow` → `Ok(DispatchOutcome::Allow(value_effects))`, the
-    ///      gate-sized effects (`Some` for a value-moving allow).
-    ///    - `Decision::Deny(reason)` → `Err(ToolError::Business)`, a business
-    ///      refusal surfaced as the documented result envelope with wire code
-    ///      `reason.wire_code()` and the redacted `DenyReason`
-    ///      (first-5-last-5 on account IDs) carried in the message.
-    ///    - `Decision::RequireApproval(req)` → `Ok(DispatchOutcome::RequireApproval(_))`.
-    ///      The simulate handler persists a `PendingApproval` and embeds the
-    ///      nonce in the response; commit handlers verify the attestation.
-    ///    - Any future `Decision` variant not listed above →
-    ///      `Err(ToolError::Business)` with wire code
-    ///      `policy.unexpected_decision` (forward-compat catch-all).
-    ///    - `Err` → `Err(ToolError::Business)` with wire code
-    ///      `policy.engine_required`.
+    /// It checks the arguments and the chain, settles due reservations of a tool
+    /// that is not read-only, and evaluates policy. A rule with an account
+    /// criterion refuses here, because no view answers it.
     ///
     /// # Errors
     ///
-    /// Returns `Err(ToolError)` for every gate failure: policy refusals as
-    /// [`ToolError::Business`] (result envelope),
-    /// malformed-argument / registry / chain-id faults as
-    /// [`ToolError::Protocol`] (JSON-RPC error). Fold back into a handler's
-    /// return type with [`ToolError::into_result`].
+    /// Protocol errors: `args.validation` for a refused argument tree,
+    /// `tool.registry_missing`, and `chain_id mismatch`.
+    ///
+    /// Business errors:
+    /// - the code of a denial, with its redacted reason;
+    /// - `policy.engine_required` for an engine or a window store that cannot
+    ///   answer; an accounting error keeps its own code;
+    /// - `policy.unexpected_decision` for a decision that this build does not
+    ///   know;
+    /// - `wallet.clock_error`;
+    /// - on a protected profile, the refusals of the write evidence.
     pub(super) async fn dispatch_gate(
         &self,
         tool_name: &'static str,
@@ -2878,8 +2476,8 @@ impl WalletServer {
             .map(|error| error.code())
     }
 
-    /// Evaluates approval status using the same verified image as its view,
-    /// at `now_ms`, the instant the facade read that image.
+    /// Evaluates an approval status call on the image that its answer comes from,
+    /// at `now_ms`, the instant that image was read.
     pub(super) async fn dispatch_approval_status(
         &self,
         args: &Value,
@@ -2902,13 +2500,12 @@ impl WalletServer {
         .await
     }
 
-    /// Evaluates a toolset payment's effects before the routed account read,
-    /// in its own frame and instant, deferring `minimum_reserve` and
-    /// `balance_floor`. The ordinary route carries this provisional outer
-    /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
-    /// evaluates the same outer rule strictly in the routed frame.
-    /// This gate records no spending and supplies no account views.
-    /// Its only caller passes a value on a standard profile.
+    /// Evaluates a toolset payment before its account is read, without the
+    /// `minimum_reserve` and `balance_floor` criteria.
+    ///
+    /// The caller must pass the outcome to [`Self::toolset_governing_outcome`],
+    /// which evaluates the same rule with every criterion. This outcome alone
+    /// admits no payment.
     pub(super) async fn dispatch_gate_provisional(
         &self,
         tool: &'static str,
@@ -2929,16 +2526,11 @@ impl WalletServer {
         .await
     }
 
-    /// Variant of [`Self::dispatch_gate`] that injects account-derived policy
-    /// views.
+    /// [`Self::dispatch_gate`] with account views.
     ///
-    /// `account_view` is the SOURCE account, consumed by the `minimum_reserve`
-    /// criterion. `identity_view` is the account whose on-chain `home_domain`
-    /// is being checked, consumed by the `home_domain_resolved` criterion.
-    /// Tools that fetch these accounts (e.g. `stellar_pay`,
-    /// `stellar_create_account`) call this variant; all other tools call
-    /// [`Self::dispatch_gate`], which passes `None` for both; those criteria
-    /// then fail closed if an operator has configured them.
+    /// `account_view` is the source account, for `minimum_reserve` and
+    /// `balance_floor`. `identity_view` is the account whose on-chain
+    /// `home_domain` is checked. A criterion whose view is `None` refuses.
     pub(super) async fn dispatch_gate_with_views(
         &self,
         tool_name: &'static str,
@@ -2960,21 +2552,14 @@ impl WalletServer {
         .await
     }
 
-    /// Value-carrying gate for single-shot Soroban tools (DeFi, x402, MPP charge)
-    /// whose value effects cannot appear in the pre-decode `args`.
+    /// [`Self::dispatch_gate_with_views`] for a tool whose arguments do not show
+    /// its value effects.
     ///
-    /// The handler decodes the operation ONCE, derives the
-    /// [`ValueClass`](stellar_agent_core::policy::v1::ValueClass) from that SAME
-    /// decode, and passes it here. The gate feeds
-    /// it to [`PolicyEngine::evaluate_with_value`](stellar_agent_core::policy::PolicyEngine::evaluate_with_value)
-    /// so the value criteria size the exact effect that will be signed. A
-    /// `MovesValue` tool that reaches this gate MUST supply
-    /// `ValueClass::Value`; supplying `ReadOnly`/`Opaque` makes the value
-    /// criteria deny fail-closed (`policy.deny.unsizable_value_effect`).
-    ///
-    /// # Errors
-    ///
-    /// Same failure modes as [`Self::dispatch_gate_with_views`].
+    /// The caller must derive `value` from the same decoded operation that it
+    /// signs, so that policy sizes the real effect. A value-moving tool must pass
+    /// a [`ValueClass::Value`](stellar_agent_core::policy::v1::ValueClass::Value);
+    /// the value criteria deny any other class with
+    /// `policy.deny.unsizable_value_effect`.
     pub(super) async fn dispatch_gate_with_value(
         &self,
         tool_name: &'static str,
@@ -2997,35 +2582,21 @@ impl WalletServer {
         .await
     }
 
-    /// Settles the spending-window reservations that have stood long enough to
-    /// be settleable, before the gate reads them.
+    /// Settles the due spending reservations before the gate reads them.
     ///
-    /// Never fails the dispatch. An endpoint that cannot be reached, a
-    /// receipt store that cannot be opened, and a window file that cannot be
-    /// read all leave every reservation standing. That is the direction that
-    /// keeps the operator's caps honest: a reservation that may still apply
-    /// keeps counting. The exception is a reservation past its accounting
-    /// horizon. With a readable window file and a built endpoint client, the
-    /// pass runs accounting expiry for each selected reservation before that
-    /// reservation's endpoint reads.
+    /// The pass never fails the call. An endpoint, a receipt store or a window
+    /// file that cannot be read leaves the reservations standing, so spending
+    /// that may still apply keeps counting against the caps. A reservation past
+    /// its accounting horizon expires also when the endpoint does not answer, but
+    /// not when no client can be built.
     ///
-    /// On a protected profile the gate calls the pass only when
-    /// [`WalletServer::settlement_allowed`] holds, so its clients are the
-    /// startup snapshot's, whose hosts the enablement binds.
-    /// The recovery stage checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
-    /// The ordinary reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
-    /// An oracle client that cannot be built is logged and yields no oracle client for recovery.
+    /// On a protected profile the caller must first check
+    /// [`WalletServer::settlement_allowed`]. The clients then come from the
+    /// startup snapshot, whose hosts the enablement binds.
     ///
-    /// Every owed accounting obligation is then drained, also after a pass
-    /// that was skipped or refused, so obligations of earlier passes are
-    /// delivered too.
-    ///
-    /// [`submission_flow::reconcile_dispatch`] selects the stages: a call
-    /// whose `business_id` is already stored replays or conflicts before it
-    /// builds anything, so its pass runs no recovery stage, and neither does
-    /// a call whose stored-id read fails, which is logged once. The stored-id
-    /// read is local and sends no request. On testnet the pass keeps pending
-    /// every hold whose exposure classification is protected or ambiguous.
+    /// A skipped pass still tries to deliver the accounting that earlier passes
+    /// owe. A failed delivery stays owed.
+    /// [`submission_flow::reconcile_dispatch`] selects the stages.
     ///
     /// [`submission_flow::reconcile_dispatch`]: stellar_agent_network::submission_flow::reconcile_dispatch
     async fn reconcile_open_reservations(&self, business_id: Option<&str>) {
@@ -3076,8 +2647,6 @@ impl WalletServer {
         );
     }
 
-    /// Looks up the profile-bound policy descriptor for `tool`, returning an
-    /// internal protocol error when the tool is missing from the registry.
     pub(super) fn registered_descriptor(&self, tool: &str) -> Result<ToolDescriptor, ToolError> {
         self.policy_descriptor(tool).ok_or_else(|| {
             ToolError::Protocol(ErrorData::internal_error(
@@ -3087,7 +2656,7 @@ impl WalletServer {
         })
     }
 
-    /// Records every item in one durable batch.
+    /// Records every item against the limits of its rule, in one durable batch.
     ///
     /// # Errors
     ///
@@ -3139,24 +2708,25 @@ impl WalletServer {
             .map_err(|error| ErrorData::invalid_params(format!("chain_id mismatch: {error}"), None))
     }
 
-    /// Checks policy inputs against the profile-bound descriptor.
+    /// The checks before a policy evaluation. Returns the descriptor to evaluate.
+    ///
+    /// The key guard protects the first-party tools here: an agent under foreign
+    /// control can send attacker JSON to any of them. A toolset call has passed
+    /// the same guard before.
+    ///
+    /// On a protected profile a tool that writes also needs the write evidence.
+    ///
+    /// # Errors
+    ///
+    /// Protocol errors for the arguments, the registry and the chain, and the
+    /// business refusal of the write evidence. On mainnet with the no-op engine
+    /// that refusal is `policy.engine_required`.
     pub(super) fn checked_policy_descriptor(
         &self,
         tool_name: &'static str,
         args_value: &Value,
         chain_id: &str,
     ) -> Result<ToolDescriptor, ToolError> {
-        // Pre-step: dangerous-key guard.
-        //
-        // Reuse the same guard that toolset dispatch applies (validate_toolset_tool_args).
-        // For first-party tools the args are not attacker-authored in the normal
-        // flow, but a compromised upstream agent can route attacker JSON here.
-        // Applying the guard at this chokepoint covers ALL first-party tools
-        // without per-tool duplication.
-        //
-        // Note: toolset dispatch sites apply this guard before calling dispatch_gate,
-        // so toolset-routed calls get a second (idempotent) application here, which
-        // adds defence-in-depth at the chokepoint.
         stellar_agent_toolsets::validate_toolset_tool_args(args_value).map_err(|e| {
             ToolError::Protocol(ErrorData::invalid_params(
                 format!("args.validation: {e}"),
@@ -3164,10 +2734,8 @@ impl WalletServer {
             ))
         })?;
 
-        // Resolve the profile-bound policy descriptor.
         let descriptor = self.registered_descriptor(tool_name)?;
 
-        // Required call chains match the profile before policy evaluation.
         if descriptor.chain_id_required {
             self.validate_call_chain(chain_id)
                 .map_err(ToolError::Protocol)?;
@@ -3175,8 +2743,8 @@ impl WalletServer {
 
         if self.protected() {
             let target = crate::server::halt_checked_tool_name(tool_name, args_value.as_object());
-            // Status can return recorded evidence without settling. Its handler
-            // checks settlement authority after selecting the target.
+            // A status call can answer from recorded evidence without settling.
+            // Its handler checks the authority once it knows its target.
             if target != "stellar_transaction_status"
                 && crate::server::halt_check_applies(self.tool_registry.get(target.as_ref()))
                 && let Err(refusal) = self.write_evidence()
@@ -3199,7 +2767,8 @@ impl WalletServer {
         Ok(descriptor)
     }
 
-    /// Evaluates another descriptor against an existing gate's frame.
+    /// Evaluates another tool in the frame of an earlier gate, so both read the
+    /// same spending state and instant.
     #[allow(
         clippy::too_many_arguments,
         reason = "paired evaluation retains descriptor-specific arguments and account views"
@@ -3228,7 +2797,9 @@ impl WalletServer {
         .await
     }
 
-    /// Reads without admission can still use the ordinary engine.
+    /// The policy of a protected evaluation. `None` selects the ordinary engine:
+    /// on a standard profile, and on a protected one without write evidence,
+    /// where only reads come this far.
     fn protected_evaluation_policy(
         &self,
     ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
@@ -3238,17 +2809,17 @@ impl WalletServer {
         self.write_evidence().ok().map(|guard| guard.policy)
     }
 
-    /// Evaluates policy for a descriptor that [`Self::checked_policy_descriptor`]
-    /// returned, so a gate dispatch checks its inputs once.
+    /// Evaluates policy for a `descriptor` that
+    /// [`Self::checked_policy_descriptor`] returned. The caller must have run
+    /// that check.
     ///
-    /// Every criterion reads `now_ms`. A server with checked protection evidence evaluates through
-    /// [`evaluate_protected_in_snapshot`] for `scope`, and the result carries the
-    /// provenance-bearing decision; every other server evaluates through its
-    /// engine.
+    /// A protected evaluation covers `scope`, and its result carries the
+    /// decision with its provenance.
     ///
     /// # Errors
     ///
-    /// Returns `policy.engine_required` when the engine fails to evaluate.
+    /// `policy.engine_required` when the engine cannot evaluate, the engine's own
+    /// code for an accounting error, and `wallet.clock_error`.
     #[allow(
         clippy::too_many_arguments,
         reason = "the gate's evaluation inputs plus the scope and the sampled instant"
@@ -3264,18 +2835,10 @@ impl WalletServer {
         snapshot: &GateSnapshot,
         mode: GateMode<'_>,
     ) -> Result<GateEvaluation, ToolError> {
-        // Evaluate policy with the profile-bound descriptor.
-        //
-        // The value-carrying path (`value = Some`) sizes the exact effect the
-        // handler decoded; the args-derived path (`value = None`) lets the engine
-        // derive the descriptor from `args_value` (pay/create/opaque-sign tools).
         let counterparty_view = snapshot
             .cache
             .as_ref()
             .map(|snapshot| snapshot as &dyn stellar_agent_core::policy::v1::CounterpartyCacheView);
-        // Engine error → fail closed as `policy.engine_required` (fires for
-        // `Noop` and for `V1` engine errors such as a missing policy document).
-        // An accounting error keeps its own code.
         if let Some(policy) = self.protected_evaluation_policy() {
             return match evaluate_protected_in_snapshot(
                 policy,
@@ -3307,9 +2870,6 @@ impl WalletServer {
                 Err(ProtectedRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
             };
         }
-        // Snapshot evaluation also returns the value descriptor the gate sized
-        // on the allow path, threaded into `DispatchOutcome::Allow` so
-        // value-verb handlers record what the gate evaluated.
         let evaluation = self.policy_engine.evaluate_in_snapshot(
             PolicyEvaluationInputs {
                 tool: descriptor,
@@ -3338,12 +2898,15 @@ impl WalletServer {
             .map_err(|error| engine_required(&error))
     }
 
-    /// Captures one gate's private frame at `now_ms`, or at the approval
-    /// facade's read instant.
+    /// Captures the frame of one gate at `now_ms`. An approval status call uses
+    /// the image and the instant that its answer was read at.
+    ///
+    /// A counterparty cache that cannot be read is left out, and the criteria
+    /// that need it refuse.
     ///
     /// # Errors
     ///
-    /// The read and hydration refusals of the window state.
+    /// The refusals of [`window_refresh_refusal`].
     async fn capture_gate_snapshot(
         &self,
         tool: &str,
@@ -3394,18 +2957,18 @@ impl WalletServer {
         }))
     }
 
-    /// The observed source facts of the classic evaluations of `tools`:
-    /// `Some` when the server evaluates under a verified policy whose
-    /// first rule matching one of the supplied tools carries a balance
-    /// floor. The account read also requests the trustlines of
-    /// `trustline_assets`. One preparation or commit passes the same facts to
-    /// each of its evaluations.
+    /// The observed balance of `source` for the evaluations of `tools`. `None`
+    /// without a verified policy, or when for none of `tools` the first matching
+    /// rule carries a balance floor.
+    ///
+    /// The caller must pass the same facts to each evaluation of one call. The
+    /// read also covers the trustlines of `trustline_assets`.
     ///
     /// # Errors
     ///
-    /// The readiness, account read, and native exposure refusals of
-    /// [`stellar_agent_network::policy_state::FloorSource::read`], as business
-    /// results.
+    /// The refusals of
+    /// [`FloorSource::read`](stellar_agent_network::policy_state::FloorSource::read),
+    /// as business results.
     pub(super) async fn classic_floor_source_requesting(
         &self,
         client: &stellar_agent_network::StellarRpcClient,
@@ -3444,10 +3007,19 @@ impl WalletServer {
         })
     }
 
-    /// Evaluates the paired commit before an admitted preparation persists approval.
-    /// Protected policy uses the tighter evaluated lifetime and refuses undecodable or denied actions.
-    /// A contract call other than the verified payment of `contract` refuses on every profile.
-    /// The commit's decoded arguments return with the outcome.
+    /// Evaluates the commit of a prepared envelope before its approval is stored,
+    /// so the owner is not asked for an action that the commit would refuse.
+    ///
+    /// Returns the stricter outcome, and the commit's arguments as decoded from
+    /// the envelope. On a protected profile an envelope that does not decode or a
+    /// denied commit refuses. On a standard profile the preparation's outcome
+    /// then stays, and the commit refuses later.
+    ///
+    /// # Errors
+    ///
+    /// A contract call other than the verified payment of `contract` refuses on
+    /// every profile. `simulation.divergence` and the evaluation's refusals
+    /// arise on a protected profile only.
     #[allow(
         clippy::too_many_arguments,
         reason = "the paired commit binds the preparation's envelope, asset and views"
@@ -3506,7 +3078,6 @@ impl WalletServer {
             Err(error) if protected => return Err(error),
             Err(_) => return Ok((outcome, decoded)),
         };
-        // The commit's own approval requirement governs a tie.
         let outcome = stricter_outcome(
             outcome,
             evaluation,
@@ -3518,26 +3089,19 @@ impl WalletServer {
         Ok((outcome, decoded))
     }
 
-    /// The outcome that governs a commit: the stricter of the commit's own
-    /// `outcome` and its preparation `prepare_tool` evaluated over the
-    /// commit's `authoritative_args`.
+    /// The outcome that governs a commit on a protected profile: the stricter of
+    /// the commit's own `outcome` and the rule of `prepare_tool` over the same
+    /// facts. A standard profile returns `outcome` unchanged.
     ///
-    /// On an admitted protected server the preparation name evaluates at the
-    /// commit outcome's instant. An approval requirement of either name
-    /// governs, with the commit's own on a tie, and otherwise the commit's
-    /// `Allow`. The lifetime is the shorter of the two. Every other server
-    /// returns `outcome` unchanged.
+    /// Without the second evaluation, a commit rule that is wider than the
+    /// preparation rule would let a direct commit pass the limits of the
+    /// preparation.
     ///
     /// # Errors
     ///
-    /// `policy.deny.<reason>` or `account.*` when the preparation name denies, and the
-    /// evaluation's own refusal, such as `policy.engine_required` or
-    /// `wallet.clock_error`, when it cannot evaluate. `account.unread` when
-    /// the preparation name's rule carries a native `balance_floor` and the
-    /// commit name's rule carries none, or a lower one. Signing resolution
-    /// binds the commit name's floor, which must cover the prepare name's floor.
-    /// A restricted payment also binds the outer toolset rule's floor;
-    /// the greater minimum constrains the same locked mint.
+    /// The denial or refusal of the preparation rule. `account.unread` when that
+    /// rule carries a `balance_floor` that the commit rule does not reach, because
+    /// the signing resolution binds the floor of the commit rule.
     pub(super) async fn commit_governing_outcome(
         &self,
         outcome: DispatchOutcome,
@@ -3588,32 +3152,21 @@ impl WalletServer {
         )
     }
 
-    /// The outcome that governs a toolset payment commit: `routed`, the
-    /// commit's governing outcome, composed with the invocation's outer
-    /// `stellar_toolset_invoke` rule.
+    /// The outcome that governs a toolset payment: `routed`, the commit's own
+    /// outcome, under the rule of `stellar_toolset_invoke`.
     ///
-    /// On every chain the outer rule evaluates strictly: over
-    /// `authoritative_args` plus the raw `toolset` and `action`, with the
-    /// payment's value class and the supplied account and identity views, in
-    /// `routed`'s frame and instant. The strict outcome composes with
-    /// `routed` first: an approval requirement of either rule governs, the
-    /// routed one on a tie, and when only the outer rule requires approval
-    /// its request and protected decision govern. The routed effects stay the
-    /// audit and hold source, and the earlier absolute end bounds the
-    /// result.
+    /// The outer rule evaluates in `routed`'s frame, over the payment's facts and
+    /// the raw toolset and action names. Its denial refuses on every profile. An
+    /// approval requirement of either rule governs, the routed one on a tie. The
+    /// result keeps the routed effects and the earlier end.
     ///
-    /// `carried`, the ordinary invocation's provisional outer gate
-    /// outcome, then composes as a further constraint: its approval
-    /// requirement governs when the fresh result allows, a fresh request
-    /// wins a tie with it, and its absolute end, never restarted, bounds the
-    /// result.
+    /// `carried` is the outcome of [`Self::dispatch_gate_provisional`]. It can
+    /// only tighten the result, and its lifetime does not restart.
     ///
     /// # Errors
     ///
-    /// The denial's wire code when the strict outer rule denies, on every
-    /// chain and before any check of `carried`; `policy.unexpected_decision`
-    /// for an end, `carried`'s included, that does not lie after the routed
-    /// instant; and the outer evaluation's own refusals.
+    /// The denial of the outer rule, `policy.unexpected_decision` for a lifetime
+    /// that has ended at the routed instant, and the evaluation's refusals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the outer rule reads the raw names, the payment's arguments, and its views"
@@ -3661,16 +3214,14 @@ impl WalletServer {
         }
     }
 
-    /// The payer's account input of a protected x402 preparation of `tool`
-    /// under a verified policy: a floor source when the first rule
-    /// matching `tool` carries a `balance_floor`, a plain read within the
-    /// readiness deadline when it carries a `minimum_reserve` alone, and
-    /// `None` otherwise. `client` is built only for a read.
+    /// The payer's account for the criteria of `tool`: with its reserved
+    /// exposure for a `balance_floor`, a plain read for a `minimum_reserve`
+    /// alone. `None` without a protected policy, or when the first matching rule
+    /// has neither criterion. The client is built only for a read.
     ///
     /// # Errors
     ///
-    /// The client, readiness, account read, and native exposure refusals,
-    /// as business results.
+    /// The client, readiness, account and exposure refusals, as business results.
     pub(super) async fn x402_payer_view<F>(
         &self,
         primary: &mut LazyPrimaryClient<F>,
@@ -3711,9 +3262,8 @@ impl WalletServer {
             .map(|floor| Some(PayerView::Floor(floor)))
             .map_err(|error| refusal(&WalletError::from(error)));
         }
-        // Reserve-only payer preparation enforces endpoint identity and
-        // operational readiness under the shared deadline before reading the
-        // account.
+        // The endpoint must prove its network and readiness before its account
+        // answer counts.
         self.probe_write_endpoint(client, deadline)
             .await
             .map_err(|error| ToolError::Business(wallet_error_result(&error)))?;
@@ -3729,8 +3279,8 @@ impl WalletServer {
         .map_err(|error| refusal(&error))
     }
 
-    /// Refreshes verified local state without reconciling through RPC and
-    /// evaluates `tool` for `scope` on `account_view`.
+    /// Evaluates a preparation without settling reservations, so that it sends no
+    /// request of its own.
     pub(super) async fn dispatch_preparation(
         &self,
         tool: &'static str,
@@ -3753,14 +3303,9 @@ impl WalletServer {
         .await
     }
 
-    /// Shared gate core. `value` is `Some` for the value-carrying path
-    /// ([`Self::dispatch_gate_with_value`]) and `None` for the args-derived path
-    /// ([`Self::dispatch_gate`] / [`Self::dispatch_gate_with_views`]). `scope`
-    /// is the scope a protected evaluation covers.
-    ///
-    /// The evaluation reads one instant, sampled through [`policy_now_ms`]
-    /// right before it; a clock that cannot be read refuses with
-    /// `wallet.clock_error`.
+    /// The core of every gate. `value` is `None` for a tool whose effects the
+    /// engine derives from the arguments. `scope` is what a protected evaluation
+    /// covers.
     #[allow(
         clippy::too_many_arguments,
         reason = "dispatch carries independent checked views, the scope and the gate mode"
@@ -3778,34 +3323,15 @@ impl WalletServer {
     ) -> Result<DispatchOutcome, ToolError> {
         let descriptor = self.checked_policy_descriptor(tool_name, args_value, chain_id)?;
 
-        // Settle the reservations that have stood long enough to be
-        // settleable, before the capture below reads them.
-        //
-        // The pass expires a hold after the end of its stored horizon. A capture
-        // counts a hold for the length of the queried window, which is longer
-        // after a policy lengthens it. The order keeps an expired hold out of
+        // The settlement runs before the capture. A hold expires at the end of its
+        // stored horizon, but the capture counts it for the queried window, which
+        // is longer after a policy change. The order keeps an expired hold out of
         // this evaluation.
         //
-        // A reservation counts against the operator's caps while it stands, so
-        // the oldest few are asked about first. This pass is not a gate: a
-        // failure to reach the endpoint leaves every reservation standing and
-        // the dispatch continues, because counting a reservation that may
-        // still apply is the safe direction. The exception is a reservation
-        // past its accounting horizon. With a readable window file and a built
-        // endpoint client, the pass runs accounting expiry for each selected
-        // reservation before that reservation's endpoint reads.
-        // It never joins the hydration
-        // errors below, which are fail-closed for a different reason.
+        // A read-only tool spends nothing. It skips the pass, because the pass
+        // costs keyring and receipt reads.
         //
-        // Only for a dispatch whose headroom the reservations actually shape.
-        // A read-only tool spends none, so settling before it would buy two
-        // keyring reads, an HMAC verify and a receipt-store read per call for
-        // an answer nothing in that call uses.
-        //
-        // Outside preparation, non-read-only dispatches with a window store
-        // reconcile reservations when settlement is allowed, then observe the
-        // window store before policy evaluation. For protected profiles, settlement checks
-        // the startup enablement record again; a failed check refuses dispatch.
+        // On a protected profile a failed enablement check refuses the call.
         if !matches!(mode, GateMode::Preparation)
             && descriptor.value_kind != stellar_agent_core::policy::ToolValueKind::ReadOnly
             && self.policy_engine.window_state_store().is_some()
@@ -3823,7 +3349,6 @@ impl WalletServer {
                 .await;
         }
 
-        // Each gate owns a private hydrated image; paired checks retain it.
         let now_ms = policy_now_ms().map_err(|error| policy_clock_refusal(&error))?;
         let snapshot = self
             .capture_gate_snapshot(&descriptor.name, now_ms, mode)
@@ -3856,22 +3381,11 @@ impl WalletServer {
             }),
 
             Decision::Deny(reason) => {
-                // Redact account IDs in CounterpartyDenied before serialising
-                // into the wire message. A policy denial is a business refusal the
-                // agent branches on, so it surfaces as the documented result
-                // envelope with wire code `reason.wire_code()`. The
-                // redacted `DenyReason` (first-5-last-5 on account IDs) is carried
-                // in the message so structured denial detail stays in the
-                // result envelope.
                 return Err(ToolError::Business(policy_denial_error_result(&reason)));
             }
 
             Decision::RequireApproval(req) => {
-                // Return the ApprovalRequest to the caller; simulate handlers
-                // persist a PendingApproval entry; commit handlers verify
-                // the attestation before proceeding.  Do NOT produce a wire
-                // error here; that is the job of commit handlers that receive
-                // a commit call without valid attestation.
+                // Only the handler can enforce this, see `DispatchOutcome`.
                 DispatchOutcome::RequireApproval(ApprovalOutcome {
                     request: req,
                     governing_ttl_ms,
@@ -3882,8 +3396,7 @@ impl WalletServer {
                 })
             }
 
-            // Forward-compat catch-all: Decision is #[non_exhaustive]; any future
-            // variant not handled above falls here so the gate stays fail-closed.
+            // `Decision` is non-exhaustive. An unknown variant must refuse.
             _ => {
                 return Err(ToolError::Business(business_error_result(
                     "policy.unexpected_decision",
@@ -3897,22 +3410,14 @@ impl WalletServer {
     }
 }
 
-/// How the shared gate core settles reservations and evaluates a dispatch.
+/// How the gate settles and evaluates. The provisional mode leaves out
+/// `minimum_reserve` and `balance_floor`, and a strict evaluation must follow.
 #[derive(Clone, Copy)]
 enum GateMode<'a> {
-    /// Settles reservations before a value-moving dispatch and evaluates
-    /// every criterion.
     Strict,
-    /// Skips the reservation pass and evaluates every criterion.
     Preparation,
-    /// Settles reservations like `Strict` and defers `minimum_reserve` and
-    /// `balance_floor`. The routed gate checks its own criteria against a live
-    /// account read, and the strict outer evaluation in the routed frame
-    /// checks the outer rule's; the ordinary route carries this
-    /// provisional outer outcome as a constraint.
     Provisional,
-    /// Hydrates from the approval facade's verified image. The frame
-    /// evaluates at the instant the facade read that image.
+    /// Reads the verified image of an approval status call at its own instant.
     ApprovalStatus(
         &'a Result<
             stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'a>,
@@ -3926,7 +3431,9 @@ fn window_refresh_error(e: &stellar_agent_network::policy_state::WindowStoreErro
     ToolError::Business(window_refresh_refusal(e))
 }
 
-/// The tool result of a policy gate whose window read failed with `e`.
+/// The refusal of a window state that cannot be read. A chain or operation
+/// failure keeps its own code; every other one is `policy.engine_required` with
+/// the recovery notice.
 pub(super) fn window_refresh_refusal(
     e: &stellar_agent_network::policy_state::WindowStoreError,
 ) -> rmcp::model::CallToolResult {
@@ -3939,14 +3446,11 @@ pub(super) fn window_refresh_refusal(
     )
 }
 
-/// Which side of a pair is the commit name's. Its approval requirement
-/// governs when both sides require approval, and a commit outcome keeps the
-/// effects its own gate sized.
+/// The side of a pair that belongs to the commit. Its approval requirement wins
+/// a tie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitSide {
-    /// The outcome is the commit's own.
     Outcome,
-    /// The evaluation is the commit's.
     Evaluation,
 }
 
@@ -3957,21 +3461,20 @@ fn invalid_policy_interval() -> ToolError {
     ))
 }
 
-/// The stricter of `outcome` and the other name's `evaluation`, read at
-/// `now_ms`.
+/// The stricter of `outcome` and the `evaluation` of another rule at `now_ms`.
 ///
-/// An approval requirement of either side governs, the `commit` side on a
-/// tie, and otherwise `outcome` governs. The governing decision takes the
-/// earlier absolute end for payments, preserving the declared request TTL.
-/// Other protected approvals take the shorter duration in their request.
-/// Under protected policy a denial refuses. Under ordinary policy a
-/// denial leaves `outcome` unchanged.
+/// An approval requirement of either side governs, the `commit` side on a tie.
+/// The lifetime is the shorter one. A payment takes the earlier absolute end
+/// and keeps the lifetime that its request declares; another protected approval
+/// also writes the shorter lifetime into its request.
+///
+/// With `protected` a denial refuses. Without it a denial leaves `outcome`
+/// unchanged, so a later step must refuse the denied call.
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` or `account.*` for a protected denial and
-/// `policy.unexpected_decision` for a decision this build does not map or a
-/// lifetime the request cannot carry.
+/// The code of a protected denial, and `policy.unexpected_decision` for an
+/// unknown decision or a lifetime that has ended or does not fit the request.
 fn stricter_outcome(
     outcome: DispatchOutcome,
     evaluation: GateEvaluation,
@@ -4015,7 +3518,6 @@ fn stricter_outcome(
     let outcome_requires = matches!(outcome, DispatchOutcome::RequireApproval(_));
     let mut governing = match request {
         Some(request) if !(outcome_requires && commit == CommitSide::Outcome) => {
-            // A commit keeps the effects its own gate sized.
             let value_effects = match (commit, &outcome) {
                 (CommitSide::Outcome, DispatchOutcome::Allow(allowed)) => {
                     allowed.value_effects.clone()
@@ -4051,14 +3553,12 @@ fn stricter_outcome(
     }
 }
 
-/// The outer rule's outcome a toolset invocation carries from its outer
-/// gate, as an evaluation read at the routed instant `now_ms`: its lifetime
-/// is what remains of its absolute end. It constrains the strict outer
-/// composition and never replaces the strict evaluation.
+/// The outcome of the provisional outer gate as an evaluation at the routed
+/// instant `now_ms`. Its lifetime is what remains of its end.
 ///
 /// # Errors
 ///
-/// `policy.unexpected_decision` when that end does not lie after `now_ms`.
+/// `policy.unexpected_decision` when that end is not after `now_ms`.
 fn carried_outer_evaluation(
     carried: DispatchOutcome,
     now_ms: u64,
@@ -4080,17 +3580,12 @@ fn carried_outer_evaluation(
     })
 }
 
-/// Composes a toolset payment's `routed` outcome with its `outer` rule's
-/// evaluation at the routed instant `now_ms`.
-///
-/// An outer denial refuses on every chain. Otherwise the stricter outcome
-/// governs with the routed side as the commit side: it wins a tie and keeps
-/// its effects, and the earlier absolute end bounds the result.
+/// The stricter of a toolset payment's `routed` outcome and its `outer` rule.
+/// Unlike in [`stricter_outcome`], a denial refuses on every profile.
 ///
 /// # Errors
 ///
-/// The denial's wire code for an outer denial and the refusals of
-/// [`stricter_outcome`].
+/// The outer denial, and the refusals of [`stricter_outcome`].
 fn compose_toolset_outer(
     routed: DispatchOutcome,
     outer: GateEvaluation,
@@ -4103,8 +3598,8 @@ fn compose_toolset_outer(
     stricter_outcome(routed, outer, now_ms, protected, CommitSide::Outcome, true)
 }
 
-/// Names the kind of an envelope decode failure without the values its
-/// message can carry, such as an asset code.
+/// The kind of a decode failure, for logs. Its message can repeat a value of
+/// the caller.
 fn envelope_decode_error_kind(
     err: &stellar_agent_core::envelope_decode::EnvelopeDecodeError,
 ) -> &'static str {
@@ -4122,18 +3617,12 @@ fn envelope_decode_error_kind(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// commit_envelope_and_verify_nonce: nonce commit substrate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Mints the nonce of a commit call over `subject` with [`NonceMint::mint`] on
-/// a blocking thread, since the keyring read can wait for a prompt or D-Bus.
+/// Mints the nonce of a commit call over `subject`, the bytes that the commit
+/// presents again.
 ///
-/// `subject` holds the bytes the commit call authenticates: the envelope text,
-/// the subject of a contract payment, or the authorization id of an MPP charge.
-///
-/// The inner result is the one of `mint`; [`nonce_mint_error_result`] builds the
-/// answer of its error.
+/// It runs on a blocking thread, because the keyring read can wait for a prompt
+/// or for D-Bus. The inner result is the mint's own. Render its error with
+/// [`nonce_mint_error_result`].
 ///
 /// # Errors
 ///
@@ -4165,7 +3654,6 @@ pub(super) async fn mint_nonce(
     .map_err(|error| nonce_task_error(&error))
 }
 
-/// The `internal_error` of a nonce task that did not complete.
 fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
     ErrorData::internal_error(
         format!("internal_error: spawn_blocking join error: {error}"),
@@ -4173,60 +3661,36 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
     )
 }
 
-/// Verifies the nonce's HMAC + expiry + chain binding, then atomically records
-/// it in the replay window, the shared substrate of `*_commit` MCP tools.
+/// Verifies the nonce of a commit call and uses it up.
 ///
-/// # Steps
+/// The HMAC proves that this process prepared these bytes for this tool and
+/// chain, so a nonce of an earlier process never verifies. `replay_window` proves
+/// that no call with the same window has used it. A success cannot be taken back:
+/// a refusal after it costs the client a new preparation.
 ///
-/// 1. [`verify_nonce_hmac`]: [`NonceMint::verify_hmac_only`] on a blocking thread.
-///    On failure (indistinguishability), `Expired`/`HmacMismatch` collapse
-///    to a single generic message; other variants use `wire_code()` + Display.
-/// 2. Acquire the `replay_window` lock briefly (no I/O inside the lock) and
-///    read the authorization clock once. Every check below uses that reading,
-///    and each refusal records nothing:
-///    1. An unreadable clock refuses `wallet.clock_error`.
-///    2. A `restriction` whose grant has ended refuses `toolset.grant_expired`.
-///    3. A `candidate` deadline that leaves at most the send margin, or reaches
-///       its authority end or the ceiling, refuses
-///       `network.protected_authorization_refused`.
-///    4. A nonce that has expired refuses as in step 1.
-/// 3. Evict the nonces that expired a day or more before that reading and
-///    record this one, still under the lock. A nonce the window holds refuses
-///    `nonce.replayed`, also when the clock stepped back into its lifetime.
+/// The HMAC check holds no lock, so a slow keyring blocks no other call. The
+/// replay lock then covers one clock read, the checks, the eviction and the
+/// record. The expiry is checked again there: a nonce that another call used
+/// and that was evicted meanwhile has expired at that reading, unless the clock
+/// stepped back by more than a day.
 ///
-/// Returns that reading in Unix milliseconds. It follows every wait of this
-/// call, so a caller that checks another end after it uses this time.
-///
-/// The caller keeps ownership of the restriction for the signing that follows.
+/// Returns that reading in Unix milliseconds. It follows each wait of this
+/// call, so check any further deadline against it.
 ///
 /// # Errors
 ///
-/// Returns [`ToolError::Business`] with the wire codes below, except a
-/// `spawn_blocking` join failure, which is [`ToolError::Protocol`]
-/// `internal_error`. The nonce wire codes follow
-/// [`stellar_agent_nonce::NonceError::wire_code`] (the table below mirrors
-/// that mapping plus the indistinguishability collapse).
+/// A refusal records nothing.
 ///
-/// | Channel | Wire code | Trigger | Detail format |
-/// |---|---|---|---|
-/// | business | `nonce.expired` | `NonceError::Expired` OR `NonceError::HmacMismatch` (indistinguishability collapse) | `"nonce expired or invalid; re-simulate to obtain a fresh nonce"` |
-/// | business | `nonce.replayed` | replay window already contains this nonce | `"this nonce has already been used; re-simulate to obtain a fresh nonce"` |
-/// | business | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
-/// | protocol | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
-/// | business | `toolset.grant_expired` | the restricting grant has ended at the clock read after the replay lock | fixed message |
-/// | business | `network.protected_authorization_refused` | after the grant check, the candidate's `max_time_s` leaves at most the 30-second send margin or its authority end is zero (`DeadlineWithinMargin`), or it reaches the authority end or exceeds the 120-second ceiling (`DeadlineTooFar`) | the refusal's message |
-/// | business | `wallet.clock_error` | the authorization clock is unavailable after the replay lock, recording nothing | the wallet clock error envelope |
+/// | Wire code | Cause |
+/// |---|---|
+/// | `nonce.expired` | the nonce has expired, or its HMAC does not verify |
+/// | `nonce.replayed` | the nonce is already used |
+/// | another code of [`NonceError::wire_code`] | another [`NonceError`] |
+/// | `wallet.clock_error` | the clock cannot be read |
+/// | `toolset.grant_expired` | the grant of `restriction` has ended |
 ///
-/// # Design notes
-///
-/// The lock is acquired **after** the HMAC check returns, so that no request
-/// holds it during a keyring call.  Between the HMAC check and the lock,
-/// another request can record the same nonce, and this one then fails with
-/// `Replayed`.  The nonce can also expire in that time, and another request can
-/// evict it a day later.  The expiry is therefore checked again under the lock,
-/// against the reading the eviction uses.  A consumed nonce leaves the window at
-/// a reading a day or more past its expiry, so only a clock that then steps back
-/// by more than a day finds it valid and unrecorded.
+/// A blocking task that does not complete is the protocol error
+/// `internal_error`.
 #[expect(
     clippy::too_many_arguments,
     reason = "nonce authority, identity, envelope, chain, tool, clock, and optional toolset restriction"
@@ -4257,12 +3721,18 @@ pub(super) async fn commit_envelope_and_verify_nonce(
     .await
 }
 
-/// Authenticates original preparation bytes and checks the rebuilt candidate's
-/// timing after the replay wait. The candidate contains no replacement nonce facts.
-/// `subject` holds the bytes the nonce was minted for: the envelope text, or the
-/// subject of [`stellar_agent_network::sac_payment::sac_payment_nonce_subject`]
-/// for a contract payment. Returns the clock reading, as
-/// [`commit_envelope_and_verify_nonce`] does.
+/// [`commit_envelope_and_verify_nonce`] for the exact bytes that the nonce was
+/// minted over, and for a rebuilt candidate.
+///
+/// `candidate` holds the deadline of the rebuilt envelope in Unix seconds and
+/// the end of its authority in Unix milliseconds. They are checked under the
+/// replay lock, because the waits before it can use up the time to send.
+///
+/// # Errors
+///
+/// Also `network.protected_authorization_refused` for a `candidate` whose time
+/// [`canonical_candidate_timing`](stellar_agent_network::operation_entry::canonical_candidate_timing)
+/// refuses.
 #[allow(
     clippy::too_many_arguments,
     reason = "original proof plus checked candidate timing"
@@ -4279,7 +3749,6 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     restriction: Option<&stellar_agent_network::checked::restriction::ToolsetRestriction>,
     candidate: Option<(u64, u64)>,
 ) -> Result<u64, ToolError> {
-    // Phase 1: HMAC + expiry + chain check, without the replay window lock.
     verify_nonce_hmac(
         nonce_mint,
         nonce,
@@ -4291,14 +3760,11 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     )
     .await?;
 
-    // Phase 2: the replay window lock is held for the clock read, the checks
-    // below, evict_expired and record_verified_nonce (no I/O).
     #[cfg(test)]
     restricted_nonce_tests::replay_waiting();
     let mut replay_window_guard = replay_window.lock().await;
-    // `now_ms` is older than both waits above. A restricting grant must still
-    // be live, a rebuilt candidate's deadline timely, and the nonce unexpired
-    // on a clock read now, before the window records the nonce.
+    // `now_ms` is older than both waits above, so each time limit is checked
+    // against a new reading.
     let now = stellar_agent_network::clock::now_ms()
         .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
     if restriction.is_some_and(|restriction| restriction.check_unexpired(now).is_err()) {
@@ -4319,8 +3785,8 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
         tracing::debug!(error = %err, "nonce expired before the replay window lock");
         return Err(ToolError::Business(nonce_verification_error_result(&err)));
     }
-    // Evict before record to bound HashMap memory growth. A nonce stays for a
-    // day after its expiry, so a clock step back of up to a day cannot revive it.
+    // Eviction bounds the memory of the window. It keeps a nonce for a day after
+    // its expiry, so a clock that steps back by less cannot revive it.
     replay_window_guard.evict_expired(now);
     if let Err(replay_err) =
         nonce_mint.record_verified_nonce(&mut replay_window_guard, nonce, expires_at_unix_ms)
@@ -4332,21 +3798,16 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     Ok(now)
 }
 
-/// Verifies a nonce's expiry at `now_ms`, chain binding and HMAC without
-/// recording it, so the same nonce passes again.
+/// Verifies a nonce without using it up, so a later refusal of the call leaves it
+/// usable. `subject` holds the bytes that the nonce was minted over.
 ///
-/// `subject` holds the bytes the nonce was minted for, as in [`mint_nonce`].
-/// The check runs on a blocking thread, since the keyring read can wait for a
-/// prompt or D-Bus.
-///
-/// A caller that signs still needs [`commit_envelope_and_verify_nonce`], which
-/// records the nonce and makes it single-use.
+/// A caller that signs must then call [`commit_envelope_and_verify_nonce`],
+/// because only the record there makes the nonce single-use.
 ///
 /// # Errors
 ///
-/// The `nonce.*` refusals of [`commit_envelope_and_verify_nonce`] except
-/// `nonce.replayed`, and `internal_error` when the blocking task does not
-/// complete.
+/// The [`NonceError`] refusals of [`commit_envelope_and_verify_nonce`] except
+/// `nonce.replayed`, and its `internal_error`.
 pub(super) async fn verify_nonce_hmac(
     nonce_mint: &Arc<NonceMint>,
     nonce: &Nonce,
@@ -4378,16 +3839,11 @@ pub(super) async fn verify_nonce_hmac(
     })
 }
 
-/// Builds the nonce-verification business-error envelope.
-///
-/// Collapses `Expired` and `HmacMismatch` to a byte-identical envelope (code
-/// `nonce.expired`, same message) so the wire cannot distinguish the two; the
-/// detailed reason is operator-visible via `tracing::debug!` only. Every other
-/// typed variant carries its own `wire_code()` and Display message.
+/// Renders a nonce refusal. An expired nonce and a wrong HMAC give the same code
+/// and message, so a caller cannot learn that a forged nonce failed. The cause
+/// goes to the debug log.
 fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolResult {
     match err {
-        // Indistinguishability: collapse Expired and HmacMismatch to the
-        // same generic envelope.  Agent recovery is identical (re-simulate).
         NonceError::Expired | NonceError::HmacMismatch => business_error_result(
             "nonce.expired",
             "nonce expired or invalid; re-simulate to obtain a fresh nonce",
@@ -4396,11 +3852,11 @@ fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolRes
     }
 }
 
-/// Builds the business-error envelope of a preparation that cannot mint its nonce.
+/// Renders the failure of a preparation to mint its nonce.
 ///
 /// A nonce key at a reserved place, or equal to the owner public key, gets the
-/// refusal of the commit, so both steps name the same cause. Every other cause
-/// answers `other`, the tool's own refusal, or `nonce.mint_failed` without one.
+/// refusal of the commit, so both steps name the same cause. Any other cause
+/// answers `other`, or `nonce.mint_failed` without one.
 pub(super) fn nonce_mint_error_result(
     err: &NonceError,
     other: Option<rmcp::model::CallToolResult>,
@@ -4413,17 +3869,9 @@ pub(super) fn nonce_mint_error_result(
     }
 }
 
-/// Collapses commit-path memo, envelope-build, and oracle-build failures to the
-/// same public recovery envelope as expired/HMAC-mismatched nonces.
-///
-/// The detailed commit-path error remains operator-visible through debug
-/// tracing only; callers must not expose memo parse, payment-builder,
-/// envelope-builder, or oracle-builder distinctions on the wire.
-///
-/// Delegates to `nonce_verification_error_result(&NonceError::Expired)` so the
-/// wire-byte equality with the nonce-expiry path is structurally guaranteed
-/// rather than enforced only by test. A future edit to the collapsed message
-/// in `nonce_verification_error_result` propagates here automatically.
+/// Renders a failure to rebuild the envelope with the code and message of an
+/// expired nonce. The caller recovers the same way and must not learn which part
+/// of the envelope failed. The cause goes to the debug log.
 pub(super) fn commit_path_error_result(err: impl std::fmt::Display) -> rmcp::model::CallToolResult {
     tracing::debug!(error = %err, "commit-path error collapsed");
     nonce_verification_error_result(&NonceError::Expired)
@@ -4436,20 +3884,13 @@ pub(super) fn nonce_replayed_error_result() -> rmcp::model::CallToolResult {
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// verify_attestation_gate: shared attestation-gate helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The approval kind a tool requires.
+/// The approval kind that a tool accepts. `Payment` also covers account
+/// creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GatedApprovalKind {
-    /// Payments and account creation.
     Payment,
-    /// Claimable balance claims.
     Claim,
-    /// Trustline changes.
     Trustline,
-    /// x402 payment intents of both x402 tools.
     X402,
 }
 
@@ -4469,36 +3910,36 @@ impl GatedApprovalKind {
     }
 }
 
-/// The approval a call presents: the nonce of its record.
+/// The approval that a call presents: the nonce of its record.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SuppliedProof {
     pub(super) nonce: Option<String>,
 }
 
 impl SuppliedProof {
-    /// Whether the call presents no approval.
     pub(super) fn is_absent(&self) -> bool {
         self.nonce.is_none()
     }
 }
 
-/// The authority an admitted protected call proceeds under, from the
-/// outcome's governing decision and the call's proof.
+/// The authority of an admitted protected call: its policy decision, or the
+/// owner's recorded approval of `expected`.
 ///
-/// Without a proof, an `Allow` is policy authority and an approval
-/// requirement asks for the approval of `expected`. A proof runs
-/// [`verify_attestation_subject_gate`]. The proof's durable record must name `operation`, the
-/// operation the call continues. With `intent`, the operation's validated
-/// stored canonical intent, the proof must be the consent to that intent
-/// under the outcome's decision. A verified witness goes into `witness`, and
-/// the authority borrows it. The wrapper never writes the approval store.
+/// A presented approval must be the consent to `operation`. With `intent`, the
+/// stored intent of that operation, it must be the consent to exactly that
+/// intent. The authority borrows the verified `witness`. Nothing is written
+/// here: the approval is spent later, with the mint.
 ///
 /// # Errors
 ///
-/// `AuthorityRefusal::ApprovalRequired` for an approval requirement without
-/// a proof, `AuthorityRefusal::Gate` with the gate's refusal, and
-/// `AuthorityRefusal::Internal` for an outcome without a `ProtectedDecision`
-/// or a decision that gives no authority.
+/// [`AuthorityRefusal::ApprovalRequired`] when policy asks for an approval and
+/// the call presents none, [`AuthorityRefusal::Gate`] with the approval gate's
+/// refusal, and [`AuthorityRefusal::Internal`] for an outcome that gives no
+/// authority.
+///
+/// [`AuthorityRefusal::ApprovalRequired`]: stellar_agent_network::checked::authority::AuthorityRefusal::ApprovalRequired
+/// [`AuthorityRefusal::Gate`]: stellar_agent_network::checked::authority::AuthorityRefusal::Gate
+/// [`AuthorityRefusal::Internal`]: stellar_agent_network::checked::authority::AuthorityRefusal::Internal
 #[allow(
     clippy::result_large_err,
     clippy::too_many_arguments,
@@ -4554,11 +3995,8 @@ pub(super) async fn protected_authority<'w>(
     ProtectedAuthority::from_decision(decision, Some(&*slot)).map_err(AuthorityRefusal::Internal)
 }
 
-/// The tool result of a protected authority refusal.
-///
-/// An approval requirement renders the uniform approval-required refusal,
-/// the answer to an absent proof. A gate refusal renders unchanged. Every
-/// other refusal renders `internal.unexpected_state`.
+/// Renders an authority refusal. A missing approval gives the uniform
+/// `policy.approval_required`, and an internal fault `internal.unexpected_state`.
 pub(super) fn authority_refusal_result(
     server: &WalletServer,
     refusal: stellar_agent_network::checked::authority::AuthorityRefusal<
@@ -4590,53 +4028,27 @@ pub(super) fn authority_refusal_result(
     }
 }
 
-/// Runs the 8-step attestation verification gate for a `*_commit` MCP tool.
+/// The approval gate of an ordinary classic envelope. A standard profile accepts
+/// the owner's recorded approval of exactly this envelope for this tool kind,
+/// profile and chain.
 ///
-/// Payments, claims, account creation and trustlines share this approval gate.
-/// The attestation binds the profile name and chain id. Call this gate
-/// **before** [`commit_envelope_and_verify_nonce`] per the commit-step ordering:
+/// The caller must run it before [`commit_envelope_and_verify_nonce`]. In the
+/// other order a refused approval would use up the nonce, and a nonce refusal
+/// would tell a caller how far its approval came.
 ///
-/// > decode arguments → validate addresses → probe endpoint → policy gate →
-/// > **attestation gate** → nonce HMAC+replay → sign+submit+persist
-///
-/// Calling nonce-verify before attestation would allow a timing oracle: a
-/// caller could observe whether it reached the nonce-expiry check,
-/// distinguishing `NotFound`/`Expired` entries from `HmacMismatch`.  The
-/// indistinguishability invariant requires all failure modes to collapse
-/// to the same wire error, which is only possible when the attestation gate
-/// runs first (before any nonce-consume side effect).
-///
-/// # Steps
-///
-/// 1. `approval_nonce` must be `Some`.
-/// 2. A submission receipt holding the nonce reports consumption before the store opens.
-/// 3. Approval store opens at `<approvals_dir>/<profile_name>.toml`.
-/// 4. Entry exists in the store.
-/// 5. Entry is not expired.
-/// 6. The kind matches the tool, and the envelope SHA-256 matches the stored hash.
-/// 7. The entry records an attestation that decodes and has version 4.
-/// 8. Attestation key loads from the keyring, and the recorded attestation
-///    verifies under it (HMAC-SHA256, constant-time).
-///
-/// This wrapper names no operation. Protected proof requires an operation
-/// and refuses here after the receipt check.
-/// Protected commits obtain their authority through [`protected_authority`].
+/// `Ok(None)` admits the call: policy allows it, or the approval verifies.
+/// Protected calls use [`protected_authority`] instead and refuse here.
 ///
 /// # Errors
 ///
-/// Live rejection and consumption markers retain their terminal error codes.
-/// A durable receipt holding the nonce also reports `policy.approval_consumed`.
-/// For ordinary approvals, nonce-marker tools (`stellar_sep43_sign_transaction`,
-/// `stellar_x402_create_payment`, `stellar_x402_authenticated_payment`)
-/// propagate `approval.spent_record_unavailable` when the protected spent
-/// record cannot be used, or its lock is unavailable without a matching nonce
-/// marker. A matching marker reports consumption even while the lock is held.
-/// Other failures produce
-/// [`approval_required_indistinguishable`].
-/// Internal debug tracing identifies the refusal for operator forensics.
-///
-/// Returns `Ok(None)` for ordinary Allow or a verified ordinary approval.
-/// A supplied nonce must have no protected record.
+/// - `policy.approval_consumed` when a receipt, a tombstone or a spent marker
+///   shows the spend;
+/// - `policy.approval_rejected` for a live rejection;
+/// - `approval.entry_inconsistent` for a stored entry that contradicts itself;
+/// - `approval.spent_record_unavailable` when the spent record of the keyring
+///   cannot be used;
+/// - [`approval_required_indistinguishable`] for everything else, with the cause
+///   in the debug log.
 pub(super) async fn verify_attestation_gate(
     server: &WalletServer,
     dispatch_outcome: &DispatchOutcome,
@@ -4662,13 +4074,12 @@ pub(super) async fn verify_attestation_gate(
     .await
 }
 
-/// The gate of [`verify_attestation_gate`] for the subject of `expected`.
+/// [`verify_attestation_gate`] for the subject of `expected`.
 ///
-/// On a protected server, after the receipt check, [`protected_proof_gate`]
-/// decides the proof for the call's admitted `operation`, and the approval
-/// inbox grants nothing. An operation always requires durable proof. `intent` names
-/// the canonical intent and the decision a protected proof must consent to,
-/// for a commit of a canonical operation.
+/// On a protected profile, or with an `operation`, only the durable record of
+/// the approval counts, and [`protected_proof_gate`] decides it. The approval
+/// inbox grants nothing there. `intent` is the intent and the decision that such
+/// a proof must consent to.
 #[allow(
     clippy::too_many_arguments,
     reason = "each input is one fact of the presented proof"
@@ -4692,11 +4103,11 @@ pub(super) async fn verify_attestation_subject_gate(
         DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
     };
 
-    // Only the durable proof path supplies an operation. A later standard
-    // profile cannot turn that operation into an ordinary approval.
+    // Only the durable route names an operation, so an operation needs a durable
+    // approval also after the profile was switched to standard.
     let protected = server.protected() || operation.is_some();
-    // Every durable approval has protected provenance. Ordinary callers
-    // can still present its nonce after a profile change, without an ID.
+    // A nonce with a durable record is never an ordinary approval, also when the
+    // caller presents it without the operation.
     let ordinary = |nonce| {
         matches!(
             stellar_agent_network::policy_state::ApprovalStatus::new(
@@ -4714,7 +4125,6 @@ pub(super) async fn verify_attestation_subject_gate(
 
     let profile_name = server.profile_name_for_approval();
 
-    // 1. The call must name an approval.
     let Some(approval_nonce_str) = approval_nonce else {
         tracing::debug!(tool = tool_name, "approval_nonce absent");
         return Err(approval_required_indistinguishable(
@@ -4723,13 +4133,10 @@ pub(super) async fn verify_attestation_subject_gate(
         ));
     };
 
-    // 2. A receipt that holds the nonce proves the approval was spent, also while
-    // its tombstone is owed, unless its attempt ended in a checked
-    // non-inclusion of the admitted operation and that operation is
-    // canonical. A checked non-inclusion of an admitted envelope operation
-    // still proves the spend. It is read before the mutable
-    // approval store, so a locked store or an expired entry cannot hide the
-    // spend.
+    // A receipt with this nonce proves the spend. It is read before the approval
+    // store, so that a locked store or an expired entry cannot hide the spend. The
+    // lineage exempts a canonical operation whose earlier attempt provably did
+    // not land. A missing receipt file holds no spend.
     let lineage = stellar_agent_network::policy_state::ApprovalLineage::new(
         &server.window_store,
         server.security_profile(),
@@ -4747,9 +4154,7 @@ pub(super) async fn verify_attestation_subject_gate(
             | "stellar_x402_authenticated_payment"
     );
 
-    // A protected approval verifies only against its durable record.
     if protected {
-        // An unreadable receipt store refuses before durable verification.
         receipt_hold
             .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
         return protected_proof_gate(
@@ -4779,7 +4184,6 @@ pub(super) async fn verify_attestation_subject_gate(
         })
         .transpose()?;
 
-    // 3. Open store and look up entry.
     let approvals_dir = server.resolve_approval_dir().map_err(|e| {
         tracing::debug!(tool = tool_name, "approval dir resolution failed");
         tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
@@ -4793,8 +4197,8 @@ pub(super) async fn verify_attestation_subject_gate(
             approval_required_indistinguishable(&profile_name, SENDS_NONCE)
         })?;
 
-    // 4. Entry must exist. A nonce that names no entry is refused input, so
-    // the event carries the tool only.
+    // The event leaves out a nonce that names no entry, because it is unchecked
+    // input.
     store
         .check_payment_recovery(approval_nonce_str)
         .map_err(|error| {
@@ -4813,7 +4217,6 @@ pub(super) async fn verify_attestation_subject_gate(
         }
     };
 
-    // 5. Confirm the approval's clock interval.
     if let Some(spent) = &spent {
         spent.check_expiry(entry.expires_at_unix_ms)?;
     }
@@ -4821,7 +4224,8 @@ pub(super) async fn verify_attestation_subject_gate(
         tracing::debug!(error = %e, tool = tool_name, "clock error for expiry check");
         approval_required_indistinguishable(&profile_name, SENDS_NONCE)
     })?;
-    // The governing rule's lifetime bounds the entry as well as the stored expiry.
+    // The rule that governs now bounds the entry too, so a shorter lifetime in a
+    // new policy applies to an approval that is already recorded.
     let rule_expires_at_unix_ms = entry
         .created_at_unix_ms
         .saturating_add(dispatch_outcome.governing_ttl_ms());
@@ -4840,9 +4244,6 @@ pub(super) async fn verify_attestation_subject_gate(
         ));
     }
 
-    // 5b. A live rejection tombstone maps to a distinct wire code so the agent
-    //     learns the operator declined, rather than retrying indefinitely
-    //     under the generic policy.approval_required code.
     if matches!(
         entry.kind,
         stellar_agent_core::approval::ApprovalKind::Rejected { .. }
@@ -4855,10 +4256,8 @@ pub(super) async fn verify_attestation_subject_gate(
         return Err(approval_rejected_error());
     }
 
-    // 5c. A consumption tombstone refuses before any attestation check: the
-    //     entry retains the attestation blob it was committed under, so an
-    //     attestation check would pass and admit a second commit on an
-    //     approval that has already been spent.
+    // A spent entry keeps its attestation, which would verify again. The spend
+    // must therefore refuse before the attestation check.
     if matches!(
         entry.kind,
         stellar_agent_core::approval::ApprovalKind::Consumed { .. }
@@ -4871,9 +4270,8 @@ pub(super) async fn verify_attestation_subject_gate(
         return Err(approval_consumed_error());
     }
 
-    // 5d. The stored destination of a classic payment must be a canonical G
-    //     or M address, that of a contract payment a C address, before the
-    //     entry admits anything.
+    // The owner decided on the destination in the entry. A classic payment needs
+    // a canonical G or M address, and a contract payment a canonical C contract.
     if stellar_agent_core::approval::verify_stored_destination(&entry.kind).is_err() {
         tracing::debug!(
             nonce = %approval_nonce_str,
@@ -4883,10 +4281,9 @@ pub(super) async fn verify_attestation_subject_gate(
         return Err(approval_inconsistent_error());
     }
 
-    // An unreadable receipt still refuses before any approval can admit a send.
+    // An unreadable receipt store could hide a spend, so nothing is admitted.
     receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
 
-    // The tool accepts only its own approval kind and subject.
     let stored_sha256_hex = match &entry.kind {
         stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
             envelope_sha256_hex,
@@ -4960,11 +4357,10 @@ pub(super) async fn verify_attestation_subject_gate(
         ));
     }
 
-    // 6b. A payment or trustline payload can come from a SEP-43 sign-only
-    //     request whose spent marker is pruned, so its expiry must lie above
-    //     the protected clock floor. The check also refuses an approval that
-    //     was never spent when its expiry lies at or below the floor, and
-    //     refuses when the record cannot be read or parsed.
+    // The same envelope can come from a SEP-43 sign-only request that was spent
+    // and whose marker is pruned. Its expiry must therefore lie above the clock
+    // floor of the spent record. An unspent approval at or below the floor is
+    // refused too.
     if spent.is_none()
         && matches!(
             expected.kind,
@@ -4975,9 +4371,8 @@ pub(super) async fn verify_attestation_subject_gate(
         server.check_approval_floor(entry.expires_at_unix_ms)?;
     }
 
-    // 7. and 8. The entry must hold the owner's approval of this subject. The key
-    //    loads only for a recorded approval, so the time of a refusal does not
-    //    tell an undecided entry from an unknown one.
+    // The key loads only for a recorded approval. An undecided entry and an
+    // unknown one then both refuse without a wait for the attestation key.
     let verified = match RecordedAttestation::of(&entry) {
         Some(recorded) => {
             let key = load_attestation_key(&server.profile)
@@ -5011,8 +4406,8 @@ pub(super) async fn verify_attestation_subject_gate(
 
 /// The recorded approval of an entry that a standard commit accepts.
 ///
-/// Only version 4 counts. Retained protected consent cannot become an
-/// HMAC-only approval after a protection switch.
+/// Only version 4 counts. A consent that a protected profile recorded cannot
+/// become an approval without presence after a switch to standard.
 pub(super) struct RecordedAttestation<'a> {
     entry: &'a stellar_agent_core::approval::PendingApproval,
     scope: stellar_agent_core::approval::AttestationScope<'a>,
@@ -5020,8 +4415,8 @@ pub(super) struct RecordedAttestation<'a> {
 }
 
 impl<'a> RecordedAttestation<'a> {
-    /// Reads the approval of `entry`. `None` for an undecided entry, for
-    /// another version and for a string that does not decode.
+    /// `None` for an undecided entry, another version, or a string that does not
+    /// decode.
     pub(super) fn of(entry: &'a stellar_agent_core::approval::PendingApproval) -> Option<Self> {
         let scope = entry.attestation_scope().filter(|scope| {
             matches!(
@@ -5036,8 +4431,7 @@ impl<'a> RecordedAttestation<'a> {
         })
     }
 
-    /// Whether the owner approved `subject` for this server's profile and
-    /// chain under `key`.
+    /// Whether the owner approved `subject` for this server's profile and chain.
     pub(super) fn verifies(
         &self,
         server: &WalletServer,
@@ -5059,25 +4453,25 @@ impl<'a> RecordedAttestation<'a> {
     }
 }
 
-/// Decides the protected proof of `nonce` for the call's admitted
-/// `operation` and returns its witness.
+/// Decides the protected approval `nonce` for the admitted `operation`, and
+/// returns its witness.
 ///
-/// [`durable_proof_witness`] verifies the attestation of the approval's
-/// durable record. The witness then passes the consent delivery
-/// checks of its kind: a kind whose capability does not enforce delivery
-/// passes at once; an enforced kind drains the audit outbox and requires
-/// strict direct anchoring or the exact Delivered evidence, then the consent
-/// window at the evidence floor.
+/// [`durable_proof_witness`] verifies the owner's consent. For the kinds that
+/// enforce delivery,
+/// [`require_consent_delivery`](stellar_agent_network::operation_entry::require_consent_delivery)
+/// then demands the evidence that this consent's audit row was delivered, and
+/// checks the consent window again at the later of the current time and the
+/// evidence floor. No approved action of these kinds runs without a record of
+/// its consent.
 ///
 /// # Errors
 ///
-/// A revoked approval renders the redacted `approval.revoked` envelope, and
-/// a proof of another operation `policy.approval_consumed`. A live rejection
-/// in the approval inbox renders `policy.approval_rejected` for a nonce without
-/// a durable record and for a record that waits for its consent, as the
-/// approval status does; that read never admits. An undelivered queued consent
-/// renders `approval.consent_undelivered`. Every other refusal is
-/// [`approval_required_indistinguishable`].
+/// - `approval.revoked` for a revoked approval;
+/// - `policy.approval_consumed` for the approval of another operation;
+/// - `policy.approval_rejected` for a live rejection in the inbox. That read
+///   never admits;
+/// - `approval.consent_undelivered` for a consent row without proof of delivery;
+/// - [`approval_required_indistinguishable`] for everything else.
 async fn protected_proof_gate(
     server: &WalletServer,
     expected: &stellar_agent_core::approval::witness::ApprovalExpectation,
@@ -5091,14 +4485,12 @@ async fn protected_proof_gate(
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, rmcp::model::CallToolResult> {
     let profile_name = server.profile_name_for_approval();
     // The proof loads the key itself. This load only moves a keyring prompt
-    // before the check of the current policy, so that no prompt lies between
-    // that check and the use of the proof. The loader logs why a key is
-    // unavailable; the refusal names no cause.
+    // before the check of the current policy, so that no prompt lies between that
+    // check and the use of the proof.
     let _key = load_attestation_key(server.security_profile())
         .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
-    // The startup policy must still verify as the current one before the
-    // witness, which loads the current policy again and requires it to be
-    // this one.
+    // The startup policy must still be the current one. The witness loads the
+    // current policy again and requires it to be this one.
     let Some(policy) = server.current_protected_policy() else {
         tracing::debug!(
             tool = tool_name,
@@ -5169,29 +4561,24 @@ async fn protected_proof_gate(
     Ok(witness)
 }
 
-/// Verifies the consent in the authenticated durable record of `nonce` and
-/// binds it to the call's admitted `operation`. The approval inbox is not
-/// read.
+/// Verifies the owner's consent in the durable record of `nonce` for the
+/// admitted `operation`. The approval inbox is not read.
 ///
-/// The decision time is the protected authorization clock the resolver and the
-/// mint read, raised to the consent evidence floor when the record's kind
-/// enforces delivery. The record's operation
-/// must be `operation`; a consumed record of that operation still verifies
-/// here, and the mint decides its reuse.
+/// With `intent`, the record must hold the consent to that intent under that
+/// decision; `expected` is then not checked. A consumed record of the same
+/// operation still verifies, and the mint decides its reuse.
+///
+/// The consent window is measured at the wall clock, raised to the time of the
+/// consent evidence for a kind that enforces delivery. No later watermark is
+/// stored, so a clock set back can revive an expired consent.
 ///
 /// # Errors
 ///
 /// The refusals of
-/// [`verify_durable_approval`](stellar_agent_core::approval::witness::verify_durable_approval),
-/// in its order. `approval.binding_mismatch` for a call without an admitted
-/// operation and `approval.consumed` for a verified proof of another
-/// operation. A store, clock or evidence floor failure refuses with its own
-/// wallet error.
-///
-/// With `intent`, the record must hold the consent to that canonical intent
-/// under the given decision, which
-/// [`verify_durable_intent_approval`](stellar_agent_core::approval::witness::verify_durable_intent_approval)
-/// checks in place of `expected`.
+/// [`verify_durable_approval`](stellar_agent_core::approval::witness::verify_durable_approval)
+/// and
+/// [`verify_durable_intent_approval`](stellar_agent_core::approval::witness::verify_durable_intent_approval),
+/// and the store, clock and evidence failures with their own errors.
 pub(crate) fn durable_proof_witness(
     server: &WalletServer,
     nonce: &str,
@@ -5246,9 +4633,9 @@ pub(crate) fn durable_proof_witness(
     }
 }
 
-/// The `policy.approval_rejected` refusal when the approval inbox holds a
-/// live rejection of `nonce`. A missing, locked or unreadable inbox gives
-/// `None`.
+/// The `policy.approval_rejected` refusal of a live rejection in the approval
+/// inbox. An inbox that cannot be read gives `None`, and the caller must then
+/// refuse on its own.
 fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::CallToolResult> {
     let path = server
         .resolve_approval_dir()
@@ -5260,7 +4647,8 @@ fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::Cal
 }
 
 impl WalletServer {
-    /// The classic per-operation fee cap of the verified policy's protection metadata.
+    /// The fee cap per classic operation that the owner signed; `None` without
+    /// verified protections.
     pub(super) fn signed_classic_fee_cap(&self) -> Option<u32> {
         self.verified_policy
             .as_ref()
@@ -5279,8 +4667,8 @@ impl WalletServer {
             .map_err(|_| stellar_agent_core::error::NetworkError::ProtectedWriteRefused)
     }
 
-    /// The cross-check thresholds of the profile and the verified
-    /// protected policy.
+    /// The cross-check thresholds of `profile` together with the ones that the
+    /// owner signed.
     pub(super) fn protected_thresholds<'a>(
         &'a self,
         profile: &'a stellar_agent_core::profile::Profile,
@@ -5353,10 +4741,6 @@ impl WalletServer {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod payment_interval_tests {

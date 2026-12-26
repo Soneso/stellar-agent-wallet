@@ -1,15 +1,11 @@
 //! The lookup of a canonical classic operation and the check of a toolset
-//! candidate. The payment workflow of `stellar-agent-network` commits them.
+//! candidate.
 //!
-//! A canonical preparation stores the lasting intent under its business id.
-//! The commit looks the id up, rebuilds the envelope from the stored intent
-//! with a fresh sequence, deadline and oracle witness at the prepared
-//! envelope's fee per operation, and signs under the authority of the stored
-//! record: its approval record or a fresh policy decision. The deadline is
-//! the earlier of 120 seconds after the rebuild and the last whole second
-//! strictly before the authority's end, which for a successor is also
-//! bounded by the record's execution end. A commit needs no process nonce and
-//! can continue after a restart.
+//! A canonical preparation stores its lasting intent under the business id.
+//! The commit rebuilds the envelope from that intent, so a direct commit
+//! needs no process nonce and can continue after a restart.
+//! [`build_canonical_provisional`](stellar_agent_network::operation_entry::build_canonical_provisional)
+//! sets the new envelope's sequence and deadline.
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::approval::ClassicIntent;
@@ -19,19 +15,21 @@ use stellar_agent_network::policy_state::{BusinessId, OperationHandle};
 use crate::server::{ClassicWriteGuard, WalletServer};
 use crate::tools::common::ledger_err_result;
 
-/// A canonical operation a commit continues, with its validated stored intent.
+/// A canonical operation a commit continues.
 #[derive(Debug)]
 pub(super) struct CanonicalTarget {
-    /// The business id the commit named, which the result echoes.
+    /// Echoed in the commit's result.
     pub(super) business_id: BusinessId,
-    /// The operation the commit begins its next attempt for.
     pub(super) handle: OperationHandle,
-    /// The stored intent the envelope is rebuilt from.
+    /// Validated under the current policy; the new envelope is built from it.
     pub(super) intent: ClassicIntent,
 }
 
-/// Checks the clipped toolset candidate before any lease or nonce use.
-/// A contract payment is compared with the `retained` envelope of its record.
+/// Refuses a toolset's envelope that differs from the stored intent.
+///
+/// Run it before the grant lease and the nonce, so a refusal spends neither.
+/// A contract payment is also compared with the `retained` envelope of its
+/// record.
 pub(super) fn check_toolset_candidate(
     envelope: &str,
     intent: &ClassicIntent,
@@ -70,15 +68,18 @@ pub(super) fn check_toolset_candidate(
 }
 
 impl WalletServer {
-    /// The primary client, once its endpoint proved to serve the profile's
-    /// network, and the canonical operation a commit under `business_id`
-    /// continues: [`WalletServer::canonical_commit_target`] after the probe,
-    /// as the envelope route looks its record up after the probe.
+    /// The primary client, the operation a commit under `business_id`
+    /// continues, and the deadline of the commit's first account read.
+    ///
+    /// The endpoint proves its network before the record is looked up. The
+    /// readiness check follows the lookup, so a retained operation replays
+    /// while the endpoint is not ready.
     ///
     /// # Errors
     ///
-    /// The call's whole answer: the client and probe refusals, and the
-    /// lookup's.
+    /// The call's whole answer: a refusal of the client, the probe or the
+    /// readiness check, or that of [`WalletServer::canonical_commit_target`],
+    /// which is a replayed result for an operation that is already done.
     pub(super) async fn canonical_entry(
         &self,
         guard: &ClassicWriteGuard<'_>,
@@ -113,8 +114,6 @@ impl WalletServer {
                 matches,
             )
             .map_err(Ok)?;
-        // Enforce primary operational readiness after replay lookup and before
-        // any execution account or ancillary reads on this commit.
         if let Err(error) =
             stellar_agent_network::operational::operational_check(&client, deadline).await
         {

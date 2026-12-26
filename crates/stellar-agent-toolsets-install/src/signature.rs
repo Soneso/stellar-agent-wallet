@@ -1,43 +1,4 @@
-//! Publisher signature verification for toolset packages.
-//!
-//! ## Canonical signed payload layout
-//!
-//! ```text
-//! DOMAIN_TAG              (28 bytes: b"stellar-agent-toolset-sig:v1")
-//! || u32_be(len(package)) || package_bytes
-//! || u32_be(len(version)) || version_bytes
-//! || u32_be(len(shasum))  || shasum_bytes   (64 ASCII hex chars)
-//! ```
-//!
-//! This layout is CONSTRUCTED by the verifier from a fixed compile-time
-//! constant plus the identity tuple; it is NEVER PARSED.  The tag is a fixed
-//! constant of the preimage, so a signature over any other tag does not verify.
-//!
-//! The `shasum` in the preimage is the LOCALLY-RECOMPUTED SHA-256 from
-//! `crate::hash`, not a caller-supplied value; this closes the substitution
-//! attack where a crafted package has a valid signature but a mismatched hash.
-//!
-//! Length-prefixing the three fields makes the concatenation injective on the
-//! 3-tuple.
-//!
-//! ## Algorithm
-//!
-//! ed25519 (`ed25519-dalek 3.0.0`, `verify_strict`).  `verify_strict` is
-//! mandatory: it rejects small-order / malleable signatures.
-//!
-//! ## Trust set
-//!
-//! The trust set is a local file of G-strkeys (one per line, `#`-prefixed
-//! comment lines and blank lines skipped).  Parsing is ALL-OR-NOTHING:
-//! any malformed or duplicate entry rejects the whole file.  An absent /
-//! empty trust set → `TrustSetEmpty` (fail-closed).
-//!
-//! ## Test vector
-//!
-//! The canonical payload byte layout is locked by
-//! `tests/vectors/toolset-sig-v1.json` (full preimage + signature under a
-//! fixed ephemeral test key).  That file is the machine-verifiable source
-//! of truth for the layout specified above.
+//! Publisher signatures of toolset packages, and the trust-set file format.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -50,41 +11,20 @@ use crate::{
     MAX_TRUST_SET_BYTES, MAX_TRUST_SET_ENTRIES, PUBLISHER_TRUST_SET_FILE_NAME, ToolsetInstallError,
 };
 
-/// Domain tag for the toolset-package signature preimage (exact 28-byte constant).
-///
-/// This constant is the canonical layout source for the preimage specification.
-/// It is referenced by the test vector at `tests/vectors/toolset-sig-v1.json`.
-/// The verifier builds the preimage from scratch with this constant; nothing
-/// is parsed from the input.
-///
-/// ## Byte layout
-///
-/// ```text
-/// DOMAIN_TAG  b"stellar-agent-toolset-sig:v1"  28 bytes
-/// ```
+/// Domain tag that starts the publisher signature preimage.
 pub const DOMAIN_TAG: &[u8] = b"stellar-agent-toolset-sig:v1";
 
-/// Builds the canonical signed preimage for the given identity tuple.
+/// Builds the bytes that a publisher signs.
 ///
-/// This function is `pub` so integration tests can verify the canonical byte
-/// layout against `tests/vectors/toolset-sig-v1.json`.
-///
-/// # Panics
-///
-/// Does not panic for any valid input.  All field lengths are bounded well
-/// below `u32::MAX` by the upstream validation checks in
-/// [`crate::install_toolset`] before this function is called.
-///
-/// Layout (length-prefixed, domain-separated):
 /// ```text
-/// DOMAIN_TAG (28 bytes)
-/// || u32_be(len(package)) || package_bytes
-/// || u32_be(len(version)) || version_bytes
-/// || u32_be(len(shasum))  || shasum_bytes  (hex-encoded SHA-256, 64 chars)
+/// DOMAIN_TAG
+/// || u32_be(len(package))    || package
+/// || u32_be(len(version))    || version
+/// || u32_be(len(shasum_hex)) || shasum_hex
 /// ```
 ///
-/// `shasum` MUST be the locally-recomputed hex digest from `crate::hash`,
-/// not a caller-supplied string.
+/// The length prefixes keep two different inputs from giving the same bytes. The
+/// layout is fixed by `tests/vectors/toolset-sig-v1.json`.
 pub fn build_preimage(package: &str, version: &str, shasum_hex: &str) -> Vec<u8> {
     let mut preimage = DOMAIN_TAG.to_vec();
     for field in [package, version, shasum_hex] {
@@ -93,12 +33,11 @@ pub fn build_preimage(package: &str, version: &str, shasum_hex: &str) -> Vec<u8>
     preimage
 }
 
-/// Appends `u32_be(len(field)) || field` to `preimage`.
+/// Appends a field behind its length as a big-endian `u32`.
 ///
-/// The package name and the version are validated to at most 64 bytes, the
-/// shasum is 64 hex chars, and the capability tokens come from a fixed
-/// taxonomy, so every field the preimage builders pass is far below
-/// `u32::MAX` and the cast cannot truncate.
+/// The cast does not truncate for the fields of an install: name, version and
+/// shasum are checked to be at most 64 bytes, and capability tokens come from a
+/// fixed list.
 pub(crate) fn push_len_prefixed(preimage: &mut Vec<u8>, field: &[u8]) {
     #[allow(clippy::cast_possible_truncation)]
     let len = field.len() as u32;
@@ -106,19 +45,16 @@ pub(crate) fn push_len_prefixed(preimage: &mut Vec<u8>, field: &[u8]) {
     preimage.extend_from_slice(field);
 }
 
-/// Verifies the ed25519 signature over the canonical preimage built from
-/// `(package, version, shasum_hex)` using `publisher_pubkey_bytes`.
+/// Verifies a publisher signature over the package identity.
 ///
-/// `shasum_hex` MUST be the locally-recomputed hex digest (lowercase, 64
-/// ASCII chars) from `crate::hash`.
-///
-/// Uses `ed25519_dalek::VerifyingKey::verify_strict` (cofactor-checked,
-/// no small-subgroup / malleable acceptance).
+/// `shasum_hex` must be a hash that the caller has compared with the package
+/// bytes. Otherwise a valid signature says nothing about those bytes. The caller
+/// must also check that the key is trusted.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::SignatureInvalid`]: signature fails `verify_strict`,
-///   or `publisher_pubkey_bytes` is not a valid compressed ed25519 point.
+/// - [`ToolsetInstallError::SignatureInvalid`]: the key is not a valid ed25519
+///   key, or the signature does not verify.
 pub fn verify_signature(
     package: &str,
     version: &str,
@@ -132,23 +68,13 @@ pub fn verify_signature(
     let preimage = build_preimage(package, version, shasum_hex);
     let sig = Signature::from_bytes(signature_bytes);
 
-    // verify_strict rejects small-order / malleable signatures.
+    // `verify_strict` also refuses small-order keys, under which one signature
+    // can verify for many messages.
     key.verify_strict(&preimage, &sig)
         .map_err(|_| ToolsetInstallError::SignatureInvalid)
 }
 
-/// Shared file-read prelude for all trust-set loaders.
-///
-/// Reads the regular file at `path`, which the operator may give as a link,
-/// up to `MAX_TRUST_SET_BYTES`, and parses the content.  `role` names whose
-/// keys the file holds and `file` its default name; both appear only in
-/// errors and never select a file.  Used by both [`load_trust_set`] and
-/// `attestation::load_auditor_trust_set` so the size-cap and absent-file logic
-/// lives in one place.
-///
-/// # Errors
-///
-/// Same contract as [`load_trust_set`].
+/// `file` is the default name that the error for an empty trust set shows.
 pub(crate) fn load_trust_set_file(
     path: &Path,
     role: &'static str,
@@ -160,7 +86,6 @@ pub(crate) fn load_trust_set_file(
     let bytes = match read_regular_file(path, FinalLink::Follow, MAX_TRUST_SET_BYTES as u64) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(malformed("exceeds size cap")),
-        // Absent file → TrustSetEmpty (fail-closed).
         Err(RegularFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ToolsetInstallError::TrustSetEmpty { role, file });
         }
@@ -171,28 +96,19 @@ pub(crate) fn load_trust_set_file(
     parse_trust_set_content(content, role, file)
 }
 
-/// Loads and parses the publisher trust-set file at `path`.
+/// Loads the publisher trust set.
 ///
-/// Returns a `BTreeSet<[u8; 32]>` (raw ed25519 public key bytes, decoded
-/// from G-strkeys) on success.
-///
-/// ## Parse contract (ALL-OR-NOTHING)
-///
-/// - File size is capped at `MAX_TRUST_SET_BYTES` before reading.
-/// - Entry count is capped at `MAX_TRUST_SET_ENTRIES`.
-/// - Each non-blank, non-comment line must be a valid Stellar `G...` strkey
-///   encoding an ed25519 public key.
-/// - Duplicate keys (same 32 raw bytes, regardless of encoding) → error.
-/// - Any malformed entry → `TrustSetMalformed` (whole file rejected).
-/// - Absent or empty file → `TrustSetEmpty` (fail-closed).
+/// The file has one `G...` key per line. Blank lines and lines that start with
+/// `#` are skipped. One bad entry refuses the whole file, so that a typo cannot
+/// silently drop a key.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: trust-set file is no regular file, or cannot be
+/// - [`ToolsetInstallError::Io`]: the file is not a regular file, or cannot be
 ///   opened or read.
-/// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
-/// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or
-///   duplicate.
+/// - [`ToolsetInstallError::TrustSetEmpty`]: the file is absent or has no key.
+/// - [`ToolsetInstallError::TrustSetMalformed`]: the file is too large, is not
+///   UTF-8, has too many keys, or has a malformed or repeated key.
 pub fn load_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     load_trust_set_file(path, "publisher", PUBLISHER_TRUST_SET_FILE_NAME)
 }
@@ -208,19 +124,16 @@ fn parse_trust_set_content(
         let n = index + 1;
         let line = raw_line.trim();
 
-        // Skip blank lines and comment lines.
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
 
-        // Entry count cap.
         if keys.len() >= MAX_TRUST_SET_ENTRIES {
             return Err(ToolsetInstallError::TrustSetMalformed {
                 detail: format!("trust-set exceeds {MAX_TRUST_SET_ENTRIES}-entry cap"),
             });
         }
 
-        // Reject non-G-strkey inputs immediately (no panic on decode).
         let pubkey = StrPublicKey::from_string(line).map_err(|_| {
             ToolsetInstallError::TrustSetMalformed {
                 detail: format!("{role} trust set line {n}: not a G-strkey"),
@@ -229,8 +142,6 @@ fn parse_trust_set_content(
 
         let raw_bytes: [u8; 32] = pubkey.0;
 
-        // Duplicate detection (canonical/non-canonical encodings of the same
-        // 32 bytes are caught because we compare raw bytes, not the strkey string).
         if keys.contains(&raw_bytes) {
             return Err(ToolsetInstallError::TrustSetMalformed {
                 detail: format!("{role} trust set line {n}: duplicate key"),
@@ -247,13 +158,6 @@ fn parse_trust_set_content(
     Ok(keys)
 }
 
-/// Checks that `signer_pubkey_bytes` is present in `trust_set`.
-///
-/// Returns the redacted signer key string on error (for `UntrustedPublisher`).
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::UntrustedPublisher`]: key not in trust set.
 pub(super) fn check_signer_trusted(
     signer_pubkey_bytes: &[u8; 32],
     trust_set: &BTreeSet<[u8; 32]>,

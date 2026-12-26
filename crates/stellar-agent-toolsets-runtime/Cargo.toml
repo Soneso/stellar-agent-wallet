@@ -30,12 +30,11 @@ stellar-agent-toolsets = { path = "../stellar-agent-toolsets", features = ["test
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 serde_json                 = { workspace = true }
 stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
-# Builds the fixture pin key.
 zeroize                    = { workspace = true }
 
 [features]
-# Exposes test helpers for integration tests in sibling crates.
-# Must NOT be enabled in production builds.
+# Exposes test helpers to cross-crate tests. Must not be enabled in production
+# builds.
 test-helpers = []
 
 [lints]

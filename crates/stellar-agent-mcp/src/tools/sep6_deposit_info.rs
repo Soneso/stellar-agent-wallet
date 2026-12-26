@@ -1,23 +1,8 @@
-//! `stellar_sep6_deposit_info` MCP tool: SEP-6 anchor capability discovery.
+//! `stellar_sep6_deposit_info` MCP tool: reads what a SEP-6 anchor offers.
 //!
-//! Calls ONLY `GET {transfer_server}/info` (the public, non-authenticated SEP-6
-//! discovery endpoint).  Returns the decoded anchor capabilities including the
-//! `authentication_required` flag per asset, and `warnings` when the network of
-//! the anchor could not be checked. An anchor that declares another network than
-//! the profile's is refused before `GET /info`.
-//!
-//! The transfer-server resolution is shared with `stellar_sep24_interactive_url`.
-//!
-//! # Positive capability bound
-//!
-//! This tool NEVER calls `/deposit`, `/withdraw`, `/deposit-exchange`,
-//! `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
-//! It NEVER transmits any KYC field.  The bound is structural; the
-//! `stellar-agent-anchor/src/sep6.rs` module docs describe it.
-//!
-//! # SEP-6 reference
-//!
-//! `sep-0006.md:1241-1248`.
+//! Of the anchor's transfer server the tool calls the public `/info` endpoint
+//! only, never one that starts a transfer or takes KYC data. The `sep6` module
+//! of `stellar-agent-anchor` offers no other request.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -45,17 +30,10 @@ use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::business_error_result;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep6_deposit_info` MCP tool.
 ///
-/// # POSITIVE CAPABILITY BOUND
-///
-/// This tool arg struct intentionally has NO KYC field.  Adding any SEP-9
-/// KYC field (`email_address`, `first_name`, `dest`, etc.) is FORBIDDEN
-/// without a dedicated security re-review.
+/// It has no SEP-9 KYC field. A new one needs a security review first, because
+/// the tool would then send personal data to an anchor.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep6DepositInfoArgs {
@@ -80,14 +58,7 @@ struct Sep6DepositInfoArgs {
     lang: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// SEP-6 anchor capability discovery tool.
-///
-/// Implements `stellar_sep6_deposit_info`.  Calls ONLY `GET /info`; NEVER
-/// initiates a deposit/withdraw or transmits KYC data.
+/// Router of the `stellar_sep6_deposit_info` tool.
 #[mcp_tool_router]
 #[tool_router(router = sep6_deposit_info_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -130,7 +101,7 @@ impl WalletServer {
             "has_anchor_domain": args.anchor_domain.is_some(),
             "has_transfer_server": args.transfer_server.is_some(),
         });
-        // Non-signing tool: RequireApproval produces no signing material; proceed.
+        // The tool signs nothing, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep6_deposit_info", &args_value, &args.chain_id)
             .await
@@ -180,10 +151,6 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// The transfer-server input of a call that passed [`check_transfer_server`].
 pub(super) enum TransferServerInput<'a> {
@@ -332,15 +299,12 @@ fn network_not_checked(reason: &str, chain: Caip2) -> String {
     )
 }
 
-/// The location of the stellar.toml of `domain`, for a refusal.
 fn stellar_toml_location(domain: &str) -> String {
     format!("{domain}/.well-known/stellar.toml")
 }
 
-/// Builds the JSON output for the SEP-6 /info response.
-///
-/// Surfaces `authentication_required` prominently. `warnings` is always an
-/// array, empty when the anchor declares the chain of the call.
+/// The success payload. `warnings` is always an array, empty when the anchor
+/// declares the chain of the call.
 fn build_sep6_output(info: &Sep6Info, warnings: &[String]) -> serde_json::Value {
     json!({
         "deposit": serialize_asset_map(&info.deposit),
@@ -358,8 +322,7 @@ fn build_sep6_output(info: &Sep6Info, warnings: &[String]) -> serde_json::Value 
     })
 }
 
-/// Renders a deposit or withdraw asset map of the /info response, one object
-/// of six fields per asset code.
+/// Renders the deposit or withdraw assets of an `/info` response by asset code.
 fn serialize_asset_map(
     assets: &HashMap<String, AssetInfo>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -381,22 +344,17 @@ fn serialize_asset_map(
         .collect()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error mapping shared with sep24_interactive_url
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Renders an [`AnchorError`] as a business refusal: a bad domain, an
-/// unreachable anchor or a malformed answer is no JSON-RPC protocol fault.
+/// Renders an [`AnchorError`] as a tool error, because a bad domain, an
+/// unreachable anchor or a malformed answer is no fault of the protocol.
 pub(super) fn anchor_refusal(error: &AnchorError) -> CallToolResult {
     let (code, detail) = anchor_error_to_wire(error);
     business_error_result(code, detail)
 }
 
-/// Maps `AnchorError` to a wire-safe (dotted code, detail) pair.
+/// Maps an [`AnchorError`] to an `anchor.*` code and a detail for the caller.
 ///
-/// The code is in the `anchor.*` namespace, matching the dotted wire-code
-/// taxonomy every other normalised tool uses. URLs are redacted to
-/// authority-only.
+/// A detail names the host of a URL only, because the path or query can carry
+/// a secret.
 fn anchor_error_to_wire(err: &AnchorError) -> (&'static str, String) {
     match err {
         AnchorError::InvalidAnchorDomain { detail } => ("anchor.invalid_domain", detail.clone()),
@@ -432,7 +390,6 @@ fn anchor_error_to_wire(err: &AnchorError) -> (&'static str, String) {
             ("anchor.sep24_invalid_interactive_url", err.to_string())
         }
         AnchorError::InvalidDirectUrl { detail } => ("anchor.invalid_direct_url", detail.clone()),
-        // Non-exhaustive: catch-all for future variants.
         _ => ("anchor.error", format!("{err}")),
     }
 }

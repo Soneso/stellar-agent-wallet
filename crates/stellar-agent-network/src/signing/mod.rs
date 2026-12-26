@@ -1,43 +1,11 @@
-//! Signing abstractions for the Stellar agent wallet.
+//! Signing with a software key, a Ledger, or a keyring entry.
 //!
-//! Exposes the [`Signer`] trait and its implementations in this crate:
-//! [`SoftwareSigningKey`] (ed25519 secret key held in a `secrecy::SecretBox` or
-//! a `LockedSeed` page transferred from a wallet), [`HardwareSigningKey`]
-//! (delegates to a connected Ledger device via
-//! `stellar_ledger::LedgerSigner<TransportNativeHID>`), and
-//! [`crate::keyring::KeyringSignHandle`]. Smart-account passkey signing lives
+//! [`Signer`] is the common trait of [`SoftwareSigningKey`], [`HardwareSigningKey`],
+//! and [`crate::keyring::KeyringSignHandle`]. Smart-account passkey signing lives
 //! in `stellar_agent_smart_account::webauthn::passkey_signer::PasskeySignHandle`.
 //!
-//! [`SigningKey`] is a public alias of [`SoftwareSigningKey`].
-//!
-//! # Trait boundary
-//!
-//! [`Signer`] is an `#[async_trait]` trait so signing call sites
-//! (`ClassicOpBuilder::build_and_sign`, `envelope_signing::attach_signature`,
-//! `envelope_signing::attach_signature_authorized`, and the other signing
-//! helpers) take `&dyn Signer` without exposing concrete key or transport
-//! types, and tests supply mock signers without HID dependencies. Submission
-//! takes an already signed envelope and no signer.
-//!
-//! # Secret-material discipline
-//!
-//! Raw secret bytes are accessible only via
-//! `SoftwareSigningKey::expose_secret_for_signing`. That method is
-//! `pub(in crate::signing)` and in production is called by
-//! `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key_sync`
-//! for `SeedHome::Boxed` only; locked homes use their in-page key directly.
-//!
-//! `HardwareSigningKey` never holds secret bytes; the device retains the key.
-//!
-//! # Typed payloads
-//!
-//! Every ed25519 method of [`Signer`] takes a payload type of the
-//! [`payload`] module, never raw bytes. The public raw constructors refuse
-//! mainnet. Authorized transaction and Soroban payload construction binds the
-//! checked chain of an authorization. `attach_signature_authorized` and
-//! [`AuthorizedSorobanAuthPayload::sign`] sign for testnet in both builds and
-//! for mainnet with `mainnet-write`. See the [`payload`]
-//! module for the domains and the compile-time contract.
+//! A signer takes a typed payload of the [`payload`] module, never raw bytes. That
+//! module describes the payload kinds and how mainnet is refused.
 
 pub mod envelope_signing;
 pub mod hardware;
@@ -60,85 +28,38 @@ pub use payload::{
 };
 pub use software::SoftwareSigningKey;
 
-/// Public alias of [`SoftwareSigningKey`].
+/// Shorter name of [`SoftwareSigningKey`].
 pub use software::SoftwareSigningKey as SigningKey;
 
 use async_trait::async_trait;
 use stellar_agent_core::error::WalletError;
 
-/// Abstraction over a signing operation that produces a 64-byte ed25519
-/// signature from a typed 32-byte payload.
+/// Signs typed payloads with one key.
 ///
-/// Implemented by [`SoftwareSigningKey`] (ed25519 key in memory) and
-/// [`HardwareSigningKey`] (Ledger device over HID).  Callers take
-/// `&(dyn Signer + Send + Sync)` or `impl Signer` so the concrete type is
-/// invisible at the call site.
+/// Each method takes the payload type of its domain, so a payload cannot reach the
+/// method of another domain. The methods have no defaults: each implementation
+/// states what it does for each domain.
 ///
-/// Each ed25519 method takes the payload type of its domain from the
-/// [`payload`] module. The types are distinct, so a payload of one domain
-/// cannot reach the method of another. Raw constructors refuse mainnet, and
-/// checked-chain constructors require a sealed authorization. Every method is
-/// required, so each implementation states what it does for each domain.
-///
-/// # Errors
-///
-/// Every implementation maps its errors into the [`WalletError`] taxonomy so
-/// callers have a uniform error type.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::signing::{MessagePayload, Signer, SoftwareSigningKey};
-///
-/// # async fn example() -> Result<(), stellar_agent_core::WalletError> {
-/// let key = SoftwareSigningKey::new_from_bytes([0u8; 32]);
-/// let payload = MessagePayload::sep53(b"hello");
-/// let sig = key.sign_message(&payload).await?;
-/// assert_eq!(sig.len(), 64);
-/// # Ok(()) }
-/// ```
+/// The keyring, software, and hardware signers check the key and the validity
+/// interval of an authorized payload. These checks are private to this crate, so
+/// another implementation has to pass the payload on to one of these signers.
 #[async_trait]
 pub trait Signer: Send + Sync {
-    /// Signs a SEP-23 transaction payload and returns a 64-byte ed25519
-    /// signature.
+    /// Signs a transaction payload.
     ///
-    /// # Payload contract
-    ///
-    /// `payload` is `SHA-256(network_id ‖ TransactionSignaturePayloadTaggedTransaction)`
-    /// of a V1 `Tx` or a `TxFeeBump`, built by
-    /// [`TxSigningPayload::for_envelope`] or [`TxSigningPayload::for_tagged`]
-    /// for a network other than mainnet, or by this crate's checked
-    /// transaction payload constructor under a checked transaction
-    /// authorization.
-    ///
-    /// The signing call sites:
-    ///
-    /// - `envelope_signing::attach_signature`: SEP-23 transaction envelope
-    ///   signing, reached from `ClassicOpBuilder::build_and_sign`,
-    ///   `ClassicOpBuilder::build_and_sign_multi`, and SEP-43
-    ///   `signTransaction` (`stellar_agent_sep43::signing::sign_classic_transaction`).
-    ///   Its checked sibling `envelope_signing::attach_signature_authorized`
-    ///   signs under a transaction authorization of either chain after the
-    ///   authorization's checks.
-    ///
-    /// A hardware signer in blind-signing mode signs the 32 bytes it receives;
-    /// the payload type is what ties them to a transaction. The keyring,
-    /// software, and hardware signers refuse an authorized payload bound to
-    /// another signer key with `network.protected_authorization_refused`.
+    /// A hardware signer signs the 32 bytes it receives; only the payload type ties
+    /// them to a transaction.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`][]: the user refused on a hardware device
-    ///   (`HardwareUserRefused`).
-    /// - [`WalletError::WalletState`][]: device not found, wrong app, timeout,
-    ///   or blind signing disabled.
-    /// - [`WalletError::Network`][]: an authorized payload is bound to another
-    ///   signer key or outside its validity interval
-    ///   (`network.protected_authorization_refused`).
-    /// - [`WalletError::Protocol`][]: XDR or decoding failure in the signing
-    ///   payload construction path.
-    /// - [`WalletError::Internal`][]: BIP-32 path encoding failure or other
-    ///   unexpected state.
+    /// - [`WalletError::Network`] with `network.protected_authorization_refused` when
+    ///   an authorized payload names another key or is outside its validity interval.
+    /// - [`WalletError::Auth`] when the user refuses on the device, the key store fails, or
+    ///   the keyring holds no usable seed or the seed of another account.
+    /// - [`WalletError::WalletState`] when the device cannot be used.
+    /// - [`WalletError::Protocol`] or [`WalletError::Internal`] when the device
+    ///   library fails, the device answers with malformed data, or a task does not finish.
+    /// - The clock's error for an authorized payload.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError>;
 
     /// Signs a smart-account auth digest, returning the 64-byte ed25519
@@ -157,7 +78,9 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Same variants as [`Signer::sign_tx_payload`].
+    /// The device and keyring errors of [`Signer::sign_tx_payload`]. A digest carries no
+    /// authorization, so no validity interval is checked. A signer without an ed25519 key
+    /// returns `AuthError::SignerKindMismatch`.
     async fn sign_auth_digest(
         &self,
         digest: &SmartAccountAuthDigest,
@@ -216,29 +139,17 @@ pub trait Signer: Send + Sync {
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError>;
 
-    /// Signs a SEP-53 message digest, returning the 64-byte ed25519
-    /// signature.
+    /// Signs a SEP-53 message digest.
     ///
-    /// # Payload contract
-    ///
-    /// `payload` is `SHA-256("Stellar Signed Message:\n" ‖ message)`, built by
-    /// [`MessagePayload::sep53`]. The digest carries no network; the callers
-    /// refuse a mainnet profile before they build it.
-    ///
-    /// No signer refuses mainnet here. The mainnet refusal rests on each tool
-    /// entry: `stellar_sep43_sign_message` and `stellar_sep53_sign_message`
-    /// refuse a mainnet profile before key access, so a new message-signing
-    /// caller needs its own refusal.
-    ///
-    /// The signing call sites are `stellar_agent_sep53::sign_message` and
-    /// SEP-43 `signMessage` (`stellar_agent_sep43::signing::sign_message_bytes`),
-    /// which sign the same digest.
+    /// The digest carries no network, so no signer can refuse mainnet here. A caller has to
+    /// refuse a mainnet profile before it accesses a key or builds the payload.
+    /// `stellar_agent_sep53::sign_message` and
+    /// `stellar_agent_sep43::signing::sign_message_bytes` refuse the mainnet passphrase.
     ///
     /// # Errors
     ///
-    /// Same variants as [`Signer::sign_tx_payload`]; a signer that does not
-    /// sign messages returns [`WalletError::Auth`] wrapping
-    /// `AuthError::SignerKindMismatch`.
+    /// The device and keyring errors of [`Signer::sign_tx_payload`]. A signer that
+    /// signs no messages returns `AuthError::SignerKindMismatch`.
     async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError>;
 
     /// Signs a WebAuthn assertion over the auth digest.
@@ -246,15 +157,10 @@ pub trait Signer: Send + Sync {
     /// Implements the `External` arm of the OZ smart-account `Signer` enum
     /// (`Signer::External(verifier, key_data)`). The call:
     ///
-    /// 1. Locates the credential by `credential_id` in the wallet's keyring-core
-    ///    credential store (passkey-credential records persisted by
-    ///    `stellar-agent credentials add-passkey`).
-    /// 2. Consumes the assertion produced by the browser-handoff approval
-    ///    bridge: the operator runs the WebAuthn ceremony in their browser via
-    ///    the wallet-owned approval spine, the bridge persists the resulting
-    ///    assertion (`authenticator_data`, `client_data_json`,
-    ///    `signature_compact`, `credential_id`) in the `PendingApproval`
-    ///    record, and the signer reads it from there.
+    /// 1. Requires `credential_id` to name both the credential record and the assertion that
+    ///    the handle holds. The credential manager looks up both before it makes the handle.
+    /// 2. Takes the assertion that the browser-handoff approval bridge recorded after the
+    ///    operator ran the WebAuthn ceremony in their browser.
     /// 3. Consumes the compact low-S signature normalized by the bridge via
     ///    [`stellar_agent_core::approval::webauthn::normalize_der_to_compact_low_s`].
     /// 4. Off-chain pre-verifies via
@@ -263,13 +169,8 @@ pub trait Signer: Send + Sync {
     /// 5. Returns the [`WebAuthnAssertion`] payload the auth-entry builder
     ///    consumes.
     ///
-    /// # Single-call-site invariant
-    ///
-    /// `sign_webauthn_assertion` is called exclusively from
-    /// `stellar_agent_smart_account::managers::auth_entry::complete_authorization_entry`,
-    /// mirroring the `sign_auth_digest` and `sign_soroban_address_auth_payload`
-    /// invariants. Direct call sites outside that path violate the single-call-site
-    /// invariant and are rejected by repository gate rules.
+    /// The wallet calls it from `stellar_agent_smart_account::managers::credentials`. No check
+    /// keeps other callers out.
     ///
     /// # Signing flow
     ///
@@ -283,36 +184,24 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`], variants:
-    ///   - `AuthError::SignerKindMismatch`: signer kind cannot produce
-    ///     WebAuthn assertions (returned by `SoftwareSigningKey`,
-    ///     `HardwareSigningKey`, `KeyringSignHandle`; only `PasskeySignHandle`
-    ///     produces them).
-    ///   - `AuthError::HardwareUserRefused`: the operator refused or timed
-    ///     out the browser-handoff WebAuthn ceremony (passkey signers).
-    /// - [`WalletError::WalletState`][]: credential not found in the keyring
-    ///   credential store, platform authenticator unavailable, etc.
-    /// - [`WalletError::Internal`][]: unexpected XDR / WebAuthn-pre-verifier
-    ///   failure.
+    /// - `AuthError::SignerKindMismatch` when the signer is no passkey signer, or
+    ///   `credential_id` does not match the record or the assertion.
+    /// - [`WalletError::SmartAccount`] when the assertion fails the off-chain verification.
     async fn sign_webauthn_assertion(
         &self,
         auth_digest: &SmartAccountAuthDigest,
         credential_id: &[u8],
     ) -> Result<WebAuthnAssertion, WalletError>;
 
-    /// Returns the ed25519 public key corresponding to this signing identity.
+    /// Returns the public key of this signer.
     ///
-    /// For software keys this is derived deterministically from the secret
-    /// seed.  For hardware keys this is fetched from the device at the
-    /// configured HD path. The Stellar Ledger app targeted by the pinned
-    /// `stellar-ledger` 30.0.1 dependency does not prompt the user for a plain
-    /// `GET_PUBLIC_KEY` call (P1=0x00). Other firmware versions may behave
-    /// differently.
+    /// A keyring handle that loads its seed later reports the expected key without
+    /// having checked the seed. A Ledger is asked for its key without a prompt.
     ///
     /// # Errors
     ///
-    /// Same variants as [`Signer::sign_tx_payload`] minus `HardwareUserRefused`
-    /// (fetching the public key does not prompt the user for approval).
+    /// The device errors of [`Signer::sign_tx_payload`]. A signer without an ed25519 key
+    /// returns `AuthError::SignerKindMismatch`.
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError>;
 }
 
@@ -328,14 +217,6 @@ pub trait Signer: Send + Sync {
 /// the trait method's return type is in-crate; the smart-account-side encoders
 /// re-export via `pub use` for ergonomic callers within
 /// `stellar-agent-smart-account`.
-///
-/// # Fields
-///
-/// - `signature_compact`: 64-byte raw r||s (low-S enforced wallet-side as
-///   malleability hardening; on-chain `secp256r1_verify` does not reject
-///   high-S).
-/// - `authenticator_data`: raw authenticator data per W3C WebAuthn-2 §6.1.
-/// - `client_data_json`: raw `clientDataJSON` per W3C WebAuthn-2 §5.8.1.1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebAuthnAssertion {
     /// 64-byte compact secp256r1 signature (raw r||s, low-S enforced

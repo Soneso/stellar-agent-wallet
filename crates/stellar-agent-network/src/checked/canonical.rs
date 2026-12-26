@@ -1,15 +1,12 @@
-//! The match of a rebuilt classic envelope against its canonical intent.
+//! Compares an envelope that was built again with the canonical intent of its
+//! operation.
 //!
-//! A canonical record binds lasting facts, not one envelope. An envelope
-//! rebuilt for it carries a fresh sequence, a fee at most the intent's bound
-//! and the current cap, and a deadline the mainnet deadline check admits.
-//! [`match_envelope`] reconstructs the payload and memo from the decoded
-//! XDR, takes the chain, policy digest and fee bound from the stored intent,
-//! and requires the digest of the result to equal the stored intent's digest.
-//! An envelope of a contract payment must also be the transaction the record
-//! retains, with another sequence and deadline at most.
-//! Claim construction and rebuilds use the record owned by a successful bound
-//! witness. Resolution checks that record and an additional primary reread.
+//! The approval binds the intent and not one envelope. A new envelope may
+//! therefore change the sequence, the fee within its bounds, and the deadline.
+//! [`match_envelope`] proves that nothing else changed.
+//!
+//! A claim envelope names only a balance ID. The asset and the amount of a
+//! claim come from a ledger entry that a second endpoint confirmed.
 
 use stellar_agent_core::approval::{
     ClassicIntent, IntentAsset, IntentBase, IntentDigest, IntentPayload, MemoFact,
@@ -28,47 +25,47 @@ use super::resolve::check_classic_deadline;
 use crate::operation_entry::{account_strkey, memo_fact, muxed_strkey};
 use crate::sac_payment::{check_sac_payment, decode_transaction};
 
-/// The fact a canonical use refuses on.
+/// The fact in which an envelope or a use differs from the intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalPart {
-    /// The CAIP-2 chain.
+    /// The chain.
     Chain,
-    /// The signed policy digest.
+    /// The digest of the signed policy.
     Policy,
     /// The envelope text, which does not decode.
     Envelope,
-    /// A transaction envelope other than V1.
+    /// A V0 envelope.
     Version,
     /// A fee-bump envelope.
     FeeBump,
-    /// Signatures on an envelope that must be unsigned.
+    /// Signatures on an envelope that must have none.
     Signatures,
-    /// A transaction extension other than V0.
+    /// A transaction extension the operation must not have.
     Extension,
-    /// The transaction source.
+    /// The source account.
     Source,
-    /// An operation count other than one.
+    /// More or fewer than one operation.
     OperationCount,
     /// An operation source other than the transaction source.
     OperationSource,
-    /// An operation of another type.
+    /// The operation type.
     Operation,
-    /// The payment or account creation destination.
+    /// The destination.
     Destination,
-    /// The asset or trustline asset.
+    /// The asset.
     Asset,
-    /// The payment amount, starting balance or trustline limit.
+    /// The amount, the starting balance or the trustline limit.
     Amount,
-    /// The claimable balance id.
+    /// The balance ID.
     BalanceId,
-    /// The asset and amount of the balance read after consent.
+    /// The asset or the amount of the claimable balance.
     ClaimFacts,
     /// The memo.
     Memo,
     /// The fee per operation.
     Fee,
-    /// The retained transaction of a contract payment, apart from its
-    /// sequence and deadline.
+    /// The approved transaction of a contract payment, apart from its sequence
+    /// and deadline.
     Retained,
 }
 
@@ -98,22 +95,22 @@ impl CanonicalPart {
     }
 }
 
-/// A refused use of a canonical intent. Messages carry no input text.
+/// Why the use of a canonical intent refuses. The texts carry no input.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CanonicalRefusal {
-    /// The record binds no canonical intent.
+    /// The record has no canonical intent.
     #[error("the operation record binds no canonical intent")]
     NotCanonical,
-    /// The stored intent is not the canonical form of a valid intent.
+    /// The stored intent is not canonical or not valid.
     #[error("the stored canonical intent is malformed")]
     Malformed,
-    /// The stored intent does not hash to the digest recorded beside it.
+    /// The stored intent does not have the digest recorded beside it.
     #[error("the stored canonical intent does not hash to its recorded digest")]
     StoredDigest,
-    /// A fact differs from the stored intent or is outside its bounds.
+    /// A fact differs from the intent or exceeds its bounds.
     #[error("the {} differs from the stored canonical intent", .0.name())]
     Mismatch(CanonicalPart),
-    /// The deadline fails the mainnet deadline check.
+    /// [`check_classic_deadline`] refuses the deadline.
     #[error("the envelope deadline is refused: {0}")]
     Deadline(CheckedPrecondition),
     /// The envelope or its fee is refused as a contract payment.
@@ -121,62 +118,59 @@ pub enum CanonicalRefusal {
     ContractPayment(SacPaymentError),
 }
 
-/// What [`match_envelope`] checks an envelope against.
+/// What [`match_envelope`] compares an envelope with.
 #[derive(Clone, Copy)]
 pub struct CanonicalCheck<'a> {
-    /// The stored intent, validated against its slot.
+    /// The stored intent.
     pub intent: &'a ClassicIntent,
-    /// The verified policy in force, which sets a contract payment's total cap.
+    /// The current verified policy, which sets the total fee cap of a contract
+    /// payment.
     pub policy: &'a VerifiedPolicy,
-    /// The envelope the record retains, which a contract payment signs again.
+    /// The approved envelope, which a contract payment requires.
     pub retained_envelope: Option<&'a str>,
-    /// The current effective classic fee cap per operation. A contract
-    /// payment does not read it.
+    /// The current fee cap per operation. A contract payment ignores it.
     pub fee_cap_stroops: u32,
-    /// The check time in Unix milliseconds.
+    /// The current time in Unix milliseconds.
     pub now_ms: u64,
-    /// The independently read balance entry for a claim. Witness equality is
-    /// checked separately before canonical signing.
+    /// The ledger entry of a claim. The caller must also compare it with the
+    /// witness, see [`require_claim_payload`].
     pub claim_entry: Option<&'a ClaimableBalanceEntry>,
 }
 
-/// The facts of an envelope that matches its canonical intent.
+/// The facts of an envelope that matches its intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalMatch {
-    /// The digest of the intent reconstructed from the envelope.
+    /// The digest of the intent.
     pub(crate) digest: IntentDigest,
-    /// The envelope's sequence number.
     pub(crate) sequence: i64,
-    /// The fee per operation in stroops; the total fee of a contract payment.
+    /// The fee per operation, or the total fee of a contract payment.
     pub(crate) fee_stroops: u32,
-    /// The deadline in Unix seconds.
     pub(crate) max_time_s: u64,
 }
 
-/// Matches the unsigned envelope `unsigned_envelope_b64` against
-/// `check.intent`.
+/// Requires `unsigned_envelope_b64` to be the operation of `check.intent`.
 ///
-/// The text is untrusted: it is read only within
-/// [`MAX_ENVELOPE_BASE64_LEN`] and the
-/// [`untrusted_decode_limits`](stellar_agent_xdr_limits::untrusted_decode_limits)
-/// of its length.
+/// The envelope must be unsigned, have the intent's source and hold one
+/// operation. Its fee must fit the bound of the intent and the current cap, and
+/// its deadline must pass [`check_classic_deadline`]. The intent built from its
+/// memo and its operation must have the digest of the stored intent.
 ///
-/// The envelope is an unsigned V1 transaction with a V0 extension, the
-/// intent's G source, and one operation on that source. Its fee is at most
-/// the intent's bound and `check.fee_cap_stroops`, and its deadline passes
-/// [`check_classic_deadline`] at `check.now_ms`. The intent reconstructed
-/// from its memo and operation must hash to the stored intent's digest.
+/// A contract payment must pass [`check_sac_payment`] under the current policy.
+/// It must also be the approved transaction, apart from its sequence and
+/// deadline.
 ///
-/// An envelope of a contract payment intent carries Soroban data instead.
-/// [`check_sac_payment`] proves its facts and its total fee under
-/// `check.policy`, and it must equal `check.retained_envelope` apart from its
-/// sequence and deadline.
+/// The chain and the policy digest are copied from the stored intent. The source
+/// of the envelope is compared with it. The caller must have checked that all
+/// three stored values are the current ones.
+///
+/// The text is untrusted, so its length is limited before it is decoded.
 ///
 /// # Errors
 ///
-/// [`CanonicalRefusal::Mismatch`] naming the first refused fact,
-/// [`CanonicalRefusal::Deadline`] with the deadline check's precondition, and
-/// [`CanonicalRefusal::ContractPayment`] with a contract payment's reason.
+/// - [`CanonicalRefusal::Mismatch`] with the first different fact.
+/// - [`CanonicalRefusal::Deadline`] with the refusal of the deadline.
+/// - [`CanonicalRefusal::ContractPayment`] with the reason of a contract
+///   payment.
 pub fn match_envelope(
     unsigned_envelope_b64: &str,
     check: &CanonicalCheck<'_>,
@@ -282,8 +276,8 @@ pub fn match_envelope(
     })
 }
 
-/// Whether two contract payment envelopes hold one transaction apart from its
-/// sequence and its maximum time.
+/// Whether two contract payment envelopes differ only in their sequence and
+/// maximum time. An envelope that does not decode is different.
 pub(crate) fn same_except_schedule(retained: &str, candidate: &str) -> bool {
     let (Ok(mut retained), Ok(candidate)) =
         (decode_transaction(retained), decode_transaction(candidate))
@@ -307,8 +301,8 @@ fn require(holds: bool, part: CanonicalPart) -> Result<(), CanonicalRefusal> {
     if holds { Ok(()) } else { Err(mismatch(part)) }
 }
 
-/// The memo fact of `memo`; `None` for text that is not UTF-8, which no
-/// intent memo encodes.
+/// The memo as an intent fact. `None` for text that is not UTF-8, which no
+/// intent can hold.
 pub(crate) fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     match memo {
         Memo::Text(text) => std::str::from_utf8(text.as_slice())
@@ -318,8 +312,8 @@ pub(crate) fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     }
 }
 
-/// The issued asset of an asset code field and its issuer; `None` for a code
-/// that [`strict_asset_code`] refuses.
+/// The issued asset of a code field and its issuer. `None` for a code that
+/// [`strict_asset_code`] refuses, so two codes that display alike are equal.
 fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId) -> Option<IntentAsset> {
     Some(IntentAsset::Issued {
         code: strict_asset_code(code).ok()?,
@@ -327,8 +321,8 @@ fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId) -> Option<IntentAs
     })
 }
 
-/// The trustline intent payload of a `ChangeTrust`; `None` for a line on XLM or
-/// a pool share, or an asset code that [`strict_asset_code`] refuses.
+/// The trustline that `change` requests. `None` for a line on XLM or a pool
+/// share, and for a code that [`strict_asset_code`] refuses.
 pub(crate) fn exact_trustline(change: &ChangeTrustOp) -> Option<IntentPayload> {
     let asset = match &change.line {
         ChangeTrustAsset::CreditAlphanum4(credit) => {
@@ -349,10 +343,12 @@ pub(crate) fn exact_trustline(change: &ChangeTrustOp) -> Option<IntentPayload> {
     })
 }
 
-/// Projects a requested balance and selected source from the exact ledger entry.
+/// The claim intent of `source` for the ledger entry `entry`.
 ///
 /// # Errors
-/// Refuses a different balance ID, noncanonical asset or absent selected claimant.
+///
+/// Refuses an entry with another ID, an entry that does not name `source` as a
+/// claimant, and an asset in a noncanonical form.
 pub fn claim_payload(
     id: &ClaimableBalanceId,
     source: &str,
@@ -375,10 +371,11 @@ pub fn claim_payload(
     })
 }
 
-/// Requires the stored claim facts to equal the supplied exact projection.
+/// Requires `intent` to be the claim `payload`.
 ///
 /// # Errors
-/// Returns the first differing claim fact, or another operation kind.
+///
+/// The first different fact.
 pub fn require_claim_payload(
     intent: &ClassicIntent,
     payload: &IntentPayload,
@@ -394,11 +391,12 @@ pub fn require_claim_payload(
     Ok(())
 }
 
-/// The claim projection owned by a successful envelope-bound witness.
+/// The claim intent of the entry that a second endpoint confirmed.
 ///
 /// # Errors
-/// Returns `network.witness_unavailable` without present bound claim evidence,
-/// or `simulation.divergence` when its ledger facts fail the exact projection.
+///
+/// - `network.witness_unavailable` without a witness for a claim.
+/// - `simulation.divergence` when [`claim_payload`] refuses the entry.
 pub fn witnessed_claim_payload(
     witness: Option<&crate::cross_check::CrossCheckWitness>,
 ) -> Result<IntentPayload, stellar_agent_core::error::WalletError> {
@@ -414,12 +412,13 @@ pub fn witnessed_claim_payload(
         .map_err(|_| NetworkError::IntentDivergence.into())
 }
 
-/// Requires canonical claim facts to equal the record owned by the bound witness.
-/// Other operation kinds carry their value in their envelope.
+/// Requires a claim intent to equal the entry that a second endpoint confirmed.
+/// Any other intent passes, because its envelope carries its value.
 ///
 /// # Errors
-/// Returns `network.witness_unavailable` for missing evidence and
-/// `simulation.divergence` for different approved facts.
+///
+/// - `network.witness_unavailable` without a witness for a claim.
+/// - `simulation.divergence` when the entry differs from the approved intent.
 pub(crate) fn require_witnessed_claim(
     intent: &ClassicIntent,
     witness: Option<&crate::cross_check::CrossCheckWitness>,
@@ -432,8 +431,8 @@ pub(crate) fn require_witnessed_claim(
     Ok(())
 }
 
-/// The intent asset of a ledger asset with canonical alphabet, padding and width.
-/// Invalid issued codes return `None`.
+/// The intent form of a ledger asset. `None` for a code in a noncanonical form,
+/// which the caller must refuse.
 #[must_use]
 pub fn exact_asset(asset: &Asset) -> Option<IntentAsset> {
     match asset {
@@ -443,12 +442,11 @@ pub fn exact_asset(asset: &Asset) -> Option<IntentAsset> {
     }
 }
 
-/// The canonical intent asset of a claimable balance ledger asset.
+/// The intent form of a claimable balance's asset, see [`exact_asset`].
 ///
 /// # Errors
 ///
-/// Returns `protocol.xdr_codec_failed` when `asset` fails the canonical
-/// alphabet, padding or width checks of [`exact_asset`].
+/// `protocol.xdr_codec_failed` for a noncanonical form.
 pub fn require_exact_claim_asset(
     asset: &Asset,
 ) -> Result<IntentAsset, stellar_agent_core::error::WalletError> {
@@ -461,8 +459,8 @@ pub fn require_exact_claim_asset(
     })
 }
 
-/// The payload `body` carries for an intent of `stored`'s type, with a
-/// claim's asset and amount from `claim_entry`.
+/// The intent that the operation `body` carries. A claim takes its asset and
+/// amount from `claim_entry`.
 fn payload(
     stored: &IntentPayload,
     body: &OperationBody,

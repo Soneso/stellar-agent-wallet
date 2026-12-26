@@ -1,39 +1,16 @@
-//! Bounded exponential-backoff retry for Stellar RPC calls.
+//! Bounded retry with exponential backoff and full jitter for Stellar RPC
+//! calls.
 //!
-//! Crate-internal backoff helpers accept an error classifier and retry policy;
-//! [`retry_preflight_busy`] fixes both for simulation queue refusals.
+//! Each kind of call has its own classifier, because the same error can be safe
+//! to repeat for one request and final for another. [`retry_preflight_busy`] is
+//! the entry for simulations of other crates.
 //!
 //! ## Retry-After upstream limitation
 //!
-//! `stellar-rpc-client` exposes no typed HTTP 429 variant or `Retry-After`
-//! header accessor. Poll request failures surface as `Error::JsonRpc(_)`.
-//! Send request failures are wrapped as `Error::TransactionSubmissionFailed`
-//! by the shared submit adapter or the dependency's `send_transaction`.
-//! The retry classifier excludes that variant, including wrapped HTTP 429 failures.
-//! Delays use capped exponential backoff; `Retry-After` is not honored.
-//!
-//! ## Retry safety
-//!
-//! `retry_with_backoff` owns the network-idempotent-operation requirement.
-//! Submission closures reuse envelopes signed and sequenced before the retry loop.
-//! [`crate::idempotent_submit::submit_transaction_idempotent`] coordinates its own receipts;
-//! the shared submit path uses `SubmissionRecorder` and `WalletSubmissionRecorder`.
-//!
-//! ## Classification is per-call-site
-//!
-//! `is_retryable_send_error` retries `TransactionSubmissionTimeout`,
-//! `JsonRpc(_)` and the shared adapter's `TRY_AGAIN_LATER` status.
-//! `is_retryable_poll_error` treats `JsonRpc(_)` from `getTransaction` as
-//! `NOT_FOUND` so confirmation polling continues at `POLL_INTERVAL`.
-//! [`retry_preflight_busy`] retries simulation queue refusals.
-//! `is_retryable_identity_error` follows send classification but excludes
-//! JSON deserialization failures and HTTP 401 or 403 answers. A body that is
-//! not JSON at all is a transport error and is retried.
-//!
-//! ## Jitter source
-//!
-//! Full jitter samples each delay from `[0, min(max_delay, base * 2^attempt)]`.
-//! The seed comes from `rand_core::OsRng`, a direct dependency of this crate.
+//! `stellar-rpc-client` exposes no typed HTTP 429 error and no `Retry-After`
+//! header. The delays here therefore ignore `Retry-After`. A failed send
+//! request arrives as `Error::TransactionSubmissionFailed`, which is not
+//! retried, also for HTTP 429.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -41,19 +18,15 @@ use std::time::Duration;
 use rand_core::{OsRng, RngCore};
 use tokio::time::Instant;
 
-/// The JSON-RPC code for a full simulation queue.
 pub(crate) const PREFLIGHT_BUSY_CODE: i32 = -32004;
 
-/// The simulation requests [`retry_preflight_busy`] sends before it returns a
-/// busy answer.
+/// The most requests one [`retry_preflight_busy`] call sends.
 pub const SIMULATE_BUSY_ATTEMPTS: u32 = 4;
 const SIMULATE_BUSY_BASE_DELAY: Duration = Duration::from_millis(250);
 const SIMULATE_BUSY_MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// The total simulation bound when the caller supplies no deadline.
 const SIMULATE_BUSY_TOTAL_BOUND: Duration = Duration::from_secs(60);
 
-/// Whether the RPC error reports a full simulation queue.
 pub(crate) fn is_preflight_busy(error: &stellar_rpc_client::Error) -> bool {
     matches!(
         error,
@@ -62,21 +35,22 @@ pub(crate) fn is_preflight_busy(error: &stellar_rpc_client::Error) -> bool {
     )
 }
 
-/// Why a bounded simulation retry returns no response.
+/// Why a simulation retry returns no response.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "callers retain the RPC error type for their existing mappings"
 )]
 pub enum BusyRetryError {
-    /// The request fails or exhausts its busy retries.
+    /// The last request error: not a busy answer, or a busy answer with no
+    /// attempt or no time left for another.
     Rpc(stellar_rpc_client::Error),
-    /// The deadline expires before a response arrives.
+    /// The deadline passed before an attempt started or answered.
     Expired,
 }
 
-/// Renders the RPC error through [`crate::quote_server_text`], because the
-/// endpoint chooses its text, and an expired deadline in the wallet's words.
+/// Quotes the RPC error through [`crate::quote_server_text`], because the
+/// endpoint chooses its text.
 impl std::fmt::Display for BusyRetryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -86,13 +60,19 @@ impl std::fmt::Display for BusyRetryError {
     }
 }
 
-/// Retries a busy simulation within one absolute deadline.
+/// Repeats a simulation request while the endpoint reports a full queue.
 ///
-/// The closure contains only the RPC request and borrows an envelope built before this call.
-/// Signatures, admission, approvals, and budget holds stay outside the closure.
+/// Without a `deadline` the call ends after 60 seconds. `op` sends only the
+/// request, for an envelope built before this call. Signing, admission,
+/// approvals and budget holds stay outside `op`, because it can run several
+/// times.
 ///
 /// # Errors
-/// Returns the request error on exhaustion or a non-busy error, and [`BusyRetryError::Expired`] on expiry.
+///
+/// - [`BusyRetryError::Rpc`] for an error other than a full queue, for a busy
+///   last attempt, and when the next delay would reach the deadline.
+/// - [`BusyRetryError::Expired`] when the deadline passes before an attempt
+///   starts or answers.
 #[expect(
     clippy::result_large_err,
     reason = "the helper preserves the RPC error for each caller's typed mapping"
@@ -127,8 +107,8 @@ where
         if Instant::now() >= deadline {
             return Err(BusyRetryError::Expired);
         }
-        // The heap holds the request future, so each call site's future
-        // grows by a fixed amount and not by the request's size.
+        // The heap holds the request future, so each call site's future grows
+        // by a fixed amount and not by the request's size.
         let error = match tokio::time::timeout_at(deadline, Box::pin(op())).await {
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => error,
@@ -147,44 +127,23 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// RetryPolicy
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Policy governing bounded exponential-backoff retry for RPC calls.
-///
-/// Configures attempt count, base delay and delay cap; backoff helpers always apply full jitter.
-/// See the module's [Retry-After limitation](index.html#retry-after-upstream-limitation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetryPolicy {
-    /// Maximum number of attempts, including the first. Zero acts as one,
-    /// so the operation always runs at least once.
+    /// Includes the first attempt. Zero acts as one.
     pub(crate) max_attempts: u32,
 
-    /// Base delay for the first retry.  Subsequent delays double per attempt
-    /// before jitter is applied: `min(max_delay, base_delay × 2^attempt)`.
     base_delay: Duration,
 
-    /// Hard cap on any single sleep duration (before jitter reduces it to a
-    /// uniform sample in `[0, cap]`).  Prevents runaway delays on high
-    /// attempt counts.
     max_delay: Duration,
 }
 
-/// Default RPC retry attempts in the wallet retry policy (1 initial attempt plus 4 retries).
 const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 5;
 
-/// Default base backoff delay in the wallet retry policy before full jitter.
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 
-/// Default per-sleep delay cap in the wallet retry policy before full jitter.
 const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
 
 impl Default for RetryPolicy {
-    /// Default policy: 5 attempts, 500 ms base, 8 s cap.
-    ///
-    /// Under full jitter the actual per-attempt wait is sampled uniformly in
-    /// `[0, min(8 s, 500 ms × 2^attempt)]`, bounded by the overall deadline.
     fn default() -> Self {
         Self {
             max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
@@ -194,150 +153,89 @@ impl Default for RetryPolicy {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-call-site retryable classifiers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The `sendTransaction` status with which an endpoint declines to take a
-/// transaction for now. The submit layer's status read reports it as
-/// `stellar_rpc_client::Error::UnexpectedTransactionStatus` carrying this
-/// text, which [`is_retryable_send_error`] retries.
+/// The `sendTransaction` status with which an endpoint declines a transaction
+/// for now. The submit layer reports it as
+/// `Error::UnexpectedTransactionStatus`.
 pub(crate) const SEND_TRY_AGAIN_LATER: &str = "TRY_AGAIN_LATER";
 
-/// Returns whether a send error belongs to the retry policy's transient classes.
+/// Whether the same signed envelope may be sent again after `e`.
 ///
-/// Retries `TransactionSubmissionTimeout`, `JsonRpc(_)` and
-/// `UnexpectedTransactionStatus("TRY_AGAIN_LATER")`.
-/// The shared adapter produces the last variant when the endpoint declines
-/// to accept the transaction for now.
-///
-/// All `TransactionSubmissionFailed` errors are excluded, including wrapped
-/// request failures. Outcome classification is separate; see
-/// `submit::is_definitive_send_refusal` for its marker dependency.
-///
-/// # Errors
-///
-/// This function is infallible; it returns a `bool`.
+/// A retry is safe because it resends the same bytes: a transaction that
+/// already arrived cannot apply twice. Every `TransactionSubmissionFailed` ends
+/// the retries, also a wrapped request failure whose outcome is unknown. The
+/// submit layer tells the two apart with `submit::is_definitive_send_refusal`.
 pub(crate) fn is_retryable_send_error(e: &stellar_rpc_client::Error) -> bool {
     use stellar_rpc_client::Error as E;
     match e {
-        // ── Retryable on send ─────────────────────────────────────────────
-        //
-        // Transport timeout: the underlying HTTP request timed out.  No
-        // on-chain decision was reached; retry is safe.
+        // The endpoint may already hold the transaction.
         E::TransactionSubmissionTimeout => true,
 
-        // Raw transport / jsonrpsee error (connection refused, 5xx, or a
-        // 429 that surfaced before the RPC body was read).  Retry is safe.
+        // The send adapters wrap a failed request as
+        // `TransactionSubmissionFailed`, so this arm serves
+        // [`is_retryable_identity_error`].
         E::JsonRpc(_) => true,
 
-        // Deterministic refusals should not spend further attempts.
-
-        // This variant includes endpoint refusals and wrapped request failures.
-        // Retry policy excludes both; outcome handling distinguishes them.
         E::TransactionSubmissionFailed(_) => false,
 
-        // The RPC client found a transaction-level failure after submission.
         E::TransactionFailed(_) => false,
 
-        // The endpoint answered `TRY_AGAIN_LATER`: it did not take the
-        // transaction now, and the same bytes may be sent again.
         E::UnexpectedTransactionStatus(status) if status == SEND_TRY_AGAIN_LATER => true,
 
-        // Any other unexpected status string.  Non-transient protocol error.
         E::UnexpectedTransactionStatus(_) => false,
 
-        // XDR decode failure: the payload is structurally wrong; retry
-        // will produce the same result.
         E::Xdr(_) => false,
 
-        // Strkey decode failure: deterministic.
         E::InvalidAddress(_) => false,
 
-        // RPC URL is syntactically invalid: configuration bug, not transient.
         E::InvalidRpcUrl(_) | E::InvalidRpcUrlFromUriParts(_) => false,
 
-        // Friendbot URL invalid: configuration bug.
         E::InvalidUrl(_) => false,
 
-        // JSON / serde decode failure: server returned unparseable data;
-        // a structural protocol mismatch that retry cannot fix.
         E::Serde(_) => false,
 
-        // `"result"` field missing from a successful JSON-RPC response:
-        // protocol mismatch, not transient.
         E::MissingResult => false,
 
-        // `"error"` field missing from an error JSON-RPC response: same.
         E::MissingError => false,
 
-        // The response body could not be decoded into the expected type:
-        // decode failure (e.g. bad `error_result_xdr`).  Retry won't fix
-        // a garbage response.
         E::InvalidResponse => false,
 
-        // "not found" from a non-send call: not applicable on send path, but
-        // match exhaustively.
         E::NotFound(_, _) => false,
 
-        // Network passphrase mismatch: configuration bug.
         E::InvalidNetworkPassphrase { .. } => false,
 
-        // Missing signing key: configuration bug.
         E::MissingSignerForAddress { .. } => false,
 
-        // Invalid cursor: not applicable to send.
         E::InvalidCursor => false,
 
-        // Simulate result size unexpected: not applicable to send.
         E::UnexpectedSimulateTransactionResultSize { .. } => false,
 
-        // Operation count unexpected: not applicable to send.
         E::UnexpectedOperationCount { .. } => false,
 
-        // Unsupported operation type: structural mismatch.
         E::UnsupportedOperationType => false,
 
-        // Contract-related decode failures: not applicable to send path.
         E::UnexpectedContractCodeDataType(_) => false,
         E::UnexpectedContractInstance(_) => false,
 
-        // Deprecated: not expected on send path but match exhaustively.
         #[allow(deprecated)]
         E::UnexpectedToken(_) => false,
 
-        // Fee too large: structural rejection.
         E::LargeFee(_) => false,
 
-        // Cannot authorise raw transaction: configuration error.
         E::CannotAuthorizeRawTransaction => false,
 
-        // Transaction simulation failure: not a send error, but match
-        // exhaustively so the compiler catches new variants.
         E::TransactionSimulationFailed(_) => false,
 
-        // Missing op: protocol mismatch.
         E::MissingOp => false,
     }
 }
 
-/// Returns `true` if a `getNetwork` error met by the endpoint identity check
-/// is worth retrying.
+/// Whether an endpoint identity check or a signer-set read may repeat its
+/// request.
 ///
-/// The classification is [`is_retryable_send_error`] with two exceptions. An
-/// answer whose JSON does not deserialize, which arrives as
-/// `JsonRpc(ClientError::ParseError(_))`, is not retried. An answer without
-/// `protocolVersion`, or with a value of the wrong type, is one. The endpoint
-/// did answer, and a further attempt would only spend the caller's deadline
-/// on the same answer.
-///
-/// A body that starts with neither `{` nor `[`, such as HTML or an empty one,
-/// never reaches the JSON decoder: `jsonrpsee` reports it as a transport
-/// error, so it is retried. The requests classified here are reads, so a
-/// repeat has no effect on the ledger.
-///
-/// An HTTP 401 or 403 answer is not retried either: the endpoint refused the
-/// request's credential, and the same request gets the same answer.
+/// It follows [`is_retryable_send_error`] with two exceptions: a JSON-RPC
+/// `ParseError` and an HTTP 401 or 403 answer are final. Any other JSON-RPC client
+/// error is retried. The requests only read, so a repeat changes nothing on the
+/// ledger.
 pub(crate) fn is_retryable_identity_error(e: &stellar_rpc_client::Error) -> bool {
     !matches!(
         e,
@@ -349,8 +247,7 @@ pub(crate) fn is_retryable_identity_error(e: &stellar_rpc_client::Error) -> bool
 const HTTP_UNAUTHORIZED: u16 = http::StatusCode::UNAUTHORIZED.as_u16();
 const HTTP_FORBIDDEN: u16 = http::StatusCode::FORBIDDEN.as_u16();
 
-/// Returns the HTTP status when `e` is a transport rejection with HTTP
-/// Unauthorized (401) or Forbidden (403).
+/// The HTTP status of a refused credential, 401 or 403.
 pub(crate) fn rejected_credential_status(e: &stellar_rpc_client::Error) -> Option<u16> {
     match rejected_status(e) {
         Some(status @ (HTTP_UNAUTHORIZED | HTTP_FORBIDDEN)) => Some(status),
@@ -358,12 +255,10 @@ pub(crate) fn rejected_credential_status(e: &stellar_rpc_client::Error) -> Optio
     }
 }
 
-/// Returns the HTTP status of an answer the transport rejected for its
-/// non-success status, or `None` for any other error.
+/// The HTTP status of an answer the transport rejected for that status.
 ///
-/// The HTTP transport turns a non-2xx answer into its own `Rejected` error,
-/// without reading the body, and the JSON-RPC client carries that error boxed
-/// as a transport error.
+/// The transport reports a non-2xx answer as its own `Rejected` error, which
+/// the JSON-RPC client carries boxed as a transport error.
 pub(crate) fn rejected_status(e: &stellar_rpc_client::Error) -> Option<u16> {
     let stellar_rpc_client::Error::JsonRpc(jsonrpsee_core::ClientError::Transport(source)) = e
     else {
@@ -377,48 +272,33 @@ pub(crate) fn rejected_status(e: &stellar_rpc_client::Error) -> Option<u16> {
     }
 }
 
-/// Whether the error of an answer's body stream reports that the body exceeds
-/// the transport's length limit.
+/// Whether a body stream ended because the body exceeds the transport's length
+/// limit.
 ///
-/// The HTTP client refuses a body over the limit at once when a length header
-/// announces it, with its own `TooLarge` error. A body that passes the limit
-/// while it streams ends as a stream error, the kind a lost connection has too.
+/// The HTTP client gives its own `TooLarge` error only when a length header
+/// announces such a body. A body that passes the limit while it streams ends as a
+/// stream error, the kind a lost connection has too.
 pub(crate) fn stream_is_length_limit(
     error: &(dyn std::error::Error + Send + Sync + 'static),
 ) -> bool {
     error.is::<http_body_util::LengthLimitError>()
 }
 
-/// Returns whether a `getTransaction` error allows confirmation polling to continue.
+/// Whether the confirmation poll may continue after a failed `getTransaction`.
 ///
-/// Only `JsonRpc(_)` is retried, including HTTP failures surfaced by jsonrpsee.
-/// All other variants return false.
-///
-/// # Errors
-///
-/// This function is infallible; it returns a `bool`.
+/// Only a failed request continues, HTTP 429 included, because a poll changes
+/// nothing at the endpoint.
 pub(crate) fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
     use stellar_rpc_client::Error as E;
     match e {
-        // ── Retryable on poll ─────────────────────────────────────────────
-        //
-        // Raw transport / jsonrpsee error including HTTP 429.  The primary
-        // retryable bucket on the poll path.
         E::JsonRpc(_) => true,
 
-        // ── NOT retryable on poll ─────────────────────────────────────────
-
-        // A submission-timeout on a poll call should not occur in practice,
-        // but classifying it non-retryable (deadline-oriented) is safe.
         E::TransactionSubmissionTimeout => false,
 
-        // On-chain or send-phase failures: not applicable to poll, but match
-        // exhaustively.
         E::TransactionSubmissionFailed(_) => false,
         E::TransactionFailed(_) => false,
         E::UnexpectedTransactionStatus(_) => false,
 
-        // Decode failures: deterministic.
         E::Xdr(_) => false,
         E::InvalidAddress(_) => false,
         E::InvalidRpcUrl(_) | E::InvalidRpcUrlFromUriParts(_) => false,
@@ -427,16 +307,10 @@ pub(crate) fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
         E::MissingResult => false,
         E::MissingError => false,
 
-        // Response body could not be decoded: decode failure of
-        // `error_result_xdr`.  Retry won't fix garbage.
         E::InvalidResponse => false,
 
-        // "not found" response: the poll loop handles NOT_FOUND status at the
-        // application layer; this variant from a direct `NotFound` error is
-        // non-transient.
         E::NotFound(_, _) => false,
 
-        // Configuration / structural errors: not transient.
         E::InvalidNetworkPassphrase { .. } => false,
         E::MissingSignerForAddress { .. } => false,
         E::InvalidCursor => false,
@@ -454,51 +328,20 @@ pub(crate) fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Jitter helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Process-global counter mixed with `OsRng` output for per-call jitter seeds.
-///
-/// Concurrent retry loops mix distinct counter values into their seeds to
-/// reduce correlated delays. Random input also separates independent processes.
+/// Separates concurrent retry loops of one process. The random input of
+/// [`jitter_delay`] also separates processes.
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the duration in nanoseconds, saturated at `u64::MAX`.
 fn saturating_nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Samples a full-jitter delay for the given `attempt` (0-indexed).
-///
-/// `cap = min(max_delay, base_delay × 2^attempt)`
-/// Returns a duration sampled uniformly in `[0, cap]`.
-///
-/// The jitter seed is drawn from `rand_core::OsRng` (OS CSPRNG) and XOR-folded
-/// with a per-call `CALL_COUNTER` nonce for statistical decorrelation across
-/// concurrent callers before scaling into `[0, cap]`.
-///
-/// Cross-process decorrelation is out of scope: each OS process draws its own
-/// `OsRng` seed, providing statistical separation between processes without
-/// shared-memory coordination.
-///
-/// # Overflow safety
-///
-/// `2^attempt` is computed via `1u64.checked_shl(attempt)`, which returns
-/// `None` (no panic) when `attempt >= 64`; the result saturates to `u64::MAX`
-/// and is immediately capped by `max_delay` via `saturating_mul` + `min`.
-/// This function never panics regardless of `attempt` value.
+/// A delay sampled uniformly from zero through `min(max_delay, base_delay ×
+/// 2^attempt)`, where `attempt` starts at zero.
 fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Duration {
-    // Compute the exponential cap: base × 2^attempt, saturating at max_delay.
-    // Overflow is handled at every step:
-    //   - checked_shl: returns None (→ u64::MAX) when attempt >= 64.
-    //   - saturating_mul: saturates to u64::MAX instead of overflowing.
-    //   - min(max_ns): caps the result at max_delay nanoseconds.
-    // Safe to call with any attempt value; no panic or runaway delay possible.
     let cap = {
-        // 2^attempt, capped at u64::MAX via saturating shift.
-        // u64::checked_shl returns None when attempt >= 64; in that case the
-        // cap is already >> max_delay so we saturate to u64::MAX.
+        // A shift of 64 or more has no result. The saturated product then takes
+        // the cap below, so no attempt number overflows.
         let multiplier = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
         let base_ns = saturating_nanos(base_delay);
         let cap_ns = base_ns.saturating_mul(multiplier);
@@ -510,79 +353,34 @@ fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Dura
         return Duration::ZERO;
     }
 
-    // Draw 8 bytes from OsRng and mix with the call counter.
     let raw = OsRng.next_u64();
     let nonce = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mixed = raw ^ nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15); // Fibonacci hashing for spread
 
-    // Sample uniformly in [0, cap] by scaling mixed into [0, cap_ns].
     let cap_ns = cap.as_nanos() as u64;
-    // Use u128 intermediary to avoid overflow on the multiply.
+    // The product needs more than 64 bits.
     let sampled_ns = ((mixed as u128 * (cap_ns as u128 + 1)) >> 64) as u64;
     Duration::from_nanos(sampled_ns)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// retry_with_backoff
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs `op` with bounded exponential-backoff retry.
+/// Runs `op` until it succeeds, fails for good, or `policy` or
+/// `overall_deadline` ends the attempts.
 ///
-/// # Caller contract
+/// `op` must be safe to repeat at the network. A submission closure resends an
+/// envelope signed before this call. It must not sign, choose a sequence or
+/// change key state itself, because each attempt could then produce another valid
+/// transaction.
 ///
-/// The closure must be idempotent at the network layer.
-/// Submission closures must reuse an envelope signed and sequenced before this call.
-/// They must not sign, derive a sequence or mutate key state on each attempt.
-/// This requirement also applies to fee-bump envelopes.
-///
-/// Captured-envelope example:
-/// ```ignore
-/// // 1. Sign once, capture the signed envelope.
-/// let signed_envelope = build_and_sign(&tx, &signer).await?;
-/// // 2. Pass the already-signed bytes into the closure by reference.
-/// retry_with_backoff(&policy, deadline, is_retryable_send_error, || async {
-///     client.send_transaction(&signed_envelope).await
-/// }).await?;
-/// ```
-///
-/// Signing inside the closure violates the contract:
-/// ```ignore
-/// // BAD: signer called inside the closure → re-mints signature every retry.
-/// retry_with_backoff(&policy, deadline, is_retryable_send_error, || async {
-///     let signed = build_and_sign(&tx, &signer).await?;   // <-- wrong
-///     client.send_transaction(&signed).await
-/// }).await?;
-/// ```
-///
-/// # Attempts and deadline
-///
-/// Runs at least once, even when `overall_deadline` has passed on entry.
-/// An immediately ready first attempt can return its result; otherwise the
-/// expired deadline cuts it off.
-/// Attempt count is bounded by `policy.max_attempts.max(1)`.
-///
-/// Nonretryable errors return immediately. Retryable errors use capped jitter
-/// and sleeps clamped to the remaining deadline.
-/// Exhausted attempts or a deadline reached between attempts return the last error.
-///
-/// Each in-flight attempt is bounded by `overall_deadline`.
-/// A deadline cutoff returns [`stellar_rpc_client::Error::TransactionSubmissionTimeout`]
-/// immediately, without classification or another attempt.
-///
-/// # Arguments
-///
-/// `policy` sets attempt count and delays; `overall_deadline` bounds attempts and sleeps.
-/// `is_retryable` selects which operation errors permit another attempt.
-/// `op` supplies the captured, network-idempotent operation.
+/// `op` is polled at least once, even when the deadline has passed. The
+/// deadline cuts off a running attempt and ends every sleep. An answer that is
+/// already complete at the deadline is still returned.
 ///
 /// # Errors
 ///
-/// Returns a nonretryable error, the last exhausted error, or
-/// [`stellar_rpc_client::Error::TransactionSubmissionTimeout`] for an in-flight deadline cutoff.
-///
-/// # Panics
-///
-/// Never panics.
+/// - The error of `op` that `is_retryable` refuses, or that of the last
+///   attempt.
+/// - [`stellar_rpc_client::Error::TransactionSubmissionTimeout`] when the
+///   deadline cuts off a running attempt. The request may still take effect.
 #[expect(
     clippy::result_large_err,
     reason = "the error type is stellar_rpc_client's own; this combinator passes it \
@@ -611,23 +409,22 @@ where
     .map_err(StartedByError::into_rpc_error)
 }
 
-/// Why [`retry_with_backoff_started_by`] returned without a value.
 #[derive(Debug)]
 pub(crate) enum StartedByError {
-    /// The start-by instant passed before the next attempt could start.
+    /// The start-by instant passed before an attempt.
     StartByPassed {
-        /// The attempts that started before the instant.
+        /// The attempts that started before the instant. Above zero, a request
+        /// may have reached the endpoint.
         attempts: u32,
     },
-    /// Every error of [`retry_with_backoff`], boxed so that the start-by
-    /// variant stays small.
+    /// An error of [`retry_with_backoff`], boxed so that the other variant
+    /// stays small.
     Failed(Box<stellar_rpc_client::Error>),
 }
 
 impl StartedByError {
-    /// The error of a retry without a start-by instant, where only
-    /// [`StartedByError::Failed`] arises. A passed instant reads as the
-    /// deadline cut-off of an attempt.
+    /// For a retry without a start-by instant, where only
+    /// [`StartedByError::Failed`] arises.
     fn into_rpc_error(self) -> stellar_rpc_client::Error {
         match self {
             Self::StartByPassed { .. } => stellar_rpc_client::Error::TransactionSubmissionTimeout,
@@ -636,26 +433,17 @@ impl StartedByError {
     }
 }
 
-/// [`retry_with_backoff`] with a second instant, `start_by`, that bounds when
-/// an attempt may start.
+/// [`retry_with_backoff`] that starts no attempt at or after `start_by`.
 ///
-/// Every attempt, the first included, starts only while `start_by` has not
-/// passed, and a sleep between attempts ends at `start_by` at the latest. An
-/// attempt that started before the instant runs under `overall_deadline`, as
-/// in [`retry_with_backoff`]: the answer to a request already made is still
-/// awaited. A caller whose request rests on a deadline passes it as
-/// `start_by`, so no request starts after it. `None` bounds nothing beyond
-/// [`retry_with_backoff`].
+/// A caller whose authority to send ends at an instant passes it as `start_by`.
+/// An attempt that already runs continues under `overall_deadline`, because its
+/// request may have reached the endpoint and its answer matters.
 ///
 /// # Errors
 ///
-/// - [`StartedByError::StartByPassed`] when `start_by` has passed before an
-///   attempt, with the number of attempts that started before it.
-/// - [`StartedByError::Failed`] with every error of [`retry_with_backoff`].
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`StartedByError::StartByPassed`] when `start_by` passes before an
+///   attempt.
+/// - [`StartedByError::Failed`] with an error of [`retry_with_backoff`].
 pub(crate) async fn retry_with_backoff_started_by<F, Fut, T>(
     policy: &RetryPolicy,
     overall_deadline: Instant,
@@ -678,11 +466,6 @@ where
     .await
 }
 
-/// [`retry_with_backoff_started_by`] with the delay before each retry drawn
-/// from `delay_for(attempt, base_delay, max_delay)`.
-///
-/// Production passes [`jitter_delay`]. A test passes a fixed delay, which is
-/// how a delay longer than the remaining budget is produced on demand.
 async fn retry_with_delay<F, Fut, T>(
     policy: &RetryPolicy,
     overall_deadline: Instant,
@@ -698,8 +481,6 @@ where
     let mut last_err: Option<stellar_rpc_client::Error> = None;
 
     for attempt in 0..policy.max_attempts.max(1) {
-        // No attempt starts once the start-by instant has passed, the first
-        // included.
         if start_by.is_some_and(|start_by| Instant::now() >= start_by) {
             return Err(StartedByError::StartByPassed { attempts: attempt });
         }
@@ -707,25 +488,21 @@ where
             Ok(Ok(val)) => return Ok(val),
             Ok(Err(e)) => {
                 if !is_retryable(&e) {
-                    // Non-retryable: surface immediately without sleeping.
                     return Err(StartedByError::Failed(Box::new(e)));
                 }
 
                 last_err = Some(e);
 
-                // Do not schedule another sleep if we have exhausted attempts
-                // or the overall deadline has passed.
                 let is_last_attempt = attempt + 1 >= policy.max_attempts;
                 let now = Instant::now();
                 if is_last_attempt || now >= overall_deadline {
                     break;
                 }
 
-                // The sleep never outlasts the deadline, and a sleep that
-                // reaches it ends the retries with the last error, so no
-                // attempt starts past the caller's budget. It ends at the
-                // start-by instant at the latest as well, where the check
-                // above refuses the next attempt.
+                // A sleep that reaches the deadline ends the retries with the
+                // last error, so no attempt starts past the caller's budget. A
+                // sleep that reaches the start-by instant leaves the refusal to
+                // the check above.
                 let wake_by =
                     start_by.map_or(overall_deadline, |start_by| start_by.min(overall_deadline));
                 let delay = delay_for(attempt, policy.base_delay, policy.max_delay)
@@ -735,7 +512,6 @@ where
                     break;
                 }
             }
-            // An in-flight deadline cutoff is terminal, regardless of the classifier.
             Err(_elapsed) => {
                 return Err(StartedByError::Failed(Box::new(
                     stellar_rpc_client::Error::TransactionSubmissionTimeout,
@@ -744,13 +520,8 @@ where
         }
     }
 
-    // All attempts exhausted (or the deadline ended the retries).
-    // SAFETY: `.max(1)` makes the loop run at least once, even when the deadline
-    // is already past. Only a retryable error can exit the loop without
-    // returning, so `last_err` is always `Some` here.
-    //
-    // We use `unwrap_or_else(|| unreachable!())` to satisfy clippy's
-    // `clippy::expect_used` restriction without introducing an `unsafe` block.
+    // SAFETY: `.max(1)` runs the loop at least once, and only a retryable error
+    // leaves it without returning. `last_err` is therefore set here.
     #[allow(
         clippy::unreachable,
         reason = "last_err is guaranteed Some here; see SAFETY comment above"
@@ -759,10 +530,6 @@ where
         || unreachable!("retry_with_backoff: last_err must be Some"),
     ))))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

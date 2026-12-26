@@ -1,48 +1,19 @@
-//! On-chain WASM-hash fetch primitive for contract-pin verification.
+//! Reads the executable of deployed contracts, for callers that pin code.
 //!
-//! # What this module does
-//!
-//! [`fetch_contract_wasm_hash`] returns a [`WasmHashFetch`] outcome for one
-//! Soroban contract address, or a typed [`FetchContractWasmHashError`].
-//! It compares endpoints when a secondary client is supplied; disagreement
-//! returns an error.
-//!
-//! DeFi re-exports this single-contract primitive. DeFindex, DEX and
-//! smart-account callers apply their own policies to its outcomes.
-//! [`fetch_contract_wasm_hashes`] provides the single-endpoint batched fetch
-//! over the same `ContractInstance` and CAP-85 external-reference decoding.
-//!
-//! # Per-caller policy
-//!
-//! This primitive preserves non-Wasm outcomes; callers must handle every
-//! variant. The DeFi sign-time gate
-//! (`stellar_agent_defi::pins::verify_pin_for_sign`) refuses `Absent`, `Sac`
-//! and `ExternalRef` with typed errors.
-//! Smart-account maps `Sac`/`Absent` to "no code" and keeps `ExternalRef` as
-//! an observation. Its install path pins an external reference's owner, tag
-//! and resolved hash only with the operator's mutable-contract acknowledgment.
-//! Its signing-time drift check compares those fields and the executable
-//! kind. Its install path refuses to
-//! pin a contract with no Wasm code. Its drift check never matches absent
-//! Wasm code against a pin.
+//! [`fetch_contract_wasm_hash`] reads one contract and can compare two
+//! endpoints. [`fetch_contract_wasm_hashes`] reads many from one endpoint.
+//! Neither applies a pin policy: each caller decides what a contract without
+//! Wasm code or with an external reference means for it.
 //!
 //! # External references (CAP-85)
 //!
 //! A contract instance whose executable is
 //! `ContractExecutable::ExternalRef { executable_owner, tag }` runs the Wasm
 //! whose hash the owner stores in its persistent `ContractData` entry keyed by
-//! `ScVal::ExecutableTag(tag)`. The owner can repoint that entry at any time,
-//! so the executable is owner-controlled and mutable. The fetch resolves the
-//! tag entry at the same endpoint that returned the instance and reports the
-//! owner, the tag and the resolved hash as [`ExternalRefExecutable`]. The
-//! resolved hash is a snapshot that can change on the next ledger; a caller
-//! that acts on it fetches at act time.
-//!
-//! # Divergence detection
-//!
-//! Paired lookups compare whole outcomes, including the executable kind and
-//! external-reference fields. See [`FetchContractWasmHashError`] for error
-//! rendering.
+//! `ScVal::ExecutableTag(tag)`. The owner can repoint that entry at any time.
+//! The resolved hash is therefore a snapshot that can change on the next
+//! ledger, and a caller that acts on it fetches at act time. The tag entry is
+//! read at the endpoint that returned the instance.
 
 use std::fmt;
 
@@ -57,24 +28,16 @@ use stellar_agent_core::hex::wasm_hash_first8_hex;
 use stellar_agent_core::observability::untrusted_display_bounded;
 use stellar_agent_core::sc_address::scaddress_redacted;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WasmHashFetch: four explicit outcomes, no zero value
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The result of fetching a contract's on-chain executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WasmHashFetch {
     /// The contract has an ordinary WASM executable; carries the 32-byte hash.
     Wasm([u8; 32]),
-    /// The contract is a Stellar Asset Contract (SAC).
-    ///
-    /// Corresponds to `ContractExecutable::StellarAsset` in the XDR schema.
+    /// The contract is a Stellar Asset Contract (SAC), which has no Wasm hash.
     Sac,
     /// The contract's executable is a CAP-85 external reference: the owner
     /// named in the instance decides, and can change, which Wasm runs.
-    ///
-    /// Corresponds to `ContractExecutable::ExternalRef` in the XDR schema.
     ExternalRef(ExternalRefExecutable),
     /// The RPC returned no entry for the contract-instance key.
     Absent,
@@ -83,16 +46,12 @@ pub enum WasmHashFetch {
 /// A contract executable that is a CAP-85 external reference.
 ///
 /// The fields keep their XDR types so a caller can rebuild the owner's tag
-/// key losslessly ([`executable_tag_ledger_key`]). `owner` and `tag` are
-/// ledger-supplied and owner-chosen: render them only through
-/// [`Self::owner_redacted`] and [`Self::tag_display`]. The `Debug` form uses
-/// the same bounded renderings.
+/// key with [`executable_tag_ledger_key`]. `tag` is untrusted text: render the
+/// two fields through [`Self::owner_redacted`] and [`Self::tag_display`], as
+/// `Debug` does.
 ///
-/// `resolved` is the Wasm hash the owner's tag entry held when it was read.
-/// It is a snapshot of an owner-mutable entry that can change on the next
-/// ledger, so every consumer fetches at act time. A consumer that pins it
-/// (the smart-account install path) pins the owner and tag with it and
-/// compares all three against a fresh fetch before acting.
+/// A caller that pins `resolved` pins the owner and the tag with it and
+/// compares all three with a fresh fetch before it acts.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalRefExecutable {
     /// Address that owns the executable-tag entry.
@@ -105,14 +64,9 @@ pub struct ExternalRefExecutable {
 }
 
 impl ExternalRefExecutable {
-    /// Wraps a raw XDR external reference for rendering, without reading the
-    /// owner's tag entry.
+    /// Wraps a raw XDR external reference, to render it in a refusal.
     ///
-    /// `resolved` is `None` because no tag entry was read, so only
-    /// [`Self::owner_redacted`], [`Self::tag_display`] and
-    /// [`executable_tag_ledger_key`] carry information. Consumers that refuse an
-    /// external reference from a ledger entry they decoded themselves use
-    /// this for the refusal message.
+    /// `resolved` is `None` because the owner's tag entry is not read.
     #[must_use]
     pub fn from_xdr(external: &ContractExecutableExternalRef) -> Self {
         Self {
@@ -138,8 +92,6 @@ impl ExternalRefExecutable {
         untrusted_display_bounded(self.tag.0.as_vec())
     }
 
-    /// Returns first-8 hex of the resolved hash, or `<unset>` when no live
-    /// tag entry was returned.
     #[must_use]
     fn resolved_first8(&self) -> String {
         self.resolved
@@ -169,17 +121,11 @@ impl fmt::Debug for ExternalRefExecutable {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WasmHashDivergenceError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned when primary and secondary RPC endpoints disagree on the
-/// on-chain executable.
+/// The primary and the secondary endpoint disagree on a contract's executable.
 ///
-/// Both outcomes are refused, so each side is a kind summary that holds no
-/// part of a fetched hash; full addresses are NOT included either. This
-/// guards against contract-substitution by requiring both endpoints to agree
-/// before the caller proceeds.
+/// Requiring both to agree guards against one endpoint that substitutes the
+/// contract's code. Both outcomes are refused, so each summary holds no part
+/// of a fetched hash, and no full address.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "two-RPC WASM-hash divergence for {contract_redacted}: \
@@ -196,32 +142,22 @@ pub struct WasmHashDivergenceError {
     pub secondary_summary: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// fetch_contract_wasm_hash
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches the on-chain executable for a single contract address.
+/// Fetches the on-chain executable of one contract.
 ///
-/// With `secondary_rpc` supplied, queries both endpoints in parallel and
-/// compares their outcomes. Disagreement returns
-/// [`FetchContractWasmHashError::Divergent`]. With `secondary_rpc` set to
-/// `None`, queries only the primary.
+/// With `secondary_rpc`, both endpoints are queried at the same time and their
+/// whole outcomes must be equal, including an external reference's owner, tag,
+/// and resolved hash. With `None` the result rests on the primary alone.
 ///
-/// See [`WasmHashFetch`] for the outcomes. An external reference requires a
-/// second `getLedgerEntries` request at each queried endpoint to resolve its
-/// tag; the resolved hash participates in paired comparison.
-///
-/// Each encountered entry key must decode before matching against the
-/// requested key. Decodable nonmatching keys are ignored.
+/// Each queried endpoint resolves an external reference with a second
+/// `getLedgerEntries` request. A returned entry for another key is ignored when
+/// its key decodes.
 ///
 /// # Errors
 ///
 /// - [`FetchContractWasmHashError::InvalidAddress`]: `contract_address` is
 ///   not a valid Stellar C-strkey.
 /// - [`FetchContractWasmHashError::Unavailable`]: a queried endpoint's RPC
-///   request fails.
-///   The `url` in the underlying [`NetworkError::RpcUnreachable`] is
-///   authority-only (scheme://host\[:port\]); credentials are stripped.
+///   request fails. The `url` of the source holds only scheme, host, and port.
 /// - [`FetchContractWasmHashError::Malformed`]: an encountered entry key
 ///   cannot decode, or a matched entry fails a [`MalformedEntryReason`]
 ///   shape check. Malformed responses prevent comparison.
@@ -264,7 +200,6 @@ pub async fn fetch_contract_wasm_hash(
 
             Ok(primary_fetch)
         }
-        // No secondary configured: single-RPC trust (explicit operator config only).
         None => fetch_single_wasm_hash(primary_rpc, &key)
             .await
             .map_err(|e| e.into_error(&contract_redacted)),
@@ -276,20 +211,11 @@ pub async fn fetch_contract_wasm_hash(
 /// log derive the same key.
 pub use stellar_agent_core::sc_address::executable_tag_ledger_key;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// FetchContractWasmHashError
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Error returned by [`fetch_contract_wasm_hash`].
 ///
-/// Lookup-generated errors use fixed invalid-address and malformed-entry
-/// reasons. Their contract and external-reference owner fields use redacted
-/// address renderings.
-///
-/// Generated divergence summaries omit Wasm and resolved hash fields; they
-/// include the owner-chosen tag with escaping and a length bound.
-/// Lookup-generated unavailable errors retain the underlying RPC error's
-/// scrubbed server text in `Display` and `Debug`.
+/// The fetch puts no full address and no fetched hash into it. A divergence shows an
+/// owner-chosen tag escaped and bounded. `Unavailable` shows the endpoint's
+/// text as the client scrubbed it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FetchContractWasmHashError {
@@ -308,8 +234,8 @@ pub enum FetchContractWasmHashError {
         #[source]
         source: NetworkError,
     },
-    /// An endpoint returned an entry for a requested key whose shape is not
-    /// the expected one.
+    /// An endpoint returned an entry whose key does not decode, or an entry for
+    /// a requested key whose shape is not the expected one.
     #[error("malformed ledger entry for {contract_redacted}: {reason}")]
     Malformed {
         /// First-5-last-5 redacted contract address.
@@ -322,10 +248,7 @@ pub enum FetchContractWasmHashError {
     Divergent(#[from] WasmHashDivergenceError),
 }
 
-/// The shape check a returned ledger entry failed.
-///
-/// A closed set of fixed descriptions; no decoded content or XDR bytes are
-/// carried.
+/// The shape check a returned ledger entry failed, without any entry content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MalformedEntryReason {
@@ -344,7 +267,6 @@ pub enum MalformedEntryReason {
 }
 
 impl MalformedEntryReason {
-    /// Returns the fixed description.
     #[must_use]
     const fn as_str(self) -> &'static str {
         match self {
@@ -363,10 +285,6 @@ impl fmt::Display for MalformedEntryReason {
         f.write_str(self.as_str())
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Ledger entry fetches and decoding
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Failure of one endpoint's fetch of one ledger entry.
 ///
@@ -396,9 +314,6 @@ impl EntryFetchError {
     }
 }
 
-/// Fetches the [`WasmHashFetch`] outcome for a single contract-instance key
-/// from one RPC endpoint, resolving an external reference at the same
-/// endpoint.
 async fn fetch_single_wasm_hash(
     client: &StellarRpcClient,
     key: &LedgerKey,
@@ -437,25 +352,27 @@ async fn fetch_single_wasm_hash(
     }
 }
 
-/// Fetches the effective Wasm hash of each `ContractInstance` key from one RPC
-/// endpoint, aligned positionally with `keys`.
+/// Fetches the effective Wasm hash of each contract-instance key from one
+/// endpoint, in the order of `keys`.
 ///
-/// Returns `Ok(vec![])` without an RPC call when `keys` is empty. Each
-/// position is:
-/// - `Some(hash)` when the key resolved to a Wasm contract instance, or to a
-///   CAP-85 external reference whose owner's persistent executable-tag entry
-///   holds a 32-byte hash.
-/// - `None` when the key is absent, is a Stellar Asset Contract, fails
-///   bounded XDR decoding, is not a `ContractInstance`, was answered with the
-///   data of another entry, or is an external reference whose tag entry is
-///   absent, foreign, undecodable, or not a 32-byte hash.
+/// A position holds the hash of a Wasm contract, or the hash an external
+/// reference resolves to. It is `None` in every other case, and the caller cannot
+/// tell the cases apart:
 ///
-/// External references are resolved with one follow-up `getLedgerEntries`
-/// request on the same endpoint for all distinct tag keys found.
+/// - The entry is absent, is a Stellar Asset Contract, or is not a contract
+///   instance.
+/// - The answer does not decode, or holds the data of another entry.
+/// - An external reference has no usable tag entry.
+///
+/// The result rests on the word of one endpoint. A caller that protects value
+/// compares the results of two endpoints.
+///
+/// Empty `keys` send no request. External references need one more request for
+/// all distinct tags.
 ///
 /// # Errors
 ///
-/// Returns [`NetworkError`] when either `getLedgerEntries` RPC request fails.
+/// Returns [`NetworkError`] when either `getLedgerEntries` request fails.
 pub async fn fetch_contract_wasm_hashes(
     client: &StellarRpcClient,
     keys: &[LedgerKey],
@@ -513,8 +430,6 @@ pub async fn fetch_contract_wasm_hashes(
     Ok(hashes)
 }
 
-/// Extracts the [`ContractExecutable`] from a decoded contract-instance ledger
-/// entry.
 fn decode_instance_executable(
     entry_data: &LedgerEntryData,
 ) -> Result<&ContractExecutable, MalformedEntryReason> {
@@ -527,8 +442,6 @@ fn decode_instance_executable(
     Ok(&instance.executable)
 }
 
-/// Extracts the 32-byte Wasm hash from a decoded CAP-85 executable-tag ledger
-/// entry.
 fn decode_tag_hash(entry_data: &LedgerEntryData) -> Result<[u8; 32], MalformedEntryReason> {
     let LedgerEntryData::ContractData(tag_entry) = entry_data else {
         return Err(MalformedEntryReason::TagValueNotHash);
@@ -540,7 +453,6 @@ fn decode_tag_hash(entry_data: &LedgerEntryData) -> Result<[u8; 32], MalformedEn
     }
 }
 
-/// Decodes a base64-encoded `LedgerKey` under the untrusted-decode limits.
 fn decode_untrusted_ledger_key(key_b64: &str) -> Result<LedgerKey, stellar_xdr::Error> {
     LedgerKey::from_xdr_base64(
         key_b64,
@@ -548,8 +460,6 @@ fn decode_untrusted_ledger_key(key_b64: &str) -> Result<LedgerKey, stellar_xdr::
     )
 }
 
-/// Decodes a base64-encoded `LedgerEntryData` under the untrusted-decode
-/// limits.
 fn decode_untrusted_entry_data(xdr_b64: &str) -> Result<LedgerEntryData, stellar_xdr::Error> {
     LedgerEntryData::from_xdr_base64(
         xdr_b64,
@@ -557,10 +467,9 @@ fn decode_untrusted_entry_data(xdr_b64: &str) -> Result<LedgerEntryData, stellar
     )
 }
 
-/// Requests `keys` from one endpoint and returns decoded `LedgerEntryData`
-/// aligned with `keys`. Every slot whose key equals the key of a returned entry
-/// and the key its data names is filled; a malformed, unrequested or foreign
-/// entry leaves its slot `None`.
+/// Requests `keys` and returns the decoded entries in their order. An answer
+/// that does not decode, was not requested, or holds another entry's data fills
+/// no slot. Of several usable answers for one key, the last counts.
 async fn fetch_entries_by_key(
     client: &StellarRpcClient,
     keys: &[LedgerKey],
@@ -593,11 +502,10 @@ async fn fetch_entries_by_key(
 /// Requests `key` from one endpoint and returns the decoded data of the entry
 /// under `key`, or `None` when the endpoint returned no such entry.
 ///
-/// Both the entry key and the entry data come from an untrusted RPC response
-/// and are decoded under the depth- and length-bounded untrusted-decode
-/// limits, so a crafted depth-bomb is rejected without exhausting the stack.
-/// The data names its own key, which must equal `key` too: an endpoint can
-/// return the data of another entry under the requested key.
+/// Key and data are decoded under depth and length limits, so a deeply nested
+/// value cannot exhaust the stack. The data names its own key, which must equal
+/// `key` too: an endpoint can return the data of another entry under the
+/// requested key.
 ///
 /// # Errors
 ///
@@ -652,14 +560,8 @@ pub fn contract_instance_ledger_key(
     }))
 }
 
-/// Returns a bounded kind summary of a `WasmHashFetch` outcome for
-/// divergence reporting.
-///
-/// A divergence refuses both fetched outcomes, so the summary holds no part
-/// of a fetched hash. `Wasm` renders `<Wasm>`; `Sac` and `Absent` render
-/// `<SAC>` and `<Absent>`; `ExternalRef` renders
-/// `external-ref(owner=<redacted> tag="<bounded>")` with the redacted owner
-/// and the bounded tag, without the resolved hash.
+/// The kind of an outcome for a divergence error. A divergence refuses both
+/// outcomes, so the text holds no part of a fetched hash.
 fn wasm_hash_fetch_summary(fetch: &WasmHashFetch) -> String {
     match fetch {
         WasmHashFetch::Wasm(_) => "<Wasm>".to_owned(),
@@ -673,9 +575,8 @@ fn wasm_hash_fetch_summary(fetch: &WasmHashFetch) -> String {
     }
 }
 
-/// Redacts a strkey to first-5-last-5 characters for safe error reporting.
-///
-/// The caller passes an address that parsed: the slices assume its ASCII form.
+/// Redacts a strkey to its first and last five characters. The caller passes an
+/// address that parsed: the slices assume its ASCII form.
 fn redact_strkey_first5_last5(strkey: &str) -> String {
     if strkey.len() <= 10 {
         return strkey.to_owned();
@@ -684,10 +585,6 @@ fn redact_strkey_first5_last5(strkey: &str) -> String {
     let last5 = &tail[tail.len() - 5..];
     format!("{head}\u{2026}{last5}")
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,36 +1,14 @@
-//! Mainnet write authorization: the proofs network produces, the shared
-//! digests, and the authorization types that compose the proofs into signing
-//! authority.
+//! Authorization of writes on a checked chain: mainnet and protected testnet.
 //!
-//! - [`audit_readiness`]: the audit readiness proof and its producer.
-//! - [`authority`]: the authority an action proceeds under, an operator
-//!   approval or the verified policy's own decision.
-//! - [`authorization`]: sealed chain/use authority with shared typed Header
-//!   storage, compatible mainnet aliases, and shared binding, expiry, claim and
-//!   consumption-expectation checks.
-//!   Mainnet authority remains unconstructible without mainnet write support.
-//! - [`canonical`]: the match of a rebuilt classic envelope against its
-//!   stored canonical intent.
-//! - [`consumed`]: the proof an authorized send depends on, that the submission
-//!   consumed its checked-chain authorization.
-//! - [`digest`]: the content, entries, and bindings digests, and the shared
-//!   subjects and labels by the names their consumers use.
-//! - [`message`]: the SEP-10 message facts, the message use receipt, and the
-//!   check of a challenge against the receipt before the ephemeral key signs.
-//! - [`resolve`]: proposed requests retaining checked chain configuration and
-//!   same-chain continuation ownership. Shared identity comparisons retain the
-//!   transaction's unmuxed source restriction and the operation source's account
-//!   key equality. Classic resolution and Soroban intent resolution, use and
-//!   release, message resolution, consumption and receipt validation run on both
-//!   checked chains.
-//!   Accounting, restriction and unused-record invalidation checks share checked chains.
-//! - [`restriction`]: the live toolset grant evidence a restricted classic
-//!   payment binds to its checked profile, chain and protection requirements.
-//! - [`soroban`]: the check of a Soroban authorization preimage against an
-//!   intent authorization of either checked chain.
+//! Proofs such as the endpoint identity, the signed policy and the approval are
+//! combined into one [`Authorization`](authorization::Authorization). Signing
+//! and submission on a checked chain require one, and nothing outside this
+//! crate can construct one. Without the feature `mainnet-write` no mainnet
+//! authorization can exist, because its chain marker has no value.
 //!
-//! The authorization ledger lives in the window-state store,
-//! [`crate::policy_state::ledger`]. The proofs core owns are in
+//! [`resolve`] checks the proofs and mints the authorization. The record that
+//! makes it single-use lives in the window store, see
+//! [`crate::policy_state::ledger`]. The proofs of the core crate are in
 //! `stellar_agent_core::protected` and `stellar_agent_core::approval::witness`.
 
 pub mod audit_readiness;

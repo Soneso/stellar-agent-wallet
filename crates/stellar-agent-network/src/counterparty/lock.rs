@@ -1,22 +1,4 @@
-//! Single-writer OFD-advisory flock substrate for the per-profile counterparty cache.
-//!
-//! # What this module does
-//!
-//! Provides `CacheLock`, which holds an advisory exclusive file lock
-//! for the duration of a refresh or a key rotation. The lock file lives at
-//! `<cache_dir>/.lock`.
-//!
-//! # Single-writer invariant
-//!
-//! Refreshes and key rotations sharing a cache directory exclude each other.
-//! `CacheLock::acquire` refuses immediately on contention or a nonempty lock file.
-//! A refresh propagates that refusal before fetching, and a rotation before
-//! writing the key. Listing takes no lock.
-//!
-//! # Drop discipline
-//!
-//! Dropping `CacheLock` explicitly releases the advisory lock before
-//! closing the file descriptor.
+//! The lock that lets one refresh or key rotation at a time work on a counterparty cache.
 
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -25,19 +7,11 @@ use stellar_agent_core::file_lock::HeldFileLock;
 
 use crate::counterparty::CounterpartyError;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CacheLock
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// An advisory exclusive lock for counterparty refreshes and key rotations.
+/// Excludes other refreshes and key rotations of a cache directory until it is dropped.
 ///
-/// Acquired via `CacheLock::acquire`; explicitly unlocked when the guard drops.
-///
-/// Visibility: private to `counterparty` in production; `pub` under `test`
-/// or the `test-helpers` feature so integration tests can hold the lock
-/// manually to simulate race conditions.
+/// The lock is advisory: it stops only processes that also take it. Listing takes
+/// no lock.
 pub struct CacheLock {
-    /// The guard explicitly releases the lock on drop.
     _file: HeldFileLock,
 }
 
@@ -48,32 +22,24 @@ impl std::fmt::Debug for CacheLock {
 }
 
 impl CacheLock {
-    /// Acquires the exclusive OFD lock for the given lock-file path.
+    /// Takes the lock on the file at `path`, creating the file if needed.
     ///
-    /// Opens or creates `path`. Unix creation requests mode `0o600`, subject
-    /// to the process umask; opening an existing file preserves its permissions.
-    /// Acquisition does not wait or retry.
+    /// Acquisition does not wait. On Unix a new file is readable and writable by its
+    /// owner only; an existing file keeps its permissions.
     ///
     /// # Errors
     ///
-    /// Returns [`CounterpartyError::WriterLocked`] on contention or unexpected file content.
-    /// Returns [`CounterpartyError::Io`] for open, creation, lock or metadata errors.
-    /// See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty-refresh-home_domain-flags)
-    /// for refusal handling.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`CounterpartyError::WriterLocked`] when another refresh or a key rotation holds the
+    ///   lock, or the file is not empty. See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty-refresh-home_domain-flags)
+    ///   for the way out.
+    /// - [`CounterpartyError::Io`] when the file cannot be opened, locked, or inspected.
     pub fn acquire(path: &Path) -> Result<Self, CounterpartyError> {
-        // Restrict access when creating a Unix lock file.
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
             OpenOptions::new()
                 .create(true)
                 .write(true)
-                // Do not truncate so the post-lock check still observes any
-                // pre-planted content.
                 .truncate(false)
                 .mode(stellar_agent_core::file_lock::OWNER_READ_WRITE_MODE)
                 .open(path)
@@ -83,13 +49,10 @@ impl CacheLock {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            // Do not truncate so the post-lock check still observes any
-            // pre-planted content.
             .truncate(false)
             .open(path)
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
 
-        // Hold the lock while checking content to exclude cooperating writers.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => CounterpartyError::WriterLocked,
             std::fs::TryLockError::Error(io_err) => CounterpartyError::Io {
@@ -97,7 +60,8 @@ impl CacheLock {
             },
         })?;
 
-        // Unexpected content refuses because the advisory lock file should be empty.
+        // This wallet never writes to the file, so content means that something else did. The
+        // open does not truncate, so planted content reaches this check.
         let file_len = file
             .metadata()
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?
@@ -115,10 +79,6 @@ impl CacheLock {
         Ok(Self { _file: file })
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

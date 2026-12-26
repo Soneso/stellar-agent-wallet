@@ -1,27 +1,7 @@
-//! SEP-23 envelope signing helper.
+//! Attaches a transaction signature to an envelope.
 //!
-//! `attach_signature` is the single call site for SEP-23
-//! payload-construction + signature-attachment logic. Both
-//! `ClassicOpBuilder::build_and_sign` and the CLI `pay.rs::sign_envelope`
-//! function delegate here.
-//!
-//! # Signing discipline
-//!
-//! The helper decodes the base64 envelope, builds its SEP-23 payload with
-//! [`TxSigningPayload::for_envelope`], calls `signer.sign_tx_payload` exactly
-//! once, attaches the resulting
-//! `DecoratedSignature`, and re-encodes the signed envelope as base64.
-//! Signing is fully off-chain.
-//!
-//! Retries in the submit layer operate on the already-signed bytes;
-//! this function is never called again after initial signing.
-//!
-//! # Mainnet
-//!
-//! `attach_signature` refuses the mainnet passphrase before any key access.
-//! A mainnet signature is produced only by [`attach_signature_authorized`],
-//! which checks a transaction authorization before it touches the signer and
-//! verifies the signature before it attaches it.
+//! [`attach_signature`] refuses mainnet. [`attach_signature_authorized`] signs only
+//! under a transaction authorization and is the way to a mainnet transaction signature.
 
 use stellar_agent_core::envelope_decode::TRANSACTION_ENVELOPE_XDR_FORM;
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
@@ -40,42 +20,20 @@ use crate::signing::verify_binding::signature_verifies;
 use crate::signing::{Signer, TxSigningPayload};
 use crate::submit::{MAINNET_PASSPHRASE, replay_identity};
 
-/// Decodes a base64 `TransactionEnvelope`, attaches an ed25519 signature
-/// constructed via `signer`, and returns the re-encoded signed envelope.
+/// Signs a `Tx` or `TxFeeBump` envelope and returns it with the signature appended.
 ///
-/// This is the single SEP-23 signing call site. It handles both `Tx` (V1) and
-/// `TxFeeBump` envelopes (the SEP-23 tagged-transaction variants); legacy `TxV0`
-/// envelopes are rejected.
-///
-/// The mainnet passphrase is refused before the envelope is decoded and
-/// before any call on `signer`, for every envelope kind;
-/// [`attach_signature_authorized`] is the mainnet signing path.
+/// The mainnet passphrase is refused before the envelope is decoded and before any
+/// call on `signer`. The signature is not verified here, and the caller makes sure
+/// that `signer` holds the intended account. A retry of the submission sends the signed
+/// text again and does not sign again.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping [`NetworkError::MainnetWriteForbidden`]
-///   if `network_passphrase` is the mainnet passphrase.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, is a legacy `TxV0`
-///   envelope, or has no free place for a signature. The last case is refused
-///   before any call on `signer`.
-/// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::signing::SoftwareSigningKey;
-/// use stellar_agent_network::signing::envelope_signing::attach_signature;
-///
-/// # async fn run(unsigned_xdr: &str) -> Result<(), stellar_agent_core::WalletError> {
-/// let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-/// let signed = attach_signature(unsigned_xdr, &key, "Test SDF Network ; September 2015").await?;
-/// # Ok(()) }
-/// ```
+/// - [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase.
+/// - [`ProtocolError::XdrCodecFailed`] when the envelope does not decode or encode,
+///   is a legacy `TxV0`, contains a muxed contract address, or has no room for
+///   another signature. A full envelope is refused before any call on `signer`.
+/// - Any error of `signer`.
 pub async fn attach_signature(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
@@ -88,7 +46,6 @@ pub async fn attach_signature(
     let payload = TxSigningPayload::for_envelope(&envelope, network_passphrase)?;
     check_free_signature_place(&envelope)?;
 
-    // Invoke the signer exactly once, then read the key for the hint.
     #[cfg(feature = "test-hooks")]
     record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
@@ -96,42 +53,37 @@ pub async fn attach_signature(
     append_signature(envelope, &public_key.0, &sig_bytes)
 }
 
-/// Signs a classic `Tx` envelope for the chain `C` under a transaction
-/// authorization, and returns the re-encoded signed envelope.
+/// Signs a `Tx` envelope under a transaction authorization of chain `C`.
 ///
-/// A fee-bump envelope is refused first, after decoding and before reading the
-/// clock. Before any signer call, checks start with the chain: the passphrase
-/// must name the bound chain. The consumer must then match the bound verb.
-/// Next comes expiry on [`crate::clock::now_ms`], followed by the digest of
-/// the unsigned envelope text. Finally, checks compare the transaction hash under
-/// the passphrase, the source account, and the sequence, and the envelope must
-/// have a free place for the signature. Only a `Tx` is signed.
-/// The signer's reported public key must be the bound agent signer's; that is the
-/// first call on `signer`. The window store durably claims the authorization
-/// before that key check and every signer callback. A late signature is
-/// discarded; a refusal after the claim keeps its spend counted. After signing,
-/// the signature must verify under the transaction's payload for `C` against
-/// that key before it is attached.
+/// These steps keep an authorization to the one transaction it was given for:
 ///
-/// Without mainnet writes no mainnet authorization value exists, so only
-/// protected testnet can call it.
+/// - A fee bump is refused after decoding and checking address forms, before reading the
+///   clock.
+/// - The chain, consumer, expiry, unsigned envelope text, transaction hash, source,
+///   and sequence are compared next. A mismatch or a full signature list leaves the
+///   authorization unclaimed.
+/// - The authorization is then claimed durably, before the first call on `signer`.
+///   Without this order, a crash could leave a signature that no spend limit counts.
+/// - The signer has to report the authorized key.
+/// - Expiry is checked again after signing, because a user can take long to confirm
+///   on a device. The signature then has to verify against the authorized key.
+///
+/// A failure after the claim discards any signature and keeps the spend counted, because
+/// the signature may already exist outside the wallet.
+/// A build without mainnet writes has no mainnet authorization, so it can sign here
+/// for protected testnet only.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::ProtectedAuthorizationRefused`] if a check fails, the
-///   passphrase is not that of `C`, the envelope is a fee bump, or the
-///   signature does not verify. The broken precondition is logged.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, is a legacy `TxV0`
-///   envelope, or has no free place for a signature. The last case is refused
-///   before any call on `signer`.
-/// - `wallet.clock_error` if the clock cannot be read.
-/// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`NetworkError::ProtectedAuthorizationRefused`] when a check fails, including
+///   for a fee-bump envelope. The log names the failed check.
+/// - The code of the reason when the store refuses the claim for a policy, a limit, or an
+///   unresolved transaction with the same source and sequence.
+/// - [`ProtocolError::XdrCodecFailed`] when the envelope does not decode or encode,
+///   is a legacy `TxV0`, contains a muxed contract address, or has no room for
+///   another signature.
+/// - `wallet.clock_error` when the clock cannot be read.
+/// - Any error of `signer`.
 pub async fn attach_signature_authorized<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
@@ -150,8 +102,7 @@ pub async fn attach_signature_authorized<C: CheckedChain>(
     .map_err(|error| error.report("attach_signature_authorized"))
 }
 
-/// [`attach_signature_authorized`] with the broken precondition kept for the
-/// caller.
+/// Does the work of [`attach_signature_authorized`] and returns the failed check to the caller.
 pub(crate) async fn authorized_signature<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
@@ -160,8 +111,7 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     authorization: &Authorization<C, Transaction>,
 ) -> Result<String, AuthorizedPathError> {
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
-    // A transaction authorization covers a transaction envelope; a fee bump
-    // is a domain of its own.
+    // A fee bump pays for another transaction, which this authorization does not cover.
     if matches!(envelope, TransactionEnvelope::TxFeeBump(_)) {
         return Err(AuthorizedPathError::Refused(
             CheckedPrecondition::BindingMismatch,
@@ -227,26 +177,30 @@ fn record_sign_request_for_test() {
     }
 }
 
-/// Refuses a decoded W address before an intake persists or accesses a key.
-/// Malformed XDR remains subject to the caller's existing validation order.
+/// Refuses an envelope that contains a muxed contract address (CAP-84).
+///
+/// An intake calls it before it stores the envelope or reads a key. `Ok` does not
+/// mean that the envelope is valid: text that does not decode passes, so that the
+/// caller's own check reports it.
 ///
 /// # Errors
 ///
-/// Returns `protocol.xdr_codec_failed` for a CAP-84 muxed contract address.
+/// [`ProtocolError::XdrCodecFailed`] when the envelope contains such an address.
 pub fn check_envelope_address_forms(envelope_xdr: &str) -> Result<(), WalletError> {
     decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| refuse_muxed_contract(&envelope))
 }
 
-/// Refuses a decoded envelope that the wallet cannot sign, before an intake
-/// uses an approval, a limit or a key: one that
-/// [`check_envelope_address_forms`] refuses, or one without a free place for a
-/// signature. An envelope that is only sent may hold a full list.
-/// Malformed XDR remains subject to the caller's existing validation order.
+/// Refuses an envelope that the wallet cannot sign.
+///
+/// An intake calls it before it uses an approval, a limit, or a key. It refuses what
+/// [`check_envelope_address_forms`] refuses and an envelope without room for another
+/// signature. An envelope that is only sent may be full. Text that does not decode
+/// passes, so that the caller's own check reports it.
 ///
 /// # Errors
 ///
-/// Returns `protocol.xdr_codec_failed` for a CAP-84 muxed contract address or
-/// a full signature list.
+/// [`ProtocolError::XdrCodecFailed`] when the envelope contains a muxed contract address
+/// or its signature list is full.
 pub fn check_envelope_to_sign(envelope_xdr: &str) -> Result<(), WalletError> {
     decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| {
         refuse_muxed_contract(&envelope)?;
@@ -254,7 +208,6 @@ pub fn check_envelope_to_sign(envelope_xdr: &str) -> Result<(), WalletError> {
     })
 }
 
-/// Refuses a decoded envelope that carries a muxed contract address.
 pub(crate) fn refuse_muxed_contract(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
     if stellar_agent_core::sc_address::envelope_has_muxed_contract(envelope) {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -264,8 +217,8 @@ pub(crate) fn refuse_muxed_contract(envelope: &TransactionEnvelope) -> Result<()
     Ok(())
 }
 
-/// Decodes a caller-supplied envelope under the untrusted-input limits, which
-/// prevent a deeply nested auth-invocation tree from exhausting the stack.
+/// Decodes an untrusted envelope with a depth limit, without which a deeply nested
+/// authorization tree could exhaust the stack.
 fn decode_untrusted(envelope_xdr: &str) -> Result<TransactionEnvelope, stellar_xdr::Error> {
     TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
@@ -273,7 +226,6 @@ fn decode_untrusted(envelope_xdr: &str) -> Result<TransactionEnvelope, stellar_x
     )
 }
 
-/// Decodes a caller-supplied envelope and refuses a muxed contract address.
 fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletError> {
     let envelope = decode_untrusted(envelope_xdr).map_err(|_| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -286,7 +238,6 @@ fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletErro
     Ok(envelope)
 }
 
-/// Refuses an envelope whose signature list is full.
 fn check_free_signature_place(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
     let signatures = match envelope {
         TransactionEnvelope::TxV0(v0) => &v0.signatures,
@@ -300,7 +251,6 @@ fn check_free_signature_place(envelope: &TransactionEnvelope) -> Result<(), Wall
     }
 }
 
-/// The refusal of a signature beyond [`MAX_TRANSACTION_SIGNATURES`].
 fn too_many_signatures() -> WalletError {
     WalletError::Protocol(ProtocolError::XdrCodecFailed {
         detail: format!(
@@ -309,14 +259,11 @@ fn too_many_signatures() -> WalletError {
     })
 }
 
-/// Appends the signature by `public_key` to the envelope's signature list and
-/// re-encodes the envelope.
 fn append_signature(
     mut envelope: TransactionEnvelope,
     public_key: &[u8; 32],
     sig_bytes: &[u8; 64],
 ) -> Result<String, WalletError> {
-    // The hint is the last 4 bytes of the 32-byte public key.
     let hint_bytes: [u8; 4] = [
         public_key[28],
         public_key[29],
@@ -326,8 +273,6 @@ fn append_signature(
 
     let decorated = DecoratedSignature {
         hint: SignatureHint(hint_bytes),
-        // sig_bytes is [u8; 64]; BytesM<64> only exposes a fallible TryFrom, so
-        // the conversion is mapped through `?` even though it cannot fail here.
         signature: Signature(sig_bytes.to_vec().try_into().map_err(|_| {
             WalletError::Protocol(ProtocolError::XdrCodecFailed {
                 detail: "signature is not 64 bytes".to_owned(),
@@ -335,7 +280,6 @@ fn append_signature(
         })?),
     };
 
-    // Append the decorated signature to the matching envelope's signature list.
     match &mut envelope {
         TransactionEnvelope::Tx(v1) => {
             let mut sigs: Vec<DecoratedSignature> = v1.signatures.to_vec();
@@ -360,10 +304,6 @@ fn append_signature(
         })
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(

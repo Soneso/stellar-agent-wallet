@@ -1,19 +1,19 @@
-//! Checked-chain toolset restriction binding for classic payment resolution.
+//! Limits a classic payment to what a toolset grant permits.
 
 use super::refusal::require;
 use super::{CheckedAuthorizationError, CheckedPrecondition as P};
 use stellar_agent_core::protected::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
 
-/// Live toolset grant evidence restricting one classic payment.
+/// The toolset grant that restricts one classic payment.
 ///
-/// The restriction owns its evidence, so the evidence's locks live as long
-/// as the restriction does, through nonce verification and resolution. On
-/// Mainnet and protected Testnet it moves into the minted authorization, and
-/// the submit workflow detaches it before the consumption and holds it
-/// through the send, the confirmation, any oracle reads and the awaited
-/// outcome report. An unprotected Testnet submission leaves it with its
-/// caller until the submission returns. The locks do not stop the clock: the
-/// grant's original end is checked where a step relies on it.
+/// It owns the locks of the grant's evidence, so no wallet process can revoke or
+/// change the grant while it lives. On a checked chain it moves into the
+/// authorization. The submission takes it out before the consumption and keeps
+/// it until the outcome is reported. On unprotected testnet the caller must keep
+/// it until the submission returns.
+///
+/// The locks do not stop the clock. A step that relies on the grant must call
+/// [`Self::check_unexpired`].
 pub struct ToolsetRestriction {
     evidence: Box<dyn ToolsetGrantEvidence>,
 }
@@ -27,23 +27,24 @@ impl std::fmt::Debug for ToolsetRestriction {
 }
 
 impl ToolsetRestriction {
-    /// Takes ownership of checked grant evidence.
+    /// Takes over checked evidence.
     #[must_use]
     pub fn new(evidence: Box<dyn ToolsetGrantEvidence>) -> Self {
         Self { evidence }
     }
 
-    /// The facts the evidence was checked for.
+    /// The grant's terms.
     #[must_use]
     pub fn facts(&self) -> ToolsetGrantFacts<'_> {
         self.evidence.facts()
     }
 
-    /// Requires the grant's original end to lie after `now_ms`.
+    /// Requires the grant to end after `now_ms`.
     ///
     /// # Errors
-    /// [`CheckedPrecondition::ToolsetGrantExpired`](P::ToolsetGrantExpired)
-    /// at or after the end.
+    ///
+    /// [`CheckedPrecondition::ToolsetGrantExpired`](P::ToolsetGrantExpired) at
+    /// its end or later.
     pub fn check_unexpired(&self, now_ms: u64) -> Result<(), CheckedAuthorizationError> {
         require(
             now_ms < self.facts().expires_at_unix_ms,
@@ -51,14 +52,16 @@ impl ToolsetRestriction {
         )
     }
 
-    /// Binds the restriction to the resolution's context, consumer, and
-    /// authoritative payment arguments at `now_ms`.
+    /// Requires the payment `args` to be the one the grant permits, and returns
+    /// the binding for the authorization.
     ///
-    /// The consumer must be the MCP payment commit and the action
-    /// `stellar_pay_commit`. Profile, chain and protection requirements equal the context. The
-    /// destination equals the decoded destination exactly, the asset equals
-    /// it canonically, and the amount equals it. The grant must not have
-    /// expired. `detail` receives the escaped raw toolset and action.
+    /// Only the MCP payment commit can use a grant. Profile, chain, protection
+    /// requirements, destination, asset and amount must be equal, and the grant
+    /// must not have ended.
+    ///
+    /// `args` must be decoded from the envelope, not taken from the caller.
+    /// `detail` receives the escaped names of the toolset and the action for
+    /// the log, also when the check refuses.
     pub(in crate::checked) fn bind<C: crate::CheckedChain>(
         &self,
         context: &crate::CheckedWriteContext<C>,
@@ -112,13 +115,14 @@ impl ToolsetRestriction {
 #[path = "restriction_tests.rs"]
 pub(crate) mod tests;
 
-/// Authenticated scope and original lifetime of a checked restriction.
-/// Requirements govern admission without changing the grant's digest bytes.
+/// The restriction as an authorization records it.
+///
+/// The protection requirements are compared at the bind and are not part of the
+/// digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestrictionBinding {
-    /// The restriction's fact digest, for the bindings digest.
     fact_digest: [u8; 32],
-    /// The grant's original end, which bounds the authorization.
+    /// The end of the grant, which also ends the authorization.
     end_ms: u64,
     profile: String,
     chain: stellar_agent_core::profile::caip2::Caip2,

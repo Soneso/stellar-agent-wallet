@@ -1,4 +1,4 @@
-//! Shared construction of hydrated, verified policy engines.
+//! Shared construction of hydrated, verified policy engines for CLI and MCP.
 
 use crate::policy_state::{PersistedWindowStore, WindowStoreError};
 use std::{
@@ -27,17 +27,17 @@ use stellar_agent_core::{
 pub struct BuiltPolicyEngine {
     /// The shared evaluator.
     pub engine: Arc<dyn PolicyEngine>,
-    /// Signature and freshness proof, absent for a Noop engine.
+    /// The verified signed policy, absent for a Noop engine.
     pub verified: Option<VerifiedPolicy>,
-    /// Installation evidence for a protected selection, verified in both builds.
-    /// This record grants no signing capability.
+    /// Installation evidence, present only for a selected protected profile whose
+    /// policy has a protection table. It grants no signing capability.
     pub enablement: Option<EnablementRecord>,
-    /// The verified policy's path, absent for an ownerless Noop engine.
+    /// The verified policy's path, absent for a Noop engine without an owner.
     pub policy_path: Option<PathBuf>,
 }
 
-/// The operator's explicit profile selection, which installation verification
-/// binds to.
+/// The resolved profile name and how it was selected, for the installation
+/// verification.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileSelection<'a> {
     /// The resolved profile name.
@@ -48,8 +48,8 @@ pub struct ProfileSelection<'a> {
     pub profile_dir: &'a Path,
 }
 
-/// Prefixes `code` onto `text` only when `text` does not already start with
-/// `code` (either bare or followed by `:`).
+/// `text` with its wire code in front once: a text that is `code` or starts with
+/// `code:` stays as it is.
 fn with_wire_code(code: &str, text: String) -> String {
     if text
         .strip_prefix(code)
@@ -61,7 +61,8 @@ fn with_wire_code(code: &str, text: String) -> String {
     }
 }
 
-/// A typed cause preserved by binary-specific error rendering.
+/// Why an engine could not be built. Each binary renders the cause in its own
+/// form.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyEngineBuildError {
     /// The profile names an engine kind this build does not support.
@@ -92,27 +93,30 @@ pub enum PolicyEngineBuildError {
     Configuration(String),
 }
 
-/// Hydrates the window state, verifies the policy, and verifies installation
-/// binding.
+/// Hydrates the window state, verifies the signed policy and verifies the
+/// installation binding.
 ///
-/// An enrolled owner authorizes either engine through the signed policy.
-/// `selection` is the operator's explicit profile selection; `None` omits
-/// installation verification for readers that do not select a profile, and
-/// then no profile directory is resolved.
+/// An enrolled owner makes the signed policy mandatory for either engine kind, and
+/// the verification advances the policy pin. A Noop profile without an owner gets
+/// an engine without a policy, unless the pin shows that an owner once signed one.
+/// `selection` is the resolved profile name with its source. For a policy with a
+/// protection table, [`verify_enablement`] accepts only a name the `--profile` flag
+/// gave. `None` omits the installation verification, for readers that select no
+/// profile.
 ///
 /// # Which name keys the window state
 ///
-/// `store_name` selects the window-state FILE, so a binary keeps the file its
-/// own writers append to: the CLI passes the requested name, the name every
-/// CLI writer of the store, `profile reset-window-state`, and
-/// `profile rotate-policy-state-key` use. The entries hydrated from that file
-/// and the engine's `StateKey` namespace both stay the name derived from the
-/// owner-key coordinate, and they must stay equal: the wire format carries no
-/// name, so hydration re-attaches one, and the engine looks entries up under
-/// its own namespace. An entry hydrated under any other name would read as an
-/// empty window with every cap unbound.
+/// `store_name` selects the window-state file, so it must be the name the binary's
+/// own writers of the store use.
+///
+/// The hydrated entries and the engine's `StateKey` namespace use another name, the
+/// one derived from the owner-key coordinate. The file stores no name, so
+/// hydration attaches one, and the engine looks entries up under its own
+/// namespace. If the two differed, the window would read as empty and every cap
+/// would be unbound.
 ///
 /// # Errors
+///
 /// Refuses an unsupported engine kind, an unresolvable namespace or policy
 /// directory, unloadable window state, an invalid or stale policy, and a
 /// failed installation binding.
@@ -127,14 +131,16 @@ pub fn build_policy_engine(
     let mut owner_key = owner_key;
     match profile.policy.engine {
         PolicyEngineKind::Noop => {
-            // A host with no registered backend holds no owner entry and serves read-only;
-            // a registered backend's failures refuse in `read_enrolled_owner`.
+            // Without a registered backend there is no owner entry, and the host serves
+            // read-only. With one, `read_enrolled_owner` reports its failures.
             let _ = crate::keyring::ensure_platform_keyring_store();
             let enrolled = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
                 .map_err(PolicyEngineBuildError::OwnerKeyring)?;
             match enrolled {
                 Some(owner) => owner_key = owner,
                 None => {
+                    // A pin without an owner entry means the enrollment was lost. A Noop engine
+                    // would then silently drop the signed policy.
                     if keyring_core::get_default_store().is_some()
                         && stellar_agent_core::policy::pin::entry_present(
                             &profile.policy_window_state_key_id,

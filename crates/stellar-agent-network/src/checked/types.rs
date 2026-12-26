@@ -1,14 +1,14 @@
-//! The vocabulary every checked-chain authorization, its ledger record, and its
-//! refusals share.
+//! The types that authorizations, their ledger records and their refusals
+//! share.
 
 use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 
-/// The durable identity of one checked-chain authorization.
+/// The identity of one authorization.
 ///
-/// Drawn from the operating system's random source when the store mints the
-/// record, and checked for collision under the store's lock. The same value
-/// names the authorization's window reservation.
+/// It is random. The mint draws it again under the store lock when a retained
+/// record of the store already has it. It also names the window reservation of
+/// the authorization.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AuthorizationId([u8; 32]);
 
@@ -20,19 +20,18 @@ impl AuthorizationId {
         Self(bytes)
     }
 
-    /// The identity's bytes.
     #[must_use]
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    /// The identity as 64 lowercase hex characters, its stored form.
+    /// The stored form: 64 lowercase hex characters.
     #[must_use]
     pub fn to_hex(&self) -> String {
         stellar_agent_core::hex::encode(&self.0)
     }
 
-    /// Parses the stored form.
+    /// Accepts lowercase only, so that each identity has one stored form.
     fn from_hex(hex: &str) -> Option<Self> {
         if hex.len() != 64 || hex.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
@@ -40,7 +39,6 @@ impl AuthorizationId {
         stellar_agent_core::hex::decode_hex32(hex).ok().map(Self)
     }
 
-    /// A fresh identity from the operating system's random source.
     pub(crate) fn random() -> Self {
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);
@@ -69,62 +67,57 @@ impl std::fmt::Debug for AuthorizationId {
     }
 }
 
-/// What an authorization authorizes, and so which subject its content digest
-/// names, which holds it owns, and how it is consumed.
+/// What an authorization permits.
 ///
-/// The discriminants are the one-byte domain tags of the content digest and
-/// remain stable.
+/// The discriminants are stored in the content digest and must not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum AuthorizationDomain {
-    /// Signing a classic transaction. Its content digest names the unsigned
+    /// Sign a classic transaction. The digest subject is the unsigned
     /// transaction hash.
     Transaction = 1,
-    /// Signing the inner transaction of a fee bump. Its content digest names
-    /// the inner transaction hash.
+    /// Sign the inner transaction of a fee bump. The digest subject is its
+    /// hash.
     FeeBumpInner = 2,
-    /// Signing the outer fee-bump transaction. Its content digest names the
-    /// outer transaction hash.
+    /// Sign the outer transaction of a fee bump. The digest subject is its
+    /// hash.
     FeeBumpOuter = 3,
-    /// Submitting a signed fee bump. Its content digest names the outer
-    /// transaction hash.
+    /// Submit a signed fee bump. The digest subject is the outer hash.
     FeeBumpSubmit = 4,
-    /// Releasing a signed x402 payment payload. Its content digest names the
-    /// final envelope hash (`submit::envelope_hash_hex` bytes).
+    /// Release a signed x402 payment. The digest subject is the SHA-256 of the
+    /// final envelope's base64 text.
     X402Submit = 5,
-    /// Signing a Soroban authorization for an x402 payment intent. Its content
-    /// digest names the Soroban intent digest.
+    /// Sign the Soroban authorization of an x402 payment. The digest subject is
+    /// the intent digest.
     Soroban = 6,
-    /// Signing a message, such as a SEP-10 challenge. Its content digest names
-    /// the message content digest.
+    /// Sign a SEP-10 challenge. The digest subject is the digest of its
+    /// content.
     Message = 7,
 }
 
-/// Which holds an authorization of a domain owns between its mint and its
-/// consumption.
+/// The window entries an authorization holds from its mint on.
 #[allow(
     clippy::enum_variant_names,
     reason = "variant names match the frozen domain table"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoldOwner {
-    /// The action's value entries.
+    /// The entries of the moved value.
     ValueHolds,
-    /// The fee payer's fee entries.
+    /// The entries of the fee, for the fee payer.
     FeeHolds,
-    /// No holds: the domain debits nothing.
+    /// Nothing, because another authorization holds the value or no value
+    /// moves.
     NoHolds,
 }
 
 impl AuthorizationDomain {
-    /// The domain's one-byte tag in the content digest.
     #[must_use]
     pub(in crate::checked) fn tag(self) -> u8 {
         self as u8
     }
 
-    /// Which holds an authorization of this domain owns.
     #[must_use]
     pub(crate) fn hold_owner(self) -> HoldOwner {
         match self {
@@ -135,11 +128,10 @@ impl AuthorizationDomain {
     }
 }
 
-/// The verb an authorization is minted for and may be consumed by.
+/// The command or tool an authorization is minted for.
 ///
-/// One variant per verb that writes on a checked chain; a check compares the
-/// consuming verb with the authorization's, so authority minted for one verb
-/// never serves another.
+/// Every use compares it, so an authorization for one command never serves
+/// another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -166,20 +158,19 @@ pub enum CheckedConsumer {
     X402Authenticated,
 }
 
-/// The role a signer acts in under an authorization.
+/// The role in which a key signs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SignerRole {
-    /// The profile's enrolled agent signer.
+    /// The enrolled agent signer.
     AgentSigner,
-    /// The fee payer of a fee bump: the enrolled agent key.
+    /// The payer of a fee bump, which is the enrolled agent key.
     FeePayer,
-    /// A SEP-10 session's ephemeral key.
+    /// The ephemeral key of a SEP-10 session.
     Sep10Ephemeral,
 }
 
 impl SignerRole {
-    /// The role's one-byte tag in the signer fact digest.
     #[must_use]
     pub(in crate::checked) fn tag(self) -> u8 {
         match self {
@@ -190,49 +181,51 @@ impl SignerRole {
     }
 }
 
-/// The domains and server key a message authorization binds.
+/// The domains and the server key of a SEP-10 session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageDomain {
-    /// The home domain the session authenticates to.
+    /// The home domain the session is for.
     pub home_domain: String,
-    /// The resolved web authentication domain.
+    /// The web authentication domain.
     pub web_auth_domain: String,
-    /// The server signing key, as its 32 bytes in lowercase hex on the wire.
+    /// The server's signing key, stored as lowercase hex.
     #[serde(with = "crate::checked::types::hex32")]
     pub server_key: [u8; 32],
 }
 
-/// The audit facts a consumer reads from a fresh
-/// [`stellar_agent_core::audit_log::AuditWriter::verified_tip_facts`] at use
-/// time.
+/// The state of the audit log at one verification.
+///
+/// A consumer must read it at the time of use from
+/// [`verified_tip_facts`](stellar_agent_core::audit_log::AuditWriter::verified_tip_facts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditFacts {
-    /// The hash the active segment's first entry links to.
+    /// The hash that the first entry of the active file links to. It identifies
+    /// the file.
     pub(crate) segment: [u8; 32],
-    /// The digest of the active log path.
+    /// The digest of the path of the active log.
     pub log_path_digest: [u8; 32],
-    /// The anchored entry count, read only when the anchor covers the tip.
+    /// The number of entries, read only while the anchor covers the last one.
     pub anchored_count: u64,
 }
 
-/// What a consumer recomputed from the action it is about to perform, handed
-/// to an authorization's `consume_expect`.
+/// The digests a consumer computed again from the action it is about to
+/// perform.
 ///
-/// The authorization combines these with its retained facts in the private
-/// fields of the expectation the store compares. Constructing or cloning an
-/// expectation grants no authority.
+/// The ledger compares them with the record at the consumption, so an
+/// authorization cannot pay for a changed action. The values alone grant no
+/// authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecomputedFacts {
-    /// The content digest of the action, under the authorization's domain.
+    /// The content digest of the action.
     pub(crate) content_digest: [u8; 32],
-    /// The digest of the window entries the action holds.
+    /// The digest of the entries the action holds.
     pub(crate) entries_digest: [u8; 32],
-    /// The fresh audit facts.
+    /// The current audit facts.
     pub(crate) audit: AuditFacts,
 }
 
-/// Serde adapter for a 32-byte value stored as 64 lowercase hex characters.
+/// Stores 32 bytes as 64 lowercase hex characters and refuses every other form.
 pub(crate) mod hex32 {
     use serde::{Deserialize as _, Deserializer, Serializer};
 

@@ -1,45 +1,12 @@
 //! Toolset format parsing and capability-manifest validation.
 //!
-//! ## What this crate does
+//! [`parse_toolset`] turns a toolset directory's `TOOLSET.md` (agentskills
+//! format) into a validated [`Toolset`] or a [`ToolsetFormatError`].
+//! [`validate_toolset_tool_args`] guards the arguments of a tool call before
+//! dispatch.
 //!
-//! Parses and validates a toolset directory's `TOOLSET.md` (agentskills format)
-//! and the wallet capability manifest carried in the frontmatter `metadata`
-//! map.  The result is either a validated, typed [`Toolset`] value or a typed
-//! [`ToolsetFormatError`] refusal.
-//!
-//! This crate also provides the pre-canonicalisation argument validation guard
-//! [`validate_toolset_tool_args`], which must be called at BOTH toolset dispatch
-//! sites before `serde_json::from_value::<TypedArgs>`.  The guard and its
-//! constants ([`TOOLSET_ARGS_MAX_DEPTH`], [`TOOLSET_ARGS_MAX_NODES`],
-//! [`ARGS_KEY_DENYLIST`]) are defined here; the MCP dispatcher and the MCP
-//! dispatch gate call the guard, and the CLI does not.
-//!
-//! This crate is the FORMAT + PARSE/VALIDATE substrate only.  It performs no
-//! install, no signing, no runtime enforcement, no MCP/CLI registration, and no
-//! network I/O.
-//!
-//! ## Primary consumers
-//!
-//! - Toolset install component — calls [`parse::parse_toolset_md`] on bytes of the
-//!   package whose publisher signature it has verified.
-//! - Capability enforcement and MCP/CLI registration — consume the
-//!   [`CapabilitySet`] and [`Toolset::allowed_tools`] produced here.
-//! - MCP dispatcher — calls [`validate_toolset_tool_args`] at both ungated and
-//!   gated dispatch sites.
-//!
-//! ## What this crate does NOT do
-//!
-//! - Install, uninstall, tarball handling, or publisher-signature verification.
-//! - Runtime capability enforcement against agent tool invocations.
-//! - First-invoke gate or attestation gate.
-//! - Executable `scripts/` execution or sandboxing.
-//!
-//! ## Sibling crates
-//!
-//! - `stellar-agent-core` — profile management, policy engine, audit log, and
-//!   the regular-file read and character classes this crate uses.
-//! - `stellar-agent-network` — RPC transport, signing, keyring storage.
-//! - `stellar-agent-mcp` — MCP dispatcher that calls [`validate_toolset_tool_args`].
+//! `stellar-agent-toolsets-install` installs what this crate parses, and
+//! `stellar-agent-toolsets-runtime` enforces the parsed capabilities.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

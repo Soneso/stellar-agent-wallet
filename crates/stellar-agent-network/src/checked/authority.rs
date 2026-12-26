@@ -1,15 +1,11 @@
-//! The authority a protected action proceeds under: an operator approval, or
-//! the verified policy's own decision.
+//! The authority a protected action has: an operator's approval, or the
+//! decision of the verified policy.
 //!
-//! [`ProtectedAuthority::from_decision`] is the one way from a
-//! [`ProtectedDecision`] to an authority; its documentation gives the decision
-//! table. An approval requirement without a witness is
-//! [`AuthorityError::ApprovalRequired`] and never policy authority. The
-//! factory reads no clock: each authority governs from the decision's
-//! evaluation instant for the decision's governing lifetime.
+//! A decision that requires an approval never becomes policy authority, see
+//! [`ProtectedAuthority::from_decision`].
 //!
-//! A [`PolicyAuthority`] has private fields and is neither copied nor
-//! persisted, like the approval witness:
+//! The private fields of a [`PolicyAuthority`] keep other crates from making one
+//! up, and it can be neither cloned nor serialized:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::checked::authority::PolicyAuthority;
@@ -44,7 +40,7 @@ use stellar_agent_core::protected::decision::{
 
 use crate::policy_state::PolicyAuthorityBinding;
 
-/// The authority one protected action proceeds under.
+/// The authority of one protected action.
 #[derive(Debug)]
 pub enum ProtectedAuthority<'w> {
     /// The verified policy allowed the action without an approval.
@@ -53,7 +49,7 @@ pub enum ProtectedAuthority<'w> {
     Approval(ApprovalAuthority<'w>),
 }
 
-/// An operator witness bounded by the verified policy decision.
+/// An operator's approval, limited by the policy decision for the same action.
 #[derive(Debug)]
 pub struct ApprovalAuthority<'w> {
     witness: &'w ApprovalWitness,
@@ -61,18 +57,22 @@ pub struct ApprovalAuthority<'w> {
 }
 
 impl ApprovalAuthority<'_> {
-    /// The policy decision that bounds the witness.
     pub(in crate::checked) fn bound(&self) -> &PolicyAuthority {
         &self.bound
     }
 
-    /// The operator's verified proof, with its original attested lifetime.
+    /// The approval, with the lifetime the operator approved.
     #[must_use]
     pub fn witness(&self) -> &ApprovalWitness {
         self.witness
     }
 
-    /// The earlier of the approval's applicable expiry and the captured decision end.
+    /// The end of the authority in Unix milliseconds: the earlier of the
+    /// approval's end and the end of the policy decision.
+    ///
+    /// An approved intent uses its execution window, because its envelope is
+    /// built only after the approval. An approved envelope uses the approval's
+    /// own expiry.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
         let end = match self.witness.subject_kind() {
@@ -87,11 +87,8 @@ impl ApprovalAuthority<'_> {
     }
 }
 
-/// A permitting decision's provenance and captured lifetime.
-///
-/// It records the decision's provenance and the end of the authority it
-/// grants, `governing_until_ms`: the evaluation instant plus the decision's
-/// governing lifetime. Only [`ProtectedAuthority::from_decision`] produces one.
+/// The decision of the verified policy that permits an action, and how long it
+/// holds. Only [`ProtectedAuthority::from_decision`] produces one.
 #[derive(Debug)]
 pub struct PolicyAuthority {
     policy_digest: [u8; 32],
@@ -105,7 +102,7 @@ pub struct PolicyAuthority {
 }
 
 impl PolicyAuthority {
-    /// The BLAKE3 digest of the verified policy that decided.
+    /// The digest of the policy that decided.
     #[must_use]
     pub fn policy_digest(&self) -> [u8; 32] {
         self.policy_digest
@@ -117,7 +114,7 @@ impl PolicyAuthority {
         self.policy_sequence
     }
 
-    /// The zero-based document position of the deciding rule.
+    /// The position of the deciding rule in the policy, from zero.
     #[must_use]
     pub fn rule_index(&self) -> u32 {
         self.rule_index
@@ -135,26 +132,25 @@ impl PolicyAuthority {
         &self.chain_id
     }
 
-    /// The evaluation instant, in Unix milliseconds.
+    /// When the policy decided, in Unix milliseconds.
     #[must_use]
     pub fn evaluated_at_ms(&self) -> u64 {
         self.evaluated_at_ms
     }
 
-    /// The end of the authority, in Unix milliseconds; the authority holds
-    /// strictly before it.
+    /// The end of the authority in Unix milliseconds. At this instant it has
+    /// ended.
     #[must_use]
     pub fn governing_until_ms(&self) -> u64 {
         self.governing_until_ms
     }
 
-    /// The scope the decision covers.
+    /// The scope of the decision.
     #[must_use]
     pub fn scope(&self) -> &AuthorityScope {
         &self.scope
     }
 
-    /// The binding an authorization record persists for this authority.
     #[must_use]
     pub(in crate::checked) fn binding(&self) -> PolicyAuthorityBinding {
         PolicyAuthorityBinding {
@@ -171,40 +167,38 @@ impl PolicyAuthority {
 /// Why a decision gives no authority.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthorityError {
-    /// The decision requires an approval and none was presented.
+    /// The decision requires an approval that was not presented.
     #[error("the policy decision requires an approval")]
     ApprovalRequired,
-    /// The decision cannot be authority: a decision this build does not
-    /// map, or a governing end that overflows.
+    /// This build does not know the decision, or its end overflows.
     #[error("authority internal error: {detail}")]
     Internal {
-        /// Non-secret diagnostic.
+        /// What failed, without secrets.
         detail: String,
     },
 }
 
-/// Why an action that needs protected authority does not have it.
-///
-/// `E` is the refusal of the caller's own gate.
+/// Why a protected action has no authority. `E` is the refusal of the caller's
+/// own gate.
 #[derive(Debug)]
 pub enum AuthorityRefusal<E> {
-    /// The decision requires an approval of `expectation`, which the caller
-    /// asks the operator for.
+    /// The decision requires an approval, for which the caller must ask the
+    /// operator.
     ApprovalRequired {
-        /// What the approval must approve.
+        /// What the operator must approve.
         expectation: ApprovalExpectation,
     },
     /// The caller's gate refused.
     Gate(E),
-    /// The protected evaluation produced no decision.
+    /// The protected evaluation gave no decision.
     Refusal(ProtectedRefusal),
     /// The decision gives no authority.
     Internal(AuthorityError),
 }
 
 impl<'w> ProtectedAuthority<'w> {
-    /// The authority `decision` gives, with the approval `witness` when one
-    /// was presented.
+    /// The authority that `decision` gives, with the approval `witness` when
+    /// one was presented.
     ///
     /// | Decision | Witness | Authority |
     /// |---|---|---|
@@ -213,14 +207,13 @@ impl<'w> ProtectedAuthority<'w> {
     /// | `RequireApproval` | none | [`AuthorityError::ApprovalRequired`] |
     /// | any other | either | [`AuthorityError::Internal`] |
     ///
-    /// Each authority governs until the decision's evaluation instant
-    /// plus its governing lifetime. The factory takes no time input.
+    /// It reads no clock and does not compare the witness with the action. The
+    /// resolver that takes the authority checks both.
     ///
     /// # Errors
     ///
-    /// [`AuthorityError::ApprovalRequired`] for an approval requirement
-    /// without a witness, and [`AuthorityError::Internal`] for any other
-    /// decision or a governing end that overflows `u64`.
+    /// The refusals of the table, and [`AuthorityError::Internal`] for an end
+    /// that overflows `u64`.
     pub fn from_decision(
         decision: &ProtectedDecision,
         witness: Option<&'w ApprovalWitness>,

@@ -64,12 +64,7 @@ fn divergence(field: WitnessField) -> WalletError {
 ///    the oracle's signature is `Void`, and the root invocations are equal.
 ///    The nonce and the signature expiration ledger are not compared.
 /// 4. Its minimum resource fee lies in `1..=resource_fee_ceiling`.
-/// 5. Its ledger trails the primary's by at most two ledgers. An oracle ahead
-///    of the primary is bounded by check 6 alone: a retried answer arrives
-///    several ledgers after the primary's simulation.
-/// 6. Its ledger lies before the signature expiration ledger.
-///
-/// Checks 5 and 6 are [`compare_ledger`].
+/// 5. Its ledger passes [`compare_ledger`].
 ///
 /// # Errors
 /// `simulation.divergence` naming the Soroban simulation and the field of the
@@ -185,8 +180,8 @@ pub(super) fn check_ledger_lag(primary_ledger: u32, oracle_ledger: u32) -> Resul
 ///    primary's simulation.
 /// 2. `oracle_ledger` lies before `expiration_ledger`.
 ///
-/// A primary that reports an inflated ledger fails check 1, so the signed
-/// window stays bounded by the oracle's view of the network.
+/// A primary more than two ledgers ahead of the oracle fails check 1, so the
+/// signed window stays bounded by the oracle's view of the network.
 ///
 /// # Errors
 /// `simulation.divergence` naming the Soroban simulation and

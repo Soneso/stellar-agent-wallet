@@ -22,205 +22,100 @@ stellar-agent-core       = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
 stellar-agent-network    = { workspace = true }
 stellar-agent-mpp        = { workspace = true }
-# Smart-account rules observability — SignersManager / ContextRuleManager for
-# the stellar_rules_list / stellar_rules_get read-only tools.
 stellar-agent-smart-account = { workspace = true }
-
-# DeFindex vault adapter — `vault` verb.
 stellar-agent-defindex   = { workspace = true }
-# Soroswap DEX swap adapter — `trade` verb.
 stellar-agent-dex        = { workspace = true }
-# Stablecoin substrate — `trustline` verb.
 stellar-agent-stablecoin = { workspace = true }
-# Claimable-balance substrate — `stellar_claim` / `stellar_claim_commit` verbs.
 stellar-agent-claimable  = { workspace = true }
-# DeFi dispatch seam (live_verb_registry, dispatch_gate, SubmitWitness).
 stellar-agent-defi       = { workspace = true }
-
-# Capability-to-tool matrix + enforcement for toolsets.
 stellar-agent-toolsets-runtime = { workspace = true }
 stellar-agent-toolsets     = { workspace = true }
-
-# SEP-43 ModuleInterface dispatch — Sep43Error, StellarAgentModule, ModuleAdapter
-# for the SEP-43 MCP tools.
 stellar-agent-sep43      = { workspace = true }
-
-# x402 Exact Stellar payment scheme (payer side) — create_payment, wire types,
-# encode_payment_signature for the x402 MCP tools.
 stellar-agent-x402       = { workspace = true }
-
-# SEP-48 typed-preview + SEP-47 claim-discovery — fetch_contract_spec,
-# decode_invoke_host_function, render_typed_args, discover_claimed_seps.
 stellar-agent-sep48      = { workspace = true }
-
-# SEP-53 prefixed message sign/verify — sign_message, verify_message, Sep53Error.
 stellar-agent-sep53      = { workspace = true }
-
-# SEP-7 inbound URI parse + verify — parse_uri, parse_and_verify_uri,
-# build_preview, Sep7Error.
 stellar-agent-sep7       = { workspace = true }
-
-# SEP-24 interactive hand-off + SEP-6 discovery — get_sep6_info,
-# start_sep24_interactive, AnchorError.
 stellar-agent-anchor     = { workspace = true }
-
-# SEP-10 counterparty-identity pre-payment gate — resolve_and_verify_counterparty,
-# VerifiedCounterpartySession, IdentityError.
 stellar-agent-x402-identity = { workspace = true }
-
-# Memo type matching in the stellar_pay response builder.
 stellar-xdr              = { workspace = true }
-
-# Nonce mint + replay window for stellar_create_account(_commit).
 stellar-agent-nonce      = { workspace = true }
-
-# #[mcp_tool_router] / #[mcp_tool_item] attribute macros + McpToolRegistration
-# registry, iterated by WalletServer::new over registered tools.
 stellar-agent-mcp-macros = { workspace = true }
 
-# inventory runtime (companion to stellar-agent-mcp-macros): iterate the
-# McpToolRegistration records emitted at link time.
+# The attribute macros of stellar-agent-mcp-macros emit `::inventory::submit!`,
+# so this crate must depend on `inventory` itself.
 inventory = { workspace = true }
-
-# G-strkey validation at the tool boundary.
 stellar-strkey = { workspace = true }
-
-# MCP server framework. The transport is the wallet's own BoundedTransport in
-# transport.rs, which entry.rs serves through. It limits each line to 1 MiB in
-# both directions.
+# The transport is the wallet's own, which limits each line to 1 MiB in both
+# directions. Never enable the stdio transport of rmcp instead.
 rmcp      = { workspace = true }
 schemars  = { workspace = true }
-
-# Structured logging.
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-# JSON value manipulation for the policy-engine dispatch site.
 serde_json = { workspace = true }
-
-# Serde derive for the rules-observability output structs (Envelope<T: Serialize>).
 serde = { workspace = true }
 sha2 = { workspace = true }
-
-# Per-request correlation IDs for the rules-observability tools' smart-account
-# manager calls.
 uuid = { workspace = true }
-
-# URL parsing for secondary override validation in server.rs.
 url = { workspace = true }
-
-# Codec and framed writer of the bounded max-line transport (Decoder, Encoder,
-# FramedWrite, BytesMut), and the session's CancellationToken.
 tokio-util = { workspace = true }
-
-# SinkExt and poll_fn for the bounded stdio transport.
 futures = { workspace = true }
-
-# Tokio async runtime: `rt-multi-thread` for the MCP stdio server, `signal` and
-# `time` for the shutdown that drains the audit outbox before exit. The shutdown
-# runs on SIGINT and SIGTERM on Unix, and on Ctrl-C, Ctrl-Break, and console
-# close on Windows; a second event exits with code 3.
 tokio = { workspace = true, features = ["rt-multi-thread", "io-std", "signal", "time"] }
-
-# Raw prctl(2) on Linux for process isolation; #[cfg(target_os = "linux")] only,
-# a zero-dep no-op on macOS/Windows.
 libc = { workspace = true }
-
-# Owner-key lookup in build_policy_engine (server.rs).
 base64     = { workspace = true }
 keyring-core = { workspace = true }
 ed25519-dalek = { workspace = true }
-# Hex encode/decode for rule_create.rs (context wasm-hash grammar, raw
-# External signer pubkey_data).
 hex = { workspace = true }
-
-# SEP-7 origin_domain verification makes a fresh stellar.toml HTTPS GET via
-# reqwest; the Client is constructed in the stellar_sep7_parse_uri tool fn.
 reqwest = { workspace = true }
-
-# Zeroize attestation key bytes on drop.
+# Wipes the attestation key bytes on drop. Never hold them in a plain buffer.
 zeroize = { workspace = true }
-
-# TrackerHook's SequenceFloorHook impl (sequence_floor.rs) threading the
-# process-local tracker into DefiAdapterCtx for the DeFi adapter submit paths.
 async-trait = { workspace = true }
 
-# The native console close handler on Windows: `SetConsoleCtrlHandler` and
-# `CTRL_CLOSE_EVENT`. It forwards the close event to the shutdown supervisor and
-# blocks, because Windows ends the process when that handler returns.
+# The console close handler of Windows. It must block, because Windows ends
+# the process when the handler returns.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
-# test-helpers exposes the install encoder for snapshot reconstruction checks.
 stellar-agent-smart-account = { path = "../stellar-agent-smart-account", features = ["test-helpers"] }
 toml_edit = { workspace = true }
 stellar-agent-toolsets-runtime = { path = "../stellar-agent-toolsets-runtime", features = ["test-helpers"] }
-# write_toolset_for_test writes the tagged install records the toolset suites
-# read through the server.
 stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
-# Path-only self-reference: enables this crate's own test features for its tests
-# and is stripped from the published manifest like every internal dev-dependency.
-# Its default stays off here, so a --no-default-features run stays off.
+# Path-only self-reference: it enables this crate's own test features for its
+# tests, and cargo strips it from the published manifest. The default stays off
+# here, so a --no-default-features run keeps mainnet-write off.
 stellar-agent-mcp = { path = ".", default-features = false, features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
-# test-hooks counts StellarRpcClient constructions, so the tool tests can show
-# which clients a prepare or commit call builds. test-helpers places window
-# stores at explicit paths in the accounting delivery tests.
+# test-hooks counts StellarRpcClient constructions, so the tool tests show which
+# clients a prepare or commit call builds.
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-loopback", "test-hooks", "test-helpers"] }
 stellar-agent-nonce = { path = "../stellar-agent-nonce", features = ["test-helpers"] }
-# The SEP-10 prepare step, the authorized completion and its signing hooks for
-# the authenticated x402 mainnet tests.
 stellar-agent-sep10 = { path = "../stellar-agent-sep10", features = ["test-helpers"] }
 tempfile                   = { workspace = true }
 tokio                      = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "time", "sync", "test-util"] }
 regex-lite                 = { workspace = true }
-# The loopback approval-inbox server, driven over real HTTP in the
-# approve-serve testnet acceptance test (gated behind testnet-acceptance).
 stellar-agent-approval-ui = { path = "../stellar-agent-approval-ui", features = ["test-helpers"] }
 serde_json                 = { workspace = true }
-# registry_walk.rs iterates McpToolRegistration records and cross-checks the
-# rmcp ToolRouter.
 inventory                  = { workspace = true }
-# test-helpers enables the STELLAR_AGENT_HOME override on
-# default_policy_window_state_path_for() in test builds — required by tests
-# that dispatch a stateful (per_period_cap / rate_limit) V1 policy engine
-# through dispatch_gate_inner's window-state refresh/record and need the
-# persisted store isolated to a temp dir instead of the real OS state dir.
+# test-helpers lets STELLAR_AGENT_HOME move the wallet state, so the tests keep
+# their policy windows out of the real state directory.
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
-# The headless keyring store the binary-spawn halt tests install in-process and
-# point the child at with STELLAR_AGENT_KEYRING_BACKEND=headless-env.
-# test-helpers makes the child resolve headless-keyring/store.keyring under STELLAR_AGENT_HOME.
+# test-helpers lets STELLAR_AGENT_HOME move the store file, so a spawned child
+# never opens the real store.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
 stellar-agent-mcp-macros = { path = "../stellar-agent-mcp-macros" }
-# Wiremock for the friendbot + balances handler tests.
 wiremock                   = { workspace = true }
 url                        = { workspace = true }
-# rmcp model types (ErrorCode, CallToolResult) used in capability-test assertions.
 rmcp                       = { workspace = true }
-# serial_test for tests that mutate the process-global keyring store.
 serial_test                = { workspace = true }
-# base64 + keyring-core for create_account nonce test helpers.
 base64                     = { workspace = true }
 keyring-core               = { workspace = true }
-# Sign synthetic policy TOML for the policy-engine wiring test.
 rand_core                  = { workspace = true }
-# Friendbot HTTP + ed25519 keypair generation in the testnet acceptance tests
-# (gated behind testnet-acceptance; dev-dep only, never in the production binary).
 reqwest                    = { workspace = true }
 ed25519-dalek              = { workspace = true }
 zeroize                    = { workspace = true }
-# x402 wire types + XDR decode in the testnet acceptance tests.
 stellar-agent-x402 = { path = "../stellar-agent-x402" }
-# Builds the authorization-entry preimages the mainnet signing-boundary tests
-# sign.
 stellar-agent-soroban-auth = { workspace = true }
 stellar-strkey             = { workspace = true }
 stellar-xdr                = { workspace = true }
-# The pseudoconsole host of the Windows console-event tests: pipes,
-# `CreatePseudoConsole` and `ClosePseudoConsole`, process creation, and
-# process waits. It also reads the inherited environment and compares its
-# names ordinally.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -237,7 +132,6 @@ windows-sys = { workspace = true, features = [
 # --version reports its state. --no-default-features builds without it.
 # A dependent of the library sets default-features = false to leave it off.
 default = ["mainnet-write"]
-# Enables mainnet-write in core, network, sep43, x402 and x402-identity.
 mainnet-write = [
     "stellar-agent-core/mainnet-write",
     "stellar-agent-network/mainnet-write",
@@ -246,22 +140,16 @@ mainnet-write = [
     "stellar-agent-x402-identity/mainnet-write",
 ]
 
-# Exposes call_stellar_* test helpers used by the integration tests and by the
-# server-child tests, which run the stellar-agent executable built with them.
-# Must NOT be enabled in production builds.
+# Exposes `call_stellar_*` to the integration tests and to the tests that run the
+# stellar-agent executable. Must not be enabled in production builds.
 test-helpers = ["stellar-agent-network/test-hooks",
-    # Enable GatedInvokeParams override fields (approval_dir_override,
-    # grant_store_path_override) used by the toolsets.rs test-helpers block.
+    # Supplies the path overrides of `GatedInvokeParams`.
     "stellar-agent-toolsets-runtime/test-helpers",
-    # The SEP-10 transport seam of the authorized counterparty gate.
+    # Supplies the SEP-10 transport seam of the counterparty gate.
     "stellar-agent-x402-identity/test-helpers",
 ]
-# Gate end-to-end testnet acceptance tests that require a live Friendbot + RPC.
-# These tests are NOT run under default `cargo test`; invoke with:
-#   cargo test -p stellar-agent-mcp --no-default-features --features testnet-acceptance \
-#     --test sep43_sign_and_submit_transaction_testnet_acceptance
-# This feature is CI/dev-only and MUST NOT be enabled in any release-artefact
-# feature set.
+# Builds the live suites, which need Friendbot and a testnet RPC. Never enable in
+# a release build.
 testnet-acceptance = ["stellar-agent-test-support/testnet-helpers", "stellar-agent-network/test-hooks"]
 
 # The live testnet suites build only with `testnet-acceptance`, so an offline

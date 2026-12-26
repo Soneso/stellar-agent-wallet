@@ -1,19 +1,14 @@
 //! Reads a `reqwest` response body under a byte limit.
 //!
-//! [`ResponseChunks`] lends a [`reqwest::Response`] to
-//! [`stellar_agent_core::http_body::read_capped`] one chunk at a time, and
-//! [`read_capped_response`] runs that read for a whole response. Core carries
-//! no HTTP client, so the adapter lives in this crate. Each caller keeps its
-//! own limit and maps [`CappedBodyError`] to its own error.
+//! The capped reader lives in [`stellar_agent_core::http_body`], which carries no
+//! HTTP client; this module adapts [`reqwest::Response`] to it.
 
 use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
 
-/// Lends a response to each chunk read through [`ChunkSource`].
+/// Lends a response to [`read_capped`] chunk by chunk.
 ///
-/// Each read is one [`reqwest::Response::chunk`] call, and a failed read
-/// returns its [`reqwest::Error`] unchanged. Pass it to [`read_capped`]
-/// directly where a caller reads a body in a way [`read_capped_response`]
-/// does not cover, such as a reader generic over its chunk source.
+/// Use it where [`read_capped_response`] does not fit, such as a reader generic
+/// over its chunk source.
 pub struct ResponseChunks(
     /// The response lent to each chunk read.
     pub reqwest::Response,
@@ -29,24 +24,15 @@ impl ChunkSource for ResponseChunks {
 
 /// Reads the body of `response`, refusing a body longer than `limit` bytes.
 ///
-/// `limit` counts bytes of the body as it arrives. A body of exactly `limit`
-/// bytes is returned whole. A chunk that would take the body past `limit` is
-/// refused before it is copied, so the returned buffer never holds more than
-/// `limit` bytes. The read stops at the first refusal or read error, and the
-/// response is dropped on return.
+/// A chunk that would pass `limit` is refused before it is copied, so a server
+/// cannot make the wallet buffer more than `limit` bytes and one chunk.
 ///
 /// # Errors
 ///
-/// - [`CappedBodyError::TooLarge`] carrying `limit` when the body is longer
-///   than `limit` bytes.
-/// - [`CappedBodyError::Read`] carrying the [`reqwest::Error`] unchanged when
-///   a chunk fails to read, including a body that breaks off before its end
-///   or misses the client's deadline. The error's text can hold the request
-///   URL, so a caller strips or redacts it before showing it.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`CappedBodyError::TooLarge`] when the body is longer than `limit` bytes.
+/// - [`CappedBodyError::Read`] when a chunk fails to read, including a body that
+///   breaks off or misses the client's deadline. The [`reqwest::Error`] can hold
+///   the request URL, so a caller strips or redacts its text before showing it.
 pub async fn read_capped_response(
     limit: usize,
     response: reqwest::Response,

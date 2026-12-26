@@ -1,12 +1,15 @@
-//! Errors from checked authorization checks and ledger transitions.
+//! Why a checked authorization is refused.
 //!
-//! The [WalletError conversion](enum.CheckedAuthorizationError.html#impl-From%3CMainnetAuthorizationError%3E-for-WalletError)
-//! defines their public error codes.
+//! The conversion of [`CheckedAuthorizationError`] to [`WalletError`] decides
+//! what the agent sees.
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 
-/// One precondition a protected authorization check or ledger transition found
-/// broken.
+/// The condition that a protected authorization or a ledger step found broken.
+///
+/// The label goes to the operator's log only. The agent gets one common error
+/// for all of them except [`Self::IntentDivergence`], so it cannot probe which
+/// check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CheckedPrecondition {
@@ -62,7 +65,8 @@ pub enum CheckedPrecondition {
     WitnessThresholdMissing,
     /// The profile has no oracle.
     WitnessOracleMissing,
-    /// The required cross-check witness is absent.
+    /// The required cross-check witness is absent, or it lacks the source account
+    /// of a classic transaction or the evidence of a claim.
     WitnessRequired,
     /// The witness shares the primary endpoint host.
     WitnessSameHost,
@@ -114,7 +118,7 @@ pub enum CheckedPrecondition {
 
     /// The profile differs.
     ProfileMismatch,
-    /// A chain is not mainnet.
+    /// The chain of a mainnet check is not mainnet.
     ChainNotMainnet,
     /// The chains differ.
     ChainMismatch,
@@ -251,7 +255,7 @@ pub enum CheckedPrecondition {
     /// that signs it.
     MessageClientAccount,
     /// Under policy authority, the resolver's own evaluation did not allow
-    /// the action: an approval requirement or a denial needs an approval.
+    /// the action. An approval can meet an approval requirement, but no denial.
     FreshDecisionRequiresApproval,
     /// A policy authority's scope does not cover the message: it is not an
     /// authenticated x402 scope, or names another home domain.
@@ -273,7 +277,7 @@ pub enum CheckedPrecondition {
 }
 
 impl CheckedPrecondition {
-    /// The stable snake-case label the operator's log names.
+    /// The stable name in the operator's log.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -407,56 +411,53 @@ impl std::fmt::Display for CheckedPrecondition {
     }
 }
 
-/// A refusal of a protected authorization.
+/// Why a protected authorization is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CheckedAuthorizationError {
-    /// An unresolved transaction owns the requested source and sequence.
+    /// An unresolved transaction already uses this source and sequence.
     #[error("an unresolved transaction owns this source and sequence")]
     DuplicateSequence {
-        /// The blocking owner's transaction hash.
+        /// The hash of that transaction.
         tx_hash: [u8; 32],
     },
-    /// The policy denies evaluation or admission.
+    /// The policy denies the action.
     #[error("protected policy denied")]
     PolicyDenied(Box<stellar_agent_core::policy::DenyReason>),
     /// This build has no mainnet writes.
     #[error("this build has no mainnet writes")]
     FeatureDisabled,
-    /// A precondition does not hold.
+    /// A condition does not hold.
     #[error("authorization refused: {0}")]
     Refused(CheckedPrecondition),
-    /// The durable total-budget accounting refuses the authorization's holds.
+    /// The accounting of the policy's total budget refuses.
     #[error("{0}")]
     TotalEpoch(TotalEpochRefusal),
-    /// Durable unlisted-recipient or native accounting refuses the
-    /// authorization.
+    /// The accounting of unlisted recipients or native fees refuses.
     #[error("{0}")]
     Accounting(AccountingRefusal),
-    /// A contract transfer refuses with its closed reason and wire code.
+    /// A contract payment refuses with its own reason and code.
     #[error("{0}")]
     ContractPayment(stellar_agent_core::sac_payment::SacPaymentError),
 }
 
-/// A refusal of durable unlisted-recipient or native accounting, kept apart from
-/// the generic refusal because each names its own remedy.
+/// Why the accounting of unlisted recipients or native fees refuses. Each
+/// variant has its own code, because each needs another remedy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AccountingRefusal {
-    /// The allowance is spent and the mint runs under policy authority.
+    /// The allowance is spent, so the payment needs an approval.
     #[error("the unlisted-recipient allowance is spent; this payment needs a per-payment approval")]
     ApprovalRequired,
-    /// An unlisted or native accounting sum exceeds its representation.
+    /// A sum does not fit its type.
     #[error("the policy accounting sum overflows; nothing was recorded")]
     Overflow,
-    /// An accounting contributor or native fee is negative.
+    /// An amount or a fee is negative.
     #[error("a policy accounting amount or fee is invalid")]
     Invalid,
 }
 
 impl AccountingRefusal {
-    /// The refusal a window-store error names, when it is an accounting
-    /// refusal.
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -468,7 +469,7 @@ impl AccountingRefusal {
         }
     }
 
-    /// The validation error the agent receives.
+    /// The error the agent receives.
     #[must_use]
     pub fn validation_error(self) -> stellar_agent_core::error::ValidationError {
         use stellar_agent_core::error::ValidationError;
@@ -480,27 +481,26 @@ impl AccountingRefusal {
     }
 }
 
-/// A refusal of the durable total-budget accounting, kept apart from the
-/// generic refusal because each names its own remedy.
+/// Why the accounting of the policy's total budget refuses. Each variant has
+/// its own code, because each needs another remedy.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TotalEpochRefusal {
-    /// The policy pin cannot be read.
+    /// The recorded policy pin cannot be read.
     #[error("total-budget accounting requires a readable policy pin ({detail})")]
     Unavailable {
-        /// Why the pin cannot be read.
+        /// Why it cannot be read.
         detail: String,
     },
-    /// A debit was sized under a policy other than the pinned one.
+    /// The debit was sized under another policy than the pinned one.
     #[error("the total-budget debit was sized under a policy other than the pinned one")]
     Stale,
-    /// A debit names the digest that an earlier build's state retired.
+    /// The policy's digest was retired by the state of an earlier build.
     #[error("total-budget debits under this policy need a new signed policy")]
     Retired,
 }
 
 impl TotalEpochRefusal {
-    /// The refusal a window-store error names, when it is an epoch refusal.
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -514,7 +514,6 @@ impl TotalEpochRefusal {
         }
     }
 
-    /// The validation error the agent receives.
     #[must_use]
     pub(crate) fn validation_error(&self) -> stellar_agent_core::error::ValidationError {
         use stellar_agent_core::error::ValidationError;
@@ -527,15 +526,16 @@ impl TotalEpochRefusal {
         }
     }
 
-    /// The stable wire code, one of `policy.total_epoch_*`.
+    /// The wire code, one of `policy.total_epoch_*`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         self.validation_error().code()
     }
 }
 
-/// Maps authorization store failures through the shared classifier, preserving policy
-/// denial and refusing every remaining storage failure as unavailable.
+/// The refusal for an error of the authorization store. An error without a
+/// refusal of its own becomes `StoreUnavailable`, so the action never
+/// continues.
 pub(crate) fn store_error(
     error: crate::policy_state::WindowStoreError,
 ) -> CheckedAuthorizationError {
@@ -551,10 +551,10 @@ pub(crate) fn store_error(
 }
 
 impl CheckedAuthorizationError {
-    /// The refusal a window-store error names on every path, when it names
-    /// one: a total-budget epoch refusal, an accounting refusal, or a broken
-    /// ledger precondition. Each caller maps every other store error in its
-    /// own context. Authorization paths use [`store_error`] for the complete mapping.
+    /// The refusal that a store error itself names.
+    ///
+    /// On `None` the caller must map the error itself. Authorization paths use
+    /// [`store_error`], which maps every error.
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -575,11 +575,11 @@ impl CheckedAuthorizationError {
         }
     }
 
-    /// The agent-facing error, as the [`WalletError`] conversion gives it,
-    /// after a refused precondition is logged under `path` with its label.
+    /// Logs a refused condition with its label under `path` and returns the
+    /// error for the agent.
     ///
-    /// For a signing point outside this crate: the precondition never
-    /// crosses into the error, so the path that refuses logs it here.
+    /// A signing point outside this crate must use this instead of the plain
+    /// conversion, which drops the condition without a trace.
     #[must_use]
     pub fn report(self, path: &'static str) -> WalletError {
         AuthorizedPathError::from(self).report(path)
@@ -587,23 +587,17 @@ impl CheckedAuthorizationError {
 }
 
 impl From<CheckedAuthorizationError> for WalletError {
-    /// Converts checked authorization failures to public errors:
+    /// Converts to the error the agent receives:
     ///
-    /// - `DuplicateSequence` becomes
-    ///   [`SubmissionError::TxAlreadySubmitted`](stellar_agent_core::error::SubmissionError::TxAlreadySubmitted),
-    ///   with code `submission.tx_already_submitted`.
-    /// - Policy denials retain the reason's wire code: `policy.deny.*`,
-    ///   `account.floor_refused`, `account.unread`, or `account.stale`.
-    /// - Disabled mainnet writes return `network.mainnet_write_forbidden`.
-    /// - Total-budget epoch refusals retain `policy.total_epoch_*`.
-    /// - Accounting refusals retain `policy.approval_required`,
-    ///   `policy.accounting_overflow`, or `policy.accounting_invalid`.
-    /// - Contract-payment refusals retain `validation.contract_*` or
-    ///   `validation.asset_contract_not_deployed`.
-    /// - [`CheckedPrecondition::IntentDivergence`] returns `simulation.divergence`.
-    /// - Every other refused precondition returns `network.protected_authorization_refused`.
+    /// - `DuplicateSequence` to `submission.tx_already_submitted`.
+    /// - A policy denial to the code of its reason.
+    /// - `FeatureDisabled` to `network.mainnet_write_forbidden`.
+    /// - The accounting and contract payment refusals to their own codes.
+    /// - [`CheckedPrecondition::IntentDivergence`] to `simulation.divergence`.
+    /// - Every other condition to `network.protected_authorization_refused`.
     ///
-    /// Refused preconditions do not enter the public error; callers can log them separately.
+    /// The last error does not name the condition, see
+    /// [`CheckedAuthorizationError::report`].
     fn from(error: CheckedAuthorizationError) -> Self {
         match error {
             CheckedAuthorizationError::DuplicateSequence { tx_hash } => {
@@ -629,21 +623,19 @@ impl From<CheckedAuthorizationError> for WalletError {
     }
 }
 
-/// The failure of an authorized signing or submit path: a broken
-/// precondition, which the path logs before it reports its agent-facing
-/// error, or an error of the path itself, which passes through unchanged.
+/// A failure of an authorized signing or submit path. A broken condition is
+/// logged before it becomes an error for the agent.
 #[derive(Debug)]
 pub(crate) enum AuthorizedPathError {
-    /// A precondition does not hold.
+    /// A condition does not hold.
     Refused(CheckedPrecondition),
-    /// The path failed for a reason of its own.
+    /// Any other error, which passes unchanged.
     Wallet(WalletError),
 }
 
 impl AuthorizedPathError {
-    /// The agent-facing error. A refusal is logged under `path` with its
-    /// precondition's label and converts as
-    /// [`From<CheckedAuthorizationError>`] converts it.
+    /// Logs a refused condition under `path` and returns the error for the
+    /// agent.
     pub(crate) fn report(self, path: &'static str) -> WalletError {
         match self {
             Self::Refused(precondition) => {
@@ -674,7 +666,6 @@ impl From<WalletError> for AuthorizedPathError {
     }
 }
 
-/// Returns `Ok(())` when `holds`, else the refusal of `precondition`.
 pub(crate) fn require(
     holds: bool,
     precondition: CheckedPrecondition,

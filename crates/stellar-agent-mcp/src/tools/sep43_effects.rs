@@ -1,35 +1,34 @@
-//! The one sequence that signs an artifact a SEP-43 client supplies, and its
-//! payment decision.
+//! Signs an artifact that a SEP-43 client supplies, after a decision on each
+//! payment in it.
 //!
-//! [`WalletServer::sep43_sign_supplied`] runs, in order: protected-profile
-//! refusal, address forms and the free place for a signature, the tool's own
-//! rule, the caller's address and passphrase, the effects decision, the RPC
-//! client of a submission, audit pre-flight, admission, signer, signature.
-//! Every protected profile, mainnet or testnet, is refused first, before any
-//! effect. The decoder in
-//! [`stellar_agent_core::policy::transaction_effects`] classifies every
-//! operation of the wallet and of each other source whose signer set, read
-//! in this call, lists the wallet key. Each payment leg is then decided by the
-//! rule of its payment tool, with its signed asset, amount, recipient and
-//! memo, inside the frame of the tool's own allowed decision.
+//! [`WalletServer::sep43_sign_supplied`] runs, in order:
+//!
+//! 1. the refusal of every protected profile,
+//! 2. the address forms and the free place for a signature,
+//! 3. the tool's own rule,
+//! 4. the caller's address and passphrase,
+//! 5. the effects decision,
+//! 6. the RPC client of a submission,
+//! 7. the audit pre-flight,
+//! 8. admission, the signer and the signature.
+//!
+//! The decoder in [`stellar_agent_core::policy::transaction_effects`]
+//! classifies every operation of the wallet, and of each other source whose
+//! signer set lists the wallet key. The rule of the matching payment tool then
+//! decides each payment leg with its signed asset, amount, recipient and memo.
+//! Without this step a client could move value under the SEP-43 rule alone.
 //!
 //! Admission records the usage of every allowed leg in one durable batch
 //! before the signer is loaded. A later signer, signing or send failure keeps
-//! that usage: the signature can exist once the signer runs, and the wallet
-//! cannot prove it was never released.
+//! that usage, because the wallet cannot prove that the signature was never
+//! released.
 //!
-//! An approval requirement of the tool rule or of the payment rule is met in
-//! two calls for a transaction of one payment, path payment, account creation
-//! or trustline change. The first call stores a pending approval over the
-//! exact envelope text and signs nothing. The repeat with the approval nonce
-//! signs, and the signature spends the approval. Every other shape refuses
-//! with `policy.approval_required_unsupported`.
-//!
-//! An authorization preimage passes the SEP-43 input checks for the profile
-//! signer after the tool's own rule and before any account read; only its
-//! address forms are checked before that rule. Each token leg the signer's
-//! account authorizes in the invocation tree is decided by the pay rule; an
-//! approval requirement refuses with `policy.approval_required_unsupported`.
+//! An approval requirement is met in two calls. The first stores a pending
+//! approval over the exact envelope text and signs nothing. The repeat with
+//! the approval nonce signs and spends the approval. Only a transaction of one
+//! payment, path payment, account creation or trustline change can wait for an
+//! approval. Every other shape, and every authorization preimage, refuses with
+//! `policy.approval_required_unsupported`.
 
 use std::collections::HashMap;
 
@@ -93,7 +92,7 @@ pub(super) struct SuppliedCall<'a> {
 
 /// The audit legs and window admissions of an allowed transaction.
 pub(super) struct Sep43Effects {
-    /// Audit legs of every allowed payment leg, in operation order.
+    /// Audit legs of the allowed payment legs, in operation order.
     pub(super) legs: Vec<ValueLegRecord>,
     admissions: Vec<(ToolDescriptor, ValueClass)>,
     /// The verified approval nonce the signature spends.
@@ -102,7 +101,7 @@ pub(super) struct Sep43Effects {
     pub(super) decision: PolicyDecision,
 }
 
-/// A transaction the approval surfaces show, with the fields its pending
+/// A transaction the approval surfaces can show, with the fields its pending
 /// approval stores.
 enum Approvable {
     /// A payment; its pending approval reads the envelope.
@@ -127,8 +126,8 @@ enum Approvable {
     },
 }
 
-/// The approvable form of a transaction: one operation, valued by its
-/// payment rule from the signed arguments, that `classic_summary` shows.
+/// The approvable form of a transaction, or `None` when it holds more than one
+/// operation or a shape that `classic_summary` cannot show.
 fn approvable(transaction_xdr: &str, effects: &TransactionEffects) -> Option<Approvable> {
     let [operation] = effects.valued.as_slice() else {
         return None;
@@ -189,7 +188,7 @@ fn approvable(transaction_xdr: &str, effects: &TransactionEffects) -> Option<App
     }
 }
 
-/// An approval requirement: the request and its governing lifetime.
+/// An approval requirement and the lifetime that governs it, in milliseconds.
 type Requirement = (ApprovalRequest, u64);
 
 /// A payment rule's approval requirement, its returned effects and the
@@ -221,7 +220,7 @@ fn unsizable(detail: impl Into<String>) -> ToolError {
     ))
 }
 
-/// Maps a decoder error to the refusal it gives before any account read.
+/// Maps a decoder error to its refusal, before or after the signer sets are read.
 fn decoder_refusal(error: TransactionEffectsError) -> ToolError {
     match error {
         TransactionEffectsError::UnreadableMemo => {
@@ -248,8 +247,7 @@ fn decoder_refusal(error: TransactionEffectsError) -> ToolError {
 ///
 /// # Errors
 ///
-/// `sep43.xdr_serialization_failed` when the answer carries no `signedTxXdr`
-/// string.
+/// `sep43.xdr_serialization_failed` when `signedTxXdr` is no string.
 fn signed_tx_xdr(value: &serde_json::Value) -> Result<&str, ToolError> {
     value["signedTxXdr"].as_str().ok_or_else(|| {
         sep43_refusal(&Sep43Error::XdrSerializationFailed {
@@ -293,8 +291,7 @@ fn other_source_trustline(operation: &ValuedOperation, wallet: &str) -> bool {
 /// network deletes the trustline at a limit of 0, so the operation opens none.
 const REMOVED_TRUSTLINE_LIMIT: &str = "0";
 
-/// Whether `operation` is the trustline operation of a pool share
-/// `ChangeTrust`.
+/// Whether `operation` changes or removes a pool share trustline, or opens one.
 fn is_pool_share(operation: &ValuedOperation) -> bool {
     operation.policy_args[POOL_SHARE_ARG] == true
 }
@@ -401,16 +398,17 @@ impl WalletServer {
         )
     }
 
-    /// Signs the artifact of `call` and returns or submits it, in the order
-    /// the module documentation gives.
+    /// Signs the artifact of `call` and returns or submits it, in the order of
+    /// the module documentation.
     ///
-    /// Nothing is charged, and no signing key is read, before admission. A
-    /// failure from admission on keeps the admitted usage.
+    /// Before admission nothing is charged and no signing key is read. A
+    /// failure after admission keeps the admitted usage.
     ///
     /// # Errors
     ///
-    /// Business refusals of every step, and protocol errors for registry,
-    /// argument, approval-store and RPC client construction faults.
+    /// Business refusals of every step, a failed RPC credential included.
+    /// Registry, argument and approval-store faults and an RPC URL that the
+    /// client refuses are protocol errors.
     pub(super) async fn sep43_sign_supplied(
         &self,
         call: SuppliedCall<'_>,
@@ -444,7 +442,8 @@ impl WalletServer {
         let mut primary = LazyPrimaryClient::new(|| self.write_primary_client());
         let effects = match &call.mode {
             SuppliedMode::Sign(proof) | SuppliedMode::Submit(proof) => {
-                // The recorder of a submission charges the tool's own count.
+                // The recorder of a submission charges the tool's own count,
+                // so charging it here too would count the call twice.
                 let charge_own_rule = matches!(call.mode, SuppliedMode::Sign(_));
                 self.sep43_effects_gate(
                     tool,
@@ -466,7 +465,8 @@ impl WalletServer {
             SuppliedMode::Submit(_) => Some(primary.get().map_err(|error| client_failure(&error))?),
             SuppliedMode::Sign(_) | SuppliedMode::AuthEntry => None,
         };
-        // A signature must not exist unless its audit row can be written.
+        // Refuse before the signature when the audit log cannot be written. An
+        // append that fails after the signature only warns.
         let audit_writer = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &self.profile_name_for_approval(),
@@ -511,24 +511,21 @@ impl WalletServer {
 
     /// Decides every effect of `transaction_xdr` before the audit pre-flight.
     ///
-    /// Every evaluation reads the outer allowed dispatch's `snapshot`, so all
-    /// of them see one policy state, cache and instant. With
-    /// `charge_own_rule`, admission also charges the tool's own count limits.
-    /// The signer sets of other operation sources are read first, once; a
-    /// transaction without such a source or a payment leg sends no read. Every
-    /// read uses the client of `primary`.
+    /// Every evaluation reads the `snapshot` of the outer dispatch, so all of
+    /// them see one policy state, cache and instant. `charge_own_rule` adds the
+    /// tool's own count limits to admission. The signer sets of other operation
+    /// sources are read first, in one request. Every read uses the client of
+    /// `primary`.
     ///
-    /// An approval requirement of `outcome` or of a payment rule needs an
-    /// approvable transaction. Without `proof`, the gate stores a pending
-    /// approval and returns its response through the business channel; the
-    /// handler returns it unchanged and signs nothing.
+    /// Without `proof`, an approval requirement stores a pending approval and
+    /// returns its response as a business error. The caller must return that
+    /// response unchanged and sign nothing.
     ///
     /// # Errors
     ///
-    /// Business refusals for invalid envelopes, refused or unopted effects,
-    /// fee caps, account reads, payment-rule decisions and approval proofs;
-    /// protocol errors for registry, argument, approval-store and RPC client
-    /// construction faults.
+    /// Business refusals for invalid envelopes, refused or unopted effects, fee
+    /// caps, account reads, payment-rule decisions and approval proofs. Other
+    /// faults answer as [`Self::sep43_sign_supplied`] says.
     #[allow(
         clippy::too_many_arguments,
         reason = "one frame of the effects decision"
@@ -648,25 +645,23 @@ impl WalletServer {
         Ok(gated)
     }
 
-    /// Decides the authorization entry `preimage_xdr` before the audit
-    /// pre-flight, for the account of the profile signer.
+    /// Decides the authorization entry `preimage_xdr` for the account of the
+    /// profile signer, before the audit pre-flight.
     ///
-    /// An approval requirement of `outcome` refuses first: no surface shows a
-    /// preimage. The preimage then passes the SEP-43 input checks for that
-    /// account. Every token leg the account authorizes is then decided by
-    /// the pay rule in the outer allowed dispatch's `snapshot`, with the
-    /// signed asset, quantity and recipient and without a memo or fee. A call
-    /// the wallet cannot value needs the tool rule's `allow_opaque_signing`.
-    /// Admission always charges the tool's own count limits. An approval
-    /// requirement of a pay rule refuses alike.
+    /// The preimage passes the SEP-43 input checks for that account. The pay
+    /// rule then decides every token leg the account authorizes, without a memo
+    /// or fee, in the `snapshot` of the outer dispatch. A call the wallet cannot
+    /// value needs `allow_opaque_signing` in the tool rule. Admission always
+    /// charges the tool's own count limits.
     ///
     /// # Errors
     ///
-    /// `policy.approval_required_unsupported` for an approval requirement;
-    /// `policy.engine_required` when the profile signer is not a G-strkey;
-    /// the SEP-43 refusals of an invalid preimage; business refusals for
-    /// unopted calls, account reads and pay-rule decisions; protocol errors
-    /// for registry, argument and RPC client construction faults.
+    /// `policy.approval_required_unsupported` for an approval requirement of
+    /// either rule, because no surface shows a preimage.
+    /// `policy.engine_required` when the profile signer is not a G-strkey.
+    /// Business refusals for an invalid preimage, unopted calls, account reads
+    /// and pay-rule decisions. Other faults answer as
+    /// [`Self::sep43_sign_supplied`] says.
     async fn sep43_auth_entry_gate(
         &self,
         tool: &'static str,
@@ -816,21 +811,24 @@ impl WalletServer {
     /// Decides each payment leg under the rule of its route in `snapshot` and
     /// stages the returned effects of every allowed leg in `gated`.
     ///
-    /// `spent_stroops` is the native amount the wallet already pays, such as
-    /// the fee. Each native debit reduces the balance later legs see. The
-    /// `reserve_entries` of the transaction and each credit trustline the
-    /// wallet opens and pays for raise the reserve of every leg, since the
-    /// rule of a payment would not see an entry that comes after it. The leg
-    /// of such a trustline or of a pool share operation adds nothing more, and
-    /// neither does the leg of an operation in `sponsored_trustlines`. A
-    /// wallet account the profile names is read once, with the credit
-    /// trustlines it pays for in its own operations; each recipient base
-    /// account at most once. Without a leg, nothing is read.
+    /// Later legs see what earlier legs spend. `spent_stroops` starts with the
+    /// native amount the wallet already pays, such as the fee, and grows with
+    /// each native debit.
+    ///
+    /// The reserve of every leg counts the `reserve_entries` of the transaction
+    /// and each credit trustline that the wallet opens and pays for. The rule of
+    /// a payment would otherwise not see an entry that comes after it. The leg of
+    /// such a trustline, of a pool share operation or of an operation in
+    /// `sponsored_trustlines` therefore adds nothing more.
+    ///
+    /// As the source, a wallet account that is a G-strkey is read once, with the
+    /// credit trustlines it pays for. As a recipient, each base account is read
+    /// at most once, the wallet's own included. Without a leg, nothing is read.
+    /// `probed` tells that this call already probed the client of `primary`.
     ///
     /// An approval requirement of a leg is returned with the `approvable`
-    /// shape; without one it refuses with
-    /// `policy.approval_required_unsupported`. `probed` tells that this call
-    /// already probed the client of `primary`.
+    /// shape. Without that shape it refuses with
+    /// `policy.approval_required_unsupported`.
     #[allow(
         clippy::too_many_arguments,
         reason = "one frame of the effects decision"
@@ -1095,15 +1093,15 @@ impl WalletServer {
     }
 
     /// Spends the verified approval `nonce` on the signed envelope of a
-    /// sign-only call before its signature is returned.
+    /// sign-only call. The caller must not return the signature on an error.
     ///
-    /// The writer lock covers the liveness check, protected consumption marker
-    /// and tombstone, so one approval releases one signature.
+    /// The writer lock covers the liveness check, the protected consumption
+    /// marker and the tombstone, so one approval releases one signature.
     ///
     /// # Errors
     ///
-    /// `submission.record_unavailable` when the hash, the store or the
-    /// tombstone fails, or the entry is absent. Expiry returns
+    /// `submission.record_unavailable` when the hash, the clock, the store or
+    /// the tombstone fails, or the entry is absent. Expiry returns
     /// `policy.approval_required`, a live rejection `policy.approval_rejected`,
     /// and consumption `policy.approval_consumed`. An unavailable protected
     /// record refuses with `approval.spent_record_unavailable`.
@@ -1175,8 +1173,8 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// An unpinned, mismatched or unusable enrolled signer keeps its own code;
-    /// every other load failure is `sep43.wallet_unlock_failed`.
+    /// An unpinned, mismatched or unusable enrolled signer keeps its own code.
+    /// Every other load failure is `sep43.wallet_unlock_failed`.
     pub(super) async fn load_sep43_module(
         &self,
     ) -> Result<stellar_agent_sep43::StellarAgentModule, CallToolResult> {
@@ -1210,11 +1208,12 @@ impl WalletServer {
         ))
     }
 
-    /// Records that a sign-only SEP-43 tool produced a signature: the
-    /// redacted digest of `payload` and the redacted signer (the profile's
-    /// signer account, which [`Self::load_sep43_module`] verified), never the
-    /// signature or the payload. The signature exists, so a write failure
-    /// warns and never changes the result.
+    /// Records that a sign-only SEP-43 tool produced a signature.
+    ///
+    /// The row carries the redacted digest of `payload` and the redacted signer,
+    /// never the signature or the payload. The signer is the profile's account,
+    /// which [`Self::load_sep43_module`] verified. The signature already exists,
+    /// so a write failure warns and does not change the result.
     fn emit_sep43_signed_row(
         &self,
         audit_writer: &std::sync::Arc<
@@ -1248,9 +1247,14 @@ impl WalletServer {
 
     /// Checks the fee the wallet account pays.
     ///
-    /// The per-operation inclusion fee rounds up and passes the classic cap.
-    /// A transaction with a resource fee also passes its full total through
-    /// the contract transfer fee cap.
+    /// The inclusion fee per operation, rounded up, passes the classic cap. A
+    /// transaction with a resource fee also passes its full total through the
+    /// contract transfer fee cap.
+    ///
+    /// # Errors
+    ///
+    /// A business refusal for an exceeded cap, or for a resource fee above the
+    /// transaction fee.
     fn sep43_fee_check(&self, fee: &FeeEffect) -> Result<(), ToolError> {
         // The decoder refuses a negative resource fee.
         let resource = fee.resource_fee_stroops.map_or(0, i64::unsigned_abs);

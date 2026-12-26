@@ -1,37 +1,14 @@
-//! Memo parsing from optional structured fields to [`stellar_xdr::Memo`].
-//!
-//! This module provides [`parse_memo_fields`], the single canonical parser
-//! for the four Stellar memo variants as they are expressed in user-facing
-//! interfaces (CLI arguments, MCP tool arguments).  It is the shared
-//! implementation used by the `stellar_pay` MCP tool and the CLI pay command.
-//!
-//! # Memo field mutual exclusivity
-//!
-//! An empty `memo_text` (`Some("")`) is omitted before exclusivity is checked;
-//! at most one remaining memo field may be set. The CLI enforces mutual
-//! exclusivity via a `clap` `ArgGroup`; the MCP handler validates it
-//! programmatically using this helper's `MemoMutuallyExclusive` error variant.
-//!
-//! # Unit label scope
-//!
-//! Memo parsing is asset-agnostic: callers validate asset / amount unit labels
-//! before invoking this module and pass only the selected memo fields here.
-//! A non-native payment may carry `amount = "10 USDC"` in the surrounding
-//! command context while still using `memo_text = "invoice-42"` or a
-//! 64-character memo hash parsed by this helper.
-//!
-//! Memo construction is a prerequisite for the `memo_present` flag passed to
-//! [`crate::sep29::check_memo_required`].
+//! Parses the four optional memo fields of a payment into one
+//! [`stellar_xdr::Memo`].
 
 use stellar_agent_core::envelope_decode::ClassicMemo;
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_xdr::{Hash, Memo, StringM};
 
-/// Parses the memo fields as [`parse_memo_fields`] does, and returns the
-/// XDR memo with the policy fact of the same memo.
+/// Parses the memo fields as [`parse_memo_fields`] does, and returns the XDR
+/// memo with the policy fact of the same memo.
 ///
-/// The text fact is the parsed `&str`, so building the fact has no failing
-/// step.
+/// Build both here, so that policy evaluates the memo that is signed.
 ///
 /// # Errors
 ///
@@ -63,46 +40,25 @@ pub fn parse_memo_with_fact(
     Ok((memo, fact))
 }
 
-/// Parses up to four optional memo fields into a single [`Memo`].
+/// Parses up to four optional memo fields into a single [`Memo`], or
+/// [`Memo::None`] when no field is set.
 ///
-/// `memo_text = Some("")` is omitted before exclusivity is checked: an empty
-/// text memo represents operator omission and must not make the SEP-29
-/// `memo_present` check pass. After that normalization, at most one remaining
-/// memo field may be set; providing more than one returns
-/// [`WalletError::Validation`] wrapping
-/// [`ValidationError::MemoMutuallyExclusive`]. When none remain, returns
-/// [`Memo::None`].
+/// An empty `memo_text` counts as omitted. Otherwise an empty memo would
+/// satisfy the memo requirement that [`crate::sep29::check_memo_required`]
+/// enforces.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Validation`] wrapping [`ValidationError::MemoMutuallyExclusive`]
-///   if more than one memo variant is supplied.
-/// - [`WalletError::Validation`] wrapping [`ValidationError::MemoControlCharacter`]
-///   when `memo_text` holds C0, DEL, C1, U+2028, U+2029 or a Unicode format
-///   character (category Cf), see
-///   [`stellar_agent_core::observability::redact::is_untrusted_format_character`].
-///   Every network refuses it.
-/// - [`WalletError::Validation`] wrapping [`ValidationError::MemoInvalidType`]
-///   when:
-///   - `memo_text` exceeds 28 bytes.
-///   - `memo_text` cannot be converted to the XDR `StringM<28>` type.
-///   - `memo_hash_hex` or `memo_return_hex` is not exactly 64 hex characters.
+/// [`WalletError::Validation`] with:
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_network::memo::parse_memo_fields;
-/// use stellar_xdr::Memo;
-///
-/// let memo = parse_memo_fields(Some("hello"), None, None, None).unwrap();
-/// assert!(matches!(memo, Memo::Text(_)));
-///
-/// let memo = parse_memo_fields(None, Some(42u64), None, None).unwrap();
-/// assert!(matches!(memo, Memo::Id(42)));
-///
-/// let memo = parse_memo_fields(None, None, None, None).unwrap();
-/// assert!(matches!(memo, Memo::None));
-/// ```
+/// - [`ValidationError::MemoMutuallyExclusive`] when more than one field is
+///   set.
+/// - [`ValidationError::MemoControlCharacter`] when `memo_text` holds a
+///   control, line separator or format character, see
+///   [`stellar_agent_core::amount::first_memo_control_character`]. Such a
+///   character can disguise the text on an approval surface.
+/// - [`ValidationError::MemoInvalidType`] when `memo_text` exceeds 28 bytes, or
+///   a hash is not exactly 64 hex characters.
 pub fn parse_memo_fields(
     memo_text: Option<&str>,
     memo_id: Option<u64>,
@@ -164,31 +120,16 @@ pub fn parse_memo_fields(
     Ok(Memo::None)
 }
 
-/// Decodes a 64-hex-character string to a 32-byte array.
-///
-/// Returns [`WalletError::Validation`] wrapping [`ValidationError::MemoInvalidType`]
-/// if `hex_str` is not exactly 64 ASCII hex characters.
-///
-/// This is a module-internal helper; callers outside this module use
-/// [`parse_memo_fields`] instead.
-///
-/// # Errors
-///
-/// - [`WalletError::Validation`] if the input length is not 64 or contains
-///   non-hex characters.
+/// Decodes a memo hash of exactly 64 hex characters.
 fn decode_32_hex_bytes(hex_str: &str, memo_type: &str) -> Result<[u8; 32], WalletError> {
-    // Redaction invariant: this field MUST NOT contain raw key/seed/signature
-    // bytes; the mapped error never echoes attacker-supplied memo bytes.
+    // The refusal never echoes the input: a caller can pass a secret here by
+    // mistake.
     stellar_agent_core::hex::decode_hex32(hex_str).map_err(|_| {
         WalletError::Validation(ValidationError::MemoInvalidType {
             memo_type: format!("{memo_type} (must be exactly 64 hex characters)").into(),
         })
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,3 @@
-//! Process-local memory storage for standard-testnet no-ID operations.
-
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::name::profile_name_for_approval;
@@ -9,11 +7,12 @@ use super::{NAME_MAX, invalid};
 use crate::policy_state::WindowStoreError;
 use crate::policy_state::store::{ChainScope, WIRE_VERSION_OPERATION_PROVENANCE, WireFile};
 
-/// Process-local owner for standard-testnet operations without a business id.
+/// Keeps standard-testnet operations without a business id in process memory.
 ///
-/// Discards state on drop, and compaction removes finished records without
-/// tombstones; never creates files, locks, keyring entries, or counters.
-/// Minting and `run_held` refuse with `UnexpectedState`.
+/// It creates no file, lock or keyring entry, and dropping it discards the
+/// records. A finished record is removed without a tombstone. Minting and
+/// `run_held` refuse with `UnexpectedState`, because no durable record could back
+/// the authority.
 #[derive(Debug)]
 pub struct EphemeralOperations {
     profile_name: String,
@@ -26,7 +25,9 @@ impl EphemeralOperations {
     /// Creates an empty memory store for a standard-testnet `profile`.
     ///
     /// # Errors
-    /// Refuses protected or mainnet profiles, bad passphrases, or invalid names.
+    ///
+    /// Refuses a protected or mainnet profile, a wrong network passphrase and an
+    /// invalid profile name.
     pub fn new(profile: &Profile) -> Result<Self, WindowStoreError> {
         let requirements = profile.protection_requirements();
         if requirements.is_protected() || requirements.chain() != Caip2::Testnet {
@@ -49,7 +50,7 @@ impl EphemeralOperations {
         })
     }
 
-    /// Checked in-memory revision, advanced only on committed steps.
+    /// The revision a recorder compares, advanced by each committed step.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.wire.generation

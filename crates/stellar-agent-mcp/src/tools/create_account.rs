@@ -1,7 +1,7 @@
 //! `stellar_create_account` and `stellar_create_account_commit` MCP tools.
 //!
-//! Contains argument types, the `#[tool_router]` impl block for the
-//! `create_account_tool_router`, and test-helpers for integration tests.
+//! The first call builds the envelope and mints its nonce. The second signs and
+//! submits it through the payment workflow of [`super::pay`].
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -38,34 +38,7 @@ use stellar_xdr::Memo;
 
 const COMMIT_TOOL: &str = "stellar_create_account_commit";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `stellar_create_account` (simulate) MCP tool.
-///
-/// This is the simulate step of the simulate-then-commit pattern.  The tool
-/// builds an unsigned envelope, mints a single-use nonce binding it to
-/// `stellar_create_account_commit`, and returns both for the agent to pass
-/// back at the commit step.
-///
-/// # Unit-label boundary
-///
-/// `starting_balance` MUST be `McpAmountArgument` so unit-label enforcement
-/// runs at deserialization time.
-///
-/// # Examples
-///
-/// Agent input JSON:
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...NEW",
-///   "starting_balance": "1 XLM"
-/// }
-/// ```
+/// Arguments for the `stellar_create_account` MCP tool.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountArgs {
@@ -90,40 +63,11 @@ pub struct StellarCreateAccountArgs {
     pub business_id: Option<String>,
 }
 
-/// Arguments for the `stellar_create_account_commit` (commit) MCP tool.
+/// Arguments for the `stellar_create_account_commit` MCP tool.
 ///
-/// A commit by envelope passes the triple `(nonce, expires_at_unix_ms,
-/// envelope_xdr)` returned by the simulate step, plus the original call
-/// arguments, to sign and submit the transaction. A commit of a stored protected
+/// A commit by envelope carries the triple `(nonce, expires_at_unix_ms,
+/// envelope_xdr)` and the original arguments. A commit of a stored protected
 /// operation leaves the triple out.
-///
-/// # Security invariants
-///
-/// - The envelope is re-built from `source` / `destination` /
-///   `starting_balance` / current sequence; a divergence between the re-built
-///   and the presented `envelope_xdr` returns `simulation.divergence`.
-/// - Before the signature, the nonce is HMAC-verified against the envelope XDR
-///   and expiry (`NonceMint::verify`). A stored protected intent needs no nonce,
-///   and a retained operation answers before this check.
-/// - A protected commit needs the V1 engine, a verified matching policy, and
-///   verified enablement. A missing requirement refuses with
-///   `network.protected_write_refused`.
-///
-/// # Examples
-///
-/// Agent input JSON:
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...NEW",
-///   "starting_balance": "1 XLM",
-///   "nonce": "<base64-url-no-pad from simulate>",
-///   "expires_at_unix_ms": 1234567890000,
-///   "envelope_xdr": "<base64 from simulate>"
-/// }
-/// ```
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountCommitArgs {
@@ -160,22 +104,19 @@ pub struct StellarCreateAccountCommitArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletServer approval-spine helpers for create_account
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Builds the unattested payment [`PendingApproval`] entry that sends
-    /// `summary_amount_stroops` of `summary_asset` to `summary_destination`
-    /// and sets its waiting interval from `request`. A `stellar_create_account`
-    /// simulate call stores its starting balance in XLM, and a SEP-43 path
-    /// payment stores its send asset and send amount.
-    /// [`WalletServer::built_classic_pending_approval`] stores the entry.
+    /// Builds the unattested approval entry of a payment that sends
+    /// `summary_amount_stroops` of `summary_asset` to `summary_destination`.
+    /// [`WalletServer::built_classic_pending_approval`] stages and stores it.
+    ///
+    /// An account creation is stored this way too, with its starting balance in
+    /// XLM. The entry of a SEP-43 path payment carries its send asset and send
+    /// amount, or maximum send amount for strict receive.
     ///
     /// # Errors
     ///
-    /// Returns an [`ApprovalError`] when the process UID or the clock is
-    /// unavailable or the entry is refused.
+    /// An [`ApprovalError`] when the process UID or the clock is unavailable or
+    /// the entry is refused.
     #[allow(
         clippy::too_many_arguments,
         reason = "approval binds the simulated payment and its policy request"
@@ -207,8 +148,10 @@ impl WalletServer {
     }
 
     /// The entry of a commit under `business_id`, whose record holds the
-    /// intent. A compacted record keeps no intent, so its status needs the
-    /// envelope: the record names its identity and the arguments its terms.
+    /// intent.
+    ///
+    /// A compacted record keeps no intent, so its status needs the envelope:
+    /// the envelope must match the record's digest and the call's arguments.
     async fn stored_creation<'a>(
         &self,
         guard: &crate::server::ClassicWriteGuard<'_>,
@@ -245,8 +188,9 @@ impl WalletServer {
         ))
     }
 
-    /// The entry of a commit that presents the `envelope` its nonce binds. A
-    /// retained operation answers here, without an account read or nonce use.
+    /// The entry of a commit that presents the `envelope` its nonce binds.
+    ///
+    /// A retained operation answers here, without an account read or nonce use.
     async fn presented_creation<'a>(
         &self,
         policy: Option<&VerifiedPolicy>,
@@ -281,7 +225,8 @@ impl WalletServer {
         .await
     }
 
-    /// Compares the call with the envelope a finished operation answers for.
+    /// Checks that the call names the terms of the envelope that a finished
+    /// operation answers for. Another call must not receive that answer.
     fn check_creation_replay(
         &self,
         args: &StellarCreateAccountCommitArgs,
@@ -293,67 +238,26 @@ impl WalletServer {
     }
 }
 
-/// Checks the G addresses of both accounts.
 fn validate_creation(source: &str, destination: &str) -> Result<(), ToolError> {
     validate_g_strkey(source, "source").map_err(ToolError::Protocol)?;
     validate_plain_account(destination, "destination").map_err(ToolError::Protocol)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[mcp_tool_router]
 #[tool_router(router = create_account_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Builds a `CreateAccount` transaction envelope and mints a single-use nonce.
+    /// Builds a `CreateAccount` envelope and mints its single-use nonce.
     ///
-    /// This is the **simulate step** of the simulate-then-commit pattern.  It
-    /// returns an unsigned envelope plus a nonce bound to
-    /// `stellar_create_account_commit`.  A commit by envelope MUST pass all
-    /// three returned fields (`envelope_xdr`, `nonce`, `expires_at_unix_ms`)
-    /// unmodified. A commit of a stored protected operation leaves them out.
-    ///
-    /// # Simulate vs Soroban preflight
-    ///
-    /// For classic XLM operations there is no Soroban preflight.  "Simulation"
-    /// here means: build the envelope, verify it parses, and fetch the source
-    /// account's current on-chain state (sequence number, native balance,
-    /// sufficient-balance check).  No RPC write is performed.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false`. It does NOT submit a transaction; the commit
-    ///   step (`stellar_create_account_commit`) carries `destructive_hint = true`.
-    ///
-    /// # Nonce lifetime
-    ///
-    /// The nonce is valid for 2 minutes (configurable in the range 30 s–5 min).
-    /// After expiry the agent must re-call this tool to obtain a fresh nonce.
+    /// The nonce binds `stellar_create_account_commit`, the envelope bytes, the
+    /// expiry and the chain. It lives for [`DEFAULT_NONCE_TTL_MS`]. After that,
+    /// a commit by envelope needs a new preparation.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The policy engine denies the call.
-    /// - `chain_id` does not match the profile's configured chain.
-    /// - `source` or `destination` are not valid G-strkeys.
-    /// - `starting_balance` is below two base reserves.
-    /// - The source account cannot be fetched (not found or RPC error).
-    /// - The source balance after selling liabilities and the reserve adjusted
-    ///   for sponsorship falls below `starting_balance + fee`.
-    /// - `NonceMint::mint` fails (keyring unavailable, TTL out of range, etc.).
-    ///
-    /// # Examples
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "source": "GABC...SRC",
-    ///   "destination": "GDEF...NEW",
-    ///   "starting_balance": "1 XLM"
-    /// }
-    /// ```
+    /// JSON-RPC errors for a chain other than the profile's and an invalid
+    /// address. Tool errors for a policy denial, a balance below two base
+    /// reserves, a source that cannot cover balance and fee, a failed account
+    /// read, an unreadable clock (`wallet.clock_error`) and a failed nonce mint.
     #[mcp_tool_item(
         name = "stellar_create_account",
         destructive_hint = false,
@@ -381,7 +285,6 @@ impl WalletServer {
         if let Err(result) = self.payment_admission(CheckedConsumer::McpCreateAccount) {
             return Ok(result);
         }
-        // ── Validate the terms ────────────────────────────────────────────────
         validate_g_strkey(&args.source, "source")?;
         validate_plain_account(&args.destination, "destination")?;
         let starting_balance = *args.starting_balance.as_stellar_amount();
@@ -389,27 +292,20 @@ impl WalletServer {
             return Ok(ledger_err_result(&error));
         }
 
-        // ── RPC client ────────────────────────────────────────────────────────
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
         };
 
-        // Establish which network the endpoint serves before the first read
-        // on this client. The values read here feed the envelope the commit
-        // signs and the policy gate, so an endpoint serving another network
-        // answers none of them.
-        // The probe, the readiness check and the reads before the send share
-        // one pre-send budget from here; the profile's submit timeout bounds
-        // only the send and the confirmation poll.
+        // An endpoint serving another network must answer no read, because the
+        // reads feed the policy gate and the envelope the commit signs. The
+        // probe, the readiness check and the source read share this deadline.
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(e) = self.probe_write_endpoint(&client, deadline).await {
             return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
-        // ── Business id ───────────────────────────────────────────────────────
-        // A protected call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay.
+        // Checked after the argument and endpoint refusals, so they keep their codes.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
@@ -449,7 +345,6 @@ impl WalletServer {
         } = simulation.facts;
         let envelope_xdr = prepared.xdr;
 
-        // ── Mint nonce ────────────────────────────────────────────────────────
         let now_ms = match now_unix_ms() {
             Ok(now_ms) => now_ms,
             Err(error) => return Ok(super::common::policy_clock_result(&error)),
@@ -471,9 +366,8 @@ impl WalletServer {
             Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
-        // Emit structured audit event with nonce_id (the first 8 base64
-        // characters of the nonce) for correlating simulate→commit pairs in
-        // operator telemetry.
+        // The log correlates preparation and commit by the first 8 characters
+        // of the nonce, so it never holds a usable nonce.
         let nonce_b64 = nonce.to_base64();
         let nonce_id_prefix = nonce_id_prefix(&nonce);
         tracing::info!(
@@ -484,7 +378,6 @@ impl WalletServer {
             "CreateAccount simulation complete; nonce minted"
         );
 
-        // ── Persist pending approval if policy requires it ───────────────────
         let approval_block = if let DispatchOutcome::RequireApproval(approval) = &dispatch_outcome {
             let profile_name = self.profile_name_for_approval();
             match self.built_classic_pending_approval(
@@ -523,7 +416,6 @@ impl WalletServer {
             None
         };
 
-        // ── Build response ────────────────────────────────────────────────────
         let details = json!({
             "source_account_id": &args.source,
             "source_sequence": source_sequence.to_string(),
@@ -555,121 +447,22 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
-    /// Signs and submits a `CreateAccount` transaction (commit step).
+    /// Signs and submits a `CreateAccount` transaction.
     ///
-    /// This is the **commit step** of the simulate-then-commit pattern.  The
-    /// agent supplies the `(nonce, expires_at_unix_ms, envelope_xdr)` triple
-    /// returned by `stellar_create_account`, plus the original call arguments.
-    ///
-    /// A protected commit under a `business_id` whose record holds a stored
-    /// intent takes none of the three: it rebuilds the envelope from that
-    /// intent with a fresh sequence and deadline at the fee per operation of
-    /// the prepared envelope, takes its authority from the stored record, and
-    /// verifies no nonce. The invariants below hold for every other commit.
-    ///
-    /// # Security invariants
-    ///
-    /// 1. **Envelope divergence check:** the envelope is re-built from the
-    ///    presented args + current source account state.  If the re-built
-    ///    envelope differs from `envelope_xdr`, the call returns
-    ///    `simulation.divergence` without signing.
-    /// 2. **Nonce verification:** the nonce is HMAC-verified against the
-    ///    presented `envelope_xdr` and `expires_at_unix_ms`, after policy, fee
-    ///    cap, rebuild, witness, audit, submission record and the first signer
-    ///    checks. The second enrollment read, the mainnet authorization and the
-    ///    signature follow it, so a refusal there leaves the nonce spent.
-    /// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
-    ///    recorded in the in-memory `ReplayWindow` after successful
-    ///    verification; a second call that reaches the check with the same
-    ///    nonce returns `nonce.replayed`. A retained operation under the
-    ///    `business_id` answers before it.
-    /// 4. **Protected admission:** a protected commit needs the V1 engine, a
-    ///    verified matching policy, and verified enablement. A missing
-    ///    requirement refuses with `network.protected_write_refused`.
-    ///
-    /// # Security
-    ///
-    /// **Rebuild is UX freshness; HMAC is the integrity gate.**
-    ///
-    /// The envelope divergence check (invariant 1 above) re-builds the
-    /// `CreateAccount` envelope from the agent-supplied args + current on-chain
-    /// source-account state.  This rebuild is a **freshness UX check**: if the
-    /// sequence number changed between simulate and commit, the agent learns
-    /// before signing, not after a failed submission.  It does not compare the
-    /// free balance.
-    ///
-    /// The **load-bearing integrity defence** is the HMAC over `args.envelope_xdr`
-    /// (verified in invariant 2).  The HMAC binds the exact envelope the wallet
-    /// produced at simulate time to the nonce; an attacker who replaces
-    /// `envelope_xdr` with a different transaction will fail HMAC verification.
-    ///
-    /// The rebuild and the HMAC are **complementary, not equivalent**:
-    ///
-    /// - Removing the rebuild would allow a stale (sequence-drifted) envelope to
-    ///   proceed to signing and fail on-chain.  The agent would need a second
-    ///   round-trip to discover the failure.
-    /// - Removing the HMAC verification would allow an attacker who knows the
-    ///   nonce token to substitute an arbitrary `envelope_xdr`.
-    ///
-    /// A future reviewer MUST NOT remove either check as "redundant".
-    ///
-    /// # Policy-evaluation order
-    ///
-    /// The commit handler MUST re-derive args from the HMAC-bound
-    /// `envelope_xdr` before presenting them to the policy engine.  Caller-supplied
-    /// args (`source`, `destination`, `starting_balance`) are NOT trusted at the
-    /// policy evaluation step; they are only used for the G-strkey validation, the
-    /// comparison of `source` and the envelope-rebuild divergence check
-    /// (defence-in-depth).
-    ///
-    /// `decode_authoritative_args` extracts the operation fields from the
-    /// decoded XDR and these are passed to `dispatch_gate`.  Mismatch between
-    /// the decoded op kind and the expected `CreateAccount` produces
-    /// `simulation.divergence`.  This enforces the `args-not-bound` invariant.
-    ///
-    /// # Error code mapping
-    ///
-    /// | `NonceError` variant | MCP wire code |
-    /// |---|---|
-    /// | `Replayed` | `nonce.replayed` |
-    /// | `Expired` | `nonce.expired` |
-    /// | `HmacMismatch` | `nonce.expired` (indistinguishability) |
-    /// | `InvalidTool` | `tool.unknown` |
-    /// | `InvalidEnvelope` | `nonce.invalid_envelope` |
-    /// | `ChainMismatch` | `nonce.chain_mismatch` |
-    /// | `TtlExceeded` | `nonce.ttl_exceeded` |
-    /// | `TtlTooShort` | `nonce.ttl_too_short` |
-    /// | `KeyringError` | `keyring.error` |
-    /// | `KeyTooShort` | `nonce.key_too_short` |
-    /// | `SerialiseFailed` | `nonce.serialise_failed` |
-    /// | Envelope divergence | `simulation.divergence` |
-    ///
-    /// See `NonceError::wire_code` for the canonical mapping table.
+    /// A protected commit whose record holds a stored intent rebuilds the
+    /// envelope from that intent with a fresh sequence and deadline, and
+    /// verifies no nonce. Any other commit presents the prepared triple. The
+    /// arguments only have to match the envelope: policy decides on the terms
+    /// decoded from it. `commit_payment` in [`super::pay`] explains the checks
+    /// and their order.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The policy engine denies the call (mainnet + destructive).
-    /// - `chain_id` does not match the profile.
-    /// - `source` or `destination` are invalid G-strkeys.
-    /// - The nonce is expired, replayed, or HMAC-mismatched.
-    /// - The re-built envelope diverges from `envelope_xdr`.
-    /// - The signing key does not match the source account (`SignerKeyMismatch`).
-    /// - The RPC submission fails.
-    ///
-    /// # Examples
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "source": "GABC...SRC",
-    ///   "destination": "GDEF...NEW",
-    ///   "starting_balance": "1 XLM",
-    ///   "nonce": "<base64 from simulate>",
-    ///   "expires_at_unix_ms": 1234567890000,
-    ///   "envelope_xdr": "<base64 from simulate>"
-    /// }
-    /// ```
+    /// JSON-RPC errors for a chain other than the profile's and an invalid
+    /// address. Tool errors for a policy or approval refusal, an envelope that
+    /// differs from the rebuild (`simulation.divergence`), a signer other than
+    /// the source and a failed submission. A nonce refusal has the code of
+    /// [`stellar_agent_nonce::NonceError::wire_code`].
     #[mcp_tool_item(
         name = "stellar_create_account_commit",
         destructive_hint = true,
@@ -738,8 +531,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-/// Rebuilds the operation with accepted bounds before equality and nonce verification.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
     envelope_xdr: &str,

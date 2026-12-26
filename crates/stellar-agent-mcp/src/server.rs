@@ -1,59 +1,12 @@
-//! MCP server handler, tool registry, and transport construction.
+//! The MCP server: its construction, the checks before a tool runs, the
+//! resources, and the admission of protected writes.
 //!
-//! This module wires together:
-//!
-//! - `WalletServer`, the rmcp `ServerHandler` implementation.
-//! - Tool dispatch via the merged `ToolRouter` built from tool-family sub-routers
-//!   (one per tool family in `tools/`).
-//! - Policy-engine dispatch gate.
-//! - MCP resources (`mcp-resource://profiles/<name>` and `mcp-resource://accounts/<G>`).
-//! - `#[mcp_tool_router]`/`#[mcp_tool_item]`-driven tool registry (fail-closed).
-//!
-//! # Tool registry
-//!
-//! Every tool fn is annotated with both rmcp's `#[tool(...)]` and the wallet-owned
-//! `#[mcp_tool_item(...)]` fn-level marker inside a `#[mcp_tool_router]` impl block.
-//! The `#[mcp_tool_router]` expansion emits
-//! `inventory::submit!{ McpToolRegistration { ... } }` items at module scope.
-//! `WalletServer::new` calls `build_tool_registry()` which iterates
-//! `inventory::iter::<McpToolRegistration>()` and builds a
-//! `HashMap<&'static str, ToolDescriptor>`.
-//!
-//! `WalletServer::new` is **fallible** (returns `Result`). If two registrations
-//! claim the same tool name, `build_tool_registry()` returns
-//! `Err(BuildRegistryError::DuplicateRegistration)` and the server refuses to start.
-//! This is the fail-closed contract: duplicate names cannot shadow
-//! `destructive_hint` values and thereby bypass the mainnet gate.
-//!
-//! # Transport construction
-//!
-//! Transport construction (the `BoundedStdioTransport` and the `run` fn) lives
-//! in [`crate::transport`].
-//!
-//! # Policy-engine gate
-//!
-//! Every `tools/call` path unconditionally routes through `dispatch_gate`,
-//! which calls `policy_engine.evaluate(...)`.  The call site is in production
-//! code (not behind a feature flag) so the policy-engine impl can be swapped
-//! without changing the dispatch path.
-//!
-//! # Nonce wiring
-//!
-//! `WalletServer` holds an `Arc<NonceMint>` (per-profile HMAC minter) and an
-//! `Arc<TokioMutex<ReplayWindow>>` (in-memory single-use tracker).  Both are
-//! constructed at startup via `WalletServer::new`.  The `stellar_create_account`
-//! simulate step mints a nonce; `stellar_create_account_commit` verifies it.
-//!
-//! The `ToolCatalogueAdapter` implements
-//! [`stellar_agent_nonce::ToolCatalogue`] over the `tool_registry` `HashMap` so
-//! `NonceMint::mint` can validate tool names without depending on the MCP
-//! framework types.
-//!
-//! # MCP resources
-//!
-//! - `mcp-resource://accounts/<G>` - public account directory entry of the
-//!   served profile's enrolled signer. An M address of that account reads too.
-//! - `mcp-resource://profiles/<name>` - non-secret profile metadata.
+//! Every tool call passes [`call_tool`](rmcp::ServerHandler::call_tool). It
+//! refuses an unknown argument of a registered tool, and on a halted profile
+//! each tool that does more than read. It does not run the policy gate, so the
+//! handler of a tool that needs the gate must call it. Write admission is
+//! separate from both: a protected write needs the evidence of the start, and
+//! that evidence must still match the disk.
 
 use std::{
     borrow::Cow,
@@ -76,8 +29,6 @@ use rmcp::{
     tool_handler,
 };
 use serde_json::json;
-// `OWNER_KEY_SERVICE_PREFIX` is defined in `stellar-agent-core` beside
-// `derive_profile_name_from_owner_key` and formatted here in derivation errors.
 use stellar_agent_core::profile::name::OWNER_KEY_SERVICE_PREFIX;
 use stellar_agent_core::{
     audit_log::BindingCheck,
@@ -97,18 +48,12 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::tools::common::{ToolCatalogueAdapter, build_tool_registry};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
 const PROFILE_RESOURCE_PREFIX: &str = "mcp-resource://profiles/";
 const ACCOUNT_RESOURCE_PREFIX: &str = "mcp-resource://accounts/";
 
 /// The MCP revisions the server offers, oldest first.
 ///
-/// The list is explicit, so an rmcp update that knows a further revision does
-/// not add it here. `initialize` negotiates the revisions before `2026-07-28`;
-/// `server/discover` and requests without a session name any of them.
+/// The list is explicit, so an update of rmcp does not add a revision here.
 const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2024_11_05,
     ProtocolVersion::V_2025_03_26,
@@ -117,8 +62,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2026_07_28,
 ];
 
-/// The label a halt-refusal warning logs in place of a name the client chose
-/// that has no descriptor.
+/// Logged in place of a tool name that only the client knows.
 const UNREGISTERED_TOOL_LABEL: &str = "unregistered tool";
 
 #[derive(Debug, Serialize)]
@@ -128,10 +72,10 @@ struct ProfileMetadataResource {
     rpc_url: String,
     network_passphrase: String,
     mcp_disabled: bool,
-    /// Whether agent actions on the profile refuse: a halt marker exists,
-    /// valid or not.
+    /// Also `true` for a halt marker that cannot be read, because the tools
+    /// refuse then too.
     halted: bool,
-    /// The marker's `halted_at`, when a valid marker exists.
+    /// Absent when the marker cannot be read.
     halted_at: Option<String>,
     cross_check_threshold_stroops: u64,
 }
@@ -170,10 +114,8 @@ impl ProfileMetadataResource {
 
 /// Whether a call of the tool runs the halt check.
 ///
-/// Only a tool that declares itself read-only on both axes, `read_only_hint`
-/// and a [`ToolValueKind::ReadOnly`] value kind, skips the check. Every other
-/// tool signs, submits, writes wallet state, or asks a service to act, and a
-/// name with no descriptor is treated the same way.
+/// A tool skips it only when it declares itself read-only in both
+/// `read_only_hint` and its value kind. An unknown name is checked.
 #[must_use]
 pub(crate) fn halt_check_applies(descriptor: Option<&ToolDescriptor>) -> bool {
     descriptor.is_none_or(|descriptor| {
@@ -181,22 +123,18 @@ pub(crate) fn halt_check_applies(descriptor: Option<&ToolDescriptor>) -> bool {
     })
 }
 
-/// The toolset dispatcher, whose halt check is decided by the tool its
-/// `action` argument routes to.
+/// The toolset dispatcher. The tool its `action` routes to decides its halt
+/// check.
 ///
-/// The dispatcher is destructive so that a protected profile on the Noop engine
-/// refuses it, yet a read-only routed action stays usable on a halted
-/// profile with another engine.
+/// The dispatcher declares itself destructive, so a protected profile without
+/// policy rules refuses it. The routed tool decides here, so that a read-only
+/// action still works on a halted profile.
 const ROUTED_HALT_CHECK_TOOL: &str = "stellar_toolset_invoke";
 
-/// The name of the tool whose descriptor decides the halt check of a call of
-/// `tool` with `arguments`.
+/// The name of the tool whose descriptor decides the halt check of a call.
 ///
-/// For [`ROUTED_HALT_CHECK_TOOL`] with a string `action` this is that action
-/// exactly as sent, the name the dispatcher routes by; a name with no
-/// descriptor is refused like any unknown tool. Every other call, a
-/// dispatcher call without a string `action` included, is decided by `tool`
-/// itself.
+/// The `action` of [`ROUTED_HALT_CHECK_TOOL`] is taken exactly as sent, as the
+/// dispatcher routes by it. Without a string `action`, `tool` itself decides.
 pub(crate) fn halt_checked_tool_name<'a>(
     tool: &'a str,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -211,16 +149,15 @@ pub(crate) fn halt_checked_tool_name<'a>(
     Cow::Borrowed(tool)
 }
 
-/// Start of the text rmcp returns for a tool call whose arguments fail to
-/// deserialize. The rest of that text is the `serde_json` message, which quotes
-/// the supplied value.
+/// Start of rmcp's text for arguments that do not deserialize. The rest of
+/// that text quotes the client's value.
 const ARGUMENT_DESERIALIZATION_PREFIX: &str = "failed to deserialize parameters:";
 
-/// Replaces rmcp's argument deserialization text in `result` with a fixed
-/// refusal naming `tool`.
+/// Replaces rmcp's argument error in `result`, which quotes the client's
+/// value, with a fixed text.
 ///
-/// rmcp reports this failure only for a route it matched, so `tool` is a
-/// registered name. Every other result passes unchanged.
+/// rmcp reports the error only for a route it matched, so `tool` is a
+/// registered name.
 fn fixed_argument_refusal(
     tool: &str,
     result: rmcp::model::CallToolResult,
@@ -237,12 +174,13 @@ fn fixed_argument_refusal(
     argument_refusal(tool)
 }
 
-/// The attestation field that only `stellar_rule_create_commit` takes.
+/// The field of the attestation, which only `stellar_rule_create_commit` takes.
 const ATTESTATION_FIELD: &str = "approval_attestation";
 
-/// The tool result for arguments of `tool` with the unknown `field`. The client
-/// chose that name, so it is escaped and bounded. For the attestation field it
-/// adds what a tool with an approval takes instead.
+/// Refuses the unknown `field` of a call.
+///
+/// The client chose the name, so it is escaped and bounded. An attestation
+/// sent to another approval tool gets the hint to send the nonce only.
 fn unknown_field_result(
     tool: &str,
     field: &str,
@@ -271,8 +209,7 @@ fn unknown_field_result(
     ))])
 }
 
-/// The fixed tool result for arguments of `tool` with a missing field or a
-/// field of the wrong type or value.
+/// Refuses a missing field or a wrong value without quoting the value.
 pub(crate) fn argument_refusal(tool: &str) -> rmcp::model::CallToolResult {
     rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
         "{tool}: the arguments have a missing field or a field of the wrong type or value"
@@ -310,7 +247,7 @@ fn profile_resource_load_error(name: &str) -> rmcp::ErrorData {
     )
 }
 
-/// The refusal of a URI that names no resource. It leaves the client's URI out.
+/// Leaves the client's URI out of the refusal.
 fn resource_not_found() -> rmcp::ErrorData {
     rmcp::ErrorData::resource_not_found("resource_not_found", None)
 }
@@ -331,18 +268,16 @@ fn account_resource_id_from_uri(uri: &str) -> Result<&str, rmcp::ErrorData> {
     Ok(account_id)
 }
 
-/// The G account that a G or M account resource id names.
+/// The G account of a G or M account resource id.
 ///
-/// Enrolled accounts are plain G signing accounts, so an M resource id
-/// matches the enrollment of its base account.
+/// Profiles enroll G accounts only, so an M id matches its base account.
 fn account_resource_base(account_id: &str) -> Option<String> {
     stellar_agent_core::payment_accounts::PaymentAccount::parse(account_id)
         .ok()
         .map(|address| address.base_account().to_owned())
 }
 
-/// The refusal of an account URI without a valid account id. It leaves the
-/// client's URI out.
+/// Leaves the client's URI out of the refusal.
 fn account_resource_invalid_account_id() -> rmcp::ErrorData {
     rmcp::ErrorData::invalid_params("invalid_account_resource_id", None)
 }
@@ -368,81 +303,36 @@ fn account_directory_json(account_id: &str, profile: &Profile) -> Result<String,
         .map_err(|_| rmcp::ErrorData::internal_error("account_resource_serialize_failed", None))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public re-exports (`stellar_agent_mcp::server::*`)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Argument types and trustline cap for `stellar_balances`.
 pub use crate::tools::balances::{
     MAX_TRUSTLINE_ASSETS_PER_CALL, StellarBalancesArgs, TrustlineAssetArg,
 };
-/// Argument types for `stellar_claim` and `stellar_claim_commit`.
 pub use crate::tools::claim::{StellarClaimArgs, StellarClaimCommitArgs};
-/// Re-exported for integration-test coverage of registry duplicate checks.
 pub use crate::tools::common::check_duplicate_registrations;
-/// Argument types for `stellar_create_account` and `stellar_create_account_commit`.
 pub use crate::tools::create_account::{StellarCreateAccountArgs, StellarCreateAccountCommitArgs};
-/// Re-exported for integration tests: argument types for `stellar_dex_quote`
-/// (the MCP-tool-layer decimal-string wire acceptance test) and
-/// `stellar_dex_trade` (the submission-record harness).
 pub use crate::tools::dex_trade::{DexQuoteArgs, DexTradeArgs};
-/// Argument type for `stellar_fee_stats`.
 pub use crate::tools::fee_stats::StellarFeeStatsArgs;
-/// Re-exported for integration tests: argument types for
-/// `stellar_defindex_vault_deposit` and `stellar_defindex_vault_withdraw`.
 pub use crate::tools::vault::{VaultDepositMcpArgs, VaultWithdrawMcpArgs};
 
-/// Argument type for `stellar_friendbot`.
 pub use crate::tools::friendbot::StellarFriendbotArgs;
-/// Argument types for `stellar_pay` and `stellar_pay_commit`.
 pub use crate::tools::pay::{StellarPayArgs, StellarPayCommitArgs};
-/// Re-exported for testnet acceptance tests: argument and signer/policy grammar
-/// types for `stellar_rule_create` / `stellar_rule_create_commit`.
 pub use crate::tools::rule_create::{
     RuleCreatePolicyArg, RuleCreateSignerArg, StellarRuleCreateArgs, StellarRuleCreateCommitArgs,
 };
-/// Re-exported for testnet acceptance tests: argument types for
-/// `stellar_rules_list` / `stellar_rules_get`.
 pub use crate::tools::rules::{StellarRulesGetArgs, StellarRulesListArgs};
-/// Re-exported for testnet acceptance and integration tests.
 pub use crate::tools::sep43_sign_and_submit_transaction::Sep43SignAndSubmitTransactionArgs;
-/// Re-exported for integration tests: argument type for `stellar_sep47_discover`.
 pub use crate::tools::sep47_discover::Sep47DiscoverArgs;
-/// Re-exported for integration tests: argument type for
-/// `stellar_sep48_preview_invocation`.
 pub use crate::tools::sep48_preview_invocation::Sep48PreviewInvocationArgs;
 pub use crate::tools::toolsets::StellarToolsetInvokeArgs;
-/// Argument type for `stellar_transaction_status`.
 pub use crate::tools::transaction_status::StellarTransactionStatusArgs;
-/// Argument types for `stellar_trustline` and `stellar_trustline_commit`.
 pub use crate::tools::trustline::{StellarTrustlineArgs, StellarTrustlineCommitArgs};
-/// Re-exported for testnet acceptance and integration tests: x402 authenticated-payment args.
 pub use crate::tools::x402_authenticated_payment::X402AuthenticatedPaymentArgs;
-/// Re-exported for integration tests: x402 create-payment args.
 pub use crate::tools::x402_create_payment::X402CreatePaymentArgs;
-/// Re-exported for integration tests: x402 parse-receipt args.
 pub use crate::tools::x402_parse_receipt::X402ParseReceiptArgs;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Policy engine construction helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches the owner public key (ed25519) from the keyring entry
-/// `stellar-agent-owner-<profile_name>` / `"default"`.
+/// Reads the policy owner's public key from the keyring.
 ///
-/// The stored value is the key's G-strkey, or URL-safe base64 of its 32 bytes
-/// in the older form. Only the G-strkey is accepted; older entries require
-/// enrollment of the owner public key again and stay unchanged.
-///
-/// # Errors
-///
-/// - [`BuildRegistryError::OwnerKeyringEntryUnreadable`] if `keyring_core::Entry::new`
-///   fails (e.g. the keyring store is not initialised).
-/// - [`BuildRegistryError::OwnerKeyAbsent`] if the entry exists but has no
-///   stored value.
-/// - [`BuildRegistryError::OwnerKeyDecodeFailed`] if the stored value is
-///   neither a G-strkey nor the older form.
-/// - [`BuildRegistryError::OwnerKeyOlderForm`] if the entry is older base64.
+/// Only the G-strkey form is accepted. An entry in the older base64 form stays
+/// unchanged and is refused, so the operator must enroll the key again.
 fn fetch_owner_pubkey_from_keyring(
     profile_name: &str,
 ) -> Result<[u8; PUBLIC_KEY_LENGTH], BuildRegistryError> {
@@ -465,9 +355,9 @@ fn fetch_owner_pubkey_from_keyring(
         .get_password()
         .map(zeroize::Zeroizing::new)
         .map_err(|e| match &e {
-            // Absence keeps the OwnerKeyAbsent contract; any other cause is
-            // classified and surfaced so a non-interactive Windows session is not
-            // misreported as an absent key.
+            // Only an absent entry reads as an absent key. A keyring that
+            // cannot be read, as in a Windows session without a desktop,
+            // must not send the operator to enroll the key again.
             keyring_core::Error::NoEntry => BuildRegistryError::OwnerKeyAbsent {
                 profile: profile_name.to_owned(),
                 detail: "No matching credential found".to_owned(),
@@ -495,26 +385,12 @@ fn fetch_owner_pubkey_from_keyring(
     })
 }
 
-/// Derives the profile name from `profile.policy_owner_key_id.service` by
-/// stripping the [`OWNER_KEY_SERVICE_PREFIX`].
+/// The profile name in the owner-key coordinate.
 ///
-/// `KeyringEntryRef::default_owner_key(name)` sets:
-///
-/// - `service = "stellar-agent-owner-<name>"`
-/// - `account = "default"` (literal, not the profile name)
-///
-/// Using `account` directly would always produce `"default"`, causing every
-/// profile to share the same policy file path and scope name.  Stripping the
-/// service prefix recovers the actual profile name.
-///
-/// # Errors
-///
-/// Returns [`BuildRegistryError::PolicyEngineError`] when the `service` field
-/// does not start with [`OWNER_KEY_SERVICE_PREFIX`], which indicates the
-/// profile was constructed without using `KeyringEntryRef::default_owner_key`.
+/// Only the service part holds it. The account part is `default` for every
+/// profile, so using it would give all profiles one policy file.
 fn profile_name_from_key_ref(profile: &Profile) -> Result<String, BuildRegistryError> {
-    // The refusal names the field and the expected prefix; the service text is
-    // the profile-file value the check refuses.
+    // The refused text comes from the profile file, so it is left out.
     stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)
         .map(ToOwned::to_owned)
         .ok_or_else(|| BuildRegistryError::PolicyEngineError {
@@ -526,41 +402,16 @@ fn profile_name_from_key_ref(profile: &Profile) -> Result<String, BuildRegistryE
         })
 }
 
-/// Constructs the concrete [`PolicyEngine`] for the given profile.
+/// Builds the policy engine the profile names.
 ///
-/// Dispatches on `profile.policy.engine`:
+/// A profile with policy rules fails here when its owner key or signed policy is
+/// missing or invalid, or its window state is invalid or lost. An
+/// absent state file with no committed generation is accepted. The build never
+/// falls back to an engine without rules. The no-rules engine also verifies the
+/// signed policy when an owner key is enrolled.
 ///
-/// - [`PolicyEngineKind::Noop`] → [`stellar_agent_core::policy::NoopPolicyEngine`].
-/// - [`PolicyEngineKind::V1`] → derives the profile name from the owner-key
-///   service entry (stripping [`OWNER_KEY_SERVICE_PREFIX`]), fetches the
-///   owner public key from the keyring, and loads the owner-signed policy
-///   file from `<state_dir>/policies/<profile_name>.toml`, or from an injected
-///   policy directory in tests.
-/// - Unknown variants → [`BuildRegistryError::UnsupportedEngineKind`]
-///   (fail-closed).
-///
-/// `selection` is the startup's name source and profile directory; `None`
-/// builds without installation verification and resolves no profile
-/// directory. The derived name serves as the selected name, the policy file
-/// stem, and the window-state store name.
-///
-/// # Errors
-///
-/// - [`BuildRegistryError::PolicyEngineError`]: profile name cannot be
-///   derived from `policy_owner_key_id.service`, the window state does not
-///   load, or the installation binding fails.
-/// - [`BuildRegistryError::OwnerKeyringEntryUnreadable`]: keyring entry
-///   could not be opened.
-/// - [`BuildRegistryError::OwnerKeyAbsent`]: owner key not in keyring.
-/// - [`BuildRegistryError::OwnerKeyDecodeFailed`]: entry cannot be decoded.
-/// - [`BuildRegistryError::OwnerKeyOlderForm`]: entry is older base64.
-/// - [`BuildRegistryError::PolicyDirResolutionFailed`]: OS state directory
-///   could not be determined.
-/// - [`BuildRegistryError::PolicyFileLoadFailed`]: policy file I/O,
-///   signature verification, the minimum protected policy, or the pin
-///   comparison failed.
-/// - [`BuildRegistryError::UnsupportedEngineKind`]: the profile names an
-///   unknown `PolicyEngineKind` variant.
+/// Without a `selection`, installation verification does not run, so the
+/// server admits no protected write.
 fn build_policy_engine(
     profile: &Profile,
     policy_dir_override: Option<&Path>,
@@ -635,47 +486,17 @@ fn build_policy_engine(
     Ok((built, policy_path))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletServer
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// MCP server handler for the Stellar agent wallet.
+/// The MCP server of one profile, bound at its start.
 ///
-/// Holds the active profile, the policy engine, the tool registry built from
-/// `#[mcp_tool_item]`-annotated fns, the nonce minter, and the replay window.
-///
-/// Tool dispatch routes through `policy_engine.evaluate(...)` before calling
-/// the network layer.
-///
-/// # Tool registry
-///
-/// `WalletServer::new` calls `build_tool_registry` which iterates
-/// `inventory::iter::<McpToolRegistration>()`.  The registry is consulted at
-/// every `tools/call` dispatch to produce the `ToolDescriptor` for the policy
-/// engine, as a single source of truth without duplicating `#[tool]` and
-/// `#[mcp_tool_item]` annotations on the same fn.
-///
-/// The constructor is **fallible**: if two `McpToolRegistration` values claim the
-/// same tool name, `WalletServer::new` returns
-/// `Err(BuildRegistryError::DuplicateRegistration)`.  Callers must propagate or
-/// handle this error; the server is fail-closed on duplicate registration.
-///
-/// # Nonce fields
-///
-/// `nonce_mint` holds the per-profile `NonceMint` used by simulate tools.
-/// `replay_window` is the in-memory single-use tracker wrapped in a
-/// `TokioMutex` for async-safe access across `tools/call` dispatch points.
-/// Both are `Arc`-wrapped for the `Clone` requirement on `WalletServer`.
+/// The fields hold what the start verified. A changed profile, policy or
+/// enablement needs a restart. A halt needs no restart because each applicable
+/// call checks for it anew.
 #[derive(Clone)]
 pub struct WalletServer {
     pub(crate) profile: Arc<Profile>,
-    /// The audit binding check stored at startup from the profile's origin.
-    ///
-    /// [`BindingCheck::Enforce`] for a profile loaded from its file, and
-    /// [`BindingCheck::CheckOnly`] for the synthesized first-run profile. Every
-    /// keyed audit acquisition passes it to `keyed_audit_access`.
+    /// Set from the profile's origin, so the synthesized first-run profile
+    /// never records an audit binding.
     pub(crate) audit_binding: BindingCheck,
-    /// Network identity shared by all transaction tools.
     pub(crate) context: stellar_agent_network::NetworkContext,
     pub(crate) policy_engine: Arc<dyn PolicyEngine>,
     pub(crate) write_context: Option<Arc<WriteContext>>,
@@ -686,51 +507,29 @@ pub struct WalletServer {
     pub(crate) profiles_dir: Option<PathBuf>,
     pub(crate) policy_path: Option<PathBuf>,
     pub(crate) window_store: stellar_agent_network::policy_state::PersistedWindowStore,
-    /// Tool registry built from `#[mcp_tool_item]` attributes at startup.
-    ///
-    /// Maps tool name → [`ToolDescriptor`]; used by `tools/call` dispatch to
-    /// retrieve the descriptor for the policy-engine gate without duplicating
-    /// annotation values.
     pub(crate) tool_registry: Arc<HashMap<&'static str, ToolDescriptor>>,
-    /// Adapter over [`Self::tool_registry`] for nonce minting.
-    ///
-    /// Built once at startup so simulate handlers can borrow it without
-    /// constructing a fresh adapter on every call.
     pub(crate) tool_catalogue: Arc<ToolCatalogueAdapter>,
-    /// Per-profile nonce minter.
-    ///
-    /// Holds only the non-secret keyring coordinate pair.  The HMAC key is
-    /// lazy-loaded from the platform keyring on every `mint` / `verify` call
-    /// and zeroised immediately after (see `stellar-agent-nonce` crate docs).
+    /// Holds the coordinate of the HMAC key. The key is read from the keyring
+    /// for each nonce and never kept here.
     pub(crate) nonce_mint: Arc<NonceMint>,
-    /// In-memory single-use nonce tracker.
+    /// The retained nonces that this server and its clones have accepted. Its
+    /// lock covers the replay check and the record, so two of their commits
+    /// cannot use one retained nonce.
     ///
-    /// Guarded by `TokioMutex` for async dispatch handlers. The lock is held
-    /// only for the `verify` call, with no `.await` inside.
+    /// Memory is enough: a nonce of an earlier process fails its HMAC, because
+    /// each process binds its nonces to a boot value of its own.
     pub(crate) replay_window: Arc<TokioMutex<ReplayWindow>>,
     #[cfg(all(test, feature = "mainnet-write"))]
     pub(crate) payment_proof_barrier: Option<(
         Arc<tokio::sync::Barrier>,
         Arc<std::sync::atomic::AtomicUsize>,
     )>,
-    /// Issued payment nonces and their retained operation facts.
+    /// The operations behind this process's payment nonces, by nonce.
     pub(crate) prepared_payments:
         Arc<TokioMutex<HashMap<String, crate::tools::pay::PreparedPaymentNonce>>>,
-    /// In-process per-source-account confirmed-sequence floor.
-    ///
-    /// Populated by confirmed-submit sites, consulted by build-time
-    /// `fetch_account` calls via
-    /// `stellar_agent_network::sequence_floor` to wait out
-    /// avoidable read-after-write propagation lag. `TokioMutex` for the same
-    /// reason as [`Self::replay_window`]. The lock is held only for a brief,
-    /// non-blocking map read or write, never across a network `.await`.
     pub(crate) sequence_floor: Arc<TokioMutex<crate::sequence_floor::SequenceFloorTracker>>,
-    /// Per-profile counterparty resolver used to build a frozen cache snapshot
-    /// for policy evaluation at each MCP dispatch.
     pub(crate) counterparty_resolver: Arc<dyn CounterpartyResolver>,
-    /// Merged tool router built once at server construction and reused by rmcp dispatch.
     pub(crate) tool_router: ToolRouter<WalletServer>,
-    /// Wall-clock source for approval-expiry checks.
     pub(crate) clock: Arc<dyn Clock>,
     /// Test-only override for the approval-store directory.
     ///
@@ -849,42 +648,27 @@ pub(crate) struct X402IdentityTransport {
 }
 
 impl WalletServer {
-    /// Constructs a `WalletServer` with the given profile.
+    /// Constructs a server without a profile selection, so installation
+    /// verification does not run and no protected write is admitted.
     ///
-    /// Builds the tool registry from `inventory::iter::<McpToolRegistration>()`
-    /// (populated by `#[mcp_tool_item]` attributes at link time) and wraps it
-    /// in an `Arc` for `Clone` sharing.
+    /// Call [`init_platform_keyring_store`](stellar_agent_network::keyring::init_platform_keyring_store)
+    /// first; the engine reads the keyring. The server enforces the audit
+    /// binding until [`Self::with_audit_binding_check`] changes that.
     ///
-    /// Constructs the `NonceMint` from the profile (non-failing; defers keyring
-    /// load to mint/verify time) and an empty `ReplayWindow`.
-    ///
-    /// Build one server per profile in a process: a second one has an empty
-    /// replay window and accepts a nonce that the first one recorded.
-    ///
-    /// The policy engine is selected by `build_policy_engine` per
-    /// `profile.policy.engine`: `Noop` →
-    /// [`stellar_agent_core::policy::NoopPolicyEngine`]; `V1` →
-    /// [`stellar_agent_core::policy::v1::PolicyEngineV1`] loaded from the
-    /// OS-conventional policy directory, without installation verification.
-    /// Newly-minted profiles default to `V1`.
-    ///
-    /// `init_platform_keyring_store` MUST be called before `WalletServer::new`
-    /// when the server is used in production; see `entry::run_server_process`
-    /// for the correct startup order.  Tests call
-    /// `stellar_agent_test_support::keyring_mock::install` instead.
+    /// Build one server per profile in a process and clone it. A second one has
+    /// an empty replay window, so it can accept a nonce that the first has used.
     ///
     /// # Errors
     ///
-    /// Returns [`BuildRegistryError::DuplicateRegistration`] if two
-    /// `McpToolRegistration` values with the same `name` are present in the
-    /// `inventory` registry.  This indicates a compile-time authoring error
-    /// (two fns declared with the same `#[mcp_tool_item(name = "...")]`).
-    /// The server is fail-closed: it MUST NOT start with an ambiguous registry
-    /// because duplicate names allow `destructive_hint` shadowing.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`BuildRegistryError::DuplicateRegistration`] when two tools share a
+    ///   name. The descriptor of one could hide that the other is destructive.
+    /// - [`BuildRegistryError::PolicyFileLoadFailed`] for a policy that is
+    ///   missing, invalid or older than its pin, and an owner-key variant when
+    ///   the owner's public key is absent, unreadable or invalid.
+    /// - [`BuildRegistryError::PolicyDirResolutionFailed`] and
+    ///   [`BuildRegistryError::UnsupportedEngineKind`].
+    /// - [`BuildRegistryError::PolicyEngineError`] for a window state that does
+    ///   not load or an owner-key coordinate without a profile name.
     pub fn new(profile: Profile) -> Result<Self, BuildRegistryError> {
         Self::new_with_selection_inner(
             profile,
@@ -895,19 +679,20 @@ impl WalletServer {
         )
     }
 
-    /// Constructs the server for the startup's profile selection: `source` is
-    /// how the profile name was selected and `profile_dir` holds the profile
-    /// file. Both builds verify installation bindings for protected profiles
-    /// with a verified protections table. Evidence is retained for read access.
-    /// Enabled protected profiles check the stored endpoints and enrolled signer.
-    /// Mainnet requires the build capability for these checks.
-    /// Selected Noop construction tolerates unavailable owner-name derivation,
-    /// like unselected Noop; V1 still requires a valid derived namespace.
+    /// Constructs the server for the profile the operator selected.
+    ///
+    /// `source` says how the name was given, and `profile_dir` holds the
+    /// profile file. A protected profile whose policy signs a protections
+    /// table must pass installation verification. Then its stored endpoints
+    /// and its signer's identity record are checked too, on mainnet only in a
+    /// build with mainnet writes.
+    ///
+    /// Build one server per profile in a process, as for [`WalletServer::new`].
     ///
     /// # Errors
-    /// Returns the errors of [`WalletServer::new`], and
-    /// [`BuildRegistryError::PolicyEngineError`] when the installation binding
-    /// fails or the enabled profile fails its context or signer check.
+    ///
+    /// The refusals of [`WalletServer::new`], and
+    /// [`BuildRegistryError::PolicyEngineError`] when one of these checks fails.
     pub fn new_with_selection(
         profile: Profile,
         source: stellar_agent_core::profile::name::ProfileNameSource,
@@ -1072,21 +857,15 @@ impl WalletServer {
         })
     }
 
-    /// Returns a reference to the `ToolDescriptor` for the given tool name from
-    /// the built-at-startup registry, or `None` if the tool is not registered.
-    ///
-    /// Used by `registry_walk.rs` integration tests to verify that the
-    /// `#[mcp_tool_item]` annotation values flow through correctly to the
-    /// policy-engine dispatch site.
+    /// Returns the descriptor the policy gate uses for `name`, or `None` for an
+    /// unregistered tool.
     #[must_use]
     pub fn tool_registry_descriptor(&self, name: &str) -> Option<&ToolDescriptor> {
         self.tool_registry.get(name)
     }
 
-    /// Returns the names of all tools registered in the merged rmcp `ToolRouter`.
-    ///
-    /// Used by `registry_walk.rs` to cross-check the router entries against the
-    /// inventory registry for router ↔ registry parity.
+    /// Returns the name of every tool the server routes. Each must have a
+    /// descriptor in the registry.
     #[must_use]
     pub fn router_tool_names() -> Vec<String> {
         Self::merged_tool_router()
@@ -1109,13 +888,10 @@ impl WalletServer {
         Self::merged_tool_router().list_all()
     }
 
-    /// Single source of truth for sub-router composition.
+    /// The one list of tool families; a family missing here has no route.
     ///
-    /// Consumed by [`WalletServer::new`] (initial `tool_router` field
-    /// population) and [`WalletServer::router_tool_names`] (test parity check).
-    /// Runtime dispatch uses the prebuilt `self.tool_router` field through the
-    /// `#[tool_handler(router = self.tool_router)]` macro attribute. Adding a
-    /// tool family means editing this method only.
+    /// Each input schema forbids further fields, so a client can see what
+    /// [`Self::unknown_field_refusal`] refuses.
     fn merged_tool_router() -> ToolRouter<WalletServer> {
         let mut router = Self::balances_tool_router();
         router.merge(Self::fee_stats_tool_router());
@@ -1126,43 +902,29 @@ impl WalletServer {
         router.merge(Self::create_account_tool_router());
         router.merge(Self::pay_tool_router());
         router.merge(Self::mpp_tool_router());
-        // SEP-43 ModuleInterface tools.
         router.merge(Self::sep43_get_address_tool_router());
         router.merge(Self::sep43_get_network_tool_router());
         router.merge(Self::sep43_sign_transaction_tool_router());
         router.merge(Self::sep43_sign_auth_entry_tool_router());
         router.merge(Self::sep43_sign_message_tool_router());
-        // SEP-43 sign-and-submit (WC v2 stellar_signAndSubmitXDR).
         router.merge(Self::sep43_sign_and_submit_transaction_tool_router());
-        // x402 Exact Stellar payment scheme tools.
         router.merge(Self::x402_create_payment_tool_router());
         router.merge(Self::x402_parse_receipt_tool_router());
-        // SEP-48 typed-preview + SEP-47 claim-discovery.
         router.merge(Self::sep48_preview_invocation_tool_router());
         router.merge(Self::sep47_discover_tool_router());
-        // SEP-53 prefixed message sign/verify.
         router.merge(Self::sep53_sign_message_tool_router());
         router.merge(Self::sep53_verify_message_tool_router());
-        // SEP-7 inbound URI parse + verify.
         router.merge(Self::sep7_parse_uri_tool_router());
-        // SEP-6 discovery + SEP-24 interactive hand-off.
         router.merge(Self::sep6_deposit_info_tool_router());
         router.merge(Self::sep24_interactive_url_tool_router());
-        // x402 authenticated payment (SEP-10 identity gate).
         router.merge(Self::x402_authenticated_payment_tool_router());
-        // Generic toolset-invocation surface (list + invoke).
         router.merge(Self::toolsets_tool_router());
-        // DeFindex vault adapter: vault deposit and withdraw.
         router.merge(Self::vault_tool_router());
-        // Soroswap DEX swap adapter: trade and quote verbs.
         router.merge(Self::dex_trade_tool_router());
-        // Stablecoin substrate: trustline verb.
         router.merge(Self::trustline_tool_router());
         router.merge(Self::claim_tool_router());
-        // Smart-account rules observability (read-only).
         router.merge(Self::rules_tool_router());
         router.merge(Self::rules_get_tool_router());
-        // Agent-proposed context rules.
         router.merge(Self::rule_create_tool_router());
         for route in router.map.values_mut() {
             Arc::make_mut(&mut route.attr.input_schema)
@@ -1171,8 +933,8 @@ impl WalletServer {
         router
     }
 
-    /// The refusal of `arguments` with a field that the input schema of `tool`
-    /// does not name. An unregistered `tool` gets none; the router refuses it.
+    /// Refuses a field that the input schema of `tool` does not name. `None`
+    /// for an unregistered `tool`, which the router refuses.
     fn unknown_field_refusal(
         &self,
         tool: &str,
@@ -1191,56 +953,37 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Approval-spine helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Derives the profile name string for approval-store path construction.
+    /// The profile name that keys this server's approvals, window state and
+    /// audit writer.
     ///
-    /// Uses `stellar_agent_core::profile::name::derive_profile_name_from_owner_key`,
-    /// the same derivation `profile_name_from_key_ref` applies.  Falls back to
-    /// `"default"` if the service field does not start with the expected prefix
-    /// so that approval-store paths are always well-formed even when called on
-    /// a profile built without `KeyringEntryRef::default_owner_key`.
-    ///
-    /// That fallback is why an absent prefix is a startup REFUSAL rather than a
-    /// tolerated shape (`transport::profile_name_mismatch_refusal`): a profile
-    /// that reached this method with no derivable name would write its
-    /// approvals into the `default` profile's store.
-    ///
-    /// The returned string is used to construct the pending-approval store path:
-    /// `~/.local/share/stellar-agent/approvals/<profile_name>.toml`.
-    ///
-    /// Exposed as `pub` (not `pub(crate)`) because integration tests in
-    /// `tests/mcp/approval_spine_integration.rs` need to verify the name-derivation
-    /// logic.  The method derives only a non-secret string (the profile name);
-    /// there is no security concern with public visibility.
+    /// It falls back to `default` when the owner-key coordinate holds no name.
+    /// The process start refuses such a profile, through
+    /// [`profile_name_mismatch_refusal`](crate::transport::profile_name_mismatch_refusal),
+    /// because it would use the approvals of the `default` profile.
     pub fn profile_name_for_approval(&self) -> String {
         stellar_agent_core::profile::name::profile_name_for_approval(&self.profile)
     }
 
-    /// Sets the audit binding check every keyed audit acquisition applies.
+    /// Sets the binding check of the server's audit writer. Pass the one that the
+    /// profile's origin implies.
     ///
-    /// [`WalletServer::new`] stores [`BindingCheck::Enforce`]. Startup passes
-    /// the check the profile's origin implies, so the synthesized first-run
-    /// profile uses [`BindingCheck::CheckOnly`].
+    /// The [`audit_readiness`](stellar_agent_network::checked::audit_readiness::audit_readiness)
+    /// check of a protected write enforces the binding whatever is set here.
     #[must_use]
     pub fn with_audit_binding_check(mut self, binding: BindingCheck) -> Self {
         self.audit_binding = binding;
         self
     }
 
-    /// Resolves an agent's secondary endpoint against the command context.
+    /// The second endpoint of a DeFi call: the agent's, or the profile's when
+    /// the agent names none.
     ///
-    /// Signing through a supplied secondary endpoint does not give that endpoint authority to close retained intents.
-    ///
-    /// On a protected profile a supplied value is refused with
-    /// `profile.non_overlayable_field`; a value with credentials is refused on
-    /// every chain. An absent value yields the context's secondary endpoint.
-    ///
-    /// The DeFi signing tools refuse both mainnet and protected testnet
-    /// before they call this method. Its protected arm guards other callers.
+    /// An endpoint of the agent is refused on mainnet and on a protected
+    /// profile, where it could confirm a false answer of the primary. One with a
+    /// user name or password in the URL is refused everywhere. It never serves
+    /// as the settlement oracle, which [`Self::settlement_oracle`] takes from
+    /// the profile.
     pub(crate) fn secondary_override(
         &self,
         requested: Option<&str>,
@@ -1273,13 +1016,15 @@ impl WalletServer {
             .or_else(|| self.context.secondary_rpc_url.clone()))
     }
 
-    /// Applies structural build refusal to the classic and x402 entries and
-    /// the two toolset payment actions, then the descriptor halt check.
-    /// The shared admission and freshness entries use their own names; their
-    /// absent descriptors conservatively require the write halt check.
-    /// Only internal calls omit routing context for these names; transport
-    /// supplies the checked name, preserving unknown-tool behavior.
-    /// Routing uses the original tool and action names.
+    /// The first check of a tool call: refuses the classic and x402 payment
+    /// tools on mainnet in a build without mainnet writes, then a halted
+    /// profile. [`halt_check_applies`] names the tools that a halt does not
+    /// stop.
+    ///
+    /// It reads no keyring and sends no request. `action` is the tool that a
+    /// toolset call routes to. The admission checks pass a name of their own
+    /// without an `action`. No tool has that name, so their halt check always
+    /// runs. A client cannot select them, because its calls carry an `action`.
     pub(crate) fn write_entry_refusal(
         &self,
         tool: &str,
@@ -1314,7 +1059,8 @@ impl WalletServer {
         self.halt_refusal_for_tool(checked)
     }
 
-    /// Each unsupported tool keeps its own mainnet message.
+    /// Refuses a tool without support for protected writes on mainnet and on
+    /// protected testnet. `mainnet` gives the tool's own mainnet message.
     pub(crate) fn unsupported_write_refusal(
         &self,
         mainnet: impl FnOnce() -> rmcp::model::CallToolResult,
@@ -1332,17 +1078,18 @@ impl WalletServer {
         })
     }
 
-    /// The registered name equal to `name`, or a fixed label.
-    ///
-    /// A halt refusal logs the name it checks. A name the client chose passes
-    /// here first, so the log repeats no client text. The label has no
-    /// descriptor either, so the checks decide it like the unknown name.
+    /// The registered name equal to `name`, or a fixed label, so that a log
+    /// repeats no text of the client. The label has no descriptor, so the
+    /// checks treat it as the unknown name.
     pub(crate) fn registered_tool_name(&self, name: &str) -> &'static str {
         self.tool_registry
             .get_key_value(name)
             .map_or(UNREGISTERED_TOOL_LABEL, |(registered, _)| *registered)
     }
 
+    /// Refuses a halted profile, and a standard session whose stored profile
+    /// has gained protections since. The disk is read for each checked call, so
+    /// either takes effect without a restart.
     fn halt_refusal_for_tool(&self, tool_name: &str) -> Option<rmcp::model::CallToolResult> {
         if !halt_check_applies(self.tool_registry.get(tool_name)) {
             return None;
@@ -1360,9 +1107,6 @@ impl WalletServer {
             })
     }
 
-    /// Resolves the pending-approval store directory, honoring the test-only
-    /// override so integration tests never write into the operator's real
-    /// approval directory.
     pub(crate) fn resolve_approval_dir(
         &self,
     ) -> Result<std::path::PathBuf, stellar_agent_core::profile::schema::StateDirError> {
@@ -1373,8 +1117,8 @@ impl WalletServer {
         stellar_agent_core::profile::schema::default_approval_dir()
     }
 
-    /// Resolves this profile's window-state path, whose directory holds the
-    /// lock of the spent rule approval record, honoring the test-only override.
+    /// This profile's window-state path. Its directory also holds the lock of
+    /// the spent-approval record.
     pub(crate) fn resolve_policy_window_state_path(&self) -> std::path::PathBuf {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(ref override_path) = self.policy_window_state_path_override {
@@ -1574,25 +1318,14 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ServerHandler implementation
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WalletServer {
-    /// Dispatches one `tools/call` request.
+    /// Checks and dispatches one `tools/call` request, with or without a
+    /// session.
     ///
-    /// Every tool call passes here. Applicable build refusal precedes the halt
-    /// check. A halt or unreadable marker refuses before any keyring access. An
-    /// unknown field refuses next, before the tool's handler. A toolset call uses the
-    /// descriptor of the tool its action routes to. The server checks before
-    /// dispatch. The toolset handler checks the routed action again before its
-    /// gates. The marker and on-disk profile are read at each check, so a halt
-    /// or resume takes effect without a restart.
-    ///
-    /// rmcp calls this method for a request of a session and for one without a
-    /// session alike, so both pass the halt check here, and the policy and the
-    /// write admission in the tool's own handler.
+    /// The refusal of `write_entry_refusal` comes first, then that of an
+    /// unknown field. The toolset handler repeats the first check before its
+    /// own gates. Policy and write admission run in the tool's handler.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -1606,8 +1339,8 @@ impl ServerHandler for WalletServer {
             return Ok(refusal.into());
         }
         let arguments = request.arguments.as_ref();
-        // An action outside both matrices, or `args` that is no object, passes
-        // on to the refusal of the dispatcher.
+        // An unknown action, or `args` that is no object, passes on to the
+        // dispatcher, which refuses it.
         let routed = (request.name == ROUTED_HALT_CHECK_TOOL)
             .then(|| resolve_action(&checked).or_else(|_| resolve_gated_action(&checked)))
             .and_then(Result::ok);
@@ -1632,8 +1365,7 @@ impl ServerHandler for WalletServer {
         Cow::Borrowed(SUPPORTED_PROTOCOL_VERSIONS)
     }
 
-    /// Refuses a method the server does not know with a fixed text. rmcp's
-    /// default returns the client's method name as the message.
+    /// rmcp's default would return the client's method name as the message.
     async fn on_custom_request(
         &self,
         _request: CustomRequest,
@@ -1773,7 +1505,10 @@ impl WriteContext {
     }
 }
 
-/// The checked context and startup evidence of an admitted protected write.
+/// The evidence of the start that admits one protected write.
+///
+/// The guard says nothing about later changes on disk. A call that signs must
+/// first pass it to [`WalletServer::verify_protected_freshness`].
 pub(crate) struct ProtectedWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
     context: &'a T,
     profile: &'a Profile,
@@ -1783,7 +1518,7 @@ pub(crate) struct ProtectedWriteGuard<'a, T = stellar_agent_network::MainnetWrit
 }
 
 impl<'a, T> ProtectedWriteGuard<'a, T> {
-    /// Read-only outside this module, so the context stays with its evidence.
+    /// Read-only outside this module, so a context stays with its own evidence.
     pub(crate) fn context(&self) -> &'a T {
         self.context
     }
@@ -1792,11 +1527,11 @@ impl<'a, T> ProtectedWriteGuard<'a, T> {
 pub(crate) type ClassicWriteGuard<'a> = ProtectedWriteGuard<'a, WriteContext>;
 
 impl<'a> ClassicWriteGuard<'a> {
-    /// The same evidence with the mainnet context, for a write that runs only
-    /// on mainnet. A payment commit takes either context from [`Self::for_chain`].
+    /// The guard for a write that runs only on mainnet.
     ///
     /// # Errors
-    /// Refuses a testnet context with `network.mainnet_write_forbidden`.
+    ///
+    /// `network.mainnet_write_forbidden` on testnet.
     pub(crate) fn execution(&self) -> Result<ProtectedWriteGuard<'a>, rmcp::model::CallToolResult> {
         self.for_chain(|context| match context {
             WriteContext::Mainnet(context) => Some(context),
@@ -1805,8 +1540,8 @@ impl<'a> ClassicWriteGuard<'a> {
         .ok_or_else(crate::tools::common::mainnet_write_forbidden_result)
     }
 
-    /// The same evidence with the context of the chain that `select` picks.
-    /// The higher-ranked lifetime admits no context of another guard.
+    /// The guard with the context that `select` picks. The higher-ranked
+    /// lifetime keeps `select` from returning the context of another guard.
     pub(crate) fn for_chain<T>(
         &self,
         select: impl for<'b> FnOnce(&'b WriteContext) -> Option<&'b T>,
@@ -1834,12 +1569,8 @@ impl WalletServer {
             .map_or(&self.profile, |context| context.profile())
     }
 
-    /// Builds the settlement oracle through this server's network context for checked recovery alongside the primary RPC.
-    ///
-    /// `None` without current protection, retained recovery obligations or a
-    /// configured oracle.
-    /// A client that cannot be built is logged and also yields `None`.
-    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+    /// The oracle that must confirm the settlement of a protected attempt,
+    /// from the profile's own configuration.
     pub(crate) fn settlement_oracle(&self) -> Option<stellar_agent_network::StellarRpcClient> {
         stellar_agent_network::submission_flow::settlement_oracle(
             &self.window_store,
@@ -1848,15 +1579,14 @@ impl WalletServer {
         )
     }
 
-    /// Whether this call may run settlement steps: the reconcile pass, the
-    /// recovery stage and its release. This is the profile-level answer the
-    /// dispatch gate uses; a status lookup of a selected target uses
-    /// [`Self::settlement_allowed_for`].
+    /// Whether this call may settle earlier submissions.
     ///
-    /// Standard profiles may settle. Protected profiles need fresh startup evidence.
+    /// A standard profile may. A protected one needs the evidence of the start,
+    /// still fresh; without that evidence the answer is `false`.
     ///
     /// # Errors
-    /// The build, halt or freshness refusal the value tools give.
+    ///
+    /// The refusals of [`Self::verify_protected_freshness`].
     pub(crate) fn settlement_allowed(&self) -> Result<bool, rmcp::model::CallToolResult> {
         if !self.protected() {
             return Ok(true);
@@ -1868,14 +1598,15 @@ impl WalletServer {
         Ok(true)
     }
 
-    /// Whether this call may run settlement steps for a selected status
-    /// target whose opening requirements are `requirements`.
+    /// Whether this call may settle one submission that was opened under
+    /// `requirements`.
     ///
-    /// A standard profile cannot settle a protected target, even after a
-    /// profile downgrade.
+    /// A standard profile cannot settle a protected submission, so removing
+    /// the protections does not weaken its settlement.
     ///
     /// # Errors
-    /// The refusals of [`Self::settlement_allowed`].
+    ///
+    /// As [`Self::settlement_allowed`].
     pub(crate) fn settlement_allowed_for(
         &self,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -1894,6 +1625,13 @@ impl WalletServer {
         self.write_admission(surface)?.execution()
     }
 
+    /// Admits a write of `surface` on a protected profile.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::write_entry_refusal`], and
+    /// `network.protected_write_refused` for a surface without protected write
+    /// authority or a server without the evidence of the start.
     pub(crate) fn write_admission(
         &self,
         surface: stellar_agent_network::checked::CheckedConsumer,
@@ -1919,6 +1657,10 @@ impl WalletServer {
         self.write_evidence()
     }
 
+    /// Collects the evidence of the start, all of it or none.
+    ///
+    /// It reads neither disk nor keyring, so it proves nothing about changes
+    /// since the start.
     pub(crate) fn write_evidence(
         &self,
     ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
@@ -1970,6 +1712,11 @@ impl WalletServer {
         })
     }
 
+    /// Refuses a halted profile, and one whose signed policy or enablement on
+    /// disk differs from the evidence in `guard`.
+    ///
+    /// A change needs a restart. Call it again after a wait for a foreign
+    /// server, before the call authorizes a payment.
     pub(crate) fn verify_protected_freshness(
         &self,
         guard: &ProtectedWriteGuard<'_, impl Sized>,
@@ -1997,8 +1744,6 @@ impl WalletServer {
         };
         let selection = self.selection.as_ref().ok_or_else(refuse)?;
         let path = self.policy_path.as_deref().ok_or_else(refuse)?;
-        // The same owner entry startup read: the selected profile's default
-        // owner coordinate.
         let owner = fetch_owner_pubkey_from_keyring(&selection.name).map_err(|_| refuse())?;
         let fresh = load_verified_policy(
             &PolicyLoad {
@@ -2030,9 +1775,9 @@ impl WalletServer {
         Ok(())
     }
 
-    /// The startup protected policy, when the signed policy and enablement on
-    /// disk still verify to the startup facts; `None` on a server without
-    /// protected admission state or after any change.
+    /// The policy of the start, while the signed policy and the enablement on
+    /// disk still match it. `None` after a change, on a halted profile, and on
+    /// a server that admits no protected write.
     pub(crate) fn current_protected_policy(
         &self,
     ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
@@ -2041,13 +1786,13 @@ impl WalletServer {
         Some(guard.policy)
     }
 
-    /// The owner of the policy the server verified, which a protected
-    /// profile's signer identity record must name; `None` without a verified
-    /// policy.
+    /// The owner that a protected profile's signer identity record must name.
     pub(crate) fn established_owner(&self) -> Option<[u8; 32]> {
         self.verified_policy.as_ref().map(|policy| policy.owner())
     }
 
+    /// The enrolled signer the profile pins, checked against the identity
+    /// record that the policy owner signed. It does not read the seed.
     pub(crate) fn protected_enrolled_signer(
         &self,
         guard: &ProtectedWriteGuard<'_, impl Sized>,
@@ -2070,15 +1815,8 @@ impl WalletServer {
         )
     }
 
-    /// The primary RPC client a write tool reads and submits through.
-    ///
-    /// In builds without `mainnet-write`, the four classic prepares refuse a
-    /// mainnet profile at entry, before client construction or endpoint requests.
-    /// An admitted protected write uses the checked context client. Other
-    /// routes reaching this helper use the profile's client. Without admission,
-    /// [`Self::probe_write_endpoint`] refuses that client with
-    /// `network.mainnet_write_forbidden` when its endpoint reports mainnet,
-    /// before action reads. Both refusals are tool results.
+    /// The primary client of a write tool. Call [`Self::probe_write_endpoint`]
+    /// with it before the first read.
     pub(crate) fn write_primary_client(
         &self,
     ) -> Result<stellar_agent_network::StellarRpcClient, stellar_agent_core::WalletError> {
@@ -2088,12 +1826,10 @@ impl WalletServer {
         }
     }
 
-    /// Checks the endpoint of `client` before the first read of a write tool,
-    /// under `deadline`.
+    /// Refuses an endpoint that serves another network than the profile's.
     ///
-    /// The classic value tools pass a deadline
-    /// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET) ahead, so a
-    /// short profile submit timeout never cuts the probe.
+    /// The network a signature commits to is the profile's, so a wrong
+    /// endpoint would give the call facts of another chain.
     pub(crate) async fn probe_write_endpoint(
         &self,
         client: &stellar_agent_network::StellarRpcClient,

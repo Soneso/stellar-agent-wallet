@@ -1,7 +1,4 @@
 //! `stellar_sep43_get_address` MCP tool: SEP-43 `getAddress`.
-//!
-//! Returns the active wallet address from the loaded profile.
-//! Per `sep-0043.md` lines :57-61.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -16,23 +13,7 @@ use stellar_agent_sep43::Sep43Error;
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_get_address` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: Optional CAIP-2 chain identifier.  If `None`, defaults to
-///   the active profile's chain (CAIP-2 derived from `network_passphrase`).
-///   A supplied `chain_id` must match the profile's chain.
-///
-/// The Optional shape supports SEP-43 spec `getAddress`'s chain-agnostic
-/// semantics (`sep-0043.md:57-61`) while preserving chain-ID validation for
-/// callers that explicitly supply a chain hint.  The WalletConnect host passes
-/// `{}` (no `chain_id`) per SEP-43 spec; `chain_id: Option<String>` allows rmcp
-/// to deserialise that correctly.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep43GetAddressArgs {
@@ -41,37 +22,9 @@ struct Sep43GetAddressArgs {
     chain_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `{ "address": "G..." }` for the active wallet from the loaded
-/// profile. Read-only; does not access the keyring or sign anything.
+/// Router of the `stellar_sep43_get_address` tool.
 ///
-/// # Tool annotations
-///
-/// - `readOnlyHint = true`: does not modify chain state.
-/// - `destructiveHint = false`: safe to call without user confirmation.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :57-61: `getAddress({ path?, skipRequestAccess? })`.
-///
-/// # Errors
-///
-/// Returns a tool-level error (not a JSON-RPC error) when:
-/// - `chain_id` is `Some` and does not match the active profile.
-/// - The active profile has no enrolled address.
-///
-/// # Examples
-///
-/// ```json
-/// {}
-/// ```
-///
-/// ```json
-/// { "chain_id": "stellar:testnet" }
-/// ```
+/// The tool reads no signing key: the address comes from the profile.
 #[mcp_tool_router]
 #[tool_router(router = sep43_get_address_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -101,15 +54,17 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Answers a SEP-43 method that reads only the profile.
+    /// Answers a SEP-43 method from the profile alone, after the dispatch gate.
     ///
-    /// SEP-43 `getAddress` and `getNetwork` are chain-agnostic, so a caller
-    /// may omit `chain_id` (the WalletConnect host passes `{}`). An omitted
-    /// `chain_id` falls back to the profile's CAIP-2 chain, so the dispatch
-    /// gate's chain-ID validation always receives a non-empty string. After
-    /// the gate, `read` answers from the profile and the answer is returned
-    /// as an envelope; a `read` error is a business refusal with its wire
-    /// code.
+    /// SEP-43 `getAddress` and `getNetwork` name no chain, and the
+    /// WalletConnect host passes `{}`. An omitted `chain_id` therefore falls
+    /// back to the profile's chain, because the gate needs one to check.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_params` for a chain other than the profile's. A `read` error is
+    /// a business refusal with its wire code, such as a profile without an
+    /// account.
     pub(super) async fn sep43_profile_read(
         &self,
         tool: &'static str,
@@ -118,7 +73,7 @@ impl WalletServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let effective_chain = chain_id.unwrap_or(self.context.chain_id.caip2_str());
         let args_value = json!({ "chain_id": effective_chain });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self.dispatch_gate(tool, &args_value, effective_chain).await {
             return e.into_result();
         }

@@ -1,66 +1,23 @@
 //! `stellar_transaction_status` MCP tool: reconciles one submission against
 //! the chain.
 //!
-//! This is how an agent resolves `submission.tx_timeout`. The submission was
-//! recorded before it was sent, so the wallet holds a receipt and, under a
-//! policy with a stateful criterion, a spending-window reservation for it;
-//! for an ordinary testnet exposure, asking the chain what happened records a
-//! reported success on both.
-//! Re-simulating or resubmitting the same intent never resolves it: the
-//! transaction may still apply, and the sequence it consumes may already be
-//! spent by it.
+//! An agent resolves `submission.tx_timeout` here. Simulating or submitting the
+//! same intent again never resolves it, because the first transaction may still
+//! apply and consume its sequence. No path of this tool sends a transaction.
 //!
-//! The tool reconciles a submission by its receipt, or by its reservation when
-//! the receipt is missing, the way `stellar-agent tx status` does. A reported
-//! failure or missing transaction does not release possible spending, and a
-//! reported success writes no submitted row. A reservation ends once its
-//! accounting horizon has passed, with the outcome unknown. A pending or
-//! ambiguous `record` then carries `release_code`
-//! `submission.accounting_expired`, and a record with another status keeps its
-//! status and code. That expiry owes
-//! one `submission_accounting_expired` audit event, which the call delivers
-//! from the verified window state. The receipt is display data: `record`
-//! carries `settlement_evidence: "unavailable"`, and no receipt status writes
-//! an audit row. A hold that remains is reported as `reservation`. One marked
-//! `operator_required` ends at its accounting horizon when it has a time
-//! bound. Once its execution bound has passed, the operator's
-//! `stellar-agent tx receipt clear --acknowledge` clears an eligible receipt,
-//! and the bounded spend stays charged through the horizon. An untimed hold
-//! clears with `--acknowledge --acknowledge-unbounded`. No step sends the
-//! transaction again.
+//! [`submission_flow`] reconciles the receipt, or the reservation when the
+//! receipt is missing, the way `stellar-agent tx status` does. An endpoint's
+//! report of a failed or missing transaction releases no charged spending. A
+//! reservation ends at its accounting horizon, with the outcome unknown.
 //!
-//! As in `stellar-agent tx status`, `recovery` reports managed mainnet and
-//! protected testnet attempts and includes `subject` for retained transactions
-//! without an operation on either network. `retry_recovery`, default false,
-//! starts one new bounded evidence run for a stopped protected attempt and
-//! resets its run count to one. It never resubmits and authorizes no successor.
+//! A protected transaction is settled only with the verified policy and
+//! enablement of the startup write context. Without them the answer comes from
+//! the stored state and stays UNKNOWN. A failed freshness check refuses with
+//! `network.protected_write_refused`.
 //!
-//! On protected profiles the lookup reconciles, recovers and releases only when the
-//! startup write context has a verified policy, enablement record,
-//! and explicit profiles directory. The operation requires build support and
-//! successful halt and freshness checks. It uses the startup snapshot clients
-//! whose hosts the record binds. A failed freshness check answers
-//! `network.protected_write_refused`, as the value tools do.
-//! Without those startup prerequisites the lookup runs none of those steps and answers
-//! from the stored state, with UNKNOWN for every wallet-owned protected
-//! subject without a checked decision. An ordinary testnet
-//! target reconciles its receipt, or its reservation when the receipt is
-//! missing, through a lookup on the primary endpoint.
-//!
-//! `business_id` selects a retained operation by its business id, on either
-//! network, alone or with a `tx_hash` of one of its attempts. The selectors
-//! are resolved from the authenticated window before settlement readiness and
-//! any recovery, and `operation` projects the stored record afterwards.
-//!
-//! # Why a read tool is not read-only
-//!
-//! The lookup changes wallet state: for an ordinary testnet exposure it records
-//! a reported success on the receipt and the reservation, and it ends any
-//! reservation whose accounting horizon has passed. A reported failure leaves
-//! both as they were. An untimed reservation's receipt that already records
-//! another outcome keeps it. Both annotations say so, because the pairing is
-//! legal but unusual: `read_only_hint = false` because state changes, and
-//! `ToolValueKind::ReadOnly` because no value moves as a result of the call.
+//! The annotations look contradictory. `read_only_hint` is `false`, because
+//! the lookup updates receipts and reservations. The value kind is
+//! `ReadOnly`, because the call moves no value.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -170,7 +127,7 @@ impl WalletServer {
                 },
             );
         };
-        // Protected settlement requires fresh startup evidence, including after a profile change.
+        // Checked on each call, because the profile can change after startup.
         let settle = match submission_flow::status_requirements(&self.profile, window, &target) {
             Ok(requirements) => match self.settlement_allowed_for(requirements) {
                 Ok(settle) => settle,
@@ -181,8 +138,8 @@ impl WalletServer {
         let client = match self.context.primary_client() {
             Ok(client) => client,
             Err(err) => {
-                // An unreadable window file refuses before a client failure,
-                // as the window is read first.
+                // The window is read first on the normal path, so an unreadable
+                // window file keeps its code ahead of the client failure.
                 if let Err(error) = window.pending_reservations(&self.profile) {
                     return Ok(status_error_result(StatusFailure::WindowUnreadable(error)));
                 }
@@ -261,7 +218,8 @@ fn selected_view(
     view
 }
 
-/// The success payload; `recovery` appears only with managed results or a refusal.
+/// The success payload. `recovery` appears only with managed results or a
+/// refusal.
 fn status_view(tx_hash: &str, outcome: &submission_flow::StatusOutcome) -> serde_json::Value {
     let mut view = json!({
         "tx_hash": tx_hash,
@@ -291,17 +249,13 @@ impl WalletServer {
     }
 }
 
-/// Renders the wallet's record of a submission.
+/// Renders the wallet's record of a submission, which is display data.
 ///
-/// The record is display data. `settlement_evidence` is always
-/// `"unavailable"`: no receipt field authenticates a settlement.
-/// `release_code` names a display observation or the accounting disposition
-/// of a submission whose outcome is unknown, such as
-/// `submission.accounting_expired` once its accounting horizon passed; it is
-/// not a chain outcome. `settlement_decision_id` locates the authenticated
-/// accounting decision a projection recorded; a copied identifier proves
-/// nothing. A reported failure or missing transaction does not release
-/// possible spending.
+/// `settlement_evidence` is always `"unavailable"`, because no receipt field
+/// authenticates a settlement. `release_code` names a display observation or an
+/// accounting disposition such as `submission.accounting_expired`, never a chain
+/// outcome. `settlement_decision_id` locates the accounting decision and proves
+/// nothing by itself.
 fn receipt_view(receipt: &SubmissionReceipt, reservation_open: bool) -> serde_json::Value {
     let projected =
         submission_flow::ReceiptStatusProjection::from_receipt(receipt, reservation_open);

@@ -1,21 +1,9 @@
-//! `stellar_sep53_sign_message` MCP tool: SEP-53 prefixed message signing.
+//! `stellar_sep53_sign_message` MCP tool: signs a message with the SEP-53
+//! prefixed digest.
 //!
-//! Signs an arbitrary message using the SEP-53 canonical scheme:
-//! `SHA-256("Stellar Signed Message:\n" ‖ message)` → ed25519 sign.
-//!
-//! Per `sep-0053.md` lines :55-104.
-//!
-//! # Relationship to SEP-43 signMessage
-//!
-//! `stellar_sep43_sign_message` signs with the SAME SEP-53 prefixed digest:
-//! `stellar_agent_sep43::signing::sign_message_bytes` computes
-//! `stellar_agent_sep53::message_digest` = `SHA-256("Stellar Signed Message:\n" ‖ message)`.
-//! Both tools therefore produce the identical 64-byte ed25519 signature over the
-//! identical bytes, each encoded as standard base64. They differ only in the JSON
-//! response shape: this tool returns `{ signature, signer_public_key,
-//! message_encoding }` and additionally accepts base64 binary input via
-//! `message_encoding`, whereas the SEP-43 tool returns `{ signedMessage,
-//! signerAddress }` for a UTF-8 string message.
+//! `stellar_sep43_sign_message` gives the same signature for the same text.
+//! This tool also takes binary input as base64, signs an empty message and
+//! names its response fields differently.
 
 use base64::Engine as _;
 use rmcp::{
@@ -29,18 +17,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep53_sign_message` MCP tool.
-///
-/// # Schema
-///
-/// - `message` — UTF-8 string OR base64-encoded binary (see `message_encoding`).
-/// - `message_encoding` — optional; `"utf8"` (default) or `"base64"`. When
-///   `"base64"`, `message` is decoded as standard base64 before signing.
-/// - `chain_id` — CAIP-2 chain identifier.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(crate) struct Sep53SignMessageArgs {
@@ -55,59 +32,13 @@ pub(crate) struct Sep53SignMessageArgs {
     message_encoding: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs a message using the SEP-53 canonical scheme (prefixed SHA-256 → ed25519).
+/// Router of the `stellar_sep53_sign_message` tool.
 ///
-/// Implements `stellar_sep53_sign_message`. Loads the wallet signer from the
-/// platform keyring, constructs the SEP-53 preimage
-/// `"Stellar Signed Message:\n" ‖ message_bytes`, computes `SHA-256`, and
-/// signs the 32-byte digest with ed25519.
+/// The digest is `SHA-256("Stellar Signed Message:\n" ‖ message)`. Its prefix
+/// keeps a signed message from serving as a transaction signature.
 ///
-/// Returns:
-/// ```json
-/// {
-///   "signature": "<base64-standard>",
-///   "signer_public_key": "G...",
-///   "message_encoding": "utf8" | "base64"
-/// }
-/// ```
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: accesses the keyring to produce a signature.
-/// - `destructiveHint = false`: signing does not submit a transaction.
-///
-/// # SEP-53 reference
-///
-/// `sep-0053.md` lines :55-104.
-///
-/// # Relationship to SEP-43
-///
-/// Uses `stellar_agent_sep53::sign_message`;
-/// `stellar_agent_sep43::signing::sign_message_bytes` signs with the same SEP-53
-/// prefixed digest, so both yield the identical signature bytes. The tools differ
-/// only in response field naming (`signature`/`signer_public_key` here vs
-/// `signedMessage`/`signerAddress`) and in that this tool also accepts base64
-/// binary input.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile.
-/// - `message` exceeds the maximum allowed size.
-/// - `message_encoding` is `"base64"` but `message` is not valid base64.
-/// - The signer is overlaid, conflicts with local scope, or belongs to a sibling with mainnet protections.
-/// - The profiles directory or a sibling cannot be read, or a sibling carries an invalid `protections` value.
-/// - The audit writer or signer keyring entry cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// { "chain_id": "stellar:testnet", "message": "Hello, World!" }
-/// ```
+/// A mismatched `chain_id` is a JSON-RPC error. A refusal of the profile, the
+/// policy or the message is a tool error.
 #[mcp_tool_router]
 #[tool_router(router = sep53_sign_message_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -143,8 +74,7 @@ impl WalletServer {
             "message_len": args.message.len(),
             "message_encoding": args.message_encoding.as_deref().unwrap_or("utf8"),
         });
-        // Single-shot sign tool: a RequireApproval verdict is fail-closed.
-        // The two-phase approval flow is not supported on this path.
+        // No approval surface shows a message, so an approval requirement refuses.
         let dispatch_outcome = match self
             .dispatch_gate("stellar_sep53_sign_message", &args_value, &args.chain_id)
             .await
@@ -224,28 +154,20 @@ impl WalletServer {
         .await
         {
             Ok(sig_bytes) => {
-                // Get the signer's public key for the response.
-                // The response MAY include the full public key (it is not secret).
                 let pk = signer.public_key().await.map_err(|e| {
                     rmcp::ErrorData::internal_error(
                         "sep53_sign_message_pubkey_read_failed",
                         Some(json!({ "detail": format!("{e}") })),
                     )
                 })?;
-                // `stellar_strkey::ed25519::PublicKey` has an INHERENT `to_string()`
-                // returning `heapless::String<56>` (shadows the `ToString` trait);
-                // borrow as `&str` and own it for serde serialisation.
                 let signer_public_key: std::string::String =
                     stellar_strkey::ed25519::PublicKey(pk.0)
                         .to_string()
                         .as_str()
                         .to_owned();
 
-                // Encode signature as standard base64.
                 let signature_b64 = base64::engine::general_purpose::STANDARD.encode(sig_bytes);
 
-                // Log the signing event at info level with redacted public key
-                // (first-5-last-5).
                 tracing::info!(
                     signer = %stellar_agent_core::observability::redact_strkey_first5_last5(
                         &signer_public_key
@@ -255,7 +177,7 @@ impl WalletServer {
                     "sep53 message signed"
                 );
 
-                // The signature exists; audit append failures warn and preserve the result.
+                // The signature exists, so a failed audit append warns and keeps the result.
                 crate::tools::value_audit::emit_value_audit_row_with_writer(
                     &audit_writer,
                     &self.profile_name_for_approval(),
@@ -290,17 +212,16 @@ fn sign_failed(error: &stellar_agent_sep53::Sep53Error) -> CallToolResult {
     crate::tools::common::business_error_result("sep53.sign_failed", error.to_string())
 }
 
-/// Decodes a SEP-53 `message` in its `message_encoding`: `"utf8"` yields the
-/// UTF-8 bytes, `"base64"` the standard-base64-decoded bytes. The signing and
-/// the verification tool both read their message through this function.
+/// Decodes a SEP-53 `message` in its `message_encoding`, `"utf8"` or `"base64"`.
+///
+/// The signing and the verification tool both read their message through this
+/// function, so the two cannot disagree on the signed bytes.
 ///
 /// # Errors
 ///
-/// A business refusal on caller-supplied input, never a JSON-RPC protocol
-/// fault: `sep53.invalid_message_base64` for a `"base64"` message that does
-/// not decode, and `sep53.invalid_encoding` for any other encoding. The
-/// decoder's error quotes an offending byte of the message, so the base64
-/// refusal names the field and the form only.
+/// The tool errors `sep53.invalid_message_base64` and `sep53.invalid_encoding`.
+/// The base64 refusal omits the decoder's text, which quotes a byte of the
+/// message.
 pub(super) fn decode_sep53_message(
     message: &str,
     encoding: &str,
@@ -321,10 +242,6 @@ pub(super) fn decode_sep53_message(
         )),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 impl WalletServer {
@@ -351,10 +268,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

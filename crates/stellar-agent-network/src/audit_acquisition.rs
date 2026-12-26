@@ -1,20 +1,15 @@
-//! Single owner for keyed audit-writer acquisition and strict row delivery.
+//! Acquires a profile's audit writer and appends rows that must not fail
+//! silently.
 //!
-//! Every surface (CLI, MCP server, and MPP store and service) acquires its
-//! per-profile keyed [`AuditWriter`] through this module. The module enforces one refusal
-//! classification, one wire-code mapping via [`audit_writer_refusal`], and one
-//! log wording per event across all surfaces. Log lines name only the profile
-//! and wire code, never a filesystem path or keyring coordinate.
+//! A signing or submitting caller takes the keyed writer here, so that each
+//! surface refuses with the same codes and log lines. The log lines name the
+//! profile and the wire code, never a path or a keyring coordinate.
 //!
-//! # Fail-closed acquisition vs. exceptions
-//!
-//! [`require_keyed`], [`write_strict`], and [`write_anchored_strict`] fail
-//! closed whenever the audit chain-root key cannot load, the profile's audit
-//! binding changed, or the writer registry refuses. Only [`for_origin`] (for a
-//! synthesized CLI profile), [`best_effort`], and [`open_unregistered`] can
-//! return without a keyed writer, and all three still refuse a changed audit
-//! binding. [`open_keyed_unregistered`] returns a keyed writer that no registry
-//! holds.
+//! [`require_keyed`], [`write_strict`] and [`write_anchored_strict`] refuse
+//! without a keyed writer. [`for_origin`] (for a synthesized profile),
+//! [`best_effort`] and [`open_unregistered`] can continue without one. They
+//! still refuse a changed audit binding, because such a profile names another
+//! log or key than the one its earlier rows are in.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,29 +22,26 @@ use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::loader::ProfileOrigin;
 use stellar_agent_core::profile::schema::Profile;
 
-/// Why a keyed audit-writer acquisition failed, kept typed so callers can
-/// branch on the failure class rather than on rendered text.
+/// Why a keyed audit writer could not be acquired.
 #[derive(Debug)]
 pub enum KeyedAcquireError {
-    /// The profile's audit chain-root key could not be loaded.
-    ///
-    /// Carries the underlying access error returned by
-    /// [`crate::keyring::keyed_audit_access`].
+    /// [`crate::keyring::keyed_audit_access`] failed for a reason other than a
+    /// changed binding: the key or the binding could not be read, the binding
+    /// could not be recorded, or the key is refused as the owner key.
     KeyUnavailable(WalletError),
-    /// The profile differs from its recorded audit binding.
+    /// The profile names another log path or key than its recorded audit
+    /// binding.
     BindingChanged(WalletError),
-    /// The writer registry, an open outside it, or the probe of the outbox
-    /// drain lock refused with this error.
+    /// The registry, an open outside it, or the outbox drain lock refused.
     Writer(WriterError),
 }
 
 impl KeyedAcquireError {
-    /// Converts this typed refusal into the operator-facing [`WalletError`]
-    /// wire mapping and emits one `warn` log line.
+    /// Maps the failure to the error a caller returns, and logs one warning.
     ///
-    /// [`Self::BindingChanged`] preserves its error, [`Self::KeyUnavailable`]
-    /// maps to [`ValidationError::AuditChainKeyUnavailable`], and
-    /// [`Self::Writer`] delegates to [`audit_writer_refusal`].
+    /// A [`Self::KeyUnavailable`] becomes
+    /// [`ValidationError::AuditChainKeyUnavailable`]; only the log line keeps
+    /// the code of its cause.
     #[must_use]
     pub fn into_wallet_error(self, profile_name: &str) -> WalletError {
         match self {
@@ -74,11 +66,10 @@ impl KeyedAcquireError {
     }
 }
 
-/// A local unregistered writer open failure, without a refusal or logging
-/// policy.
+/// Why [`open_unregistered`] returned no writer. The caller logs and maps it.
 #[derive(Debug)]
 pub enum AuditWriterOpenError {
-    /// The keyring access or profile binding check failed.
+    /// The profile's audit binding changed.
     Access(WalletError),
     /// The log could not be opened with the selected access.
     Writer(WriterError),
@@ -93,18 +84,17 @@ impl fmt::Display for AuditWriterOpenError {
     }
 }
 
-/// Loads the audit chain-root key, checks the audit binding under `binding`,
-/// and attaches the profile's tip-anchor store.
+/// Loads the audit chain-root key with the profile's tip anchor, after the
+/// binding check `binding`.
 ///
-/// This is the sole caller of [`crate::keyring::keyed_audit_access`] inside
-/// this module. Callers that refuse convert the error with
-/// [`KeyedAcquireError::into_wallet_error`], which emits the warning line.
+/// A caller that refuses converts the error with
+/// [`KeyedAcquireError::into_wallet_error`], which also logs it.
 ///
 /// # Errors
 ///
-/// Returns [`KeyedAcquireError::BindingChanged`] when the profile differs from
-/// its recorded audit binding, and [`KeyedAcquireError::KeyUnavailable`] with
-/// the underlying access error for every other failure.
+/// - [`KeyedAcquireError::BindingChanged`] when the profile differs from its
+///   recorded audit binding.
+/// - [`KeyedAcquireError::KeyUnavailable`] for each other failure.
 pub fn keyed_access(
     profile: &Profile,
     profile_name: &str,
@@ -119,17 +109,16 @@ pub fn keyed_access(
     })
 }
 
-/// Opens or retrieves the cached keyed [`AuditWriter`] for `profile_name` at
-/// `&profile.audit_log_path`.
+/// Returns the registry's keyed writer for `profile_name`, opened when needed.
 ///
-/// This is the sole production call to
-/// [`AuditWriterRegistry::get_or_open_keyed`] in the workspace. Every call
-/// reconciles the tip anchor and drains the audit outbox.
+/// Each call reconciles the tip anchor and drains the audit outbox. Production
+/// code reaches [`AuditWriterRegistry::get_or_open_keyed`] only through this
+/// function.
 ///
 /// # Errors
 ///
-/// Returns [`KeyedAcquireError::Writer`] when the registry refuses the open,
-/// anchor check, or outbox drain.
+/// [`KeyedAcquireError::Writer`] when the registry refuses the open, the anchor
+/// check or the outbox drain.
 pub fn open_keyed(
     profile: &Profile,
     profile_name: &str,
@@ -139,16 +128,15 @@ pub fn open_keyed(
         .map_err(KeyedAcquireError::Writer)
 }
 
-/// Opens a keyed [`AuditWriter`] of its own at `&profile.audit_log_path`,
-/// outside [`AuditWriterRegistry`], so dropping the handle releases the log.
+/// Opens a keyed writer outside [`AuditWriterRegistry`], so that dropping the
+/// handle releases the log.
 ///
-/// The open reconciles the tip anchor and drains the audit outbox, as
-/// [`open_keyed`] does. The signature is that of [`open_keyed`]; without a
-/// registry the profile name selects nothing.
+/// It shares the signature of [`open_keyed`] so that a caller can select
+/// either. The open reconciles the tip anchor and drains the audit outbox.
 ///
 /// # Errors
 ///
-/// Returns [`KeyedAcquireError::Writer`] when [`AuditWriter::open`] refuses.
+/// [`KeyedAcquireError::Writer`] when [`AuditWriter::open`] refuses.
 pub fn open_keyed_unregistered(
     profile: &Profile,
     _profile_name: &str,
@@ -159,17 +147,15 @@ pub fn open_keyed_unregistered(
         .map_err(KeyedAcquireError::Writer)
 }
 
-/// Loads keyed audit access and acquires the cached keyed [`AuditWriter`],
-/// keeping failures typed.
+/// Loads the keyed access and returns the registry's writer, keeping the
+/// failure typed.
 ///
-/// Persisted profiles pass [`BindingCheck::Enforce`]; synthesized profiles
-/// pass [`BindingCheck::CheckOnly`].
+/// A persisted profile passes [`BindingCheck::Enforce`], which records an
+/// absent binding. A synthesized profile passes [`BindingCheck::CheckOnly`].
 ///
 /// # Errors
 ///
-/// Returns [`KeyedAcquireError::BindingChanged`] when the binding differs,
-/// [`KeyedAcquireError::KeyUnavailable`] when the chain-root key cannot load,
-/// and [`KeyedAcquireError::Writer`] when the registry refuses.
+/// The errors of [`keyed_access`] and [`open_keyed`].
 pub fn acquire_keyed(
     profile: &Profile,
     profile_name: &str,
@@ -179,41 +165,19 @@ pub fn acquire_keyed(
     open_keyed(profile, profile_name, access)
 }
 
-/// Requires the profile's keyed [`AuditWriter`] before signing or submitting.
-///
-/// Reconciles the tip anchor and drains the audit outbox on every call.
+/// Requires the profile's keyed writer. Call it before signing or submitting,
+/// so that no effect starts without a working audit log.
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Validation`] wrapping one of these variants, each
-/// with its own operator-facing remedy:
-/// - [`ValidationError::AuditChainKeyUnavailable`], code
-///   `audit.chain_key_unavailable`, when the profile's audit chain-root HMAC
-///   key cannot be loaded from the platform keyring, or when the key or its
-///   coordinate is refused as the owner key. `profile init` creates the key;
-///   `stellar-agent profile rotate-audit-key <profile>` creates it for a
-///   profile that has none.
-/// - [`ValidationError::AuditLogUnusable`], code `audit.chain_key_unavailable`,
-///   when the key loaded but the log cannot be used. The message names the
-///   condition by its `audit.*` sub-code, for example `audit.writer_locked`,
-///   `audit.io_error`, `audit.outbox_busy`, or `audit.chain_broken`. Rotating
-///   the audit key fixes none of them.
-/// - [`ValidationError::AuditWriterOpenFailed`], code
-///   `audit.chain_key_unavailable`, when the key loaded but the registry holds
-///   a conflicting path or key registration for this profile name. Rotating
-///   the audit key does not fix this.
-/// - [`ValidationError::AuditTipAnchorMismatch`], code
-///   `audit.tip_anchor_mismatch`, when the log's chain tip is not the one its
-///   keyring-held anchor names: the log was rolled back, truncated, or
-///   replaced. `stellar-agent audit reanchor` is the remedy the message names.
-/// - [`ValidationError::AuditTipAnchorMissing`], code
-///   `audit.tip_anchor_missing`, when no anchor is stored for a log that shows
-///   it was anchored before: a recorded audit binding, a chain-root sidecar, or
-///   an `audit_tip_anchored` row.
-/// - [`ValidationError::AuditLogBindingChanged`], code
-///   `audit.log_binding_changed`, when the profile names a log path or audit
-///   key other than the binding recorded in the keyring. Under
-///   [`BindingCheck::Enforce`] an absent binding is recorded.
+/// - [`ValidationError::AuditChainKeyUnavailable`] when the key or the binding
+///   cannot be used. `profile init` creates the key, and `stellar-agent profile
+///   rotate-audit-key <profile>` creates a missing key for an untagged log.
+/// - [`ValidationError::AuditLogBindingChanged`] when the profile names another
+///   log path or key than its recorded binding.
+/// - The mapping of [`audit_writer_refusal`] when the key loaded but the log
+///   refuses. Rotating the key fixes none of these refusals. Several share the
+///   code `audit.chain_key_unavailable`; the message then names the condition.
 pub fn require_keyed(
     profile: &Profile,
     profile_name: &str,
@@ -222,19 +186,16 @@ pub fn require_keyed(
     acquire_keyed(profile, profile_name, binding).map_err(|e| e.into_wallet_error(profile_name))
 }
 
-/// Acquires the keyed [`AuditWriter`] according to `origin`.
+/// Acquires the keyed writer as strictly as `origin` demands.
 ///
-/// A [`ProfileOrigin::Persisted`] profile fails closed under
-/// [`BindingCheck::Enforce`]. A [`ProfileOrigin::Synthesized`] profile checks
-/// the binding under [`BindingCheck::CheckOnly`], refuses a changed binding,
-/// and logs a warning while returning `Ok(None)` when the key or writer is
-/// unavailable.
+/// A [`ProfileOrigin::Persisted`] profile must have one. A
+/// [`ProfileOrigin::Synthesized`] profile gets `Ok(None)` and a logged warning
+/// when the key or the writer is unavailable.
 ///
 /// # Errors
 ///
-/// Returns every error of [`require_keyed`] for [`ProfileOrigin::Persisted`],
-/// and [`ValidationError::AuditLogBindingChanged`] for
-/// [`ProfileOrigin::Synthesized`].
+/// The errors of [`require_keyed`] for a persisted profile, and
+/// [`ValidationError::AuditLogBindingChanged`] for a synthesized one.
 pub fn for_origin(
     profile: &Profile,
     profile_name: &str,
@@ -248,16 +209,17 @@ pub fn for_origin(
     }
 }
 
-/// Acquires a keyed [`AuditWriter`] when available, falling back to an unkeyed
-/// registry writer at `&profile.audit_log_path` otherwise.
+/// Acquires the keyed writer, or an unkeyed registry writer when it is
+/// unavailable.
 ///
-/// A changed audit binding refuses instead of opening unkeyed. An unkeyed open
-/// refuses any log that already shows keying.
+/// The unkeyed open refuses a log that already shows keying, so this fallback
+/// adds no unprotected row to a keyed log.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::AuditLogBindingChanged`] on a binding refusal,
-/// or the [`audit_writer_refusal`] mapping when the unkeyed open fails.
+/// - [`ValidationError::AuditLogBindingChanged`] for a changed binding, which
+///   does not fall back.
+/// - The mapping of [`audit_writer_refusal`] when the unkeyed open fails.
 pub fn best_effort(
     profile: &Profile,
     profile_name: &str,
@@ -275,17 +237,16 @@ pub fn best_effort(
         .map_err(|e| audit_writer_acquisition_error(profile_name, &e))
 }
 
-/// Opens a local [`AuditWriter`] without registering it in
-/// [`AuditWriterRegistry`] and without emitting any log line.
+/// Opens a writer outside [`AuditWriterRegistry`], keyed when the key is
+/// available.
 ///
-/// A loaded key supplies the profile's tip-anchor store and drains its outbox.
-/// An unavailable key permits an unkeyed open only when the log shows no
-/// keying. Binding refusals propagate.
+/// Without a key the open succeeds only for a log that shows no keying. This
+/// function does not log a refusal; the caller does.
 ///
 /// # Errors
 ///
-/// Returns [`AuditWriterOpenError::Access`] on a binding refusal and
-/// [`AuditWriterOpenError::Writer`] when [`AuditWriter::open`] fails.
+/// - [`AuditWriterOpenError::Access`] for a changed binding.
+/// - [`AuditWriterOpenError::Writer`] when [`AuditWriter::open`] fails.
 pub fn open_unregistered(
     profile: &Profile,
     profile_name: &str,
@@ -301,13 +262,14 @@ pub fn open_unregistered(
     AuditWriter::open(profile.audit_log_path.clone(), access).map_err(AuditWriterOpenError::Writer)
 }
 
-/// Appends `entry` through a held [`AuditWriter`] and maps any failure through
-/// [`audit_writer_refusal`].
+/// Appends `entry`, and logs and maps a failure.
+///
+/// A failed append can still have reached the file.
 ///
 /// # Errors
 ///
-/// Returns the [`WalletError`] produced by [`audit_writer_refusal`] when
-/// [`AuditWriter::write_entry`] fails.
+/// The mapping of [`audit_writer_refusal`] when [`AuditWriter::write_entry`]
+/// fails.
 pub fn append_strict(
     writer: &mut AuditWriter,
     profile_name: &str,
@@ -324,15 +286,13 @@ pub fn append_strict(
     })
 }
 
-/// Acquires the keyed writer, locks it, and appends `entry` strictly.
-///
-/// Fails closed on every acquisition, mutex-poison, or append error so callers
-/// can withhold credentials or authorizations before release.
+/// Acquires the keyed writer and appends `entry`. The caller withholds the
+/// credential or authorization that the row describes until this returns `Ok`.
 ///
 /// # Errors
 ///
-/// Returns every error of [`require_keyed`] and [`append_strict`], or
-/// [`ValidationError::AuditWriterOpenFailed`] if the writer mutex is poisoned.
+/// The errors of [`require_keyed`] and [`append_strict`], and
+/// [`ValidationError::AuditWriterOpenFailed`] for a poisoned writer mutex.
 pub fn write_strict(
     profile: &Profile,
     profile_name: &str,
@@ -343,26 +303,21 @@ pub fn write_strict(
     write_strict_locked(&writer, profile_name, entry)
 }
 
-/// Acquires the keyed writer, checks that the tip anchor is current before and
-/// after appending `entry`, and invokes `after_unanchored_row` only when the
-/// post-append anchor check fails with [`WriterError::TipAnchorStore`].
+/// Appends `entry` and refuses unless the tip anchor covers it.
 ///
-/// The pre-append check withholds the row when the anchor is already behind.
-/// The post-append check runs under the same writer guard so the callback can
-/// pair a durable unanchored row without re-acquiring the writer.
-///
-/// A refusal of the post-append check leaves the row durable. The paired row
-/// the callback appends carries the durable row's `request_id`, which is what
-/// pairs the two. Its append can drain queued outbox rows ahead of it, and it
-/// is best-effort for its own anchor like every append. Every other refusal
-/// returns without calling the callback, so a refusal before the row writes
-/// no row at all.
+/// The check before the append withholds the row while the anchor is behind.
+/// The check after it can fail with [`WriterError::TipAnchorStore`], which
+/// leaves a durable row that no anchor covers. `after_unanchored_row` runs only
+/// then, under the same writer guard, so that its row follows before another
+/// caller's. It gives its row the `request_id` of `entry`, which pairs the two.
+/// Its failure is the callback's own to handle, and this function still
+/// refuses.
 ///
 /// # Errors
 ///
-/// Returns every error of [`require_keyed`] and [`append_strict`],
-/// [`ValidationError::AuditWriterOpenFailed`] on a poisoned mutex, and the
-/// [`audit_writer_refusal`] mapping when either tip-anchor check fails.
+/// - The errors of [`require_keyed`] and [`append_strict`].
+/// - [`ValidationError::AuditWriterOpenFailed`] for a poisoned writer mutex.
+/// - The mapping of [`audit_writer_refusal`] when a tip-anchor check fails.
 pub fn write_anchored_strict(
     profile: &Profile,
     profile_name: &str,
@@ -396,7 +351,6 @@ pub fn write_anchored_strict(
     })
 }
 
-/// Returns `true` when `e` is [`ValidationError::AuditLogBindingChanged`].
 #[must_use]
 fn is_binding_refusal(e: &WalletError) -> bool {
     matches!(
@@ -405,7 +359,7 @@ fn is_binding_refusal(e: &WalletError) -> bool {
     )
 }
 
-/// Constructs [`ValidationError::AuditWriterOpenFailed`] for `profile_name`.
+/// The refusal for a writer that cannot be locked or opened.
 #[must_use]
 pub fn writer_open_failed(profile_name: &str) -> WalletError {
     WalletError::Validation(ValidationError::AuditWriterOpenFailed {
@@ -413,8 +367,8 @@ pub fn writer_open_failed(profile_name: &str) -> WalletError {
     })
 }
 
-/// Attempts keyed acquisition under `origin`'s binding check, returning
-/// `Ok(None)` with a warning on an unavailable key or refused writer.
+/// Returns `Ok(None)` and logs a warning for a failure other than a changed
+/// binding.
 fn try_keyed(
     profile: &Profile,
     profile_name: &str,
@@ -450,8 +404,6 @@ fn try_keyed(
     }
 }
 
-/// Locks `writer` for a strict write, mapping mutex poison to
-/// [`writer_open_failed`].
 fn lock_writer_strict<'a>(
     writer: &'a Arc<Mutex<AuditWriter>>,
     profile_name: &str,
@@ -467,7 +419,6 @@ fn lock_writer_strict<'a>(
     })
 }
 
-/// Locks `writer` and appends `entry` strictly.
 fn write_strict_locked(
     writer: &Arc<Mutex<AuditWriter>>,
     profile_name: &str,
@@ -477,11 +428,10 @@ fn write_strict_locked(
     append_strict(&mut guard, profile_name, entry)
 }
 
-/// Returns the wire code for `refusal` suitable for warning logs.
+/// The code a log line names for `refusal`.
 ///
-/// For [`ValidationError::AuditLogUnusable`], extracts the leading `audit.*`
-/// sub-code before `':'` so log lines identify the log condition without
-/// emitting filesystem paths or keyring coordinates.
+/// [`ValidationError::AuditLogUnusable`] carries its `audit.*` sub-code before
+/// the first `:` of its detail. The rest of the detail stays out of the log.
 fn refusal_log_code(refusal: &WalletError) -> &str {
     if let WalletError::Validation(ValidationError::AuditLogUnusable { detail, .. }) = refusal
         && let Some((sub_code, _)) = detail.split_once(':')
@@ -492,8 +442,6 @@ fn refusal_log_code(refusal: &WalletError) -> &str {
     refusal.code()
 }
 
-/// Maps `e` via [`audit_writer_refusal`] and logs one warning naming the
-/// profile and wire code.
 fn audit_writer_acquisition_error(profile_name: &str, e: &WriterError) -> WalletError {
     let refusal = audit_writer_refusal(profile_name, e);
     tracing::warn!(
@@ -504,7 +452,6 @@ fn audit_writer_acquisition_error(profile_name: &str, e: &WriterError) -> Wallet
     refusal
 }
 
-/// Constructs [`ValidationError::AuditChainKeyUnavailable`] for `profile_name`.
 fn audit_chain_key_unavailable(profile_name: &str) -> WalletError {
     WalletError::Validation(ValidationError::AuditChainKeyUnavailable {
         profile: profile_name.to_owned(),

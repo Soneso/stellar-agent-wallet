@@ -1,16 +1,14 @@
-//! Sealed composition of checked proofs and durable authorization records.
+//! Assembles authorizations from a minted ledger record and the checked proofs.
 
 use super::authorization::{EndpointBinding, Header, SignerBinding};
 use super::{CheckedAuthorizationError, SignerRole};
 use crate::policy_state::{MintRequest, MintedRecord};
 use stellar_agent_core::protected::enablement::EnablementRecord;
 
-/// The header of an authorization the enrolled agent signer acts under,
-/// bound to the endpoint identity the resolver established.
+/// The header of an authorization that the enrolled agent signer uses.
 ///
-/// A transaction header also carries its
-/// [`OracleScope`](super::authorization::OracleScope) from `context` and
-/// `enablement`, and its submission anchor when `witness` yields one.
+/// A transaction header also gets the oracle that may confirm a missing
+/// transaction, and the submission anchor that `witness` supports.
 #[allow(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
@@ -44,9 +42,9 @@ pub(in crate::checked) fn header<C: crate::CheckedChain>(
         audit,
     )?;
     if let crate::policy_state::DomainBinding::Transaction { tx_hash, .. } = &request.binding {
-        // Every transaction authorization carries its oracle scope, with or
-        // without an anchor: the checked profile's chain and protection, and
-        // the oracle host the owner signed into the verified enablement.
+        // The oracle host comes from the signed enablement, not from the
+        // profile, so an edited profile cannot choose who confirms a negative
+        // answer. It is set with or without an anchor.
         header.oracle_scope = Some(super::authorization::OracleScope::new(
             context.profile().protection_requirements(),
             enablement.oracle_host().to_owned(),
@@ -63,13 +61,10 @@ pub(in crate::checked) fn header<C: crate::CheckedChain>(
     Ok(header)
 }
 
-/// The Message arm: the authorization of a minted zero-value message record.
+/// The authorization of a minted message record.
 ///
-/// The record binds no endpoint, because a message signing reaches no RPC
-/// endpoint, and its signer is the SEP-10 ephemeral key in the
-/// [`SignerRole::Sep10Ephemeral`] role, not an enrolled signer. It binds no
-/// witness subject. The binding moves out of `request` into the
-/// authorization.
+/// It binds no endpoint and no witness, because signing a message reads no
+/// endpoint. Its signer is the ephemeral SEP-10 key, which is not enrolled.
 #[allow(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"

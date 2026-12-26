@@ -1,51 +1,23 @@
-//! Shared audit emission delegates for value-moving MCP tools.
+//! The audit rows of the value-moving tools. The order in which a tool
+//! acquires its writer and signs decides what the log can miss.
 //!
-//! Acquisition, refusal mapping, and strict row delivery live in
-//! [`stellar_agent_network::audit_acquisition`]. Every helper here except
-//! [`emit_value_audit_row_with_writer`] delegates directly to that owner so the
-//! MCP server, CLI, and MPP store and service share one wire mapping and
-//! refusal order.
+//! A tool acquires the writer before it loads a signing key, so a signature
+//! exists only when the log was usable just before. The acquisition also
+//! drains the audit outbox. A consent row that `stellar-agent approve` queued
+//! is then in the log before the key is read, unless the drain defers it. A
+//! writer is therefore no proof that a consent was delivered. For enforced
+//! kinds, a protected commit proves that with
+//! [`require_consent_delivery`](stellar_agent_network::operation_entry::require_consent_delivery).
 //!
-//! Value verbs (pay, create_account, claim, trustline, the DeFi adapters, and
-//! the opaque sep43 submit) write their hash-chained, HMAC-signed
-//! `ValueActionPending` row through the submission recorder before the send.
-//! A confirmed submit writes no further value row. The sign-only tools
-//! write their row through [`emit_value_audit_row_with_writer`] after the
-//! signature is produced. That emission is NON-FATAL: the signature already
-//! exists, so a row-write failure logs a `tracing::warn!` and never changes
-//! the tool result or exit path.
+//! A submission writes its row before the send, through
+//! [`submission_record`](super::submission_record). The x402 tools and
+//! `stellar_mpp_charge_commit` write theirs before the signed authorization
+//! leaves the wallet, and withhold it when the row fails. A sign-only tool
+//! writes its row after the signature, through
+//! [`emit_value_audit_row_with_writer`].
 //!
-//! The MPP commit writes its authorization row through
-//! [`stellar_agent_mpp::service::commit_with_audit`] before the credential is
-//! released. The x402 transmit gate writes its row through
-//! [`emit_anchored_value_audit_row_strict`] before the signed authorization
-//! leaves the wallet, with a current tip anchor required before and after the
-//! row. A failure in either withholds it.
-//!
-//! The legs carried in a row are the SAME `ValueEffects` the policy gate sized
-//! (single-derivation invariant); this module only serializes what the caller
-//! supplies and never derives value.
-//!
-//! # Pre-flight (fail-closed) vs. rows after the act (fail-open)
-//!
-//! [`require_value_audit_writer`] is the fail-closed pre-flight every
-//! value-moving commit/submit tool calls BEFORE any signing key is touched or
-//! transaction submitted: it proves the audit writer is acquirable, refusing
-//! with `audit.chain_key_unavailable` if not. A value tool then hands the
-//! returned writer to its submission recorder, which appends the pending row
-//! through it before the send. A sign-only tool threads it into
-//! [`emit_value_audit_row_with_writer`] for the row it writes after signing,
-//! with no second acquisition.
-//!
-//! Every keyed acquisition also drains the audit outbox: consent rows that
-//! `stellar-agent approve` queued while this server held the writer enter the
-//! log there. A commit that consumes an approval acquires the writer after it
-//! reads the approval and before it loads the signing key, so the consent row
-//! is in the log before the key is touched, unless the drain defers the batch;
-//! a protected commit then refuses. `stellar_mpp_charge_commit` makes that
-//! acquisition after `open_and_verify_approval`, and its delivery gate
-//! writes through [`audit_acquisition::write_strict`] inside
-//! [`stellar_agent_mpp::service::commit_with_audit`].
+//! [`stellar_agent_network::audit_acquisition`] owns the refusals and their
+//! wire codes, shared with the CLI.
 
 use std::sync::{Arc, Mutex};
 
@@ -54,15 +26,8 @@ use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::audit_acquisition;
 
-/// Requires the per-profile keyed audit writer before signing or submitting.
-///
-/// Delegates to [`audit_acquisition::require_keyed`]. The MCP server and CLI
-/// share that single owner and therefore produce identical wire codes and
-/// refusal order.
-///
-/// # Errors
-///
-/// Returns every [`WalletError`] reported by [`audit_acquisition::require_keyed`].
+/// Acquires the profile's keyed audit writer, or refuses before the caller
+/// signs. See [`audit_acquisition::require_keyed`] for the refusals.
 pub(super) fn require_value_audit_writer(
     profile: &Profile,
     profile_name: &str,
@@ -71,14 +36,10 @@ pub(super) fn require_value_audit_writer(
     audit_acquisition::require_keyed(profile, profile_name, binding)
 }
 
-/// Writes `entry` through an audit writer the caller already acquired (via
-/// [`require_value_audit_writer`]).
+/// Writes the row of a signature that already exists.
 ///
-/// Non-fatal: the write has nothing left to gate, since the transaction or the
-/// sign-only signature it records already committed. A failure to take the
-/// lock or append the row logs a `tracing::warn!` and returns without
-/// disturbing the caller. Callers construct `entry` from facts already in
-/// hand, for example [`AuditEntry::new_opaque_payload_signed`].
+/// A failure logs a warning and leaves the tool's result unchanged: the
+/// signature cannot be withdrawn, and a refusal would hide it from the caller.
 pub(super) fn emit_value_audit_row_with_writer(
     writer: &Arc<Mutex<AuditWriter>>,
     profile_name: &str,
@@ -103,14 +64,8 @@ pub(super) fn emit_value_audit_row_with_writer(
     }
 }
 
-/// Writes an authorization audit row strictly while the caller can still
-/// withhold the artifact.
-///
-/// Delegates to [`audit_acquisition::write_strict`].
-///
-/// # Errors
-///
-/// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+/// Writes a row and refuses when it fails, so the caller can withhold what
+/// the row records. See [`audit_acquisition::write_strict`].
 pub(super) fn emit_value_audit_row_strict(
     profile: &Profile,
     profile_name: &str,
@@ -120,14 +75,8 @@ pub(super) fn emit_value_audit_row_strict(
     audit_acquisition::write_strict(profile, profile_name, binding, entry)
 }
 
-/// Writes an authorization row under one writer guard between two tip-anchor
-/// checks and fails closed on every refusal.
-///
-/// Delegates to [`audit_acquisition::write_anchored_strict`].
-///
-/// # Errors
-///
-/// Returns every [`WalletError`] reported by
+/// As [`emit_value_audit_row_strict`], and also refuses when the log's tip
+/// anchor is not current before and after the row. See
 /// [`audit_acquisition::write_anchored_strict`].
 pub(super) fn emit_anchored_value_audit_row_strict(
     profile: &Profile,

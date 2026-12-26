@@ -1,9 +1,7 @@
 //! `stellar_sep43_sign_message` MCP tool: SEP-43 `signMessage`.
 //!
-//! Signs an arbitrary UTF-8 message string and returns the signature as
-//! standard base64 with the signer's address.
-//!
-//! Per `sep-0043.md` lines :90-100.
+//! The signature is the one `stellar_sep53_sign_message` gives for the same
+//! message. This tool takes text only and refuses an empty message.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -16,18 +14,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_sign_message` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: CAIP-2 chain identifier.
-/// - `message`: UTF-8 message to sign (must be non-empty).
-/// - `network_passphrase`: optional network passphrase; if provided, must match the active profile.
-/// - `address`: optional signer address; if provided, must match the active signer.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
@@ -48,44 +35,10 @@ pub struct Sep43SignMessageArgs {
     address: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs an arbitrary message string (SEP-43 `signMessage`).
+/// Router of the `stellar_sep43_sign_message` tool.
 ///
-/// Signs the SEP-53 prefixed digest `SHA-256("Stellar Signed Message:\n" ‖ message)`
-/// with the active signer. Produces the same signature bytes as
-/// `stellar_sep53_sign_message`; the tools differ only in response field naming
-/// and in that the SEP-53 tool additionally accepts base64 binary input (this
-/// tool signs the UTF-8 message string only).
-///
-/// Returns `{ "signedMessage": "<base64>", "signerAddress": "G..." }` on success.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: creates a signature over the message.
-/// - `destructiveHint = false`: signing does not submit a transaction.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :90-100: `signMessage(message, opts?)`.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile.
-/// - `address` or `network_passphrase` does not match the profile.
-/// - `message` is empty or exceeds the maximum allowed size.
-/// - The signer is overlaid, conflicts with local scope, or belongs to a sibling with mainnet protections.
-/// - The profiles directory or a sibling cannot be read, or a sibling carries an invalid `protections` value.
-/// - The audit writer or signer keyring entry cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// { "chain_id": "stellar:testnet", "message": "hello stellar" }
-/// ```
+/// A mismatched `chain_id` is a JSON-RPC error. A refusal of the profile, the
+/// policy or the message is a tool error.
 #[mcp_tool_router]
 #[tool_router(router = sep43_sign_message_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -121,8 +74,7 @@ impl WalletServer {
             "chain_id": &args.chain_id,
             "message_len": args.message.len(),
         });
-        // Single-shot sign tool: a RequireApproval verdict is fail-closed.
-        // The two-phase approval flow is not supported on this path.
+        // No approval surface shows a message, so an approval requirement refuses.
         let dispatch_outcome = match self
             .dispatch_gate("stellar_sep43_sign_message", &args_value, &args.chain_id)
             .await
@@ -173,7 +125,7 @@ impl WalletServer {
             .await
         {
             Ok(value) => {
-                // The signature exists; audit append failures warn and preserve the result.
+                // The signature exists, so a failed audit append warns and keeps the result.
                 crate::tools::value_audit::emit_value_audit_row_with_writer(
                     &audit_writer,
                     &self.profile_name_for_approval(),
@@ -198,10 +150,6 @@ impl WalletServer {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
@@ -233,10 +181,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

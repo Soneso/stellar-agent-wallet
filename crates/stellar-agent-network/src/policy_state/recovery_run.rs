@@ -1,5 +1,5 @@
-//! Authenticated recovery metadata and pure scheduling views.
-//! Reading a view changes neither proof nor accounting nor driver selection.
+//! Authenticated recovery metadata and the scheduling views read from it. A view
+//! changes neither proof nor accounting nor driver selection.
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -9,28 +9,33 @@ use super::WindowStoreError;
 use super::operations::{ExposureIdentity, OperationId, WireAttempt};
 use super::recovery_scan::RecoveryScan;
 
-/// The largest stored run object, including its JSON framing.
+/// The largest stored run object in bytes, including its JSON framing.
 const RECOVERY_RUN_MAX: usize = 1_024;
 
-/// Maximum automatic recovery reservations per attempt (`docs/maintainers/security-internals.md`, section "Authorization records and recovery").
+/// The most automatic recovery runs one attempt reserves. Later runs need an
+/// explicit status retry, so an attempt that cannot be decided stops costing
+/// requests.
 pub(super) const MAX_AUTOMATIC_RECOVERY_RUNS: u8 = 16;
 
-/// `WireRecoveryRun` schema version 1 for records without a paired history scan.
+/// The version of a stored run without a paired history scan.
 pub(super) const RECOVERY_RUN_VERSION_BASE: u8 = 1;
 
-/// `WireRecoveryRun` schema version 2 for records carrying a paired history scan.
+/// The version of a stored run with a paired history scan.
 pub(super) const RECOVERY_RUN_VERSION_SCAN: u8 = 2;
 
-/// Recovery run lease duration in milliseconds, also used as the bounded pass duration.
+/// How long a reserved run owns its attempt, in milliseconds. Its owner sends no
+/// request for the attempt after that time, and its late write refuses once another
+/// run has reserved the attempt.
 pub(super) const RECOVERY_LEASE_DURATION_MS: u64 = 20_000;
 
-/// Initial automatic recovery backoff delay in milliseconds.
+/// The first automatic retry delay in milliseconds. It doubles with each stop.
 const RECOVERY_BACKOFF_INITIAL_MS: u64 = 30_000;
 
-/// Maximum automatic recovery backoff delay in milliseconds (one hour).
+/// The longest automatic retry delay in milliseconds.
 const RECOVERY_BACKOFF_MAX_MS: u64 = 3_600_000;
 
-/// Grace margin in seconds added after signed `max_time` for one Stellar ledger close.
+/// Seconds added to a transaction's `max_time` before its expiry is looked for,
+/// about the time of one ledger close.
 pub const RECOVERY_EXPIRY_MARGIN_SECS: u64 = 6;
 
 /// A contextual recovery stop, including reasons available only in read views.
@@ -139,7 +144,6 @@ pub enum RecoveryClass {
     Explicit,
 }
 
-/// The stored ownership phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RecoveryRunPhase {
@@ -191,9 +195,10 @@ pub(super) struct WireRecoveryRun {
     pub(super) phase: RecoveryRunPhase,
     /// The reservation timestamp in Unix milliseconds.
     pub(super) run_started_ms: u64,
-    /// The checked reservation timestamp plus 20,000 milliseconds.
+    /// The end of the lease: the reservation timestamp plus
+    /// [`RECOVERY_LEASE_DURATION_MS`].
     pub(super) run_deadline_ms: u64,
-    /// The spent reservations, from one through sixteen.
+    /// The spent reservations, from 1 to [`MAX_AUTOMATIC_RECOVERY_RUNS`].
     pub(super) automatic_runs: u8,
     /// The stops before a running reservation or including a stopped reservation.
     pub(super) consecutive_stops: u8,
@@ -236,6 +241,8 @@ fn deserialize_stop<'de, D: serde::Deserializer<'de>>(
     RecoveryStop::deserialize(d).map(Some)
 }
 
+/// A stored run object kept as its raw text. A run this build cannot interpret
+/// stays as it is and does not refuse the whole window.
 #[derive(Clone, Serialize)]
 pub(super) struct RawRecoveryRun(Box<RawValue>);
 
@@ -270,7 +277,8 @@ pub(super) fn deserialize_run<'de, D: serde::Deserializer<'de>>(
     RawRecoveryRun::deserialize(d).map(Some)
 }
 
-/// An authenticated run snapshot. Unusable data retains its exact stored identity.
+/// An authenticated run with its interpreted form. A run that fails validation
+/// keeps its exact stored text, so a commit can still detect a change.
 #[derive(Debug, Clone)]
 pub(super) struct RecoveryRunSnapshot {
     raw: RawRecoveryRun,
@@ -289,7 +297,7 @@ impl PartialEq for RecoveryRunSnapshot {
 impl Eq for RecoveryRunSnapshot {}
 
 impl RecoveryRunSnapshot {
-    /// Interprets an authenticated non-operation subject using the same lease and stop rules.
+    /// The snapshot of a recovery subject without an operation attempt.
     pub(super) fn for_subject(
         run: Option<&WireRecoveryRun>,
         binding: &str,
@@ -357,17 +365,19 @@ fn overflow() -> WindowStoreError {
     }
 }
 
-/// Computes a new reservation deadline with checked arithmetic.
+/// The end of a new lease.
 ///
 /// # Errors
-/// Returns `Invalid` with `recovery_schedule_overflow` when the sum is unrepresentable.
+///
+/// Returns `Invalid` with `recovery_schedule_overflow` when the sum is
+/// unrepresentable.
 pub(super) fn recovery_deadline(started_ms: u64) -> Result<u64, WindowStoreError> {
     started_ms
         .checked_add(RECOVERY_LEASE_DURATION_MS)
         .ok_or_else(overflow)
 }
 
-/// Computes capped exponential backoff from the count before a stop.
+/// The capped exponential delay after `pre_stop_count` earlier stops.
 #[must_use]
 pub(super) fn recovery_backoff(pre_stop_count: u8) -> u64 {
     1_u64
@@ -378,10 +388,12 @@ pub(super) fn recovery_backoff(pre_stop_count: u8) -> u64 {
         })
 }
 
-/// Computes a new retry time with checked arithmetic.
+/// The automatic retry time after a stop.
 ///
 /// # Errors
-/// Returns `Invalid` with `recovery_schedule_overflow` when the sum is unrepresentable.
+///
+/// Returns `Invalid` with `recovery_schedule_overflow` when the sum is
+/// unrepresentable.
 pub(super) fn recovery_retry_time(
     stopped_ms: u64,
     pre_stop_count: u8,
@@ -391,7 +403,8 @@ pub(super) fn recovery_retry_time(
         .ok_or_else(overflow)
 }
 
-/// The finite expiry bound; absence selects hash-only untimed recovery.
+/// When recovery may look for the expiry of `max_time`, in Unix milliseconds.
+/// `None` for an untimed transaction, which only its inclusion can settle.
 #[must_use]
 pub(crate) fn recovery_expiry(max_time: u64) -> Option<u64> {
     (max_time > 0 && max_time != u64::MAX)
@@ -400,7 +413,8 @@ pub(crate) fn recovery_expiry(max_time: u64) -> Option<u64> {
         .checked_mul(1_000)
 }
 
-/// Classifies contextual failures without inferring configuration from answer quality.
+/// Whether another observation can repair a stop. Lost history, missing provenance,
+/// an unusable record and a configuration fault cannot be repaired that way.
 #[must_use]
 pub(super) fn classify_recovery_stop(
     reason: RecoveryStopReason,
@@ -418,11 +432,11 @@ pub(super) fn classify_recovery_stop(
     }
 }
 
-/// Hashes only normalized provider hosts and declared operators, in role order.
+/// Hashes the normalized provider hosts and declared operators, in role order.
 ///
-/// The digest reads the `profile` its caller passes and binds no host: a
-/// mismatch reopens a stopped run and restarts its history scan. The caller
-/// passes the protected profile whose hosts the enablement verified.
+/// It verifies no host; the caller passes the protected profile whose hosts the
+/// enablement verified. A changed digest reopens a stopped run and restarts its
+/// history scan, since a scan of other endpoints is no evidence for these.
 pub(super) fn recovery_configuration_digest(
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> String {
@@ -457,6 +471,8 @@ pub(super) fn recovery_configuration_digest(
     stellar_agent_core::hex::encode(&hash.finalize())
 }
 
+/// Whether a run that stopped for an explicit reason may run again because the
+/// provider configuration changed since its scan.
 fn configuration_reopens(snapshot: Option<&RecoveryRunSnapshot>, configuration: &str) -> bool {
     snapshot
         .and_then(RecoveryRunSnapshot::record)
@@ -484,10 +500,10 @@ pub(super) fn recovery_runnable(
 }
 
 /// Whether an explicit request may reserve a new run for a stopped attempt.
-/// It needs interpreted metadata, a clock at or after every stored time, and
-/// no live lease, so it never repairs unusable state or steals ownership.
-/// A running lease before its deadline refuses even at the sixteenth
-/// reservation, which normalization reports as exhausted.
+///
+/// It needs interpreted metadata, a clock at or after the stored times, and no
+/// live lease. It therefore never repairs unusable state or takes a running run's
+/// lease, not even at the last reservation, which the view reports as exhausted.
 pub(super) fn explicit_retry_eligible(
     view: &RecoveryRunView,
     snapshot: Option<&RecoveryRunSnapshot>,
@@ -518,9 +534,9 @@ pub(super) fn explicit_retry_refused(snapshot: Option<&RecoveryRunSnapshot>, now
     })
 }
 
-/// Whether an explicit run continues the saved scan. Only a spent allowance,
-/// deadline or interruption leaves the matched prefix compatible; every other
-/// stop restarts the scan from the authenticated pre-exposure ledger.
+/// Whether an explicit run continues the saved scan. Only a spent allowance, a
+/// deadline or an interruption leaves the matched prefix valid. After any other
+/// stop the scan restarts from the authenticated pre-exposure ledger.
 pub(super) fn explicit_retry_keeps_scan(view: &RecoveryRunView) -> bool {
     use RecoveryStopReason as R;
     matches!(
@@ -532,10 +548,12 @@ pub(super) fn explicit_retry_keeps_scan(view: &RecoveryRunView) -> bool {
     )
 }
 
-/// Binds a classic exposure using length-prefixed fields and big-endian integers.
+/// Binds a run to one classic exposure, using length-prefixed fields and
+/// big-endian integers, so a run stored for another exposure does not validate.
 ///
 /// # Errors
-/// Returns `Invalid` for an unsupported exposure or an unrepresentable byte length.
+///
+/// Returns `Invalid` for an x402 exposure or an unrepresentable byte length.
 pub(super) fn recovery_exposure_digest(
     id: OperationId,
     index: u32,
@@ -576,6 +594,8 @@ pub(super) fn recovery_exposure_digest(
     Ok(stellar_agent_core::hex::encode(&hash.finalize()))
 }
 
+/// Whether a stored stop is one the driver can produce for this attempt: its
+/// stage, method, roles and ledgers must fit its reason.
 fn valid_context(stop: &RecoveryStop, timed: bool, account: Option<&str>) -> bool {
     use RecoveryRunMethod as M;
     use RecoveryStage as S;
@@ -645,6 +665,9 @@ fn stop_schedule(
     }))
 }
 
+/// Whether a version-1 run stopped at missing coverage. Its stored class is explicit,
+/// but the history scan can settle it, so it retries automatically while automatic
+/// runs remain.
 fn legacy_coverage(run: &WireRecoveryRun, stop: &RecoveryStop) -> bool {
     run.version == RECOVERY_RUN_VERSION_BASE
         && stop.reason == RecoveryStopReason::CoverageRequired
@@ -727,7 +750,7 @@ pub enum RecoveryRunState {
     Running,
     /// A contextual stop or ephemeral guard applies.
     Stopped(RecoveryStopReason),
-    /// Sixteen reservations are spent.
+    /// Every automatic reservation is spent.
     RetriesExhausted {
         /// The underlying stop, interruption or unusable metadata.
         last_reason: RecoveryStopReason,
@@ -749,8 +772,8 @@ pub struct RecoveryRunView {
     pub effective_stops: u8,
 }
 
-/// Normalizes an authenticated snapshot into scheduling advice.
-/// A valid committed decision takes precedence over run metadata.
+/// The scheduling view of an authenticated snapshot at `now_ms`. A committed
+/// decision takes precedence over run metadata.
 #[must_use]
 pub(super) fn normalize_recovery_run(
     snapshot: Option<&RecoveryRunSnapshot>,

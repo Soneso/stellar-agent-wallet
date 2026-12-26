@@ -1,64 +1,13 @@
-//! `stellar_sep43_sign_and_submit_transaction` MCP tool: SEP-43 sign-and-submit.
+//! `stellar_sep43_sign_and_submit_transaction` MCP tool: signs a supplied
+//! transaction and submits it.
 //!
-//! Signs a base64-encoded `TransactionEnvelope` XDR, submits it via the Stellar
-//! RPC, and returns `{ signedTxXdr, txHash, status }`.
+//! It serves the WalletConnect v2 method `stellar_signAndSubmitXDR`, which
+//! expects a `status` of `success` or `pending`. The answer adds `signedTxXdr`
+//! and `txHash`, so an agent can follow a pending transaction.
 //!
-//! # SEP-43 spec reference
-//!
-//! Per `sep-0043.md` lines :62-76, `signTransaction(xdr, opts?)`, where the
-//! optional `submit` flag requests the wallet to sign AND submit. This tool
-//! implements the submit variant as a dedicated method per the WalletConnect v2
-//! `stellar_signAndSubmitXDR` method.
-//!
-//! # WalletConnect response shape
-//!
-//! The WalletConnect v2 `stellar_signAndSubmitXDR` method has the shape:
-//!
-//! ```text
-//! async signAndSubmitTransaction(xdr, opts?) → { status: "success" | "pending" }
-//! ```
-//!
-//! The method REQUIRES wallet-side submit-to-RPC; the response status is
-//! `"success"` or `"pending"`.
-//!
-//! This MCP tool extends that shape with `signedTxXdr` and `txHash` in the
-//! success response so agent consumers can observe the signed envelope and the
-//! on-chain transaction hash without an extra RPC call.
-//!
-//! # Signing path
-//!
-//! The handler builds one `SuppliedCall`; [`crate::tools::sep43_effects`]
-//! gives the order of the shared sequence. Every protected profile is refused
-//! first. Admission charges each payment route; the submission recorder
-//! charges the tool's own count limits with an opaque value class, so no value
-//! is charged twice. A signer, signing or send failure keeps the admitted
-//! usage. The recorder spends a verified approval with the send.
-//!
-//! The send runs `stellar_agent_network::submit::submit_transaction_and_wait`
-//! on the client of the call's earlier reads, which carries the credential of
-//! the profile's primary endpoint.
-//!
-//! # Result status mapping
-//!
-//! [`stellar_agent_network::submit::SubmissionResult`] is returned by
-//! `submit_transaction_and_wait` only after the transaction has been confirmed
-//! in a ledger (status `"SUCCESS"` from `getTransaction`). There is no separate
-//! `Pending` variant: the function polls until `SUCCESS` or returns a
-//! `WalletError::Submission(TxTimeout)` if the timeout elapses.
-//!
-//! Therefore: `Ok(result)` → `status: "success"`;
-//! `Err(WalletError::Submission(TxTimeout))` → `status: "pending"` (the
-//! endpoint has not reported a confirmed outcome; the transaction may still apply).
-//! `RpcUnreachable` and `RpcTimeout` → `Sep43Error::RpcError` with a fixed
-//! detail, because their text names the endpoint URL.  All other errors →
-//! SEP-43 code -2.
-//!
-//! # Chain-not-supported mapping
-//!
-//! `chain_id` mismatches are caught by the `dispatch_gate` preamble and surface
-//! as JSON-RPC-level `ErrorData` (consistent with `sep43_sign_transaction.rs`).
-//! Passphrase mismatches after the `dispatch_gate` surface as SEP-43 code -3
-//! (`InvalidNetworkPassphrase`) before anything is charged or signed.
+//! [`crate::tools::sep43_effects`] gives the order of the checks. Admission
+//! charges each payment route, and the submission recorder charges the tool's
+//! own count with an opaque value class, so no value is charged twice.
 
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
@@ -81,24 +30,7 @@ use crate::tools::submission_record::{
     CommitRecord, build_recorder, policy_denial_result, submission_error_result,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_sign_and_submit_transaction` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: CAIP-2 chain identifier, `stellar:testnet` or
-///   `stellar:mainnet`; validated against the active profile.
-/// - `transaction_xdr`: base64-encoded `TransactionEnvelope` XDR to sign and
-///   submit.
-/// - `network_passphrase`: optional; if provided must equal the profile's
-///   configured passphrase.
-/// - `address`: optional signer address (G-strkey); if provided must match
-///   the active signer enrolled in the profile.
-/// - `approval_nonce`: the approval of the repeat call after an approval
-///   response.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignAndSubmitTransactionArgs {
@@ -121,67 +53,15 @@ pub struct Sep43SignAndSubmitTransactionArgs {
     pub approval_nonce: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs and submits a `TransactionEnvelope` XDR.
+/// Router of the `stellar_sep43_sign_and_submit_transaction` tool.
 ///
-/// Implements the SEP-43 sign-and-submit flow corresponding to the WalletConnect
-/// v2 `stellar_signAndSubmitXDR` method.
+/// An expired confirmation wait answers `ok: true` with `status: "pending"`:
+/// the transaction may still apply, so it must not look like a failure that
+/// invites a second send.
 ///
-/// Returns `{ ok: true, data: { "signedTxXdr": "<base64>", "txHash": "<hex64>",
-/// "status": "success" }, request_id }` on confirmed submission, or the same
-/// shape, the hash included, with `"status": "pending"` when the polling window
-/// expired before ledger confirmation (`ok: true` in both cases; pending is
-/// not a failure).
-///
-/// Business errors return `{ ok: false, error: { code, message }, request_id }`.
-/// The SEP-43 checks give `sep43.*` codes. Every other step keeps its own code,
-/// such as `network.mainnet_write_forbidden` for a mainnet profile,
-/// `profile.protected_writes_unavailable` for a protected testnet profile,
-/// `policy.*` for a denial or `auth.keyring_not_found` for a missing RPC
-/// credential. In the send, a policy refusal and a submission that only
-/// reconciliation can settle keep their codes too; any other failure answers
-/// `sep43.rpc_error`.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: creates a signed transaction and submits it.
-/// - `destructiveHint = true`: this tool DOES submit to the network, unlike
-///   `stellar_sep43_sign_transaction` which is sign-only.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :62-76: `signTransaction` with `submit?` option.
-/// Implements the WalletConnect v2 `stellar_signAndSubmitXDR` submit-and-status
-/// response shape.
-///
-/// # Errors
-///
-/// Returns a JSON-RPC error when:
-/// - `chain_id` does not match the active profile (`dispatch_gate` preamble).
-/// - The RPC client refuses `profile.rpc_url`.
-/// - The pending-approval store cannot be opened or written.
-///
-/// Returns a tool-level error when:
-/// - A policy rule denies the transaction or one of its payments.
-/// - `transaction_xdr` is not valid base64 `TransactionEnvelope` XDR.
-/// - `network_passphrase` is provided but does not match the profile passphrase.
-/// - `address` is provided but does not match the active signer.
-/// - The keyring entry for the signer cannot be loaded.
-/// - The RPC credential of the profile is missing or cannot be used.
-/// - The submission is refused or fails. An expired confirmation wait returns
-///   `"pending"` instead.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "transaction_xdr": "AAAAAQAA..."
-/// }
-/// ```
+/// A mismatched `chain_id`, an RPC URL the client refuses and an unusable
+/// approval store are JSON-RPC errors. A failed RPC credential and a refused
+/// transaction are tool errors.
 #[mcp_tool_router]
 #[tool_router(
     router = sep43_sign_and_submit_transaction_tool_router,
@@ -229,8 +109,8 @@ impl WalletServer {
     /// Submits `signed_xdr` on `client` under the recorder that charges this
     /// tool's own count and spends the approval of `effects`.
     ///
-    /// The receipt, pending row and duplicate suppression of the recorder make
-    /// a timeout reconcilable and protect the sequence.
+    /// The recorder writes the receipt and the pending row before the send, so
+    /// a timeout can be reconciled and the same envelope is not sent twice.
     pub(super) async fn sep43_submit_signed(
         &self,
         client: &StellarRpcClient,
@@ -307,23 +187,15 @@ impl WalletServer {
     }
 }
 
-/// Reports a submit-path failure this tool did not answer with a status of its
-/// own.
+/// Reports a submit failure that has no `status` of its own.
 ///
-/// Three routes, in order:
-///
-/// - A refusal operator policy decided reports the criterion's own code, the
-///   way this server reports the same decision made at the dispatch gate. A
-///   dapp told the endpoint failed would re-submit against a cap that has
-///   already refused it.
-/// - A submission whose outcome only reconciliation can settle keeps its own
-///   code and carries the transaction to reconcile. The tool records its
-///   submissions like any other, so a dapp that re-submits the same sequence
-///   after a timeout gets the hash it needs rather than a generic transport
-///   failure.
-/// - Everything else (transport failure, XDR decode failure, on-chain FAILED,
-///   bad auth) maps to the SEP-43 `RpcError` wire code with the detail of
-///   [`submission_failed_detail`], which the log carries too.
+/// - A policy refusal keeps the criterion's code. A dapp that is told the
+///   endpoint failed would submit again against a cap that already refused it.
+/// - A submission that only reconciliation can settle keeps its code and
+///   carries the transaction hash, so a dapp that repeats a sequence after a
+///   timeout can look it up.
+/// - Every other failure becomes the SEP-43 `RpcError` wire code with the
+///   detail of [`submission_failed_detail`].
 fn submit_failure_result(err: &WalletError, signed_xdr: &str) -> CallToolResult {
     if let Some(result) = policy_denial_result(err) {
         return result;
@@ -346,9 +218,10 @@ fn submit_failure_result(err: &WalletError, signed_xdr: &str) -> CallToolResult 
     super::common::envelope_error_result(&envelope.after_signed_request(err.signed_request()))
 }
 
-/// The failure text for the caller and the log. An `AccountNotFound` account is
-/// redacted, and `RpcUnreachable` and `RpcTimeout` give a fixed detail without
-/// the endpoint they name.
+/// The failure text for the caller and the log.
+///
+/// The account of an `AccountNotFound` is redacted. `RpcUnreachable` and
+/// `RpcTimeout` give a fixed detail, because their text names the endpoint URL.
 fn submission_failed_detail(err: &WalletError) -> String {
     match err {
         WalletError::Network(NetworkError::RpcUnreachable { .. }) => "rpc_unreachable".to_owned(),

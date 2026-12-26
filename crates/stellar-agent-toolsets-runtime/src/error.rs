@@ -1,201 +1,141 @@
-//! Closed-set typed error variants for toolset capability enforcement.
+//! Refusals of toolset enforcement.
 //!
-//! Each variant corresponds to exactly one failure mode in the four-part
-//! enforcement check. No variant leaks filesystem paths, private keys, or
-//! internal implementation details.
+//! No message carries a file path or a key. Names and actions from a call or a
+//! toolset pass through [`stellar_agent_toolsets::sanitise_display`] first.
 
 use stellar_agent_toolsets_install::PIN_RECORD_REMEDY;
 use thiserror::Error;
 
-/// Typed refusal errors for toolset capability enforcement.
-///
-/// Closed set: one variant per failure mode in the four-part check.
-/// All author-controlled string fields are pre-sanitised by callers via
-/// [`stellar_agent_toolsets::sanitise_display`] before being stored here.
-///
-/// # Variants
-///
-/// | Variant | Four-part step | Description |
-/// |---------|---------------|-------------|
-/// | [`ToolsetRuntimeError::UnknownToolsetAction`] | (a) | Action not in matrix. |
-/// | [`ToolsetRuntimeError::CapabilityNotDeclared`] | (c) | Granting capability not in toolset's `CapabilitySet`. |
-/// | [`ToolsetRuntimeError::ToolNotAllowed`] | (d) | Tool excluded by toolset's `allowed_tools` narrowing. |
-/// | [`ToolsetRuntimeError::ToolsetNotInstalled`] | pre-check | Toolset name has no pin record. |
-/// | [`ToolsetRuntimeError::Io`] | pre-check | I/O error reading the pin. |
-/// | [`ToolsetRuntimeError::Clock`] | grant recheck | The clock cannot be read. |
-/// | [`ToolsetRuntimeError::ContentDigestMismatch`] | pre-check | On-disk `TOOLSET.md` hash differs from install-time digest. |
-/// | [`ToolsetRuntimeError::PinUnverifiable`] | pre-check | The install record does not verify under the installation's pin key. |
+/// A reason a toolset call is refused.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ToolsetRuntimeError {
-    /// Part (a): the action name is not in the capability→tool matrix.
+    /// The resolver that was called does not know the action.
     ///
-    /// The action is either a signing/key/policy tool (explicitly excluded),
-    /// a dispatcher tool (`stellar_toolset_list` / `stellar_toolset_invoke`), or
-    /// simply not a recognised wallet tool name.
-    ///
-    /// ## Security note
-    ///
-    /// This variant fires before any capability check, so a toolset cannot probe
-    /// whether a signing tool "would be allowed" by its capabilities.
+    /// The ungated resolver returns this for gated actions too, and the gated
+    /// resolver for ungated ones. It comes before the capability check, so it
+    /// says nothing about the toolset's capabilities.
     #[error("toolset.unknown_action: the requested action is not in the capability-to-tool matrix")]
     UnknownToolsetAction,
 
-    /// Part (c): the action's granting capability is not in the toolset's
-    /// declared [`stellar_agent_toolsets::CapabilitySet`].
-    ///
-    /// The toolset would need to declare the named capability to invoke this action.
+    /// The toolset does not declare the capability that the action needs.
     #[error(
         "toolset.capability_not_declared: action '{action}' requires capability \
          '{capability}' which this toolset did not declare"
     )]
     CapabilityNotDeclared {
-        /// Sanitised action name.
+        /// The action, sanitized.
         action: String,
-        /// Display token of the required capability (e.g. `"read-balance"`).
+        /// The manifest token of the needed capability.
         capability: String,
     },
 
-    /// Part (d): the resolved tool is not in the toolset's `allowed_tools` list.
-    ///
-    /// The toolset's `allowed_tools` narrows the capability grant: it can only
-    /// subtract, never add. The tool is grantable by the toolset's declared
-    /// capabilities but has been excluded by the intersective narrowing.
+    /// The toolset's `allowed_tools` list does not contain the tool.
     #[error(
         "toolset.tool_not_allowed: tool '{tool}' is not in this toolset's allowed_tools list \
          (action '{action}')"
     )]
     ToolNotAllowed {
-        /// Sanitised registry tool name.
+        /// The tool name.
         tool: String,
-        /// Sanitised action name.
+        /// The action, sanitized.
         action: String,
     },
 
-    /// Pre-check: the toolset name has no pin record in the toolsets directory.
-    ///
-    /// The toolset is not installed, or has been uninstalled since the invocation
-    /// was queued.
+    /// The toolset name is invalid or has no pin record.
     #[error("toolset.not_installed: the requested toolset is not installed")]
     ToolsetNotInstalled,
 
-    /// Pre-check: an I/O error occurred while reading the pin record.
+    /// The pin record, the toolsets lock or the pending-approval store cannot be
+    /// used.
+    ///
+    /// This includes a malformed pin record and a pending-approval store that
+    /// stays locked.
     #[error("toolset.io_error: {0}")]
     Io(String),
 
-    /// Grant recheck: the clock cannot be read. Consumers can render the
-    /// original error through their typed wallet error channel.
-    /// Its Display is the library clock result
-    /// `toolset.io_error: clock_unavailable`; the source carries the clock
-    /// error.
+    /// The clock cannot be read while a grant is rechecked.
+    ///
+    /// The source is the original clock error, for a caller that reports it.
     #[error("toolset.io_error: clock_unavailable")]
     Clock(#[source] stellar_agent_core::wallet::WalletLifecycleError),
 
-    /// Pre-check: the on-disk `TOOLSET.md` SHA-256 digest does not match the
-    /// digest recorded in the pin at install time.
+    /// The installed `TOOLSET.md` is unreadable or differs from the installed
+    /// version.
     ///
-    /// Fires when the current file's hash differs from the pin's
-    /// `toolset_md_shasum`, or when the file cannot be read. This indicates
-    /// post-install modification or removal of the manifest file.
-    ///
-    /// ## Recovery
-    ///
-    /// Reinstall the toolset from the signed package:
-    /// ```text
-    /// stellar-agent toolsets install <PKG@VERSION> --file <PATH> --shasum <HEX> \
-    ///     --signature <HEX> --publisher <G-STRKEY> --force
-    /// ```
-    ///
-    /// ## Security note
-    ///
-    /// The capability-source invariant (capabilities are read from the pin,
-    /// never re-parsed from the on-disk `TOOLSET.md`) ensures that a tampered
-    /// manifest CANNOT escalate capabilities even before this check fires.
-    /// This check adds tamper-evidence for the manifest text and refuses
-    /// dispatch to surface the incident rather than silently continuing with
-    /// stale metadata.
+    /// Such an edit adds no capability, because capabilities come from the pin
+    /// record. The refusal makes the change visible. Reinstalling the signed
+    /// package with `--force` repairs it.
     #[error(
         "toolset.content_digest_mismatch: TOOLSET.md for '{name}' has been modified since install \
          (dispatch-time content digest check failed; reinstall the toolset to resolve)"
     )]
     ContentDigestMismatch {
-        /// Sanitised toolset package name.
+        /// The toolset name, sanitized.
         name: String,
     },
 
-    /// Pre-check: the install record exists but does not verify.
+    /// The pin record does not verify, or no pin key is available.
     ///
-    /// Fires when no pin key is available, when the record does not use the
-    /// current format, or when its tag does not
-    /// verify under the installation's pin key (the record was edited or
-    /// written under another key). Nothing the record states is trusted.
-    ///
-    /// ## Recovery
-    ///
-    /// [`PIN_RECORD_REMEDY`] names the two ways. The uninstall reads no record.
-    /// Both install from the signed package, which re-verifies the publisher
-    /// signature and the attestation.
+    /// Nothing in the record is trusted. [`PIN_RECORD_REMEDY`] names the two ways
+    /// out. Both install the package again, and neither can compare its version
+    /// with the record.
     #[error(
         "toolset.pin_unverifiable: the install record of '{name}' does not verify; \
          {PIN_RECORD_REMEDY}"
     )]
     PinUnverifiable {
-        /// Sanitised toolset package name.
+        /// The toolset name, sanitized.
         name: String,
     },
 
-    /// The binding and the call must name the same profile, and the binding's
-    /// chain must be the chain of the call's protection requirements, before
-    /// any lock, store, or clock is read.
+    /// The attestation binding names another profile or chain than the call.
     #[error(
         "toolset.binding_mismatch: the attestation binding and the toolset call name different profiles or chains; the call was refused"
     )]
     BindingMismatch,
 
-    /// Gated path: an I/O error occurred accessing the toolset grant store.
+    /// The grant store cannot be used, or a grant cannot be built.
     #[error("toolset.grant_store_error: {detail}")]
     GrantStoreError {
-        /// Non-secret diagnostic detail.
+        /// The failed step and its error.
         detail: String,
     },
 
-    /// Gated path: the authoritative payment amount is not positive.
-    ///
-    /// `authoritative_amount_stroops` must be greater than zero. A zero or
-    /// negative value from the decoded envelope is rejected here before any
-    /// grant-store lookup or approval queuing occurs.
+    /// The amount of a gated call is not positive.
     #[error("toolset.invalid_authoritative_amount: authoritative_amount_stroops must be > 0")]
     InvalidAuthoritativeAmount,
 
-    /// Gated path: an install, uninstall, or grant write holds the lock the
-    /// call needs, or a grant lease excludes the grant write it needs.
+    /// Another handle holds the toolsets lock or the grant lock.
+    ///
+    /// The holder can be an install, an uninstall, a grant write, another gated
+    /// call or a grant lease. The call did not wait.
     #[error(
         "toolset.coordination_busy: the toolset installation or its grants are being changed; retry"
     )]
     CoordinationBusy,
 
-    /// Grant recheck: the toolsets lock file or the grant lock file is
-    /// absent. A recheck creates neither; a new gated resolution does.
+    /// The toolsets lock file or the grant lock file is absent.
+    ///
+    /// A recheck does not create them, so the call must be resolved again.
     #[error(
         "toolset.coordination_unavailable: a toolset or grant lock file is absent; resolve the invocation again"
     )]
     CoordinationUnavailable,
 
-    /// Grant recheck: the invocation differs from the one the grant was
-    /// verified for. A new gated resolution checks the new invocation.
+    /// The call differs from the one that the grant was verified for.
     #[error(
         "toolset.grant_invocation_mismatch: the verified grant covers another invocation; resolve this invocation"
     )]
     GrantInvocationMismatch,
 
-    /// Grant recheck: the verified installation changed, or its grant was
-    /// revoked, replaced, or no longer verifies.
+    /// The installation changed, or its grant is gone or no longer verifies.
     #[error(
         "toolset.grant_changed: the verified grant or its installation changed; resolve the invocation again"
     )]
     GrantChanged,
 
-    /// Grant recheck: the verified grant's stored expiry has passed.
+    /// The grant expired after it was resolved.
     #[error(
         "toolset.grant_expired: the verified grant has expired; the first-invoke approval is required again"
     )]

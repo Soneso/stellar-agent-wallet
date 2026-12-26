@@ -1,15 +1,7 @@
-//! Matrix invariant tests — pure-name checks that do not require linking the
-//! MCP server's tool inventory registrations.
+//! Checks of the tool tables that need only the tool names.
 //!
-//! These tests verify the structural disjointness invariants (matrix ∩ denylist = ∅,
-//! signing tools do not resolve via the ungated path) using only literal name
-//! comparisons. No `inventory` crate or MCP binary link is needed.
-//!
-//! Inventory-based checks (every matrix tool exists in the static registry,
-//! every denylist tool exists in the registry, `destructive_hint == false` for
-//! all ungated matrix tools, and end-to-end gated-tool-only-via-both-gates
-//! verification) require the full MCP tool inventory at link time and live in
-//! the MCP server's integration suite once that crate is added.
+//! Checks against the registered tools need the MCP server, which links all of
+//! them. They are in `stellar-agent-mcp/tests/mcp/toolsets_matrix_invariants.rs`.
 
 #![allow(
     clippy::unwrap_used,

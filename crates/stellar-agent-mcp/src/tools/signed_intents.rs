@@ -17,7 +17,10 @@ struct SignedIntentsArgs {}
 #[mcp_tool_router]
 #[tool_router(router = signed_intents_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Lists retained charges without writing wallet state.
+    /// Lists the retained charges.
+    ///
+    /// The listing writes nothing. The policy gate before it can retire a window
+    /// of an earlier build.
     #[mcp_tool_item(
         name = "stellar_signed_intents_list",
         destructive_hint = false,

@@ -3,12 +3,12 @@
 //!
 //! A contract transaction pays a base fee plus the resource fee that the
 //! endpoint's simulation reports, and signs the sum as the most its source
-//! account may pay. [`check_simulated_resources`] bounds both parts with a
-//! constant, so the bound needs no honest endpoint.
+//! account may pay. [`check_simulated_resources`] bounds each part with a
+//! constant, so a dishonest endpoint can raise the sum to twice that constant at
+//! most.
 //!
-//! [`decode_simulation_results`] and [`decode_transaction_data`] decode under
-//! the limits for untrusted input, so no length the endpoint declares exceeds
-//! the length of the text it sent.
+//! Everything here decodes under the limits for untrusted input, so an answer
+//! that declares more bytes than it sent, or nests too deeply, refuses.
 
 use stellar_agent_core::protocol_consts::{
     MAX_DEPLOY_RESOURCE_FEE_STROOPS, MAX_RESOURCE_FEE_STROOPS,
@@ -45,8 +45,10 @@ impl FeeCeiling {
     }
 }
 
-/// Why a simulation answer is refused. No variant carries text of the
-/// endpoint.
+/// Why a simulation answer is refused.
+///
+/// The messages carry no text of the endpoint, except that `UndecodableData`
+/// displays the decoder's own error.
 #[derive(Debug, thiserror::Error)]
 pub enum SimulatedResourcesError {
     /// The answer carries no minimum resource fee or no transaction data.
@@ -125,8 +127,10 @@ pub fn decode_transaction_data(
         .map_err(|error| SimulatedResourcesError::UndecodableData(Box::new(error.into())))
 }
 
-/// Checks the fee and the transaction data of `response`, whose error field
-/// the caller has read.
+/// Checks the fee and the transaction data of `response`.
+///
+/// The caller must read the error field of `response` first; this function does
+/// not.
 ///
 /// The endpoint chooses the resource fee its data embeds, and the network
 /// counts the rest of the envelope fee as the inclusion fee. The returned data

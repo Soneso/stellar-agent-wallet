@@ -1,6 +1,7 @@
-//! Independent ledger observations with checked endpoint and clock provenance.
+//! Ledger heights read from two independent RPC endpoints.
 //!
-//! At least one independently operated stored endpoint must report the chain honestly.
+//! One endpoint could claim any height. The checks hold as long as at least one of
+//! the two endpoints, run by different operators, reports the chain honestly.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -19,53 +20,51 @@ use tracing::debug;
 use crate::policy_state::ChainScope;
 use crate::{PreparedSigningLedgerRead, SigningLedgerObservation, StellarRpcClient};
 
-/// The largest accepted difference between endpoint ledger heights.
+/// The largest accepted difference between the heights of the two endpoints.
 pub const MAX_SIGNING_LEDGER_SKEW: u32 = 2;
-/// The longest age of either endpoint observation.
+/// The longest accepted age of either height.
 pub const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(10);
-/// The authorization lifetime beyond the lower witnessed ledger.
+/// How many ledgers after the lower height an authorization stays valid.
 pub const AUTH_VALIDITY_LEDGERS: u32 = 100;
-/// Headroom below `u32::MAX - AUTH_VALIDITY_LEDGERS` so operational ledger
-/// heights stay well clear of arithmetic overflow near the 32-bit sequence
-/// ceiling.
+/// Keeps accepted heights far below the end of the 32-bit range, so that adding a
+/// validity cannot overflow.
 pub(super) const OPERATIONAL_LEDGER_HEADROOM: u32 = 1_000_000;
 
-/// Whether a ledger lies within the operational signing range.
+/// Whether a ledger height is plausible enough to sign against.
 #[must_use]
 pub const fn operational_ledger(ledger: u32) -> bool {
     ledger > 0 && ledger <= u32::MAX - AUTH_VALIDITY_LEDGERS - OPERATIONAL_LEDGER_HEADROOM
 }
 
-/// A fixed, credential safe witness refusal.
+/// Why two heights were not accepted.
+///
+/// The texts are fixed and never repeat endpoint input, which can hold a credential.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum LedgerWitnessError {
-    /// The observations cannot be acquired or used before their deadline.
+    /// The heights could not be read, or are too old.
     #[error("{reason}")]
     Unavailable {
-        /// The fixed refusal reason.
+        /// Fixed text.
         reason: &'static str,
     },
-    /// The observations contradict the required witness facts.
+    /// The endpoints contradict each other or the expected chain.
     #[error("{reason}")]
     Mismatch {
-        /// The fixed refusal reason.
+        /// Fixed text.
         reason: &'static str,
     },
-    /// A signing endpoint reports mainnet.
+    /// An endpoint reports mainnet to [`LedgerWitnessCapability::acquire`].
     #[error("mainnet signing is unavailable")]
     MainnetWriteForbidden,
 }
 
-/// Failure from profile-aware two-endpoint ledger witness acquisition.
-///
-/// Preflight refusals preserve typed profile, provider, URL, context, and
-/// build-capability errors; observation refusals retain [`LedgerWitnessError`].
+/// Why [`LedgerWitnessCapability::acquire_for_profile`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileLedgerWitnessError {
-    /// A profile, provider, URL, context, or build-capability preflight check refused.
+    /// The profile, a client URL, a provider, or the build failed a check before any request.
     #[error(transparent)]
     Preflight(WalletError),
-    /// The two-endpoint ledger observation or pair binding refused.
+    /// The two heights could not be read or accepted.
     #[error(transparent)]
     Witness(LedgerWitnessError),
 }
@@ -98,10 +97,16 @@ fn preflight_context(reason: &'static str) -> ProfileLedgerWitnessError {
     )
 }
 
-/// Checks usable endpoint URLs on independent hosts.
+/// Requires two usable endpoint URLs on different hosts and returns the second.
+///
+/// Two URLs on one host would let a single operator answer for both. Different hosts do
+/// not prove different operators, so the user has to choose independent ones. A passphrase
+/// of an unknown network is held to the URL rules of testnet.
 ///
 /// # Errors
-/// Refuses absent, malformed, or colocated endpoints without exposing URLs.
+///
+/// [`LedgerWitnessError::Unavailable`] when a URL is absent, unusable, or on the
+/// host of the other. The text contains no URL.
 pub fn checked_secondary_rpc_url<'a>(
     primary: &str,
     secondary: Option<&'a str>,
@@ -134,19 +139,15 @@ pub fn checked_secondary_rpc_url<'a>(
     Ok(secondary)
 }
 
-/// The most height pairs one witness call reads under its deadline.
+/// How many pairs of heights one call reads at most.
 const MAX_PAIR_ACQUISITIONS: u32 = 3;
 
-/// The fixed reason of a refusal: `LedgerWitnessError::Unavailable` or
-/// `LedgerWitnessError::Mismatch` never echoes endpoint input, which can hold a
-/// credential.
 mod reason {
     pub(super) const SKEW: &str = "the endpoints' latest ledgers differ by more than the tolerance";
     pub(super) const STALE: &str = "the ledger observations are stale";
     pub(super) const DEADLINE_ELAPSED: &str = "the pre-submit deadline elapsed";
 }
 
-/// One endpoint's height, reduced to what the bound keeps of it.
 #[derive(Debug, Clone)]
 struct ObservedLedger {
     ledger: u32,
@@ -164,22 +165,18 @@ impl From<SigningLedgerObservation> for ObservedLedger {
     }
 }
 
-/// Why a pair of observations was not bound.
 #[derive(Debug)]
 enum PairRefusal {
-    /// The heights differ by more than [`MAX_SIGNING_LEDGER_SKEW`]; a later
-    /// pair can agree.
+    /// The heights are too far apart; a later pair can agree.
     Skew {
         primary: ObservedLedger,
         secondary: ObservedLedger,
     },
-    /// A refusal no later pair changes.
+    /// Reading another pair would not help.
     Terminal(LedgerWitnessError),
 }
 
 impl PairRefusal {
-    /// The refusal a caller receives for this pair: the skew mismatch for a
-    /// skewed pair, and the terminal refusal itself otherwise.
     fn into_error(self) -> LedgerWitnessError {
         match self {
             Self::Skew { .. } => mismatch(reason::SKEW),
@@ -188,13 +185,9 @@ impl PairRefusal {
     }
 }
 
-/// What made the acquisition loop discard a pair.
 #[derive(Debug, Clone, Copy)]
 enum Trigger {
-    /// The older observation of an otherwise valid pair passed
-    /// [`MAX_OBSERVATION_AGE`].
     Stale,
-    /// The heights differ by more than [`MAX_SIGNING_LEDGER_SKEW`].
     Skew,
 }
 
@@ -207,8 +200,7 @@ impl Trigger {
     }
 }
 
-/// A pair the acquisition loop discarded, kept for its refusal and for the
-/// event that announces the next pair.
+/// A discarded pair, kept for the final error and for the log of the next attempt.
 struct RejectedPair {
     trigger: Trigger,
     primary: ObservedLedger,
@@ -216,8 +208,6 @@ struct RejectedPair {
 }
 
 impl RejectedPair {
-    /// The refusal the pair receives when no further pair is read: the skew
-    /// refusal for a skewed pair and the stale refusal for a stale one.
     fn into_refusal(self) -> LedgerWitnessError {
         match self.trigger {
             Trigger::Skew => PairRefusal::Skew {
@@ -230,9 +220,12 @@ impl RejectedPair {
     }
 }
 
-/// A pair acquired through checked clients under one deadline.
+/// Two ledger heights that this process read from two checked endpoints.
 ///
-/// Production construction always reads both endpoints. Heights alone carry no authority.
+/// Holding the value proves that the heights came from requests, because no public
+/// constructor accepts bare heights. The value goes stale after
+/// [`MAX_OBSERVATION_AGE`], so a user checks it with
+/// [`LedgerWitnessCapability::ensure_fresh_within`].
 ///
 /// Fields are private and cannot be constructed or projected outside this crate:
 ///
@@ -302,13 +295,19 @@ impl std::fmt::Debug for LedgerWitnessCapability {
 }
 
 impl LedgerWitnessCapability {
-    /// Checks both identities before reading either height, then reads both heights concurrently.
+    /// Reads both heights from two endpoints of a network other than mainnet.
     ///
-    /// Each identity is checked once. A stale or skewed pair permits at most two
-    /// rereads within the same deadline. Each pair carries its own arrival times.
+    /// Both endpoints have to identify the network of `passphrase` before either
+    /// height is read. A stale or skewed pair is read again, at most twice and only
+    /// until `deadline`.
     ///
     /// # Errors
-    /// Refuses unavailable identities, invalid heights, skew, stale answers, or an elapsed deadline.
+    ///
+    /// - [`LedgerWitnessError::MainnetWriteForbidden`] when an endpoint reports mainnet.
+    /// - [`LedgerWitnessError::Unavailable`] when a URL is unusable, an endpoint does
+    ///   not answer or serves another network, or the heights are stale.
+    /// - [`LedgerWitnessError::Mismatch`] when the heights are out of range or too
+    ///   far apart, or the network is unknown.
     pub async fn acquire(
         primary: &StellarRpcClient,
         secondary: &StellarRpcClient,
@@ -336,16 +335,17 @@ impl LedgerWitnessCapability {
         .await
     }
 
-    /// Acquires a fresh two-endpoint ledger pair under `profile`'s protection requirements.
+    /// Reads both heights from the endpoints of `profile`, under its protection rules.
     ///
-    /// Enforces build support for mainnet, exact client-to-profile URL binding,
-    /// protected URL and provider attestation rules before any RPC request, and
-    /// requirements-aware identity probing before either height read begins.
+    /// Each client has to use exactly the URL that the profile stores. A protected
+    /// profile also needs an approved provider for its secondary endpoint. A mainnet
+    /// profile needs a build with mainnet writes. These checks run before any request.
     ///
     /// # Errors
-    /// Returns [`ProfileLedgerWitnessError::Preflight`] for build, context, URL, or provider
-    /// attestation failures, and [`ProfileLedgerWitnessError::Witness`] for missing secondary or
-    /// observation, pair, skew, staleness, or deadline refusals.
+    ///
+    /// - [`ProfileLedgerWitnessError::Preflight`] when one of these checks fails.
+    /// - [`ProfileLedgerWitnessError::Witness`] when no usable secondary endpoint is
+    ///   configured, or when the heights cannot be read or accepted.
     pub async fn acquire_for_profile(
         profile: &Profile,
         primary: &StellarRpcClient,
@@ -512,7 +512,7 @@ impl LedgerWitnessCapability {
         Ok(())
     }
 
-    /// Classifies only skew as a refusal that another pair can change.
+    /// Separates skew, which another pair can change, from every other refusal.
     fn bind_classified(self) -> Result<Self, PairRefusal> {
         self.validate_non_skew().map_err(PairRefusal::Terminal)?;
         if self.upper() - self.lower() > MAX_SIGNING_LEDGER_SKEW {
@@ -524,34 +524,37 @@ impl LedgerWitnessCapability {
         Ok(self)
     }
 
-    /// The lower observed ledger, which bounds closure authority.
+    /// Returns the lower height, which decides whether something has expired.
+    ///
+    /// A height from one endpoint is only a claim. By the lower one, a ledger counts
+    /// as past only when both endpoints say so.
     #[must_use]
     pub fn lower(&self) -> u32 {
         self.primary.ledger().min(self.secondary.ledger())
     }
-    /// The higher observed ledger.
+    /// Returns the higher height.
     #[must_use]
     pub fn upper(&self) -> u32 {
         self.primary.ledger().max(self.secondary.ledger())
     }
-    /// The authenticated canonical chain scope.
     #[must_use]
     pub(crate) fn scope(&self) -> ChainScope {
         self.scope
     }
-    /// The later endpoint arrival on the store clock.
+    /// Returns the later arrival in Unix milliseconds, for comparison with stored times.
     #[must_use]
     pub(crate) fn arrived_at_ms(&self) -> u64 {
         self.primary
             .arrived_at_ms()
             .max(self.secondary.arrived_at_ms())
     }
-    /// The older observation instant, which bounds freshness.
     #[must_use]
     fn oldest_observation(&self) -> Instant {
         self.primary.observed_at().min(self.secondary.observed_at())
     }
-    /// Whether either observation is stale or lies in the monotonic future.
+    /// Whether either height is older than [`MAX_OBSERVATION_AGE`] at `now`.
+    ///
+    /// A height read after `now` counts as stale too.
     #[must_use]
     pub fn is_stale(&self, now: Instant) -> bool {
         [&self.primary, &self.secondary].iter().any(|observation| {
@@ -559,10 +562,11 @@ impl LedgerWitnessCapability {
                 .is_none_or(|age| age > MAX_OBSERVATION_AGE)
         })
     }
-    /// Requires fresh observations within `deadline` at `now`.
+    /// Requires that `now` is before `deadline` and that both heights are fresh.
     ///
     /// # Errors
-    /// Refuses an elapsed `deadline` or stale observations at `now`.
+    ///
+    /// [`LedgerWitnessError::Unavailable`] when either condition fails.
     pub fn ensure_fresh_within(
         &self,
         deadline: Instant,
@@ -576,14 +580,14 @@ impl LedgerWitnessCapability {
         }
         Ok(())
     }
-    /// Requires fresh observations within the acquisition deadline.
-    ///
-    /// # Errors
-    /// Refuses stale observations or an elapsed deadline.
     fn ensure_fresh(&self, now: Instant) -> Result<(), LedgerWitnessError> {
         self.ensure_fresh_within(self.deadline, now)
     }
-    /// Checks exact stored endpoint provenance and local clock ordering.
+    /// Whether these heights may decide about stored records at `now_ms`.
+    ///
+    /// Both clients have to use the endpoint URLs that the profile on disk names, so
+    /// that a caller cannot substitute its own endpoints. An arrival after `now_ms`
+    /// is refused, because the clock then went back.
     #[must_use]
     pub(crate) fn authorizes(
         &self,
@@ -601,15 +605,10 @@ impl LedgerWitnessCapability {
     }
 }
 
-/// Runs `acquire` until it returns a fresh pair, at most
-/// [`MAX_PAIR_ACQUISITIONS`] times, and only while `deadline` has
-/// not passed.
+/// Reads pairs until one is fresh, within the attempt limit and `deadline`.
 ///
-/// A stale or skewed pair permits another acquisition; every other refusal
-/// returns at once. When the count or the deadline stops the loop after a
-/// rejected pair, that pair's own refusal returns: the skew mismatch or the
-/// stale unavailable refusal. The deadline is checked only before an
-/// acquisition starts; a fresh pair that arrives is accepted.
+/// When attempts run out, the last pair's own refusal is returned. `deadline` is
+/// checked before an attempt starts; a fresh pair that arrives later is accepted.
 async fn acquire_fresh_pair<F, Fut>(
     deadline: Instant,
     mut acquire: F,
@@ -660,12 +659,10 @@ where
     ))
 }
 
-/// Milliseconds from `earlier` to `later`, zero when `later` is not after it.
 fn millis_between(earlier: Instant, later: Instant) -> u64 {
     u64::try_from(later.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Reads both heights through the prepared clients and binds their provenance.
 async fn read_pair(
     primary: &PreparedSigningLedgerRead<'_>,
     secondary: &PreparedSigningLedgerRead<'_>,
@@ -707,10 +704,10 @@ fn observation_refusal(error: &WalletError, primary: bool) -> LedgerWitnessError
     }
 }
 
-/// The maximum number of schedules one observation probes.
+/// Limits how many schedules one call asks the endpoints about.
 const MAX_SCHEDULE_PROBES: usize = 8;
 
-/// The authenticated identity of an open schedule selected for observation.
+/// An open timelock schedule from the wallet's own records.
 #[derive(Clone, Debug)]
 pub(crate) struct ScheduleProbe {
     pub(crate) intent_id: String,
@@ -734,6 +731,10 @@ struct ScheduleStateEvidence {
     answers: [StateAnswer; 2],
 }
 
+/// Picks the schedules to probe in this call.
+///
+/// Each call for a scope continues where the previous call of this process stopped. While
+/// the list stays the same, repeated calls therefore reach every schedule.
 pub(crate) fn select_schedule_probes(
     scope: &str,
     mut probes: Vec<ScheduleProbe>,
@@ -757,10 +758,11 @@ pub(crate) fn select_schedule_probes(
     probes
 }
 
-/// Builds the unsigned operation state request used by both witnesses.
+/// Builds the unsigned request that asks a timelock for the state of an operation.
 ///
 /// # Errors
-/// Refuses malformed timelock identities or an unencodable request.
+///
+/// [`LedgerWitnessError::Mismatch`] when `timelock` is not a contract address.
 pub(crate) fn operation_state_envelope(
     timelock: &str,
     operation_id: &[u8; 32],
@@ -838,10 +840,16 @@ async fn read_state(
     })
 }
 
-/// Reads one operation state through the supplied checked endpoint.
+/// Reads the ledger value that a timelock stores for one operation.
+///
+/// The value is the claim of this one endpoint. Its age and height are not checked.
 ///
 /// # Errors
-/// Refuses identity, transport, deadline, or simulation failures.
+///
+/// - [`LedgerWitnessError::MainnetWriteForbidden`] when the endpoint reports mainnet.
+/// - [`LedgerWitnessError::Mismatch`] when `timelock` is not a contract address.
+/// - [`LedgerWitnessError::Unavailable`] when the endpoint serves another network or
+///   gives no usable answer before `deadline`.
 pub async fn read_operation_ledger(
     client: &StellarRpcClient,
     timelock: &str,
@@ -858,9 +866,12 @@ pub async fn read_operation_ledger(
 }
 
 impl LedgerWitnessCapability {
-    /// Acquires both state answers for each selected schedule within remaining freshness.
+    /// Asks both endpoints for the state of up to `MAX_SCHEDULE_PROBES` schedules and adds the
+    /// answers.
     ///
-    /// Failed or nonterminal probes supply no terminal evidence.
+    /// A schedule without two answers gets no evidence, and no error is returned. The same
+    /// holds for a stale witness and an invalid contract address. The requests end when the
+    /// heights of this witness go stale.
     pub(crate) async fn read_operation_states(&self, probes: &[ScheduleProbe]) -> Self {
         let mut capability = self.clone();
         capability.schedule_evidence.clear();
@@ -903,6 +914,15 @@ impl LedgerWitnessCapability {
         capability
     }
 
+    /// Returns the proof that a schedule can no longer execute, or `None`.
+    ///
+    /// `None` means that nothing is proved, so the caller keeps the schedule open.
+    /// Both endpoints have to report the same final state: 0 for an operation that
+    /// is not scheduled, or 1 for one that is done. All heights have to be past
+    /// `expiration`. The answers have to be fresh. The later one must have arrived between
+    /// `admitted` and `now`, in Unix milliseconds.
+    ///
+    /// The proof holds the state, the two ledgers of the answers, and the later arrival.
     pub(crate) fn terminal_for(
         &self,
         id: &str,

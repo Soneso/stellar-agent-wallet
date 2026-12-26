@@ -1,41 +1,7 @@
-//! Safe toolset-package extraction.
+//! Extraction of a toolset package into a staging directory.
 //!
-//! This is the core security surface for install.  The entry-by-entry safe
-//! extraction wrapper implements all seven controls in order:
-//!
-//! 1. **Type check FIRST**: accept only `Regular` and `Directory`; reject
-//!    `Symlink`, `Link` (hardlink), `Char`, `Block`, `Fifo`, `Continuous`,
-//!    GNU-sparse, and unknown types BEFORE reading any path or body.
-//! 2. **Path from raw bytes**: `entry.path_bytes()` (PAX/GNU long-name
-//!    resolved), explicitly UTF-8 decoded; reject non-UTF-8, NUL, control
-//!    bytes, over-long names, or too-many-components.
-//! 3. **Lexical containment**: normalise `.`/`..` in memory; reject absolute,
-//!    any `..` component, root/drive/prefix components, empty, or `.`-only
-//!    paths. NEVER `std::fs::canonicalize` (TOCTOU).
-//! 4. **ASCII-only entry-name gate**: rejects ALL non-ASCII entry names
-//!    (over-reject, the safe direction).  Additionally, a `BTreeSet` of seen
-//!    entry names normalised to ASCII-lowercase is maintained; any collision →
-//!    `ArchiveDuplicateEntry`.
-//! 5. **No-follow writes**: toolsets root and per-package final dir checked via
-//!    `symlink_metadata` (no-follow); staging dir is FRESH via
-//!    `TempDir::new_in(toolsets_root)`; extractor creates ONLY directory
-//!    components it creates itself; files created with `create_new`.
-//! 6. **Size bounds**: gzip decoder OUTPUT wrapped in `LimitedOutput`, which
-//!    refuses the first byte past the total cap → `ArchiveTooLarge`;
-//!    per-entry cap on ACTUAL bytes read; entry-count cap.
-//!    Single-member gzip is enforced by using `flate2::bufread::GzDecoder`
-//!    over a `Cursor<&[u8]>` so the cursor position after first-member decode
-//!    is observable; ANY non-zero byte remaining after the first member
-//!    (trailing zero bytes are tolerated) → `ArchiveTrailingData`.
-//! 7. **Top-level shape**: exactly one top-level DIRECTORY == `package`; a
-//!    top-level regular file or zero entries → `ArchiveBadTopLevel`.
-//!
-//! Every extracted file, and every directory that holds an extracted path, is
-//! synced to disk.
-//!
-//! On full success the caller receives the staging directory, whose package it
-//! moves into place, and the bytes of the package's `TOOLSET.md`.
-//! On ANY error: remove staging (no partial install).
+//! `tar::Archive::unpack` is not used, because it would write links and overwrite
+//! files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read, Write};
@@ -53,9 +19,8 @@ use crate::{
     MAX_TOTAL_DECOMPRESSED, ToolsetInstallError,
 };
 
-/// The output of a gzip decoder, which fails with
-/// [`io::ErrorKind::FileTooLarge`] once it yields more than
-/// [`MAX_TOTAL_DECOMPRESSED`] bytes.
+/// A decoder's output that fails with [`io::ErrorKind::FileTooLarge`] after more
+/// than [`MAX_TOTAL_DECOMPRESSED`] bytes.
 ///
 /// A plain `Read::take` would end the stream there, and the tar reader would
 /// report the cut as a damaged archive.
@@ -77,8 +42,6 @@ impl<R: Read> Read for LimitedOutput<R> {
     }
 }
 
-/// The refusal of a read from a [`LimitedOutput`] that failed: `ArchiveTooLarge`
-/// at the limit, otherwise what `damaged` makes of the error.
 fn archive_read_error(
     error: io::Error,
     damaged: impl FnOnce(io::Error) -> ToolsetInstallError,
@@ -92,34 +55,18 @@ fn archive_read_error(
     }
 }
 
-/// Extracts `package_bytes` (a `.tar.gz` buffer) into `staging_dir` and
-/// returns the bytes written as `<package_name>/TOOLSET.md`, or `None` when the
-/// archive holds no file with this exact name.
+/// Extracts a `.tar.gz` package below `staging_dir`, which the caller removes on
+/// an error.
 ///
-/// The staging directory has been created by the caller inside the toolsets
-/// root and is empty.  On success, the package directory is
-/// `staging_dir/<package_name>`.
-/// On failure, the caller is responsible for removing `staging_dir`.
-///
-/// All seven extraction controls are applied in order for each entry.
-///
-/// # Errors
-///
-/// Returns any [`ToolsetInstallError`] variant for archive violations.
+/// Returns the bytes of `<package_name>/TOOLSET.md`, or `None` when the archive
+/// has no file with exactly this name.
 fn extract_to_staging(
     package_bytes: &[u8],
     package_name: &str,
     staging_dir: &Path,
 ) -> Result<Option<Vec<u8>>, ToolsetInstallError> {
-    // Use `flate2::bufread::GzDecoder` over a `Cursor<&[u8]>`.
-    // `Cursor<&[u8]>` implements `BufRead`, which is required by the
-    // `bufread::` variant.  After decoding the first member, `into_inner()`
-    // on the `bufread::GzDecoder` returns the cursor positioned immediately
-    // after the gzip footer, with no internal BufReader over-read.  This is the
-    // critical property that makes the trailing-data check functional.
-    //
-    // The limit is applied to the GzDecoder OUTPUT so a decompression bomb
-    // trips mid-stream.
+    // The cap applies to the decoder's output, so that a decompression bomb stops
+    // early.
     let cursor = Cursor::new(package_bytes);
     let limited_decoder = LimitedOutput::new(GzDecoder::new(cursor));
 
@@ -129,8 +76,8 @@ fn extract_to_staging(
     let mut entry_count: usize = 0;
     let mut top_level_dir: Option<String> = None;
     let mut toolset_md: Option<Vec<u8>> = None;
-    // Each directory that holds an extracted path, with one such path: the
-    // sync takes the path, and one sync covers all entries of the directory.
+    // Each directory to sync, with one path inside it, because `sync_parent_dir`
+    // takes such a path. One sync covers all entries of the directory.
     let mut held_paths: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
     let entries = archive.entries().map_err(invalid_tar_header)?;
@@ -138,13 +85,11 @@ fn extract_to_staging(
     for entry_result in entries {
         let entry = entry_result.map_err(|e| archive_read_error(e, invalid_tar_header))?;
 
-        // ── Step 1: Type check FIRST ─────────────────────────────────────────
+        // The type is checked before the path and the body: a link could redirect
+        // a later write out of the staging directory.
         let entry_type = entry.header().entry_type();
         match entry_type {
             EntryType::Regular | EntryType::Directory => {}
-            // GNU sparse files are represented as Regular in header type but
-            // have extension headers; the tar crate handles them transparently.
-            // We reject explicitly-typed sparse variants:
             EntryType::GNUSparse | EntryType::Continuous => {
                 return Err(ToolsetInstallError::ArchiveDisallowedEntryType);
             }
@@ -155,14 +100,11 @@ fn extract_to_staging(
             | EntryType::Fifo => {
                 return Err(ToolsetInstallError::ArchiveDisallowedEntryType);
             }
-            // Other / unknown types are rejected.
             _ => return Err(ToolsetInstallError::ArchiveDisallowedEntryType),
         }
 
-        // ── Step 2: Path from raw bytes (PAX/GNU resolved) ───────────────────
         let path_bytes = entry.path_bytes();
 
-        // Validate raw bytes for NUL and control characters BEFORE UTF-8 decode.
         for &b in path_bytes.as_ref() {
             if b.is_ascii_control() {
                 return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
@@ -171,25 +113,22 @@ fn extract_to_staging(
             }
         }
 
-        // Explicitly UTF-8 decode (NOT lossy: a lossy decode could mangle a
-        // `..` sequence after the traversal check).
+        // A lossy decode would check and write a name that the archive does not
+        // contain.
         let path_str = std::str::from_utf8(path_bytes.as_ref()).map_err(|_| {
             ToolsetInstallError::ArchiveEntryNameInvalid {
                 detail: "entry name is not valid UTF-8".to_owned(),
             }
         })?;
 
-        // Length cap on the path string.
         if path_str.len() > MAX_NAME_LEN {
             return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
                 detail: format!("entry name exceeds {MAX_NAME_LEN}-byte length cap"),
             });
         }
 
-        // ── Step 3: Lexical containment ──────────────────────────────────────
         let components = lexical_normalise_and_check(path_str)?;
 
-        // Component count cap.
         let component_count = components.len();
         if component_count > MAX_NAME_COMPONENTS {
             return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
@@ -197,14 +136,10 @@ fn extract_to_staging(
             });
         }
 
-        // The top-level component; `lexical_normalise_and_check` never returns
-        // an empty list.
         let top_component = &components[0];
 
-        // Validate / track the top-level directory.
         match &top_level_dir {
             None => {
-                // First entry's top-level component.
                 if top_component != package_name {
                     return Err(bad_top_level());
                 }
@@ -219,8 +154,8 @@ fn extract_to_staging(
 
         let normalised: PathBuf = components.iter().collect();
 
-        // ── Step 4: ASCII-only gate + case-collision check ───────────────────
-        // Rejects ALL non-ASCII entry names (over-reject; safe direction).
+        // File systems differ in how they fold and normalize Unicode names. ASCII
+        // names leave only case folding, which the next check covers.
         let normalised_str = components.join("/");
 
         if !normalised_str.is_ascii() {
@@ -229,26 +164,21 @@ fn extract_to_staging(
             });
         }
 
-        // Collision detection on the ASCII-lowercased key.
+        // On a case-insensitive file system, two such entries would be one file.
         let collision_key = normalised_str.to_ascii_lowercase();
         if !seen_names.insert(collision_key) {
             return Err(ToolsetInstallError::ArchiveDuplicateEntry);
         }
 
-        // ── Step 6 (size bounds): entry count cap ────────────────────────────
         entry_count += 1;
         if entry_count > MAX_ENTRIES {
             return Err(ToolsetInstallError::ArchiveTooManyEntries { cap: MAX_ENTRIES });
         }
 
-        // ── Step 7 (top-level shape): no regular file at the top level ───────
         if component_count == 1 && entry_type == EntryType::Regular {
             return Err(bad_top_level());
         }
 
-        // ── Step 5: No-follow writes ──────────────────────────────────────────
-        // `create_dir_all` follows a link, but none can be on the way: the
-        // staging directory is new, and step 1 refuses every link entry.
         let dest_path = staging_dir.join(&normalised);
 
         match entry_type {
@@ -256,13 +186,11 @@ fn extract_to_staging(
                 std::fs::create_dir_all(&dest_path).map_err(ToolsetInstallError::from_io)?;
             }
             EntryType::Regular => {
-                // Ensure the parent exists.
                 if let Some(parent) = dest_path.parent() {
                     std::fs::create_dir_all(parent).map_err(ToolsetInstallError::from_io)?;
                 }
 
-                // ── Step 6 (size bounds): per-entry size cap ─────────────────
-                // Read up to MAX_ENTRY_BYTES + 1 to detect over-size entries.
+                // The limit counts the bytes read, not the size in the header.
                 let mut entry_buf = Vec::with_capacity(INITIAL_READ_BUF_BYTES);
                 let bytes_read = entry
                     .take((MAX_ENTRY_BYTES as u64) + 1)
@@ -275,7 +203,7 @@ fn extract_to_staging(
                     });
                 }
 
-                // Create-new: refuse to overwrite existing files.
+                // `create_new` never writes through an existing file or link.
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -285,7 +213,7 @@ fn extract_to_staging(
                     .map_err(ToolsetInstallError::from_io)?;
                 sync_file(&file, &dest_path).map_err(ToolsetInstallError::from_io)?;
 
-                // The top-level component is the package name (checked above).
+                // The first component is the package name, as checked above.
                 if matches!(components.as_slice(), [_, name] if name == TOOLSET_MD_FILE_NAME) {
                     toolset_md = Some(entry_buf);
                 }
@@ -303,31 +231,12 @@ fn extract_to_staging(
         }
     }
 
-    // ── Step 7 (top-level shape): zero entries ───────────────────────────────
     if top_level_dir.is_none() {
         return Err(ToolsetInstallError::ArchiveBadTopLevel {
             detail: "archive is empty (zero entries)".to_owned(),
         });
     }
 
-    // ── Trailing-data check (single-member enforcement) ───────────────────────
-    // After the tar archive is fully consumed via the `limited_decoder`, we need
-    // to verify that no bytes remain in the gzip stream after the first member.
-    //
-    // We accomplish this with a SECOND, independent decode pass using
-    // `flate2::bufread::GzDecoder` over a fresh `Cursor<&[u8]>`.  The
-    // `bufread::` variant exposes `into_inner()` which returns the `Cursor`
-    // at its EXACT position after the gzip footer, with no internal BufReader
-    // over-read (unlike `read::GzDecoder` which wraps an internal
-    // `crate::bufreader::BufReader<R>` and can pre-fill 8 KiB, making
-    // `into_inner()` return an empty slice regardless of trailing bytes).
-    //
-    // After decoding, the cursor remainder (minus any trailing zero bytes,
-    // which are tolerated) must be empty.  Any non-zero byte
-    // → `ArchiveTrailingData`.
-    //
-    // The limit applies again: this pass also decodes the data after the
-    // archive's end, which the tar reader never reads.
     check_no_trailing_gzip_data(package_bytes)?;
 
     for path in held_paths.values() {
@@ -336,36 +245,28 @@ fn extract_to_staging(
     Ok(toolset_md)
 }
 
-/// Extracts `package_bytes` into a fresh staging directory inside
-/// `toolsets_root` (same FS, so the caller can move the package by rename) and
-/// returns it with the bytes of the package's `TOOLSET.md`.  The package is its
-/// `<package_name>` subdirectory.
+/// Extracts a package into a new staging directory inside `toolsets_root`.
 ///
-/// The bytes come from `package_bytes`, not from the written file, which
-/// another program can change.
+/// The package directory is `<staging>/<package_name>`. The caller renames it
+/// into place, which works because both are on one file system. Dropping the
+/// [`TempDir`] tries to remove what was not renamed, also after an error here. A
+/// failed removal is not reported.
 ///
-/// On any failure the staging directory is removed.
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `toolsets_root` is a symlink.
-/// - [`ToolsetInstallError::ToolsetFormat`]: the package holds no `TOOLSET.md`
-///   with this exact spelling.
-/// - Any [`ToolsetInstallError`] from extraction or filesystem operations.
+/// The returned bytes are the package's `TOOLSET.md`. They come from the package
+/// and not from the written file, which another program can change. A package
+/// without a file of exactly this name is refused. Otherwise the result would
+/// depend on whether the file system ignores case.
 pub(crate) fn extract_to_new_staging(
     package_bytes: &[u8],
     package_name: &str,
     toolsets_root: &Path,
 ) -> Result<(TempDir, Vec<u8>), ToolsetInstallError> {
-    // Verify toolsets_root leaf is not a symlink (no-follow discipline).
-    // Ancestors may be symlinks (legitimate operator setup like ~/Library/...);
-    // only the leaf is checked.
+    // Only the last path component is checked. An operator may keep the toolsets
+    // directory below a symlinked parent.
     check_not_symlink_leaf(toolsets_root)?;
 
-    // Create staging dir INSIDE toolsets_root for same-FS atomic rename.
     let staging = TempDir::new_in(toolsets_root).map_err(ToolsetInstallError::from_io)?;
 
-    // Dropping `staging` on a failure removes it (no partial install).
     let toolset_md =
         extract_to_staging(package_bytes, package_name, staging.path())?.ok_or_else(|| {
             ToolsetFormatError::Io {
@@ -378,25 +279,20 @@ pub(crate) fn extract_to_new_staging(
     Ok((staging, toolset_md))
 }
 
-/// Checks that `path` is not a symlink (no-follow, leaf-only).
+/// Refuses a `path` whose last component is a symlink.
 ///
-/// `symlink_metadata` follows a link when the path ends with `/` or `/.`, as in
-/// a directory name that a shell completed.  The check therefore drops trailing
-/// separators and `.` components.
+/// `symlink_metadata` follows a link when the path ends with `/` or `/.`, so these
+/// endings are dropped first. A missing `path` passes.
 ///
-/// Returns `ToolsetsRootInvalid` (not `PinRecordMalformed`) because this
-/// check fires at install time on the toolsets root directory, not on a
-/// stored pin record.  A missing `path` passes; one that cannot be examined
-/// is an `Io` error, because it could be a symlink.
-///
-/// A caller that installs runs this check before [`crate::lock_toolsets`],
-/// which would create its lock file in the target of a linked root. The install
-/// repeats it under the lock.
+/// Run this check before [`crate::lock_toolsets`], which would create its lock file
+/// in the target of a linked toolsets directory. The install repeats the check
+/// under the lock.
 ///
 /// # Errors
 ///
 /// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `path` is a symlink.
-/// - [`ToolsetInstallError::Io`]: `path` cannot be examined.
+/// - [`ToolsetInstallError::Io`]: `path` cannot be examined, so it could be a
+///   symlink.
 pub fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
     let leaf: PathBuf = path.components().collect();
     match std::fs::symlink_metadata(leaf) {
@@ -412,16 +308,13 @@ pub fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
     }
 }
 
-/// The refusal of a header the tar reader cannot parse.
-///
-/// The reader's own error quotes the header bytes, so it stays out.
+/// The reader's own error quotes header bytes, so it is dropped.
 fn invalid_tar_header(_: io::Error) -> ToolsetInstallError {
     ToolsetInstallError::Io {
         detail: "archive entry header must be a valid tar header".to_owned(),
     }
 }
 
-/// The refusal of an archive whose top level is not the package directory.
 fn bad_top_level() -> ToolsetInstallError {
     ToolsetInstallError::ArchiveBadTopLevel {
         detail: "the archive must contain exactly one top-level directory named after the package"
@@ -429,13 +322,10 @@ fn bad_top_level() -> ToolsetInstallError {
     }
 }
 
-/// Normalises a path string lexically into its non-empty list of components,
-/// rejecting traversal attempts.
+/// Splits an entry name into its components, without `.` components.
 ///
-/// - Drops `.` components (a leading `./` prefix included).
-/// - Rejects: absolute paths, any `..` component, root/drive/prefix
-///   components, empty, or `.`-only paths.
-/// - NEVER calls `std::fs::canonicalize` (TOCTOU).
+/// The check is purely lexical. `std::fs::canonicalize` would follow links and
+/// depend on files that can change before the write.
 fn lexical_normalise_and_check(path_str: &str) -> Result<Vec<String>, ToolsetInstallError> {
     if path_str.is_empty() {
         return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
@@ -447,8 +337,6 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<Vec<String>, ToolsetIns
 
     for component in Path::new(path_str).components() {
         match component {
-            // `path_str` is valid UTF-8, so the conversion is exact, and
-            // `Path::components` never yields an empty `Normal` component.
             Component::Normal(s) => components.push(s.to_string_lossy().into_owned()),
             Component::CurDir => {}
             Component::ParentDir => {
@@ -469,55 +357,28 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<Vec<String>, ToolsetIns
     Ok(components)
 }
 
-/// Verifies that `data` contains exactly one gzip member with no trailing
-/// data after the first member's footer.
+/// Refuses data after the first gzip member, except zero padding.
 ///
-/// ## Why `bufread::GzDecoder` + `Cursor`
+/// Extraction reads only the first member. Other tools may read more, so a
+/// reviewer could see other content than the wallet installs.
 ///
-/// `flate2::read::GzDecoder` wraps an internal `crate::bufreader::BufReader<R>`
-/// which pre-fills up to 8 KiB on the first `fill_buf()` call.  After
-/// `into_inner()` the over-read bytes are silently discarded, so the returned
-/// `&[u8]` slice is empty even when trailing bytes remain, making multi-member
-/// detection impossible via the `read::` variant.
+/// The tar reader stops at the end of the archive. This pass also decodes what
+/// follows it in the first member, so the output cap applies here too.
 ///
-/// `flate2::bufread::GzDecoder<BufRead>` has no such pre-fill: `into_inner()`
-/// returns the underlying `BufRead` positioned exactly at the byte immediately
-/// following the gzip CRC+size footer of the first member.  Wrapping
-/// `package_bytes` in a `std::io::Cursor<&[u8]>` gives us a `BufRead` whose
-/// byte-accurate position is observable after decode.
-///
-/// ## What is rejected
-///
-/// After the first member, the cursor remainder (minus trailing zero bytes,
-/// which are tolerated) must be empty.  ANY remaining non-zero byte, whether
-/// it starts with the gzip magic `1f 8b` (multi-member) or is arbitrary
-/// garbage, triggers `ArchiveTrailingData`.
-///
-/// ## Decompression-bomb guard
-///
-/// The decode pass is capped at `MAX_TOTAL_DECOMPRESSED`, so data after the
-/// archive that exceeds it is `ArchiveTooLarge` rather than trailing data.
+/// `flate2::read::GzDecoder` would hide such data: it buffers input ahead and
+/// drops the buffer. The `bufread` decoder leaves the cursor right after the
+/// footer.
 fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
-    // Create a fresh Cursor so this check is independent of the main decode
-    // pass and does not re-use any shared reader state.
     let cursor = Cursor::new(data);
 
-    // `bufread::GzDecoder` stops at the end of the FIRST gzip member.
-    // `into_inner()` returns the cursor at the position immediately after
-    // the gzip footer, with no over-read and no internal buffer to drain.
     let mut decoder = GzDecoder::new(cursor);
 
-    // Consume decompressed output up to the bomb limit (discard; we only
-    // care about the cursor position afterwards).
     io::copy(&mut LimitedOutput::new(&mut decoder), &mut io::sink())
         .map_err(|e| archive_read_error(e, ToolsetInstallError::from_io))?;
 
-    // Retrieve the cursor positioned exactly after the first member's footer.
     let cursor_after = decoder.into_inner();
     let remaining = &cursor_after.get_ref()[cursor_after.position() as usize..];
 
-    // Trailing zero bytes after the gzip member are tolerated: strip them
-    // from the right to find the last non-zero byte.
     let remaining_non_zero = remaining
         .iter()
         .rposition(|&b| b != 0)

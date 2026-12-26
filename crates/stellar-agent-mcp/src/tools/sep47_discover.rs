@@ -1,14 +1,5 @@
-//! `stellar_sep47_discover` MCP tool: SEP-47 Contract Interface Discovery.
-//!
-//! Returns the list of SEPs a contract claims to implement by reading the
-//! SEP-46 `Contract Meta` `sep` entries from every `contractmetav0` custom
-//! section of the WASM.
-//!
-//! # SEP-47 reference
-//!
-//! `sep-0047.md`, "Contract Interface Discovery".  The `sep` meta entry value
-//! is a comma-separated list of SEP identifiers with leading zeros stripped
-//! (e.g. `"41,40"`).
+//! `stellar_sep47_discover` MCP tool: lists the SEPs a contract claims to
+//! implement (SEP-47).
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -23,17 +14,7 @@ use stellar_agent_sep48::discover_claimed_seps;
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep47_discover` MCP tool.
-///
-/// # Schema
-///
-/// - `contract_id`: C-strkey of the contract to inspect.
-/// - `chain_id`: CAIP-2 chain identifier; it must match the profile, which
-///   names the RPC endpoint.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep47DiscoverArgs {
@@ -44,41 +25,16 @@ pub struct Sep47DiscoverArgs {
     pub chain_id: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `{ "supported_seps": [...] }`, the list of SEPs the contract claims
-/// to implement per the SEP-47 `Contract Meta` `sep` entry.
+/// Router of the `stellar_sep47_discover` tool.
 ///
-/// # Tool annotations
+/// The list is the contract's own claim from the `sep` entries of its metadata.
+/// Nothing verifies it, so no caller may rely on it as proof of an interface.
+/// A contract without the entry answers an empty list. A Stellar Asset Contract
+/// has no Wasm and answers an error.
 ///
-/// - `readOnlyHint = true`: fetches WASM; does NOT sign or submit.
-/// - `destructiveHint = false`: safe to call without user confirmation.
-///
-/// # SEP-47 reference
-///
-/// `sep-0047.md`, "Contract Interface Discovery".
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `contract_id` is not a valid C-strkey.
-/// - The RPC credential of the profile is missing, unreadable or unusable.
-/// - The RPC endpoint refuses the credential or is unreachable.
-/// - The WASM cannot be fetched.
-///
-/// Returns `{ "supported_seps": [] }` (not an error) when no
-/// `contractmetav0` section of the contract holds a `sep` meta entry.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
-///   "chain_id": "stellar:testnet"
-/// }
-/// ```
+/// An RPC credential that is missing, unusable or refused by the endpoint keeps
+/// its own code, because only the owner can correct it. Other failed reads
+/// answer `sep47.discovery_failed`.
 #[mcp_tool_router]
 #[tool_router(router = sep47_discover_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -100,9 +56,8 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep47DiscoverArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Validate chain_id via dispatch_gate.
         let args_value = json!({ "chain_id": args.chain_id });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep47_discover", &args_value, &args.chain_id)
             .await
@@ -156,18 +111,8 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_sep47_discover` by value, bypassing the rmcp transport.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_sep47_discover`].
+    /// Runs `stellar_sep47_discover` for the dispatch of `stellar_toolset_invoke`.
     pub(super) async fn invoke_stellar_sep47_discover(
         &self,
         args: Sep47DiscoverArgs,

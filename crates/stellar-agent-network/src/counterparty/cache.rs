@@ -1,19 +1,4 @@
-//! HMAC-protected per-profile counterparty cache with single-writer flock.
-//!
-//! # What this module does
-//!
-//! Provides [`StellarTomlResolver`], the production implementation of
-//! [`CounterpartyResolver`].  It combines:
-//!
-//! - **HTTPS fetch** via `fetch::fetch_stellar_toml`.
-//! - **SEP-1 parsing** via `parser::parse_minimal_sep1`.
-//! - **HMAC-SHA-256 cache integrity** using the keyring entry the profile's
-//!   `counterparty_cache_key_id` names.
-//! - **Single-writer flock** via `lock::CacheLock`.
-//! - **Atomic cache writes** via `tempfile::NamedTempFile` + `persist()`
-//!   (temp-file-then-rename pattern, POSIX-atomic on the same filesystem).
-//! - **Lazy creation** of a missing HMAC key on the first write attempt after
-//!   fetch and parse succeed. A later cache-write failure leaves the key stored.
+//! The authenticated cache of fetched `stellar.toml` files, one directory per profile.
 //!
 //! # Cache file format (v2)
 //!
@@ -27,7 +12,7 @@
 //! || [TOML body bytes]
 //! ```
 //!
-//! The HMAC is computed over a context-labeled concatenation:
+//! The tag is an HMAC over a label and the same fields:
 //! ```text
 //! HMAC input =
 //!   b"stellar-agent-counterparty/v2/stellar-toml-body\x00"
@@ -38,42 +23,15 @@
 //!   || toml_body_bytes
 //! ```
 //!
-//! Embedding `fetched_at` in the HMAC-protected header prevents a TTL-replay
-//! attack where an attacker with cache-file write access extends observed
-//! freshness by changing the file `mtime` via `touch -m`.
-//! Incompatible files are skipped during listing and remain on disk.
-//! See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty)
-//! for refresh and recovery.
+//! The label keeps a tag made for another purpose from verifying here. The fetch time
+//! is authenticated, and the file times are ignored. Otherwise someone who can write
+//! the file could keep an old entry alive with `touch -m`.
 //!
-//! The HMAC key (raw bytes, base64-encoded at rest) lives at the keyring entry
-//! the profile's `counterparty_cache_key_id` names. The resolver receives that
-//! reference at construction, and every key read and the lazy-mint use it.
-//! See [profile key coordinates](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/profiles.md#migrate-first)
-//! for configuration.
+//! The file name is the home domain with dots replaced by underscores. It only locates
+//! the file; the domain itself comes from the authenticated header.
 //!
-//! The **filename** is the home domain with dots replaced by underscores, so
-//! each valid domain has its own file. It only locates the file on disk; the
-//! canonical home domain is recovered from the length-prefixed field inside the
-//! HMAC-protected header. Listing and the stale-if-error fallback refuse an
-//! entry stored under another domain's filename.
-//!
-//! # Threat model boundary
-//!
-//! The HMAC defends against **post-fetch local cache tampering**: an attacker
-//! with file-write access to the cache directory but without access to the
-//! platform keyring cannot forge a valid HMAC tag.  The context label
-//! `b"stellar-agent-counterparty/v2/stellar-toml-body\x00"` prevents a tag
-//! computed under a different label from verifying under this one.  Embedding
-//! `fetched_at` in the HMAC input means `touch -m` does not alter the
-//! HMAC-bound timestamp. The resolver ignores `mtime` entirely.
-//! First-fetch TOFU, TLS interception, and CT-pinning are out of scope for
-//! this module.
-//!
-//! # Cache reads
-//!
-//! Reads validate the header and compare HMAC tags in constant time.
-//! Listing skips expired entries and fetch times more than five minutes ahead
-//! of the host clock. The stale-if-error fallback applies the same clock rule.
+//! The tag stops a person who can write to the cache directory but cannot read the
+//! keyring. It does not show that the first fetch was genuine.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -96,74 +54,44 @@ use crate::keyring::{
     random_secret_32, read_keyring_string, rotate_keyring_secret_32, write_secret_32,
 };
 
-/// Default TTL for cached `stellar.toml` entries (1 hour).
+/// How long a fetched `stellar.toml` counts.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 
-/// HMAC-SHA-256 type alias.
 type HmacSha256 = Hmac<Sha256>;
 
-/// Length of the HMAC-SHA-256 tag in bytes.
 const HMAC_TAG_LEN: usize = 32;
 
-/// Length of the generated HMAC key in bytes (256 bits).
 const HMAC_KEY_LEN: usize = 32;
 
-/// Domain-separation label for the [cache format](crate::counterparty::cache#cache-file-format-v2).
 const HMAC_CONTEXT_LABEL: &[u8] = b"stellar-agent-counterparty/v2/stellar-toml-body\x00";
 
-/// Lock file name within the cache directory.
 const LOCK_FILE_NAME: &str = ".lock";
 
-/// Mode of the cache directory on Unix: only the owner lists, reads or writes it.
+/// Requested Unix mode for owner-only access.
 #[cfg(unix)]
 const CACHE_DIR_MODE: u32 = 0o700;
 
-/// Cache file extension.
 const CACHE_FILE_EXT: &str = ".toml.cache";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Production [`CounterpartyResolver`] with HTTPS fetch, HMAC-protected cache,
-/// single-writer flock, and atomic write-temp+rename.
+/// Fetches `stellar.toml` files and keeps them in an authenticated cache.
 ///
-/// Construct via [`StellarTomlResolver::new`]. The resolver is `Send + Sync`.
-///
-/// # Cache directory layout
-///
-/// ```text
-/// <cache_dir>/
-///   .lock                          ← per-profile advisory flock file
-///   circle_com.toml.cache          ← cache entry
-///   my-bank_com.toml.cache
-///   ...
-/// ```
-///
-/// Entries use the [module's cache format](crate::counterparty::cache#cache-file-format-v2).
-///
-/// # Thread safety
-///
-/// Concurrent refreshes and key rotations sharing `cache_dir` compete for the
-/// advisory lock. Contention returns [`CounterpartyError::WriterLocked`]
-/// immediately.
+/// Refreshes and key rotations that share a cache directory exclude each other with a
+/// lock file in it. One that finds the lock held fails at once with
+/// [`CounterpartyError::WriterLocked`].
 pub struct StellarTomlResolver {
-    /// Profile name that log events carry.
+    /// The profile that log events name.
     profile_name: String,
-    /// Profile reference shared with the rotation command.
     key_ref: KeyringEntryRef,
-    /// Owner coordinates whose public key the cache key must not equal.
+    /// Owner-key coordinates whose keys the cache key must not equal.
     owner: OwnerKeyContext,
-    /// Filesystem directory where cache files are stored.
     cache_dir: PathBuf,
     /// Async HTTP client used only by the test-only base-URL fetch path; the
     /// production fetch builds its own per-request pinned client internally.
     #[cfg(any(test, feature = "test-helpers"))]
     http_client: reqwest::Client,
-    /// Validity window passed to `cache_expires_at` for resolver bindings.
     ttl: Duration,
-    /// Allow HMAC-verified fallback on transient fetch failures within one TTL
-    /// past expiry. Disabled by default so callers explicitly opt in.
+    /// Lets a cached entry stand in for a fetch that failed with a transient error. Off in
+    /// production.
     stale_if_error: bool,
     /// Optional base URL override for integration tests.
     ///
@@ -188,38 +116,20 @@ impl std::fmt::Debug for StellarTomlResolver {
 }
 
 impl StellarTomlResolver {
-    /// Creates a new resolver for the given profile.
+    /// Creates a resolver that keeps its entries in `cache_dir` for `ttl`.
     ///
-    /// `owner` names every place of the profile's owner public key, which
-    /// [`OwnerKeyContext::for_profile`] collects.
-    /// Stores `cache_dir` and the caller's `ttl` without validating the directory.
-    /// Refresh needs an existing writable directory to acquire its lock and write.
-    /// Listing is empty without the directory; an existing one must be enumerable.
-    /// Under `test` or `test-helpers`, construction also builds a test HTTP client.
+    /// `key_ref` and `cache_dir` have to be those of the profile, because a key rotation
+    /// locks that directory and replaces that key. `owner` names the places of the
+    /// profile's owner public key; [`OwnerKeyContext::for_profile`] collects them.
+    ///
+    /// The directory is not created or checked. Until it exists, a refresh of a valid domain
+    /// fails, and a listing with an accepted `key_ref` is empty. The caller registers the
+    /// keyring store of the process first.
     ///
     /// # Errors
     ///
-    /// Under `test` or `test-helpers`, returns [`CounterpartyError::FetchFailed`]
-    /// if the test HTTP client cannot be constructed.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    /// use stellar_agent_network::counterparty::cache::StellarTomlResolver;
-    ///
-    /// use stellar_agent_core::profile::owner_key::OwnerKeyContext;
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    /// let key = KeyringEntryRef::default_counterparty_key("default");
-    /// let owner = OwnerKeyContext::for_profile_name("default");
-    /// let resolver = StellarTomlResolver::new(
-    ///     "default", key, owner, "/tmp/cache", Duration::from_secs(3600))
-    ///     .expect("resolver construction must succeed");
-    /// ```
+    /// None in a production build. With `test` or `test-helpers`,
+    /// [`CounterpartyError::FetchFailed`] when the test HTTP client cannot be built.
     pub fn new(
         profile_name: impl Into<String>,
         key_ref: KeyringEntryRef,
@@ -347,30 +257,12 @@ impl StellarTomlResolver {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyResolver implementation
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[async_trait::async_trait]
 impl CounterpartyResolver for StellarTomlResolver {
-    /// Forces a re-fetch of `https://<home_domain>/.well-known/stellar.toml`.
-    ///
-    /// Acquires the per-profile flock, fetches, parses, writes the HMAC-
-    /// protected cache file via atomic temp+rename, and returns the binding.
-    ///
-    /// # Errors
-    ///
-    /// See [`CounterpartyError`] for the variant table.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
     async fn refresh(&self, home_domain: &str) -> Result<StellarTomlBinding, CounterpartyError> {
-        // Reject invalid domains and key places before acquiring a filesystem lock.
         crate::counterparty::fetch::validate_home_domain(home_domain)?;
         refuse_reserved_cache_key(&self.key_ref)?;
 
-        // Acquire the single-writer flock.
         let lock_path = self.cache_dir.join(LOCK_FILE_NAME);
         let _lock = CacheLock::acquire(&lock_path)?;
 
@@ -380,7 +272,6 @@ impl CounterpartyResolver for StellarTomlResolver {
             "counterparty cache refresh started"
         );
 
-        // Fetch the stellar.toml body.
         // In test/test-helpers builds, `test_base_url` may override the base
         // URL so that the fetch targets a wiremock HTTP server instead of the
         // real HTTPS endpoint.
@@ -415,13 +306,11 @@ impl CounterpartyResolver for StellarTomlResolver {
             Err(err) => return Err(err),
         };
 
-        // Validate the body before loading or creating a cache key.
+        // A body that does not parse must not cause a new key to be stored.
         let sep1 = parse_minimal_sep1(&body)?;
 
-        // Load (or mint) the HMAC key.
         let hmac_key = load_or_mint_hmac_key(&self.profile_name, &self.key_ref, &self.owner)?;
 
-        // Authenticate the fetch time so file metadata cannot extend freshness.
         let fetched_at = SystemTime::now();
         let fetched_at_unix_s = fetched_at
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -463,21 +352,6 @@ impl CounterpartyResolver for StellarTomlResolver {
         })
     }
 
-    /// Returns only live cached bindings for this profile.
-    ///
-    /// Reads the cache directory, validates each file's HMAC, and returns
-    /// verified bindings whose expiry is in the future. The listing logs
-    /// an HMAC mismatch at warn and skips the file.
-    /// See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty)
-    /// for recovery.
-    ///
-    /// # Errors
-    ///
-    /// The [trait method](CounterpartyResolver::list_cached) names them.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError> {
         refuse_reserved_cache_key(&self.key_ref)?;
         if matches!(self.cache_dir.try_exists(), Ok(false)) {
@@ -493,7 +367,7 @@ impl CounterpartyResolver for StellarTomlResolver {
         })
         .await
         .map_err(CounterpartyError::Internal)?;
-        // A missing or unavailable key leaves no verifiable listing.
+        // Without the key no entry can be verified, so none is listed.
         let hmac_key = match loaded {
             Ok(Some(key)) => key,
             Ok(None) | Err(CounterpartyError::KeyringUnavailable { .. }) => return Ok(Vec::new()),
@@ -510,7 +384,6 @@ impl CounterpartyResolver for StellarTomlResolver {
             let entry = entry.map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
             let path = entry.path();
 
-            // Only process files matching the *.toml.cache extension.
             let file_name = match path.file_name().and_then(|n| n.to_str()) {
                 Some(n) => n.to_owned(),
                 None => continue,
@@ -519,10 +392,9 @@ impl CounterpartyResolver for StellarTomlResolver {
                 continue;
             }
 
-            // The authenticated header identifies the domain.
             match read_and_verify_cache(&path, hmac_key.as_ref()) {
                 Ok((home_domain, body, fetched_at)) => {
-                    // Refresh and evict never touch an entry under another filename.
+                    // A valid entry copied to another name would escape a later refresh.
                     if path != cache_file_path(&self.cache_dir, &home_domain) {
                         tracing::debug!(
                             file = %file_name,
@@ -545,7 +417,7 @@ impl CounterpartyResolver for StellarTomlResolver {
                         );
                         continue;
                     };
-                    // A valid tag does not establish that the body passes SEP-1 validation.
+                    // A verified file proves its origin, not that this version accepts it.
                     let accounts = match parse_minimal_sep1(&body) {
                         Ok(sep1) => sep1.accounts,
                         Err(err) => {
@@ -566,10 +438,8 @@ impl CounterpartyResolver for StellarTomlResolver {
                     });
                 }
                 Err(CounterpartyError::HmacMismatch) => {
-                    // HMAC mismatch is operator-relevant (key rotation, on-disk
-                    // tamper, or key corruption). Warn so it appears
-                    // under the default operator log filter.  Redact to filename-
-                    // only to avoid leaking the cache-dir layout.
+                    // Warn, because a changed file or a rotated key needs attention. The log
+                    // lines here name only the file, to keep the directory layout private.
                     tracing::warn!(
                         file = %path.file_name().unwrap_or_default().to_string_lossy(),
                         "counterparty cache HMAC mismatch — skipping (rotated key or tampered file)"
@@ -577,8 +447,6 @@ impl CounterpartyResolver for StellarTomlResolver {
                     continue;
                 }
                 Err(CounterpartyError::CacheInvalid { .. }) => {
-                    // Log invalid entries at debug; redact to filename-only to
-                    // avoid leaking the cache-dir layout.
                     tracing::debug!(
                         file = %path.file_name().unwrap_or_default().to_string_lossy(),
                         "counterparty cache file invalid — skipping"
@@ -586,7 +454,6 @@ impl CounterpartyResolver for StellarTomlResolver {
                     continue;
                 }
                 Err(other) => {
-                    // Redact to filename-only to avoid leaking the cache-dir layout.
                     tracing::debug!(
                         file = %path.file_name().unwrap_or_default().to_string_lossy(),
                         err = %other,
@@ -602,6 +469,10 @@ impl CounterpartyResolver for StellarTomlResolver {
 }
 
 impl StellarTomlResolver {
+    /// Returns the entry that may stand in for a failed fetch, or `None`.
+    ///
+    /// `None` keeps the fetch error. It covers an absent or unverifiable entry, one
+    /// whose time does not allow it, and an absent or unavailable key.
     fn read_stale_binding(
         &self,
         home_domain: &str,
@@ -643,10 +514,6 @@ impl StellarTomlResolver {
         }))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test-only fetch helper (base-URL override for wiremock)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Fetches `stellar.toml` from a custom base URL (test/test-helpers only).
 ///
@@ -717,21 +584,16 @@ async fn fetch_with_base_url(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HMAC key management
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The profile field that names the place of the cache key.
 pub const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key_id";
 
-/// Refuses a cache-key place that belongs to a policy pin, the owner key or the
-/// installation. Opens no keyring.
+/// Refuses a key coordinate that is reserved for another use. No keyring is opened.
 ///
 /// # Errors
 ///
 /// - [`CounterpartyError::PolicyPinCoordinate`] for a policy pin.
-/// - [`CounterpartyError::KeyMatchesOwnerPublicKey`] for the owner namespace.
-/// - [`CounterpartyError::InstallationKeyCoordinate`] for the reserved service.
+/// - [`CounterpartyError::KeyMatchesOwnerPublicKey`] for the namespace of owner keys.
+/// - [`CounterpartyError::InstallationKeyCoordinate`] for the service of the installation.
 pub fn refuse_reserved_cache_key(key_ref: &KeyringEntryRef) -> Result<(), CounterpartyError> {
     owner_key::refuse_reserved_key_coordinate(key_ref, COUNTERPARTY_KEY_FIELD).map_err(|error| {
         match error {
@@ -749,19 +611,16 @@ pub fn refuse_reserved_cache_key(key_ref: &KeyringEntryRef) -> Result<(), Counte
     })
 }
 
-/// Reports a failed key-store operation. The text of `error` is the classified
-/// one, so it carries no raw text of the store.
+/// `error` is already classified, so its text holds no raw text of the key store.
 fn keyring_unavailable(error: &WalletError) -> CounterpartyError {
     CounterpartyError::KeyringUnavailable {
         detail: error.to_string(),
     }
 }
 
-/// Loads the HMAC key at the profile's counterparty reference, or `None` when
-/// the entry does not exist.
+/// Loads the cache key, or `None` when the entry does not exist.
 ///
-/// The caller refuses a reserved place first. A key equal to an owner public
-/// key of `owner` refuses.
+/// The caller refuses a reserved coordinate first.
 fn load_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
@@ -778,8 +637,10 @@ fn load_hmac_key(
     Ok(Some(key))
 }
 
-/// Refuses a loaded cache key equal to an owner public key of `owner`. An
-/// owner entry that cannot be read refuses as an unavailable keyring.
+/// Refuses a loaded cache key that equals an owner public key of `owner`.
+///
+/// An absent or malformed owner entry holds no key to compare and is skipped. A failed
+/// read of the key store refuses, because the comparison then proves nothing.
 fn refuse_owner_public_key(
     profile_name: &str,
     key: &[u8],
@@ -800,8 +661,11 @@ fn refuse_owner_public_key(
     })
 }
 
-/// Loads the HMAC key, or stores and returns a fresh one when the entry does
-/// not exist.
+/// Loads the cache key, or creates and stores one when the entry does not exist.
+///
+/// The caller holds the cache lock, so no other refresh or key rotation stores a key
+/// meanwhile. It also refuses a reserved coordinate first, so no key is written there. A
+/// created key stays stored when the refresh fails later.
 fn load_or_mint_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
@@ -819,15 +683,14 @@ fn load_or_mint_hmac_key(
     Ok(key)
 }
 
-/// Creates the cache directory and its parents, and restricts the directory to
-/// its owner on Unix.
+/// Creates the cache directory and its parents, and restricts it to its owner on Unix.
 ///
-/// A failed mode change goes to `log_harden_error` and does not stop the
-/// caller: the HMAC tags protect the files whatever the mode.
+/// A failed mode change goes to `log_harden_error`, and the call still succeeds: the tag
+/// of a cache file detects changed content whatever the mode.
 ///
 /// # Errors
 ///
-/// The [`std::io::Error`] of a directory that cannot be created.
+/// The [`std::io::Error`] when the directory cannot be created.
 pub fn create_cache_dir(
     cache_dir: &Path,
     log_harden_error: fn(&std::io::Error),
@@ -847,29 +710,31 @@ pub fn create_cache_dir(
     Ok(())
 }
 
-/// Why [`rotate_cache_key`] kept the stored key.
+/// Why [`rotate_cache_key`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CacheKeyRotationError {
     /// The cache directory or its lock refused.
     #[error(transparent)]
     Cache(#[from] CounterpartyError),
-    /// The key store refused the new key.
+    /// The coordinate is reserved, or the key store refused the new key.
     #[error(transparent)]
     Key(#[from] WalletError),
 }
 
 /// Replaces the cache key at `key_ref` while no refresh of `cache_dir` runs.
 ///
-/// A reserved place refuses before the directory, the lock and the keyring.
-/// Creates the directory when it is missing, because the lock file lives in it.
-/// The lock keeps a refresh from storing an entry under the replaced key.
+/// The lock keeps a refresh from storing an entry under the replaced key. The directory is
+/// created when it is missing, because the lock file lies in it. Entries sealed under the
+/// old key no longer verify.
 ///
 /// # Errors
 ///
-/// - [`CacheKeyRotationError::Cache`] with [`CounterpartyError::WriterLocked`]
-///   during a refresh or another rotation, or [`CounterpartyError::Io`] when the
-///   directory or the lock file cannot be used.
-/// - [`CacheKeyRotationError::Key`] for a refused place or a failed key write.
+/// The stored key is unchanged, except that a failed write can leave either key.
+///
+/// - [`CacheKeyRotationError::Cache`] with [`CounterpartyError::WriterLocked`] when a
+///   refresh or another rotation holds the lock, or the lock file is not empty. With
+///   [`CounterpartyError::Io`] when the directory or the lock file cannot be used.
+/// - [`CacheKeyRotationError::Key`] for a reserved coordinate or a failed write.
 pub fn rotate_cache_key(
     cache_dir: &Path,
     key_ref: &KeyringEntryRef,
@@ -885,8 +750,7 @@ pub fn rotate_cache_key(
     Ok(())
 }
 
-/// Decodes the stored HMAC key, in URL-safe base64 without padding or in
-/// standard base64.
+/// Accepts URL-safe base64 without padding and standard base64.
 fn base64_decode_key(
     encoded: &str,
 ) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
@@ -909,13 +773,6 @@ fn base64_decode_key(
     Ok(key)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HMAC computation (context-separated, v2 format)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the tag defined by the [cache format](crate::counterparty::cache#cache-file-format-v2).
-///
-/// Returns `CacheInvalid` for an invalid HMAC key length or unrepresentable field length.
 fn compute_hmac_v2(
     key: &[u8],
     home_domain: &str,
@@ -951,10 +808,7 @@ fn compute_hmac_v2(
     Ok(tag)
 }
 
-/// Verifies a stored HMAC tag using constant-time compare.
-///
-/// Returns `HmacMismatch` on mismatch and propagates tag-computation errors.
-/// Uses the [cache format](crate::counterparty::cache#cache-file-format-v2).
+/// Compares the tag in constant time.
 fn verify_hmac_v2(
     key: &[u8],
     home_domain: &str,
@@ -970,10 +824,6 @@ fn verify_hmac_v2(
     }
 }
 
-/// Converts an in-memory UNIX-second timestamp to the v2 cache wire type.
-///
-/// Saturates seconds above `i64::MAX` before HMAC computation and serialization.
-/// This guards against unrepresentable timestamps from clocks or test fixtures.
 fn fetched_at_unix_s_to_i64(fetched_at_unix_s: u64) -> i64 {
     i64::try_from(fetched_at_unix_s).unwrap_or_else(|_| {
         tracing::warn!(
@@ -984,45 +834,28 @@ fn fetched_at_unix_s_to_i64(fetched_at_unix_s: u64) -> i64 {
     })
 }
 
-/// Converts the v2 cache wire timestamp back to an in-memory `u64`.
-///
-/// Negative values on disk are clamped to `0` (the UNIX epoch).
-/// The HMAC still authenticates the exact signed
-/// wire value; this function only controls the `SystemTime` projection after
-/// verification succeeds.
+/// Reads a negative time as the epoch.
 fn fetched_at_i64_to_unix_s(fetched_at_unix_s: i64) -> u64 {
     u64::try_from(fetched_at_unix_s.max(0)).unwrap_or(0)
 }
 
-/// How far a recorded fetch time may lie ahead of the host clock before reads reject the entry.
+/// How far a fetch time may lie ahead of the clock before the entry is refused.
+///
+/// It limits how long an entry lives on after the clock is set back.
 const FUTURE_FETCH_TOLERANCE: Duration = Duration::from_secs(300);
 
-/// Portable far-future instant (`9999-12-31T23:59:59Z`) stored in
-/// [`StellarTomlBinding::expires_at`] when `fetched_at + ttl` overflows `SystemTime`.
+/// `9999-12-31T23:59:59Z`, shown when the expiry passes the time range.
 const BINDING_EXPIRES_AT_FALLBACK: Duration = Duration::from_secs(253_402_300_799);
 
-/// Returns true when `fetched_at` lies more than `FUTURE_FETCH_TOLERANCE` after `now`.
-///
-/// The tolerance limits how far a backward clock correction can extend a cache
-/// entry's life.
 fn fetched_in_future(fetched_at: SystemTime, now: SystemTime) -> bool {
     cache_expires_at(now, FUTURE_FETCH_TOLERANCE).is_some_and(|limit| fetched_at > limit)
 }
 
-/// Returns true when the entry is expired at `now`.
-///
-/// An entry is expired when `expires_at` is `Some(t)` with `t <= now` (equality
-/// counts as expired), or when `fetched_at` lies more than
-/// `FUTURE_FETCH_TOLERANCE` after `now`. `None` means the entry never expires.
 fn is_expired(fetched_at: SystemTime, expires_at: Option<SystemTime>, now: SystemTime) -> bool {
     expires_at.is_some_and(|exp| exp <= now) || fetched_in_future(fetched_at, now)
 }
 
-/// Returns true when the stale-if-error fallback may return the entry at `now`.
-///
-/// The fallback is permitted while `now` lies at or before one `ttl` past
-/// `expires_at` (the deadline itself is permitted; `None` means no expiry), and
-/// only when `fetched_at` lies no more than `FUTURE_FETCH_TOLERANCE` after `now`.
+/// Whether an entry may stand in for a failed fetch: until one `ttl` past its expiry.
 fn stale_fallback_permitted(
     fetched_at: SystemTime,
     expires_at: Option<SystemTime>,
@@ -1035,16 +868,12 @@ fn stale_fallback_permitted(
         && !fetched_in_future(fetched_at, now)
 }
 
-/// Computes a cache entry's expiry instant as `fetched_at + ttl`.
-///
-/// Returns `None` when addition overflows `SystemTime`, meaning the entry never
-/// expires.
+/// Returns `None` when the sum passes the time range. The cache then never lets the entry
+/// expire.
 fn cache_expires_at(fetched_at: SystemTime, ttl: Duration) -> Option<SystemTime> {
     fetched_at.checked_add(ttl)
 }
 
-/// Projects an optional expiry instant into a [`SystemTime`] for
-/// [`StellarTomlBinding::expires_at`] without panicking on any platform.
 fn binding_expires_at(fetched_at: SystemTime, expires_at: Option<SystemTime>) -> SystemTime {
     expires_at.unwrap_or_else(|| {
         SystemTime::UNIX_EPOCH
@@ -1054,8 +883,6 @@ fn binding_expires_at(fetched_at: SystemTime, expires_at: Option<SystemTime>) ->
     })
 }
 
-/// Converts a non-negative UNIX timestamp into a [`SystemTime`], returning
-/// `CacheInvalid` when it exceeds the platform's `SystemTime` range.
 fn fetched_at_from_unix_s(fetched_at_unix_s: u64) -> Result<SystemTime, CounterpartyError> {
     SystemTime::UNIX_EPOCH
         .checked_add(Duration::from_secs(fetched_at_unix_s))
@@ -1064,39 +891,24 @@ fn fetched_at_from_unix_s(fetched_at_unix_s: u64) -> Result<SystemTime, Counterp
         })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Cache file naming
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the cache file path for a given home domain.
+/// Returns the cache file of a home domain.
 ///
-/// Replaces dots with underscores and appends `.toml.cache`.
-/// Valid home domains contain no underscore, so distinct domains, such as
-/// `my-bank.com` and `my.bank.com`, have distinct paths.
+/// A valid home domain contains no underscore, so two valid domains never share a file.
 pub fn cache_file_path(cache_dir: &Path, home_domain: &str) -> PathBuf {
     let sanitised = home_domain.replace('.', "_");
     cache_dir.join(format!("{sanitised}{CACHE_FILE_EXT}"))
 }
 
-/// Minimum header size for the [cache format](crate::counterparty::cache#cache-file-format-v2), with a one-byte domain.
+/// The shortest header, with a domain of one byte.
 const CACHE_HEADER_MIN_LEN: usize = HMAC_TAG_LEN + 2 + 1 + 8 + 4;
 
-/// Maximum header size for the [cache format](crate::counterparty::cache#cache-file-format-v2), with the longest valid domain.
+/// The longest header, with the longest valid domain.
 const CACHE_HEADER_MAX_LEN: usize =
     HMAC_TAG_LEN + 2 + stellar_agent_core::counterparty::MAX_HOME_DOMAIN_BYTES + 8 + 4;
 
-/// Maximum cache file size the reader accepts: the longest header and a body
-/// of [`MAX_BODY_BYTES`](crate::counterparty::fetch::MAX_BODY_BYTES).
 const CACHE_FILE_MAX_LEN: usize = CACHE_HEADER_MAX_LEN + crate::counterparty::fetch::MAX_BODY_BYTES;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Cache I/O
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Writes the [cache format](crate::counterparty::cache#cache-file-format-v2) to `dest_path` through a temporary file in `cache_dir`.
-///
-/// Replacement is atomic on the same POSIX filesystem.
-/// Returns `Io` for filesystem failures or `CacheInvalid` for unrepresentable field lengths.
+/// Replaces a cache file through a temporary file, so a reader never sees half of it.
 fn write_cache_atomic(
     cache_dir: &Path,
     dest_path: &Path,
@@ -1107,8 +919,7 @@ fn write_cache_atomic(
 ) -> Result<(), CounterpartyError> {
     use std::io::Write as _;
 
-    // Create the temp file in the same directory as the destination so the
-    // rename is on the same filesystem (POSIX rename is atomic same-device).
+    // A rename is atomic only within one file system, so the temporary file goes here.
     let mut tmp = tempfile::NamedTempFile::new_in(cache_dir)
         .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
 
@@ -1124,7 +935,6 @@ fn write_cache_atomic(
     tmp.write_all(hd_bytes)
         .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
 
-    //
     let fetched_at_unix_s_i64 = fetched_at_unix_s_to_i64(fetched_at_unix_s);
     tmp.write_all(&fetched_at_unix_s_i64.to_be_bytes())
         .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
@@ -1139,7 +949,6 @@ fn write_cache_atomic(
     tmp.flush()
         .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
 
-    // Set file permissions to 0o600 on Unix before persisting.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1148,7 +957,6 @@ fn write_cache_atomic(
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
     }
 
-    // Atomic rename: replaces dest_path if it exists.
     tmp.persist(dest_path).map_err(|e| CounterpartyError::Io {
         kind: e.error.kind(),
     })?;
@@ -1156,13 +964,10 @@ fn write_cache_atomic(
     Ok(())
 }
 
-/// Reads the [cache format](crate::counterparty::cache#cache-file-format-v2) and returns authenticated domain, body bytes and fetch time.
+/// Reads a cache file and returns its domain, body, and fetch time once the tag verifies.
 ///
-/// Returns `Io` for read errors, `CacheInvalid` for files over
-/// `CACHE_FILE_MAX_LEN` bytes, malformed or truncated headers, invalid
-/// domains, bodies over `MAX_BODY_BYTES` or truncated bodies, and
-/// `HmacMismatch` for failed authentication.
-/// Trailing bytes after the declared body are ignored within the file size limit.
+/// The caller compares the domain with the file name. Bytes after the declared body are
+/// ignored, up to the size limit of the file.
 fn read_and_verify_cache(
     path: &Path,
     hmac_key: &[u8],
@@ -1195,8 +1000,6 @@ fn read_and_verify_cache(
     }
     let (hd_bytes, rest) = rest.split_at(hd_len);
 
-    // Validate home_domain bytes with the same strict RFC 1035 LDH gate used
-    // at fetch time and at on-chain projection.
     let home_domain_str =
         std::str::from_utf8(hd_bytes).map_err(|_| CounterpartyError::CacheInvalid {
             detail: "cached home_domain is not valid UTF-8".to_owned(),
@@ -1213,9 +1016,6 @@ fn read_and_verify_cache(
             detail: "cache file truncated at fetched_at field".to_owned(),
         });
     }
-    // SAFETY: we checked rest.len() >= 8 above; the slice-to-array conversion
-    // is infallible.  Using a map_err avoids expect_used while preserving the
-    // invariant comment.
     let fetched_at_bytes: [u8; 8] =
         rest[..8]
             .try_into()
@@ -1230,7 +1030,6 @@ fn read_and_verify_cache(
             detail: "cache file truncated at body length field".to_owned(),
         });
     }
-    // SAFETY: we checked rest.len() >= 4 above.
     let body_len_bytes: [u8; 4] =
         rest[..4]
             .try_into()
@@ -1263,12 +1062,9 @@ fn read_and_verify_cache(
     Ok((home_domain, body.to_vec(), fetched_at))
 }
 
-/// Reads at most one byte past `CACHE_FILE_MAX_LEN`, so an oversized file is
-/// refused without reading the rest of it. File metadata is not consulted, as
-/// the file can grow after it is opened.
+/// Reads a cache file up to its size limit.
 ///
-/// Returns `Io` for read errors and `CacheInvalid` for more than
-/// `CACHE_FILE_MAX_LEN` bytes.
+/// The size in the file metadata is not used, because the file can grow after that check.
 fn read_cache_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, CounterpartyError> {
     use std::io::Read as _;
 
@@ -1335,10 +1131,6 @@ pub fn read_cache_entry(
 
     Ok(Some((parsed, binding)))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

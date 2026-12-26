@@ -1,31 +1,24 @@
 //! Stellar RPC access, account queries, transaction assembly, signing, and
 //! submission for the Stellar agent wallet.
 //!
-//! Uses `stellar-rpc-client` for JSON-RPC transport, and `stellar-baselib` and
-//! `stellar_xdr` for classic-operation XDR.
-//!
 //! # API catalog
 //!
-//! - [`StellarRpcClient`] provides typed RPC access; [`AccountView`],
-//!   [`fetch_account`], and [`read_balances`] provide account and balance queries.
-//! - [`ClassicOpBuilder`] and [`builder::Asset`] support transaction assembly;
-//!   [`sep29`] checks whether a destination requires a memo.
-//! - The [`Signer`] implementations are [`SoftwareSigningKey`],
-//!   [`HardwareSigningKey`] for Ledger devices, and [`KeyringSignHandle`] for
-//!   keyring-backed signing. [`SigningKey`] aliases [`SoftwareSigningKey`].
-//! - [`fund_with_friendbot`] funds accounts through Friendbot.
+//! - [`StellarRpcClient`] sends the RPC requests; [`NetworkContext`] and
+//!   [`CheckedWriteContext`] build it for a profile's endpoints.
+//! - [`fetch_account`] and [`read_balances`] read accounts and balances.
+//! - [`cross_check`] compares what the primary endpoint reported with an oracle.
+//! - [`ClassicOpBuilder`] assembles classic transactions; [`sep29`] checks
+//!   whether a destination requires a memo.
+//! - [`Signer`] is implemented by [`SoftwareSigningKey`], [`HardwareSigningKey`]
+//!   for Ledger devices, and [`KeyringSignHandle`] for keyring keys.
 //! - [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`],
-//!   and [`submit_authorized_transaction_and_wait`] submit transactions and
-//!   wait for confirmation.
-//! - [`idempotent_submit::submit_transaction_idempotent`] provides
-//!   receipt-backed idempotent submission.
+//!   and [`submit_authorized_transaction_and_wait`] submit and wait for
+//!   confirmation; [`submit_transaction_idempotent`] also keeps a receipt.
+//! - [`fund_with_friendbot`] funds accounts on test networks.
 //!
-//! # Responsibility boundaries
-//!
-//! - Policy evaluation belongs to `stellar-agent-core`.
-//! - Account queries and transaction submission use Stellar RPC.
-//! - Smart-account signing orchestration and auth-entry assembly belong to
-//!   `stellar-agent-smart-account`; this crate supplies signer primitives.
+//! Policy evaluation belongs to `stellar-agent-core`. Smart-account signing and
+//! the assembly of its authorization entries belong to
+//! `stellar-agent-smart-account`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

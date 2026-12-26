@@ -1,36 +1,8 @@
-//! SEP-1 `stellar.toml` HTTPS fetch primitive.
+//! Fetches `stellar.toml` files, and checks DNS answers for direct connections.
 //!
-//! # What this module does
-//!
-//! Provides [`fetch_stellar_toml`], a single-shot HTTPS fetch of
-//! `https://<home_domain>/.well-known/stellar.toml`.  The function:
-//!
-//! - Validates the home domain (canonical lowercase LDH, length ≤ 255)
-//!   **before** opening any network connection.
-//! - Uses HTTPS only; plain `http://` is never attempted.
-//! - Limits the DNS lookup to 10 seconds and the HTTP request to 5 seconds.
-//! - Enforces a 64 KiB body size cap.
-//! - Rejects redirects (`redirect::Policy::none()`).
-//! - Rejects non-200 status codes.
-//! - Rejects responses with a non-`text/*` content-type.
-//! - Resolves the host DNS name **before** connecting and rejects any resolved
-//!   address that [`is_private_or_reserved`] refuses
-//!   (SSRF egress hardening).  The connection is then pinned to the vetted
-//!   address set via `resolve_to_addrs` so that the connect phase uses exactly
-//!   the checked addresses (DNS-rebinding defence).
-//!
-//! # Lowercase LDH home_domain enforcement
-//!
-//! SEP-1 specifies that `home_domain` is a DNS hostname.  The wallet accepts
-//! `1..=255` bytes of lowercase RFC 1035 LDH syntax (`a-z`, `0-9`, `-`, `.`),
-//! rejects empty or >63-byte labels, and rejects Unicode, uppercase,
-//! underscores and URL meta-characters before any I/O.
-//! Every label must start and end with a letter or digit.
-//!
-//! # Body cap
-//!
-//! [`MAX_BODY_BYTES`] bounds memory used to buffer the response body.
-//! A body exactly at the limit is accepted; a larger body is refused.
+//! A server chooses its own DNS answers, so a name can point into the user's network.
+//! [`build_checked_client`] stops that on direct connections, for this fetch and for other
+//! protocol crates.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -41,29 +13,18 @@ use crate::counterparty::CounterpartyError;
 use crate::counterparty::validation::is_valid_ldh_home_domain;
 use crate::http_body::read_capped_response;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum allowed `stellar.toml` body size in bytes.
+/// The largest accepted `stellar.toml`, in bytes.
 ///
-/// This local memory bound applies to network buffering and parser input.
-///
-/// Shared with the parser and public in every build.
+/// It bounds the memory for a download, a cache file, and the parser.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
-/// Combined connect-plus-read timeout for the `stellar.toml` fetch.
+/// Limits the whole request, from the start of the connection to the end of the body.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Time limit for the DNS lookup before a request.
+/// Limits the DNS lookup, because a server can delay its own name server without end.
 ///
-/// A server can delay the answer of its name server without end. The limit
-/// equals the connect timeout of the anchor and SEP-10 clients.
+/// It equals the connect timeout of the anchor and SEP-10 clients.
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SSRF egress filtering
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns `true` for an address that does not belong to a public host.
 ///
@@ -95,11 +56,10 @@ const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// - 2001::/23, IETF protocol assignments (RFC 2928)
 /// - 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637), documentation
 ///
-/// # Panics
-///
-/// Never panics.
+/// The classification has to stay complete: an address missing here opens the user's
+/// own network to a server's DNS answer.
 pub fn is_private_or_reserved(addr: IpAddr) -> bool {
-    /// The IPv4 rule, for an IPv4 address and for one inside an IPv6 address.
+    /// Also applies to an IPv4 address inside an IPv6 address.
     fn v4_blocked(v4: Ipv4Addr) -> bool {
         let octets = v4.octets();
         v4.is_loopback()
@@ -142,9 +102,9 @@ pub fn is_private_or_reserved(addr: IpAddr) -> bool {
     }
 }
 
-/// Returns `true` for an address the wallet refuses to connect to.
+/// Whether the wallet refuses to connect to `addr`.
 ///
-/// Builds with `test` or `test-loopback` connect to loopback, where their mock servers listen.
+/// Builds with `test` or `test-loopback` reach loopback, where their mock servers listen.
 fn is_blocked_egress(addr: IpAddr) -> bool {
     #[cfg(any(test, feature = "test-loopback"))]
     if addr.to_canonical().is_loopback() {
@@ -188,28 +148,27 @@ pub type Lookup = fn(&str) -> std::io::Result<Vec<SocketAddr>>;
 ///
 /// # Errors
 ///
-/// Returns the error of the resolver when it knows no such host or cannot answer.
+/// The error of the resolver when it knows no such host or cannot answer.
 pub fn system_lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
     use std::net::ToSocketAddrs;
     (host, 0).to_socket_addrs().map(Iterator::collect)
 }
 
-/// Builds the client for a request to `host` from the settings in `builder`.
+/// Builds a client for requests to `host` whose direct connections reach only checked
+/// addresses.
 ///
-/// Runs `lookup` for `host`, refuses the entire answer when one address is
-/// private or reserved, and pins the client to the checked addresses. A server
-/// chooses its own DNS answers; the pin keeps a second answer from replacing a
-/// checked address between the check and the connection.
+/// One private or reserved address refuses the whole DNS answer. The client is pinned
+/// to the checked addresses, so a second answer cannot replace them before the
+/// connection.
 ///
-/// The check covers `host` alone, so a client serves requests to this host
-/// only. The name of a proxy goes to the default resolver of `reqwest`, because
-/// the user chooses the proxy, which often has a private address. The lookup of
-/// `host` also runs when a proxy carries the request. A proxy looks up the name
-/// of the server itself, so the pin does not reach that connection.
+/// Only `host` is checked, so the caller sends no request to another host and turns
+/// redirects off in `builder`. The timeouts of `builder` do not cover the lookup, which
+/// has its own limit of 10 seconds. A lookup past the limit keeps its thread until
+/// `lookup` returns.
 ///
-/// The timeouts of `builder` start with the request, so the lookup has its own
-/// limit of 10 seconds. After the limit the lookup keeps its thread until
-/// `lookup` returns, because a blocking call cannot be cancelled.
+/// The name of a proxy is not checked: the user chooses the proxy, which often has a
+/// private address. A proxy looks up the server's name itself, so neither the check nor
+/// the pin covers the address that it connects to.
 ///
 /// # Errors
 ///
@@ -242,8 +201,7 @@ pub async fn build_checked_client(
         .map_err(EgressLookupError::ClientBuild)
 }
 
-/// Returns true for a 5xx, 408 or 429 status, which permits the bounded
-/// stale-cache fallback.
+/// Whether a status (5xx, 408, or 429) can pass by itself.
 pub(super) fn transient_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || matches!(
@@ -252,11 +210,11 @@ pub(super) fn transient_status(status: reqwest::StatusCode) -> bool {
         )
 }
 
-/// Returns true for a timeout or a connect error, which permits the bounded
-/// stale-cache fallback.
+/// Whether a request error can pass by itself.
 ///
-/// A TLS handshake failure reports as a connect error and counts as transient;
-/// the grace bound of one TTL past expiry limits that exposure.
+/// A failed TLS handshake counts as a connect error. With `stale_if_error`, which is off in
+/// production, an attacker who breaks the connection can therefore bring back an expired
+/// cache entry, but only until one lifetime past its expiry.
 pub(super) fn transient_send_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect()
 }
@@ -298,25 +256,13 @@ pub fn build_bounded_https_client(
         })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Home-domain validation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Validates a counterparty home domain.
+/// Requires a home domain in lowercase ASCII, before it becomes part of a URL.
 ///
-/// Performs no I/O. Accepts 1 to 255 bytes of lowercase ASCII LDH syntax
-/// (`a-z`, `0-9`, `-`, `.`), with labels of 1 to 63 bytes.
-/// Every label must start and end with a letter or digit.
+/// [`is_valid_ldh_home_domain`] defines the accepted form.
 ///
 /// # Errors
 ///
-/// Returns [`CounterpartyError::HomeDomainInvalid`] with a detail string on
-/// any validation failure.  The detail describes the violation without echoing
-/// the full domain value.
-///
-/// # Panics
-///
-/// Never panics.
+/// [`CounterpartyError::HomeDomainInvalid`], whose text does not repeat the domain.
 pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> {
     if !is_valid_ldh_home_domain(home_domain) {
         return Err(CounterpartyError::HomeDomainInvalid {
@@ -330,63 +276,24 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// fetch_stellar_toml
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches the `stellar.toml` body for the given home domain over HTTPS.
+/// Fetches the `stellar.toml` of a home domain over HTTPS.
 ///
-/// Constructs the URL `https://<home_domain>/.well-known/stellar.toml`,
-/// validates the domain, resolves DNS with egress filtering, and performs a
-/// single HTTPS GET with a pinned-address client.
-///
-/// ## Egress filtering (SSRF hardening)
-///
-/// Before opening a connection, the function:
-///
-/// 1. Resolves `home_domain` to its IP addresses via the OS resolver.
-/// 2. Rejects the request if [`is_private_or_reserved`] refuses **any** resolved
-///    address.  Fail-closed: one bad address blocks the entire resolution.
-/// 3. Pins the vetted addresses into the reqwest client via `resolve_to_addrs`,
-///    so the actual TCP connect uses exactly the checked set (DNS rebinding
-///    defence).
-///
-/// The body is read through [`crate::http_body::read_capped_response`]
-/// with the limit [`MAX_BODY_BYTES`]; a body that would pass it is refused
-/// with a non-transient [`CounterpartyError::FetchFailed`] before more than
-/// the limit is buffered.
+/// A direct connection goes only to addresses that [`build_checked_client`] accepted; a
+/// proxy is outside that check. A chunk that would pass [`MAX_BODY_BYTES`] is refused
+/// before it is buffered. The body is returned as sent;
+/// [`parse_minimal_sep1`](crate::counterparty::parse_minimal_sep1) checks it.
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::HomeDomainInvalid`]: domain fails validation
-///   (non-ASCII, control characters, too long, contains scheme/path).
-///   Returned **before** any I/O.
-/// - [`CounterpartyError::FetchFailed`]: DNS resolution failure or timeout, any
-///   resolved address is in a private/reserved range (SSRF egress block),
-///   network error, timeout, non-200 HTTP status, redirect, non-`text/*`
-///   content-type, an oversized body, or invalid body UTF-8. The detail does
-///   NOT include the raw IP address or domain.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::counterparty::fetch::fetch_stellar_toml;
-///
-/// # async fn example() -> Result<(), stellar_agent_network::counterparty::CounterpartyError> {
-/// let body = fetch_stellar_toml("example.com").await?;
-/// # Ok(()) }
-/// ```
-///
-/// The function builds and owns a per-request DNS-rebinding-pinned HTTPS client
-/// internally; callers do not supply one.
+/// - [`CounterpartyError::HomeDomainInvalid`] for an invalid domain, before any request.
+/// - [`CounterpartyError::FetchFailed`] when the lookup or the request fails, an address
+///   is private or reserved, the status is not 200, the content type is not `text/*`,
+///   or the body is not UTF-8 or exceeds [`MAX_BODY_BYTES`]. A redirect is refused too.
 pub async fn fetch_stellar_toml(home_domain: &str) -> Result<String, CounterpartyError> {
-    // Validate domain BEFORE any network I/O.
     validate_home_domain(home_domain)?;
 
+    // A redirect would leave the checked host. Decompression stays off so that a small
+    // compressed answer cannot expand far beyond the body limit.
     let settings = reqwest::Client::builder()
         .https_only(true)
         .timeout(FETCH_TIMEOUT)
@@ -446,12 +353,7 @@ pub async fn fetch_url_with_client(
     fetch_validated_body(client, url).await
 }
 
-/// Sends one GET for `url` with `client` and validates the response.
-///
-/// Refuses a redirect, a status other than 200, a content type outside
-/// `text/*`, a body over [`MAX_BODY_BYTES`], and a body that is not UTF-8.
-/// The request runs under the client's timeout. Each refusal carries the
-/// `transient` classification of the bounded stale-cache fallback.
+/// Sends one GET request and accepts only a small UTF-8 text answer with status 200.
 async fn fetch_validated_body(
     client: &reqwest::Client,
     url: &str,
@@ -475,7 +377,6 @@ async fn fetch_validated_body(
         }
     })?;
 
-    // Reject any HTTP redirect response.
     let status = response.status();
     if status.is_redirection() {
         return Err(CounterpartyError::FetchFailed {
@@ -487,7 +388,6 @@ async fn fetch_validated_body(
         });
     }
 
-    // Reject non-200 status.
     if status != reqwest::StatusCode::OK {
         return Err(CounterpartyError::FetchFailed {
             transient: transient_status(status),
@@ -495,7 +395,6 @@ async fn fetch_validated_body(
         });
     }
 
-    // Validate content-type: must be text/*.
     let content_type_ok = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -510,8 +409,6 @@ async fn fetch_validated_body(
         });
     }
 
-    // Read through the capped reader; a chunk that would pass `MAX_BODY_BYTES`
-    // is refused before it is buffered.
     let body_bytes = read_capped_response(MAX_BODY_BYTES, response)
         .await
         .map_err(|e| match e {
@@ -552,10 +449,6 @@ async fn fetch_validated_body(
 pub fn build_fetch_client() -> Result<reqwest::Client, CounterpartyError> {
     build_bounded_https_client(FETCH_TIMEOUT)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

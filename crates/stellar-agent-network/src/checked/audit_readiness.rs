@@ -1,26 +1,15 @@
-//! The audit readiness: proof that a profile's keyed audit writer, opened
-//! with the profile's keyring-held tip anchor, was verified and drained, and
-//! that the anchor covers its tip.
+//! The proof that a protected profile's audit log is complete and cannot be cut
+//! back unnoticed.
 //!
-//! [`audit_readiness`] is the only producer. It reads the profile's
-//! [`ProtectionRequirements`], refuses a profile with standard protections,
-//! refuses a protected profile on a headless keyring backend through
-//! [`require_platform_keyring`], then loads the profile's audit key and
-//! anchor store through [`crate::keyring::keyed_audit_access`]. It then
-//! acquires the writer and its verified facts from the process registry under
-//! the profile's own name, and locks the writer to check its keyring-backed
-//! anchor store, path, and coverage.
-//! Provenance belongs to the writer itself.
-//! Replacing the writer in the shared handle cannot preserve that provenance.
+//! The log's last entry is anchored in the platform keyring.
+//! [`audit_readiness`] is the only producer of the proof. The proof keeps the
+//! audit writer alive, so its file lock lasts as long as any authorization
+//! built on it.
 //!
-//! The proof owns a strong handle to the writer, so the writer's sidecar lock
-//! lasts as long as any authority built on the proof. Its facts describe the
-//! active file at the moment of verification: an audit rotation resets the
-//! entry count and changes the active file, so an authorization that recorded
-//! the facts before a rotation does not match the log after it and is minted
-//! again.
+//! The facts describe the active file. A rotation starts a new file, so an
+//! authorization minted before it no longer matches and must be minted again.
 //!
-//! The proof's fields are private:
+//! The fields are private:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::checked::audit_readiness::AuditReadiness;
@@ -77,45 +66,39 @@ use super::types::AuditFacts;
 use crate::keyring::{KeyringBackend, KeyringTipAnchorStore, active_keyring_backend};
 use crate::submission_record::AuditWriterHandle;
 
-/// Proof that the profile's keyring-anchored audit writer was verified and
-/// its anchor covers its tip.
+/// Proof that the profile's audit writer was verified and that its keyring
+/// anchor covers the last entry.
 ///
-/// See the module documentation for the producer and what the proof holds.
-/// The `profile` field cannot be projected outside this crate.
+/// No field can be read outside this crate:
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::checked::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.profile; }
 /// ```
 ///
-/// The `facts` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::checked::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.facts; }
 /// ```
 ///
-/// The `verified_at_ms` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::checked::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.verified_at_ms; }
 /// ```
 ///
-/// The `writer` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::checked::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.writer; }
 /// ```
 ///
-/// The `expected` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::checked::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.expected; }
 /// ```
-///
 pub struct AuditReadiness {
     profile: String,
     facts: VerifiedTipFacts,
@@ -135,44 +118,44 @@ impl std::fmt::Debug for AuditReadiness {
 }
 
 impl AuditReadiness {
-    /// The profile whose writer was verified: the registry key the writer is
-    /// cached under.
     #[must_use]
     pub(in crate::checked) fn profile(&self) -> &str {
         &self.profile
     }
 
-    /// When the verification ran, in Unix milliseconds on the mainnet clock.
+    /// When the verification ran, in Unix milliseconds of the authorization
+    /// clock.
     #[must_use]
     pub fn verified_at_ms(&self) -> u64 {
         self.verified_at_ms
     }
 
-    /// The digest of the active log path.
     #[must_use]
     pub(in crate::checked) fn log_path_digest(&self) -> [u8; 32] {
         self.facts.log_path_sha256
     }
 
-    /// The anchored entry count of the active file at verification.
     #[must_use]
     pub(in crate::checked) fn anchored_count(&self) -> u64 {
         self.facts.entry_count
     }
 
-    /// The hash the active segment's first entry links to.
     #[must_use]
     pub(in crate::checked) fn segment(&self) -> [u8; 32] {
         self.facts.segment_start_hash
     }
 
-    /// Rechecks the writer's provenance, path, verified tip, anchor coverage,
-    /// and entry tags in force.
+    /// Verifies the writer again and returns its current facts.
+    ///
+    /// Another task can replace the writer behind the shared handle. The anchor
+    /// store and the path are therefore compared again.
     ///
     /// # Errors
-    /// Refuses a poisoned writer lock and changed provenance or path with
-    /// `AuditProvenance`, and an unverifiable or uncovered tip, or a log
-    /// without entry tags in force, with `AuditNotAnchored`.
+    ///
+    /// - `AuditProvenance` for a poisoned lock, another anchor store or another
+    ///   path.
+    /// - `AuditNotAnchored` when the log cannot be verified, its anchor does
+    ///   not cover the last entry, or its entries carry no tags yet.
     pub fn fresh_facts(&self) -> Result<AuditFacts, CheckedAuthorizationError> {
         use CheckedPrecondition as P;
         let mut writer = self
@@ -202,8 +185,10 @@ impl AuditReadiness {
         })
     }
 
-    /// The writer this proof keeps alive. A consumer calls [`Self::fresh_facts`]
-    /// at use time and compares its facts with the recorded ones.
+    /// The writer this proof keeps alive.
+    ///
+    /// A consumer must call [`Self::fresh_facts`] at the time of use and
+    /// compare the result with the recorded facts.
     #[must_use]
     pub fn writer(&self) -> &AuditWriterHandle {
         &self.writer
@@ -211,9 +196,8 @@ impl AuditReadiness {
 
     /// The fact digest under `stellar-agent-authz-fact:audit:v1`.
     ///
-    /// Fields, in order: `lp(profile)`, the 32-byte log path digest,
-    /// the 32-byte segment hash, `u64be(anchored_count)`, the 32-byte tip hash, and
-    /// `u64be(verified_at_ms)`. The writer handle is not a fact.
+    /// Fields, in order: `lp(profile)`, the log path digest, the segment hash,
+    /// `u64be(anchored_count)`, the tip hash and `u64be(verified_at_ms)`.
     #[must_use]
     pub(in crate::checked) fn fact_digest(&self) -> [u8; 32] {
         let mut digest = FactDigest::new(FACT_LABEL_AUDIT);
@@ -260,20 +244,19 @@ fn unusable(profile_name: &str, detail: &str) -> WalletError {
     })
 }
 
-/// Whether `recorded` is the keyring-backed anchor store at the coordinate
-/// `expected` names.
+/// Whether `recorded` is a keyring anchor store with the coordinate of
+/// `expected`.
 fn keyring_backed_at(recorded: &dyn TipAnchorStore, expected: &KeyringTipAnchorStore) -> bool {
     let any: &dyn std::any::Any = recorded;
     any.downcast_ref::<KeyringTipAnchorStore>()
         .is_some_and(|store| store.anchor_entry_ref() == expected.anchor_entry_ref())
 }
 
-/// Refuses facts whose anchor does not cover the tip, and facts of a log
-/// whose entries past the boundary row are not tag-checked.
+/// Refuses a log whose anchor does not cover the last entry, or whose entries
+/// carry no tags yet.
 ///
-/// A keyed writer appends the boundary row at its first acquisition; when
-/// that append fails, the writer stays out of force and the next acquisition
-/// retries it.
+/// The writer appends the row that starts the tags at its first keyed
+/// acquisition. When that append failed, the next acquisition tries again.
 fn refuse_unless_covered(profile_name: &str, facts: &VerifiedTipFacts) -> Result<(), WalletError> {
     if !facts.anchor_covers_tip {
         return Err(unusable(
@@ -292,22 +275,17 @@ fn refuse_unless_covered(profile_name: &str, facts: &VerifiedTipFacts) -> Result
     Ok(())
 }
 
-/// Requires the platform keyring for a profile with mainnet protections.
+/// Requires the platform keyring for a protected profile.
 ///
-/// The tip anchor proves an audit log was not rolled back only while the
-/// anchor cannot be rolled back with it. A headless backend keeps every entry
-/// in one file on the same host with no generation or freshness witness, so
-/// restoring an older copy of that file together with a truncated log makes
-/// the two agree. The readiness producer and `profile enable-mainnet` call
-/// this.
-///
-/// Returns `Ok(())` when `requirements` carries standard protections.
+/// The anchor shows a rolled-back audit log only when the anchor cannot be
+/// rolled back with it. A headless backend keeps all entries in one file on the
+/// same host. An older copy of that file together with a shortened log would
+/// agree. A profile with standard protections passes.
 ///
 /// # Errors
 ///
-/// [`NetworkError::ProtectedKeyringBackendUnsupported`] naming the backend, when
-/// `requirements` carries mainnet protections and [`active_keyring_backend`]
-/// reports any backend other than [`KeyringBackend::Platform`].
+/// [`NetworkError::ProtectedKeyringBackendUnsupported`] for a protected profile
+/// on any other backend.
 pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
     if !requirements.is_protected() {
         return Ok(());
@@ -322,34 +300,27 @@ pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<
     }
 }
 
-/// Verifies a protected `profile`'s keyed audit writer as `profile_name` and
-/// returns the proof.
+/// Verifies the audit writer of a protected `profile` and returns the proof.
 ///
-/// Reads [`Profile::protection_requirements`] first and refuses a profile with
-/// standard protections before reading the keyring backend, any keyring entry,
-/// or the audit log. Then refuses a headless keyring backend through
-/// [`require_platform_keyring`] before any keyring entry is read.
-/// Checks the audit binding and loads the key and the keyring-backed anchor
-/// store, then acquires the writer and facts through
-/// [`AuditWriterRegistry::keyed_tip_facts`] under one verification guard.
-/// Requires the writer's anchor store to match the profile's keyring coordinate
-/// and its path to match the profile. The anchor must cover the tip and entry
-/// tags must be in force.
+/// The keyed acquisition also appends the rows that wait in the audit outbox,
+/// see [`AuditWriterRegistry::keyed_tip_facts`]. The proof covers them.
+///
+/// A profile with standard protections and a headless keyring refuse before any
+/// keyring entry is read. The writer that another task of this process opened
+/// is reused only when its anchor store and path are those of the profile.
 ///
 /// # Errors
 ///
-/// - [`InternalError::InvariantViolated`] when `profile` carries standard
+/// - [`InternalError::InvariantViolated`] for a profile with standard
 ///   protections.
-/// - [`NetworkError::ProtectedKeyringBackendUnsupported`] on a headless keyring
-///   backend.
+/// - The refusal of [`require_platform_keyring`].
 /// - The errors of [`crate::keyring::keyed_audit_access`].
-/// - The audit refusal of a writer that cannot be acquired or verified, as
+/// - The refusal of a writer that cannot be opened or verified, as
 ///   [`audit_writer_refusal`] maps it.
-/// - `audit.chain_key_unavailable` naming `audit.anchor_provenance_unverified`
-///   for a cached writer opened with another anchor store or at a path other
-///   than the profile's, naming `audit.io_error` for a poisoned writer lock,
-///   and naming `audit.tip_anchor_unavailable` for an anchor that does not
-///   cover the tip or a log without its entry-tag boundary row.
+/// - `audit.chain_key_unavailable`, whose text names the cause:
+///   `audit.anchor_provenance_unverified` for a foreign anchor store or path,
+///   `audit.io_error` for a poisoned lock, and `audit.tip_anchor_unavailable`
+///   for a last entry without an anchor or entries without tags.
 /// - `wallet.clock_error` when the clock cannot be read.
 pub fn audit_readiness(
     profile: &Profile,

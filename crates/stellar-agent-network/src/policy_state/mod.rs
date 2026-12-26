@@ -1,176 +1,83 @@
-//! Persisted per-profile policy window-state store.
+//! Persisted per-profile policy window state.
 //!
-//! Backs the stateful policy criteria (`per_period_cap`, `rate_limit`,
-//! `bundle_per_period_cap`, `bundle_rate_limit`).
-//! [`stellar_agent_core::policy::v1::PolicyStateStore`] holds the engine's
-//! in-memory history; hydration supplies persisted accounting across process lifetimes.
+//! [`PersistedWindowStore`] keeps the spending history of the stateful policy
+//! criteria (`per_period_cap`, `rate_limit`, `bundle_per_period_cap`,
+//! `bundle_rate_limit`) across process lifetimes. Each profile has one
+//! authenticated file at
+//! [`stellar_agent_core::profile::schema::default_policy_window_state_path_for`],
+//! shared by every process that evaluates or records against that profile. The
+//! same file holds the authorization ledger ([`ledger`]), the operation records
+//! ([`operations`]) and the approval records ([`approvals`]), so one lock and one
+//! commit cover them all.
 //!
-//! [`PersistedWindowStore`] closes that gap: one HMAC-protected, single-writer
-//! JSON file per profile at
-//! [`stellar_agent_core::profile::schema::default_policy_window_state_path_for`]
-//! (`<state>/stellar-agent/policy/<profile>.window`), shared by every process
-//! (MCP server, CLI) that evaluates or records against that profile.
+//! The store lives in this crate because it needs the keyring functions here to
+//! create and load its key. The engine-facing in-memory type is
+//! [`stellar_agent_core::policy::v1::PolicyStateStore`].
 //!
-//! # Crate placement
+//! # Evaluation and admission
 //!
-//! This store needs [`crate::keyring::rotate_keyring_secret_32`] and
-//! [`crate::keyring::load_hmac_key_32`] to mint and load its HMAC key.
-//! Those primitives live in `stellar-agent-network`, which depends on
-//! `stellar-agent-core`. The core crate owns the engine-facing in-memory type.
+//! The policy gate evaluates a call on a hydrated snapshot
+//! ([`PersistedWindowStore::load_into`]). Another process can commit after that
+//! read, so a snapshot reserves nothing. A caller discards a failed hydration, since
+//! the snapshot may then hold only part of the history.
 //!
-//! # Snapshot evaluation
+//! Immediately before the send, an admission takes the lock, reads and verifies the
+//! file again, and applies each entry's limit to what the file then holds. A batch
+//! is admitted whole or refused whole. Entries with the same key count against each
+//! other within the batch. A payment under one evaluation keeps repeated entries. For
+//! two evaluations, `checked::holds::size_evaluated_holds` calls
+//! [`compose_window_entries`](stellar_agent_core::policy::v1::criteria::state_store::compose_window_entries),
+//! which pairs entries of the same key and epoch under the tighter limit and keeps the
+//! larger multiplicity. An entry carries the limit that governs it, which is policy
+//! and is never stored.
 //!
-//! [`PersistedWindowStore::load_into`] hydrates a policy snapshot.
-//! Another process can commit after hydration, so admission rereads and
-//! verifies durable state under the window lock before reserving capacity.
+//! # Settlement
 //!
-//! [`PersistedWindowStore::load_into_at`] hydrates at the caller's policy
-//! instant. Callers must propagate hydration errors and discard partial state.
-//! Hydration can retire an earlier-version snapshot under the lock.
+//! A reservation counts until it is canceled unsent, settled by a checked decision,
+//! past its accounting horizon or cleared by the operator. An endpoint failure, an
+//! absent transaction, a consumed sequence or an endpoint's own time claim releases
+//! no capacity. Accounting expiry ends the count and leaves the chain outcome
+//! unknown. The commit that expires a record also stores the audit event it owes.
 //!
-//! # Admission
-//!
-//! Submission accounting separates evaluation, reservation and settlement.
-//!
-//! 1. **Evaluation at dispatch.** The policy gate reads this store into the
-//!    evaluation's private image and evaluates the call against it, before the
-//!    transaction is built and signed.
-//! 2. **Reservation under the lock.** Immediately before the send,
-//!    [`PersistedWindowStore::record_pending`] takes the store's exclusive
-//!    lock, re-reads and verifies the file, and re-applies the governing
-//!    criterion's own comparison against what the file holds at that moment.
-//!    Time passes between the two steps, and the profile is shared by every
-//!    process on the host, so the state the gate read is not necessarily the
-//!    state the reservation meets. A batch any bucket can no longer admit is
-//!    refused as [`WindowStoreError::PolicyDenied`], carrying the denial the
-//!    criterion produces for that condition, and nothing is written. Each
-//!    entry carries the limit that governs it
-//!    ([`stellar_agent_core::policy::v1::criteria::state_store::WindowLimit`]),
-//!    which is policy rather than history and is never persisted.
-//! 3. **Settlement and reporting.** A reservation retains its accounting
-//!    obligations until checked settlement or an applicable expiry or clear.
-//!    Ordinary testnet success records an observation; other endpoint answers
-//!    leave it pending. Protected or ambiguous exposure bypasses legacy chain
-//!    settlement. See "Reservation settlement" below.
-//!
-//! Admission is whole-batch: submission entries are written together or not
-//! at all. Entries sharing a key count against each other within the batch.
-//!
-//! Evaluations of the same payment can compose their holds through
-//! `crate::checked::holds::size_evaluated_holds`. Each descriptor uses its own
-//! evaluated recipient class. Explicit composition retains one debit per
-//! complete key and epoch, with the tighter compatible limit. Singleton calls
-//! retain repeated criteria. Mint admits the entire vector under its existing
-//! window lock; snapshots alone reserve no capacity.
-//!
-//! # Reservation settlement
-//!
-//! Exposure counts through the signed execution deadline and each admitted
-//! window duration. A reported success uses the later of first local observation
-//! and the deadline. Reported chain time remains a report. Missing deadlines
-//! retain capacity indefinitely; repeat reports preserve the first observation.
-//!
-//! Endpoint failure, absence, consumed sequence, and time claims release no
-//! capacity and create no definitive failed row. A checked accounting decision
-//! binds chain, reservation, generation, and evidence. Conservative expiry
-//! records `submission.accounting_expired` with the chain outcome unknown.
-//! Accounting expiry creates a durable audit obligation in the same
-//! authenticated successor. Delivery verifies retained history, appends at
-//! most one event per decision identifier in that history, and commits
-//! acknowledgement.
-//! An explicit operator clear records acknowledgement before releasing unlinked
-//! untimed window entries. Bounded entries preserve their accounting horizon.
-//! Classified bound signed-intent window legs keep their ledger-witness horizon
-//! after clear; intents without an authenticated purpose or execution bound
-//! never close and count indefinitely.
-//!
-//! A reservation id names one signed envelope. Duplicate admission refuses
-//! under the store lock. Independent witness anchors bind the subject, chain,
-//! oracle ledger, authority, digest, and local acquisition time. Legacy bare
-//! ledgers remain unanchored observations.
+//! A signed intent counts from its admission, before the first signature.
+//! Once a signer has used its proof, neither a cancellation nor an unwound envelope
+//! releases it, because the signature may already exist elsewhere.
 //!
 //! # Wire format
 //!
-//! `[32-byte HMAC-SHA256 tag] || [canonical JSON body]` follows
-//! [`crate::counterparty::cache`]'s embedded-tag convention.
-//! Each profile has one file, so the tag needs no separate discovery.
-//! `i128` amounts serialize as decimal strings, preserving precision for
-//! readers that represent JSON numbers as `f64`.
-//! The body also carries `generation: u64`; see "Anti-rollback" below.
+//! `[32-byte HMAC-SHA256 tag] || [JSON body]`. The tag covers a
+//! context-separation label and the exact body bytes, keyed by the profile's
+//! `policy_window_state_key_id` keyring entry. `i128` amounts are decimal strings,
+//! because readers that hold JSON numbers as `f64` would lose precision.
 //!
-//! Version 5 authenticates a [`ChainScope`] on the snapshot, each pending
-//! debit, and each transaction consumption binding. Its canonical chain and
-//! passphrase hash identify one accounting authority, including both sides of
-//! a prepared commit. Pruning retains that authority even with no live debits.
+//! From version 5 the body authenticates a [`ChainScope`]. Versions 1 to 4 decode
+//! for integrity checks, and an existing snapshot without complete scope refuses.
+//! Neither the profile file nor receipts can supply that scope, since neither is
+//! authenticated by this key. Only an absent file together with an absent
+//! generation entry starts a new authority.
 //!
-//! Versions 1 through 4 decode for integrity checks. An existing snapshot is
-//! usable only with complete authenticated scope for all retained history and
-//! any prepared successor. A missing scope refuses automatic migration,
-//! including an empty snapshot with a committed generation. Profile TOML and
-//! receipts cannot establish provenance. Only an absent file and absent
-//! protected generation establish a new authority.
-//! No verb recovers such state; create a profile under a new name.
+//! # Anti-rollback
 //!
-//! # Integrity
+//! A valid tag does not show that the bytes are recent. A second keyring entry, the
+//! window key's account with the suffix `-generation`, holds a monotonic
+//! generation and the SHA-256 of the body it commits. A deleted, restored or
+//! substituted file differs from it and refuses.
 //!
-//! HMAC-SHA256 over a context-separation label plus the exact JSON body
-//! bytes, keyed by the profile's `policy_window_state_key_id` keyring
-//! coordinate ([`stellar_agent_core::profile::schema::KeyringEntryRef::default_policy_window_state_key`]).
-//! A mismatched tag, truncated file or unparseable JSON makes
-//! [`load_into`](PersistedWindowStore::load_into) return an error.
-//! Callers must discard failed hydration rather than evaluate partial history.
+//! Writes that follow an earlier commitment store the current and the candidate
+//! snapshot in one file before they advance the entry, so a crash on either side
+//! leaves a readable store. Initialization and settled debits advance the entry
+//! first, so a failed file write refuses later spends instead of losing a debit.
 //!
-//! # Anti-rollback: the generation counter
-//!
-//! A valid HMAC authenticates bytes but does not establish their recency.
-//! The protected generation commitment detects deleted or restored state.
-//!
-//! A second keyring entry appends `-generation` to the window key's account
-//! under the same service. It holds a monotonic generation and SHA-256 body
-//! commitment, updated together. Numeric counters remain readable for version
-//! 1 and 2 files.
-//! A settled debit, recorded by
-//! [`record_and_persist`](PersistedWindowStore::record_and_persist) or
-//! [`record_authorized`](PersistedWindowStore::record_authorized), commits the
-//! trusted state before replacing the file, so a failed write refuses later
-//! spends. Pending records, reservation settlement and verified resets write
-//! current and candidate snapshots before committing the candidate's generation
-//! and digest. A failed write leaves an authenticated, readable store at either
-//! crash checkpoint. An abandoned candidate cannot substitute for a different committed
-//! body sharing its generation. Readers reject missing, rolled-back, or
-//! substituted state. Initialization also commits the counter first and fails
-//! closed if its file write fails. Key rotation re-signs the existing body while
-//! preserving its trusted commitment.
+//! No verb recovers state that fails these checks. The operator creates a profile
+//! under a new name.
 //!
 //! # Concurrency
 //!
-//! [`stellar_agent_core::policy::state_lock`] owns lock scope and acquisition
-//! rules. Store transitions and [`stellar_agent_core::policy::pin`] operations
-//! share its entry-scoped guards.
-//! Ordinary snapshot reads rely on atomic file replacement to avoid torn
-//! writes. [`PersistedWindowStore::load_into`] can acquire the exclusive lock,
-//! reread and commit when retiring an earlier-version snapshot.
-//!
-//! # Retention
-//!
-//! Confirmed entries older than the largest supported window (`1w` = 604,800 s)
-//! are pruned by recording, admission, and rewrite writes; other transitions do not prune. Pending records are retained.
-//! Accounting-expiry records are retained until audit acknowledgement and
-//! receipt projection both complete. Settled authorization records stay while
-//! their approval can still be presented, and a window state reset keeps them.
-//!
-//! A signed intent counts from its admission before the first signature.
-//! Envelope cancellation, unwinding and reconciliation never release it.
-//!
-//! [`operations`] owns operation and tombstone retention. Unreleased linked
-//! authorizations, unresolved pair ownership and owed projections can keep
-//! terminal records beyond ordinary retention limits.
-//! Removing an authorization with a ledger or close-time release bound raises
-//! the window's admissible floors in the same commit.
-//!
-//! [`approvals`] owns consent-payload and closed-record retention.
-//! Reset refuses pending approvals inside their waiting windows and preserves
-//! every other approval record.
+//! [`stellar_agent_core::policy::state_lock`] owns the lock's scope and
+//! acquisition. Store transitions and [`stellar_agent_core::policy::pin`]
+//! operations share it, so a policy cannot change under an admission. Snapshot
+//! reads rely on atomic file replacement and take no lock, except to retire a file
+//! that an earlier build wrote.
 
 mod accounting;
 pub(crate) use accounting::uncovered_floor_use;
@@ -248,16 +155,14 @@ pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 /// Hex-encoded length of a 32-byte SHA-256 digest (FIPS 180-4).
 const SHA256_HEX_LEN: usize = 64;
 
-/// Records authorized external-settlement value before payment signing and
-/// propagates every failure to the caller.
-///
-/// MPP and x402 call this before constructing payment credentials, so an
-/// accounting refusal withholds the authorization.
+/// Records the value of an external settlement in the window. The caller signs
+/// or releases the payment only after this returned `Ok`, so a payment the window
+/// cannot count is never authorized.
 ///
 /// # Errors
 ///
-/// Returns a typed window-store error when in-memory accounting or durable
-/// persistence fails, or the shared window cannot admit the authorization.
+/// Returns a window-store error when the engine's accounting or the durable write
+/// fails, or when the window cannot admit the value.
 pub fn record_authorized_window_state(
     engine: &dyn stellar_agent_core::policy::PolicyEngine,
     tool: &stellar_agent_core::policy::ToolDescriptor,
@@ -278,14 +183,16 @@ pub fn record_authorized_window_state(
         .map(|_outcome| ())
 }
 
-/// Prepares ordered policy accounting and admits every item in one durable batch.
+/// Records several values like [`record_authorized_window_state`], admitted in one
+/// durable batch.
 ///
-/// A preparation failure can leave entries in the engine's own store. A later
-/// evaluation reads the durable store first.
+/// A failure can leave entries in the engine's own store. They have no lasting
+/// effect, because a later evaluation hydrates from the durable store.
 ///
 /// # Errors
-/// Returns a typed store error for preparation, admission, or persistence failure.
-/// A refused batch persists no new usage.
+///
+/// The errors of [`record_authorized_window_state`]. A refused batch persists
+/// nothing.
 pub fn record_authorized_window_states(
     engine: &dyn stellar_agent_core::policy::PolicyEngine,
     items: &[(
@@ -313,7 +220,11 @@ pub fn record_authorized_window_states(
         .map(|_outcome| ())
 }
 
-/// Error variants for [`PersistedWindowStore`] operations.
+/// Why a [`PersistedWindowStore`] operation failed.
+///
+/// A variant that says nothing is written leaves the window file as it was. A
+/// refused debit is absent too, but [`PersistedWindowStore::admit_signed_intent`]
+/// can commit the closures its witness proved together with that refusal.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WindowStoreError {
@@ -323,13 +234,13 @@ pub enum WindowStoreError {
         /// The blocking owner's transaction hash.
         tx_hash: [u8; 32],
     },
-    /// A signing or binding differs from the admitted authority.
+    /// What was signed or bound differs from what the window admitted.
     #[error("the signed intent differs at {field}")]
     IntentBindingMismatch {
         /// The fixed mismatching field.
         field: &'static str,
     },
-    /// The window holds signed authority that cannot be reset.
+    /// The reset refuses because signed intents still count.
     #[error(
         "the spending window holds signed intents (authorization exposed, submission unknown: {exposed}; bound: {bound}); the reset refuses while any stands.{separator}{explanation}",
         separator = if .explanation.is_empty() { "" } else { " " }
@@ -385,14 +296,11 @@ pub enum WindowStoreError {
     #[error("policy window-state store HMAC mismatch: possible tampering or rotation")]
     HmacMismatch,
 
-    /// The file's generation or body differs from the keyring commitment,
-    /// or the file and counter do not both exist.
-    /// Deletion or restoration can cause this mismatch.
-    /// See the module docs' "Anti-rollback" section.
+    /// The file's generation or body differs from the keyring commitment, or one of
+    /// the two is missing. A deleted or restored file causes this.
     ///
-    /// For a profile with mainnet protections in either build, this condition,
-    /// like every other unverifiable state, refuses as
-    /// [`Self::ProtectedStateUnverifiable`] naming its defect instead.
+    /// A profile with mainnet protections refuses with
+    /// [`Self::ProtectedStateUnverifiable`] instead.
     #[error(
         "policy window-state store generation mismatch, possible deletion or rollback. \
          No verb recovers such state; create a profile under a new name."
@@ -426,30 +334,20 @@ pub enum WindowStoreError {
     )]
     PolicyPinCoordinate,
 
-    /// A window bucket cannot admit the reservation.
+    /// The window cannot admit the entries, or a balance floor refuses. The refused
+    /// debit is not written.
     ///
-    /// Produced by [`PersistedWindowStore::record_pending`] when it re-applies
-    /// the governing criterion's comparison under the store's lock, against
-    /// the state the file holds at that moment, and the batch would take a
-    /// bucket past its limit. Nothing is written: the batch is admitted whole
-    /// or refused whole.
-    ///
-    /// `reason` is the denial the criterion itself produces for the same
-    /// condition, built from the limit the entry carries, so the surface that
-    /// reports it names the gate's own wire code.
+    /// `reason` is the denial the criterion itself produces for the same condition,
+    /// so the reporting surface names the gate's own wire code.
     #[error("policy denied this reservation: {}", reason.wire_code())]
     PolicyDenied {
-        /// The typed denial, built from the refused entry's limit.
+        /// The typed denial.
         reason: Box<stellar_agent_core::policy::DenyReason>,
     },
 
-    /// The window state holds an accounting-expiry audit obligation that
-    /// delivery has not acknowledged.
-    ///
-    /// Produced by [`PersistedWindowStore::reset`] before either callback
-    /// runs. The successor would erase the obligation, so the reset refuses
-    /// until the owed `submission_accounting_expired` event is delivered. The
-    /// reset changes no window state.
+    /// The window owes a `submission_accounting_expired` audit event that delivery
+    /// has not acknowledged. The reset refuses, because its successor would erase
+    /// that obligation.
     #[error(
         "the spending window owes an accounting audit event that is not delivered yet; the \
          reset refuses until it is"
@@ -512,40 +410,28 @@ pub enum WindowStoreError {
     #[error("{0}", stellar_agent_core::policy::PolicyError::ResetConsentReplayed)]
     ResetConsentReplayed,
 
-    /// The file already holds a record under the reservation's id.
-    ///
-    /// Produced by [`PersistedWindowStore::record_pending`], and by
-    /// `PersistedWindowStore::consume_authorizations` for an envelope the
-    /// window holds, under the store's lock. The id is the envelope hash,
-    /// `SHA-256` over the submitted base64 envelope string, so the window has
-    /// already counted that envelope: the submission that wrote the record
-    /// settles it. The duplicate is refused
-    /// before another reservation can count that spend. Nothing is written.
+    /// The window already holds a record under the envelope's hash. The submission
+    /// that wrote that record settles it; admitting the same signed bytes again
+    /// would count one spend twice. Nothing is written.
     #[error("the spending window already holds a reservation for these signed bytes")]
     DuplicateReservation,
 
-    /// An earlier authorization consumed this transaction's envelope hash.
-    ///
-    /// Produced by `PersistedWindowStore::consume_authorizations` under the
-    /// store's lock, even when the earlier authorization had no holds.
-    /// Nothing is written.
+    /// An earlier authorization consumed this envelope's hash, even one without
+    /// holds. Nothing is written.
     #[error("the authorization ledger already consumed these signed bytes")]
     DuplicateConsumption,
 
-    /// A protected authorization transition refused: a precondition of the mint,
-    /// the consumption, or the invalidation does not hold. The store file is not written.
+    /// A precondition of an authorization's mint, claim, consumption or
+    /// invalidation does not hold. The store file is not written.
     #[error("the authorization ledger refused: {precondition}")]
     AuthorizationRefused {
         /// The broken precondition.
         precondition: crate::checked::CheckedPrecondition,
     },
 
-    /// The store of a protected profile cannot be verified, so neither its
-    /// spend history nor its authorizations are known.
-    ///
-    /// Produced in place of the generic integrity errors for a profile with
-    /// mainnet protections in either build. No verb recovers such state; create
-    /// a profile under a new name.
+    /// The store of a profile with mainnet protections cannot be verified, so
+    /// neither its spend history nor its authorizations are known. It takes the
+    /// place of the generic integrity errors. No verb recovers such state.
     #[error(
         "policy.window_state_unverifiable: the policy window-state of this protected profile \
          cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
@@ -555,9 +441,10 @@ pub enum WindowStoreError {
         defect: StateDefect,
     },
 
-    /// The business id names a retained operation or tombstone with another
-    /// intent digest or slot kind, or an attempt presents an envelope other
-    /// than the one its record holds. Nothing is written.
+    /// The business id names a retained record with another intent, operation kind
+    /// or slot kind. An attempt with another envelope than its record holds, and a
+    /// profile whose protection setting changed since the record opened, refuse the
+    /// same way. Nothing is written.
     #[error(
         "operation.business_id_conflict: the business id names a retained operation with \
          another intent"
@@ -600,23 +487,22 @@ pub enum WindowStoreError {
         open: usize,
     },
 
-    /// Total-budget accounting cannot read the policy pin; the window may be
-    /// empty. The window file and its committed counter stay unchanged. A
-    /// first write may already have created the window key.
+    /// Total-budget accounting cannot read the policy pin. The window file and its
+    /// commitment stay unchanged. A first write may already have created the window
+    /// key.
     #[error("total-budget accounting requires a readable policy pin ({detail})")]
     TotalEpochUnavailable {
         /// Why the pin cannot be read.
         detail: String,
     },
 
-    /// A total-budget debit names a policy other than the pinned one. The
-    /// window file and its committed counter stay unchanged.
+    /// A total-budget debit names a policy other than the pinned one. The window
+    /// file and its commitment stay unchanged.
     #[error("the total-budget debit was sized under a policy other than the pinned one")]
     TotalEpochStale,
 
-    /// A total-budget debit names the digest an earlier build's state
-    /// retired. The writer's successor is not committed, so the window file
-    /// and its committed counter stay unchanged.
+    /// A total-budget debit names a policy digest whose past use an earlier build
+    /// did not record. The window file and its commitment stay unchanged.
     #[error(
         "the spending window cannot account for total-budget debits recorded by an earlier \
          build; sign and install a new policy"
@@ -629,12 +515,12 @@ pub enum WindowStoreError {
     UnlistedApprovalRequired,
 
     /// An accounting sum, count, time conversion, or horizon exceeds its representation.
-    /// Nothing is written.
+    /// The refused debit is not written.
     #[error("the policy accounting sum overflows; nothing was recorded")]
     AccountingOverflow,
 
-    /// An accounting contributor or native fee is negative.
-    /// Nothing is written.
+    /// An accounting contributor or native fee is negative. The refused debit is not
+    /// written.
     #[error("a policy accounting amount or fee is invalid")]
     AccountingInvalid,
 
@@ -653,14 +539,13 @@ pub enum WindowStoreError {
         detail: String,
     },
 
-    /// A successor attempt lacks its predecessor's committed non-inclusion
-    /// proof or the projection marker of that decision. Nothing is written.
+    /// The predecessor attempt lacks a checked non-inclusion whose receipt was
+    /// acknowledged. Nothing is written.
     #[error("recovery.retry_refused: the operation has no committed and projected non-inclusion")]
     RetryRefused,
 
-    /// An operation record reached a state its rules exclude: an edge
-    /// outside the state table, or a commit identifier beyond the record's
-    /// allowance. Nothing is written.
+    /// An operation step breaks a rule of its record or of the call, such as an edge
+    /// outside the state table. Nothing is written.
     #[error("internal.unexpected_state: {detail}")]
     UnexpectedState {
         /// The broken rule.
@@ -679,7 +564,6 @@ pub enum WindowStoreError {
     },
 }
 
-/// The sentence that ends a refusal of state no verb recovers.
 const NO_RECOVERY_NOTICE: &str = "No verb recovers such state; create a profile under a new name.";
 
 impl From<StateLockError> for WindowStoreError {
@@ -706,18 +590,16 @@ impl WindowStoreError {
         }
     }
 
-    /// The validation refusal of a total-budget epoch failure, which every
-    /// adapter reports under its own `policy.total_epoch_*` code.
+    /// The validation refusal of a total-budget epoch failure. `None` for any other
+    /// failure.
     #[must_use]
     pub fn total_epoch_error(&self) -> Option<stellar_agent_core::error::ValidationError> {
         crate::checked::TotalEpochRefusal::from_store(self)
             .map(|refusal| refusal.validation_error())
     }
 
-    /// The wallet refusal an operation store failure names, when it names
-    /// one: the business id, capacity, attempt, retry, reset, audit and
-    /// state-rule refusals of the operation section, the total-budget epoch
-    /// refusals, and the unlisted-recipient accounting refusals.
+    /// The wallet refusal this failure maps to, or `None` for a failure that has no
+    /// code of its own.
     #[must_use]
     pub fn operation_error(&self) -> Option<stellar_agent_core::error::WalletError> {
         use stellar_agent_core::error::{InternalError, SubmissionError, ValidationError};
@@ -772,7 +654,8 @@ impl WindowStoreError {
         })
     }
 
-    /// The business code for a state read or submission reservation refusal.
+    /// The stable code of this failure: its own code when it has one, and
+    /// `submission.record_unavailable` otherwise.
     #[must_use]
     pub fn submission_code(&self) -> &'static str {
         if let Some(error) = self.chain_validation_error() {
@@ -783,8 +666,8 @@ impl WindowStoreError {
     }
 
     /// Ends `refusal` with the no-recovery sentence when the store failed its
-    /// integrity check. A backend failure can clear, and the other unverifiable
-    /// states carry the sentence in their own text.
+    /// integrity check. A backend failure can clear, so it gets no such sentence. The
+    /// other unverifiable states carry it in their own text.
     #[must_use]
     pub fn with_recovery_notice(&self, refusal: String) -> String {
         if matches!(self, Self::HmacMismatch | Self::Invalid { .. }) {
