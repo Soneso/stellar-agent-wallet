@@ -50,6 +50,8 @@ export function browser({
   islands = {},
   attributes = {},
   elements = [],
+  // The title the server rendered.
+  title = "",
   storage = {},
   storageThrows = false,
   webauthn = true,
@@ -79,6 +81,8 @@ export function browser({
   const log = [];
   const fetches = [];
   const intervals = [];
+  // The IDs of the stopped intervals; the ID of `intervals[i]` is `i + 1`.
+  const cleared = [];
   const documentListeners = {};
   const clock = { now: 1_000_000 };
   const sessionStorage = {
@@ -102,6 +106,7 @@ export function browser({
   }
   const document = {
     documentElement: fakeElement("html"),
+    title,
     getElementById(id) {
       return byId[id] || null;
     },
@@ -149,6 +154,9 @@ export function browser({
       intervals.push({ callback, ms });
       return intervals.length;
     },
+    clearInterval(id) {
+      cleared.push(id);
+    },
     fetch(url, init) {
       fetches.push({ url, init: init || {} });
       return reply(url, init || {});
@@ -164,6 +172,7 @@ export function browser({
     log,
     fetches,
     intervals,
+    cleared,
     clock,
     credentialCalls,
     run(file) {

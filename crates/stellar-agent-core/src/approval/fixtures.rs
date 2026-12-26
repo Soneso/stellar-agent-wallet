@@ -76,20 +76,126 @@ pub fn replace_recorded_attestation(
 /// An edit of one inbox row, as [`edit_inbox_row`] takes it.
 pub type InboxRowEdit = fn(&mut toml_edit::Table);
 
+/// Ends the waiting time of a row at the moment it was created.
+pub const EXPIRE_ROW: InboxRowEdit = |row| {
+    row["expires_at_unix_ms"] = row["created_at_unix_ms"].clone();
+};
+
+/// Makes the stored terms of a classic row contradict each other: its digest is
+/// no longer that of its envelope.
+pub const CONTRADICT_ROW: InboxRowEdit = |row| {
+    row["envelope_sha256_hex"] = toml_edit::value("ab".repeat(32));
+};
+
 /// Edits after which an approved row releases nothing: its waiting time is over,
 /// its attestation does not decode, or its stored terms contradict each other.
 /// The last one needs a classic entry.
 pub const UNUSABLE_APPROVAL_EDITS: [(&str, InboxRowEdit); 3] = [
-    ("expired", |row| {
-        row["expires_at_unix_ms"] = row["created_at_unix_ms"].clone();
-    }),
+    ("expired", EXPIRE_ROW),
     ("undecodable", |row| {
         row["attestation_blob_b64"] = toml_edit::value("not an attestation");
     }),
-    ("inconsistent", |row| {
-        row["envelope_sha256_hex"] = toml_edit::value("ab".repeat(32));
-    }),
+    ("inconsistent", CONTRADICT_ROW),
 ];
+
+/// Inserts one payment per state into the approval store at `path`: undecided,
+/// approved, rejected and spent. Returns the nonces in that order. Each payment
+/// carries `memo`, which a rejected or spent entry no longer shows.
+///
+/// # Panics
+/// Panics if the store or the clock cannot be read, or the memo exceeds 28
+/// bytes.
+pub fn insert_payment_per_state(path: &std::path::Path, memo: Option<&str>) -> [String; 4] {
+    let mut store = super::PendingApprovalStore::open(path.to_path_buf()).expect("fixture store");
+    let now = crate::timefmt::now_unix_ms().expect("clock");
+    let nonces = [1, 2, 3, 4].map(|seq_num| {
+        let envelope = payment_envelope(
+            "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+            "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
+            "XLM",
+            1_000,
+            memo,
+            100,
+            seq_num,
+        );
+        let entry = PendingApproval::new_payment_pending_until(
+            envelope,
+            super::process_uid_for_attestation().expect("process uid"),
+            now,
+            now + super::store::DEFAULT_TTL_MS,
+            now,
+            None,
+        )
+        .expect("fixture payment entry");
+        let nonce = entry.approval_nonce.clone();
+        store.insert(entry, now).expect("fixture entry");
+        nonce
+    });
+    store
+        .record_attestation(&nonces[1], [0x11; 32], super::AttestedApprover::Local)
+        .expect("fixture approval");
+    assert!(
+        store
+            .reject(&nonces[2], now, super::store::DEFAULT_TTL_MS)
+            .expect("fixture rejection")
+    );
+    assert!(
+        store
+            .consume(
+                &nonces[3],
+                &"ab".repeat(32),
+                super::ConsumedOutcome::Confirmed
+            )
+            .expect("fixture submission")
+    );
+    nonces
+}
+
+/// Inserts two undecided entries that no approval page can approve into the
+/// approval store at `path`: a payment whose terms contradict each other, and a
+/// passkey signature. Returns the nonces in that order.
+///
+/// # Panics
+/// Panics if the store or the clock cannot be read.
+pub fn insert_unapprovable(path: &std::path::Path) -> [String; 2] {
+    let uid = super::process_uid_for_attestation().expect("process uid");
+    let account = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    let ttl = super::store::DEFAULT_TTL_MS;
+    let entries = [
+        payment_pending(
+            account,
+            account,
+            "XLM",
+            1_000,
+            None,
+            100,
+            1,
+            uid.clone(),
+            ttl,
+        ),
+        PendingApproval::new_passkey_pending(
+            [0x01; 32],
+            vec![0; 32],
+            "CAAAA...BBBBB".to_owned(),
+            vec![0],
+            [0x02; 32],
+            "localhost".to_owned(),
+            uid,
+            ttl,
+        )
+        .expect("fixture passkey entry"),
+    ];
+    let nonces = entries.each_ref().map(|entry| entry.approval_nonce.clone());
+    let mut store = super::PendingApprovalStore::open(path.to_path_buf()).expect("fixture store");
+    for entry in entries {
+        store
+            .insert(entry, crate::timefmt::now_unix_ms().expect("clock"))
+            .expect("fixture entry");
+    }
+    drop(store);
+    edit_inbox_row(path, &nonces[0], CONTRADICT_ROW);
+    nonces
+}
 
 /// Saves fixture credentials touched since `mutations` began, retaining earlier snapshot entries.
 ///

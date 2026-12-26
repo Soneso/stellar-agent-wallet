@@ -1,4 +1,5 @@
-// Approval-surface rendering shared by the loopback and remote inboxes.
+// Approval rendering and the inbox page shared by the loopback and remote
+// approval servers.
 //
 // Same-origin, no build step, no external dependency. Both approval servers
 // serve THESE bytes at GET /static/app-shared.js: the loopback one from its own
@@ -47,6 +48,13 @@ var stellarAgentApproval = (function () {
   // carry the middle dot as a literal character.
   var MIDDOT = "\u00B7";
   var CHEVRON = "\u203A";
+  // The inbox re-fetch period in milliseconds.
+  var POLL_INTERVAL_MS = 2000;
+  // The heading above the entries that no longer wait for a decision.
+  var SETTLED_HEADING = "Settled or expired";
+  // What the inbox says once its session is over: only a new session lists the
+  // approvals again.
+  var SESSION_ENDED = "This session has ended. Open the approvals again.";
 
   function readIsland(id) {
     var el = document.getElementById(id);
@@ -208,6 +216,7 @@ var stellarAgentApproval = (function () {
     trustline_clawback_opt_in: "CLAWBACK OPT-IN",
     inconsistent: "INCONSISTENT",
     rejected: "REJECTED",
+    consumed: "SPENT",
   };
 
   // The two passkey kinds take the amber pill: their ceremony runs in the
@@ -238,9 +247,8 @@ var stellarAgentApproval = (function () {
     return memo.kind + " " + memo.value;
   }
 
-  // The row's headline: what this request is, in one line. Every kind has a case
-  // except a consumed entry, which takes the plain fallback like a kind this
-  // build does not know.
+  // The row's headline: what this request is, in one line. The fallback is for
+  // a kind this build does not know.
   function headlineText(view) {
     var s = view.summary || {};
     switch (s.kind) {
@@ -272,6 +280,8 @@ var stellarAgentApproval = (function () {
         return "Inconsistent " + s.original_kind_name;
       case "rejected":
         return "Rejected " + s.original_kind_name;
+      case "consumed":
+        return "Spent " + s.original_kind_name;
       default:
         return String(view.kind_name || "Approval") + " request";
     }
@@ -316,6 +326,8 @@ var stellarAgentApproval = (function () {
         return "cannot be approved";
       case "rejected":
         return "no action required";
+      case "consumed":
+        return "outcome " + s.outcome + " " + MIDDOT + " reference " + s.tx_hash_redacted;
       default:
         return String(view.kind_name || "");
     }
@@ -331,14 +343,38 @@ var stellarAgentApproval = (function () {
 
   // ── Inbox ──────────────────────────────────────────────────────────────
 
+  // The word a row shows in place of a deadline once no decision is open, or
+  // null while the entry still waits for one.
+  function settledWord(view, remaining) {
+    var kind = (view.summary || {}).kind;
+    if (view.expired || !isFinite(remaining) || remaining <= 0) {
+      return "expired";
+    }
+    if (kind === "rejected") {
+      return "rejected";
+    }
+    if (kind === "consumed") {
+      return "spent";
+    }
+    return view.attested ? "approved" : null;
+  }
+
   function appendExpiry(el, view) {
     el.textContent = "";
     var remaining = Number(view.expires_at_unix_ms) - Date.now();
-    if (view.expired || !isFinite(remaining) || remaining <= 0) {
-      var gone = document.createElement("b");
-      gone.className = "soon";
-      gone.textContent = "expired";
-      el.appendChild(gone);
+    var settled = settledWord(view, remaining);
+    if (settled !== null) {
+      var word = document.createElement("b");
+      if (settled === "expired") {
+        word.className = "soon";
+      }
+      word.textContent = settled;
+      el.appendChild(word);
+      return;
+    }
+    if (view.summary && view.summary.kind === "inconsistent") {
+      // It waits for its owner but cannot be approved, so it has no deadline to
+      // approve by. The detail page names none either.
       return;
     }
     el.appendChild(document.createTextNode("approve within"));
@@ -395,15 +431,18 @@ var stellarAgentApproval = (function () {
     return row;
   }
 
-  function renderInbox(container, pending) {
+  // Replaces the content of `container` with one row per view, below `heading`
+  // when one is given and there are rows.
+  function renderRows(container, views, heading) {
     container.textContent = "";
-    pending.forEach(function (view) {
+    if (heading && views.length > 0) {
+      var title = document.createElement("h2");
+      title.textContent = heading;
+      container.appendChild(title);
+    }
+    views.forEach(function (view) {
       container.appendChild(approvalRow(view));
     });
-    var empty = document.getElementById("empty-state");
-    if (empty) {
-      empty.hidden = pending.length !== 0;
-    }
   }
 
   // The line above the inbox rows: `count` requests wait for a decision, and
@@ -419,6 +458,96 @@ var stellarAgentApproval = (function () {
       return base + " " + expiredCount + (expiredShown ? " expired." : " expired and not shown.");
     }
     return base;
+  }
+
+  // Renders the inbox from its data island, then re-fetches `pollUrl` every
+  // POLL_INTERVAL_MS to keep the rows, the subtitle and the title badge current.
+  //
+  // A list that cannot be read is never shown as an empty one: the page keeps
+  // what it last showed and says that the list cannot be read. When the island
+  // itself is `unavailable`, that is the server's notice without any row. A 404
+  // means that the session has ended, so the polling stops.
+  //
+  // A poll does not wait for the one before it, because a request that hangs
+  // would then stop the inbox. Answers can therefore arrive out of order. What a
+  // poll brings is dropped once something of a newer poll has arrived. It is not
+  // dropped because a newer poll was sent: when every answer takes longer than
+  // POLL_INTERVAL_MS, the inbox would then never change.
+  function startInbox(island, pollUrl) {
+    var inbox = document.getElementById("inbox");
+    var settled = document.getElementById("settled");
+    var empty = document.getElementById("empty-state");
+    var status = document.getElementById("status");
+    // The server's title, which names the wallet when it has a name.
+    var baseTitle = document.title;
+    var ended = false;
+    // The number of the newest poll that was sent; the first one is 1.
+    var newestSent = 0;
+    // The number of the newest poll that has brought an answer or an error.
+    var newestArrived = 0;
+
+    function apply(data) {
+      var count = data.pending.length;
+      renderRows(inbox, data.pending);
+      renderRows(settled, data.settled, SETTLED_HEADING);
+      empty.hidden = count !== 0;
+      document.title = count > 0 ? "(" + count + ") " + baseTitle : baseTitle;
+      // Only the loopback server counts expired entries.
+      status.textContent = subtitleText(count, data.expired_count || 0, island.include_expired);
+    }
+
+    function showUnavailable() {
+      status.textContent = status.getAttribute("data-unavailable");
+    }
+
+    // Records that poll `number` has brought its answer, body or error, and returns
+    // whether that counts: not after the end of the session, and not after
+    // something of a newer poll.
+    function arrives(number) {
+      if (ended || number < newestArrived) {
+        return false;
+      }
+      newestArrived = number;
+      return true;
+    }
+
+    function poll() {
+      newestSent += 1;
+      var number = newestSent;
+      fetch(pollUrl, { headers: { Accept: "application/json" } })
+        .then(function (r) {
+          if (!arrives(number)) {
+            return undefined;
+          }
+          if (r.status === 200) {
+            return r.json().then(function (data) {
+              if (arrives(number)) {
+                apply(data);
+              }
+            });
+          }
+          if (r.status === 404) {
+            ended = true;
+            clearInterval(timer);
+            status.textContent = SESSION_ENDED;
+            return undefined;
+          }
+          showUnavailable();
+          return undefined;
+        })
+        .catch(function (e) {
+          if (!arrives(number)) {
+            return;
+          }
+          console.error("stellar-agent approval: inbox poll failed", e);
+          showUnavailable();
+        });
+    }
+
+    if (!island.unavailable) {
+      apply(island);
+    }
+    var timer = setInterval(poll, POLL_INTERVAL_MS);
   }
 
   // ── Detail ─────────────────────────────────────────────────────────────
@@ -547,8 +676,9 @@ var stellarAgentApproval = (function () {
     b64urlDecode: b64urlDecode,
     b64urlEncode: b64urlEncode,
     readIsland: readIsland,
-    renderInbox: renderInbox,
+    renderRows: renderRows,
     subtitleText: subtitleText,
+    startInbox: startInbox,
     refreshTimestamps: refreshTimestamps,
     TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,

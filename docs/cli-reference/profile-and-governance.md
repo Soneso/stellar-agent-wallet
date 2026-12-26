@@ -1522,8 +1522,8 @@ See [concepts](../concepts.md) for the attestation model and [toolsets](../tools
 A `require_approval` rule's `ttl_secs` sets the pending entry's lifetime,
 from 1 second to 604800 seconds (seven days); when omitted, the lifetime is 24
 hours. Its optional `reason`, at most 512 characters, is shown in the
-MCP approval response, `approve list` JSON and table output, and the trusted
-CLI approval prompt. The reason is display text and grants no authority.
+MCP approval response, `approve list` JSON and table output, the trusted
+CLI approval prompt, and the browser detail and consent pages. The reason is display text and grants no authority.
 
 The CLI summary and both inbox detail pages show the profile name, CAIP-2 chain id, endpoint authority, and enrolled signer.
 An enrollment placeholder appears as `(not enrolled)`.
@@ -1531,7 +1531,9 @@ Pending browser pages show `Created <time>. Approve by <time> (in <duration>).`
 Only pending protected consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Detail pages and consent pages without an intent show only the approval deadline.
-Inbox rows say `approve within` before the remaining duration.
+Inbox rows that wait for a decision say `approve within` before the remaining duration.
+A waiting row that cannot be approved, because its stored terms contradict each other, shows no duration.
+Settled rows say `expired`, `approved`, `rejected` or `spent` instead.
 
 Classic intent pages show `Fee cap per operation (stroops)`.
 The value is the explicit per-operation fee when chosen, otherwise the tighter
@@ -1912,8 +1914,9 @@ shared logs.
 - `--bell`: ring the terminal bell when more approvals wait than before. The
   local server prints `approvals pending: N` on stderr at that moment, with or
   without the bell. No effect with `--remote`.
-- `--include-expired`: show expired approvals on the page too. The page hides
-  them otherwise. No effect with `--remote`.
+- `--include-expired`: also list expired entries in the inbox, as its address with
+  `?include_expired=1` does. They appear in the section `Settled or expired`, which
+  always lists approved, rejected and spent entries. No effect with `--remote`.
 
 Run `serve` as the same OS user as the agent's MCP server: approvals are
 bound to the user that parked them, and a different user's consent is

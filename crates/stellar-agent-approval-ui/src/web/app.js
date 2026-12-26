@@ -7,10 +7,8 @@
 // decision endpoints. It detects which page it is on by the presence of the
 // corresponding JSON data island.
 //
-// Inbox: reads #pending-data, renders one row per listed approval (each a link
-// to /approval/<nonce>), then re-fetches /pending.json every 2 seconds to keep
-// the rows and the document-title badge current. The page lists expired
-// approvals when the island says so, and the badge never counts them.
+// Inbox: reads #pending-data and hands it to the shared startInbox with this
+// server's poll address, which carries the page's include_expired choice.
 //
 // Detail: reads #approval-data (nonce + CSRF value), wires the Approve / Reject
 // buttons to POST /approval/<nonce>/{approve,reject} with the
@@ -41,8 +39,6 @@
   var PROOF_KEY = "stellar-agent-approval-session-proof";
   var ACTIVITY_AT_KEY = "stellar-agent-approval-session-activity-at";
   var ACTIVITY_INTERVAL_MS = 60000;
-  // The inbox re-fetch period in milliseconds.
-  var POLL_INTERVAL_MS = 2000;
   var ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"];
 
   function storageGet(key) {
@@ -97,49 +93,6 @@
     for (var i = 0; i < ACTIVITY_EVENTS.length; i++) {
       document.addEventListener(ACTIVITY_EVENTS[i], onInteraction, { capture: true, passive: true });
     }
-  }
-
-  function updateBadge(count) {
-    var base = "Stellar Agent Wallet — Approvals";
-    document.title = count > 0 ? "(" + count + ") " + base : base;
-  }
-
-  function startInbox(island) {
-    var container = document.getElementById("inbox");
-    var status = document.getElementById("status");
-    var includeExpired = island.include_expired ? 1 : 0;
-
-    function apply(data) {
-      var pending = data.pending || [];
-      // An expired request waits for no decision, so a listed one is not counted.
-      var waiting = pending.filter(function (view) { return !view.expired; }).length;
-      shared.renderInbox(container, pending);
-      updateBadge(waiting);
-      if (status) {
-        status.textContent = shared.subtitleText(waiting, data.expired_count || 0, includeExpired);
-      }
-    }
-
-    apply(island);
-
-    function poll() {
-      fetch("/pending.json?include_expired=" + includeExpired, {
-        headers: { Accept: "application/json" },
-      })
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (data) {
-            apply(data);
-          }
-        })
-        .catch(function () {
-          /* transient; next tick retries */
-        });
-    }
-
-    setInterval(poll, POLL_INTERVAL_MS);
   }
 
   // Posts a decision and renders what the server actually did with it. A
@@ -233,7 +186,10 @@
   var inboxIsland = shared.readIsland("pending-data");
   if (inboxIsland) {
     watchActivity(inboxIsland.activity_csrf);
-    startInbox(inboxIsland);
+    shared.startInbox(
+      inboxIsland,
+      "/pending.json?include_expired=" + (inboxIsland.include_expired ? 1 : 0)
+    );
     return;
   }
   var detailIsland = shared.readIsland("approval-data");

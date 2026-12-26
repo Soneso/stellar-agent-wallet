@@ -12,10 +12,11 @@
 // and relying-party ID the server's challenge names. It posts the authenticator's
 // raw response bytes. In the inbox a successful assertion records the consent
 // and the page shows the server's message; in a command's ceremony the command
-// records it, and the page says so. At a signed origin a Reject click runs the
-// same ceremony and posts its assertion with the rejection; the loopback inbox
-// posts the rejection alone. A response without a JSON body means the session
-// has ended. Once every handler is wired, the root element carries
+// records it, and the page says so. At a signed origin the texts name no
+// command, which the reader may not have at hand. There a Reject click
+// runs the same ceremony and posts its assertion with the rejection; the
+// loopback inbox posts the rejection alone. A response without a JSON body means
+// the session has ended. Once every handler is wired, the root element carries
 // data-presence="ready".
 // Final entry outcomes and one-shot cancellation disable every decision
 // button. Inbox cancellation and retryable failures leave decisions available.
@@ -23,11 +24,13 @@
 (function () {
   'use strict';
   var shared = stellarAgentApproval;
-  var SESSION_ENDED = 'The consent session has ended. Restart the command for a new link.';
   var UNAVAILABLE = 'The consent request cannot complete. Reload the page.';
   var data = JSON.parse(document.getElementById('presence-data').textContent);
   var inbox = data.mode === 'inbox';
   var signedOrigin = data.signed_origin === true;
+  var SESSION_ENDED = signedOrigin
+    ? 'The consent session has ended. Sign in again.'
+    : 'The consent session has ended. Restart the command for a new link.';
   var approve = document.getElementById('presence-approve');
   var cancel = document.getElementById('presence-cancel');
   var reject = document.getElementById('presence-reject');
@@ -82,7 +85,7 @@
     if (!inbox) { finish(); }
     result.className = 'result refused';
     result.textContent = reason === 'browser_unavailable'
-      ? 'Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.'
+      ? 'Protected consent requires a browser with WebAuthn user verification; no approval is recorded.'
       : 'Protected consent is canceled; no approval is recorded.';
   }
   // Runs one ceremony: a challenge for the rendered consent view and an
@@ -129,7 +132,9 @@
         if (response.status === 'attested' || response.status === 'grant_active') { finish(); }
       } else if (response.status === 'presence_verified') {
         result.className = 'result';
-        result.textContent = 'Presence verified. Check the command result.';
+        result.textContent = signedOrigin
+          ? 'Presence verified. You can close this page.'
+          : 'Presence verified. Check the command result.';
         finish();
       } else {
         shared.renderRefusal(result, response, UNAVAILABLE);

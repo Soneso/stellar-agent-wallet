@@ -98,8 +98,8 @@ mod tests {
 
     /// Every helper this crate's glue calls has to exist on the namespace the
     /// shared file returns. A missing one is a runtime `TypeError` that only
-    /// the browser sees, and the inbox poll's `catch` would swallow it: the
-    /// operator would sit on a page that never lists an approval.
+    /// the browser sees: the operator would sit on a page that never lists an
+    /// approval.
     #[test]
     fn every_shared_helper_the_page_calls_is_exported() {
         let app = std::str::from_utf8(APP_JS).unwrap();

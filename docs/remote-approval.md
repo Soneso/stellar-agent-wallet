@@ -21,7 +21,9 @@ Pending detail pages show `Created <time>. Approve by <time> (in <duration>).`
 Only pending mainnet consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Remote detail pages and consent pages without an intent show only the approval deadline.
-Inbox rows say `approve within` before the remaining duration.
+Inbox rows that wait for a decision say `approve within` before the remaining duration.
+A waiting row that cannot be approved, because its stored terms contradict each other, shows no duration.
+Settled rows say `expired`, `approved`, `rejected` or `spent` instead.
 Mainnet consent pages disable every available decision button after a final entry
 outcome. Cancellation also disables them in a one-shot session.
 Inbox cancellation shows the result and keeps Approve and Reject available for

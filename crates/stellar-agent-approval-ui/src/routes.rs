@@ -8,9 +8,12 @@
 //! | `GET`  | `/approval/{nonce}` | [`approval_detail_get`] | session cookie |
 //! | `POST` | `/approval/{nonce}/approve` | [`approve_post`] | session + CSRF + proof |
 //! | `POST` | `/approval/{nonce}/reject` | [`reject_post`] | session + CSRF + proof |
+//! | `POST` | `/approval/{nonce}/revoke` | [`revoke_post`] | session + CSRF + proof |
 //! | `POST` | `/session/activity` | [`session_activity_post`] | session + CSRF + proof |
 //! | `GET`  | `/static/app-shared.js` | [`app_shared_js`] | session cookie |
 //! | `GET`  | `/static/app.js` | [`app_js`] | session cookie |
+//! | `GET`  | `/static/revoke.js` | [`revoke_js`] | session cookie |
+//! | `GET`  | `/static/revoke.css` | [`revoke_css`] | session cookie |
 //! | `GET`  | `/static/session-bootstrap.js` | [`session_bootstrap_js`] | none |
 //!
 //! The Host / Origin / security-header / body-limit / trace layers are applied
@@ -43,7 +46,7 @@ use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_
 use crate::decision::{Decision, Outcome, RequestIdentity, apply_decision, shown_view_digest};
 use crate::presence::session_asset;
 use crate::templates::{
-    ConsentState, render_detail_page, render_inbox_page, render_not_found_page,
+    ConsentState, pending_json_value, render_detail_page, render_inbox_page, render_not_found_page,
 };
 use crate::web;
 
@@ -218,15 +221,20 @@ fn require_csrf(session: &SessionState, headers: &HeaderMap, nonce: &str) -> Res
 
 enum SnapshotResult {
     Ok {
+        /// The entries that await a decision.
         pending: Vec<PendingApprovalView>,
+        /// Every other entry; an expired one only with `include_expired`.
+        settled: Vec<PendingApprovalView>,
+        /// The expired entries of the store, whether or not `settled` holds them.
         expired_count: usize,
     },
     Busy,
     Unavailable,
 }
 
-/// Opens the store, snapshots it, filters per `include_expired`, and drops the
-/// store (releasing the file lock) before returning.
+/// Opens the store, snapshots it, and drops the store (releasing the file
+/// lock) before it splits the entries. Expired entries are left out unless
+/// `include_expired` is set.
 fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> SnapshotResult {
     let store = match open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
         Ok(s) => s,
@@ -247,13 +255,13 @@ fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> Snapsho
     drop(store);
 
     let expired_count = snapshot.iter().filter(|v| v.expired).count();
-    let pending = if include_expired {
-        snapshot
-    } else {
-        snapshot.into_iter().filter(|v| !v.expired).collect()
-    };
+    let (pending, settled) = snapshot
+        .into_iter()
+        .filter(|v| include_expired || !v.expired)
+        .partition(PendingApprovalView::awaits_decision);
     SnapshotResult::Ok {
         pending,
+        settled,
         expired_count,
     }
 }
@@ -276,7 +284,8 @@ async fn bootstrap_get(State(state): State<ServeState>, Path(token): Path<String
     crate::presence::bootstrap_exchange(guard, &token, "/inbox")
 }
 
-/// `GET /inbox`: HTML shell seeded with the current snapshot.
+/// `GET /inbox`: HTML shell seeded with the current snapshot, or with a notice
+/// when the store cannot be read.
 async fn inbox_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -289,29 +298,27 @@ async fn inbox_get(
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
 
     let include_expired = inbox_includes_expired(raw_query.as_deref(), state.include_expired);
-    match take_snapshot(&state.ctx.store_path, include_expired) {
-        SnapshotResult::Ok {
-            pending,
-            expired_count,
-        } => Html(render_inbox_page(
-            &pending,
-            expired_count,
-            include_expired,
-            &activity_csrf,
-            &state.identity,
-        ))
-        .into_response(),
-        // The shell still renders on a transient store failure; the client-side
-        // poll of /pending.json recovers the rows once the lock clears.
-        SnapshotResult::Busy | SnapshotResult::Unavailable => Html(render_inbox_page(
-            &[],
-            0,
-            include_expired,
-            &activity_csrf,
-            &state.identity,
-        ))
-        .into_response(),
-    }
+    let (pending, settled, expired_count, unavailable) =
+        match take_snapshot(&state.ctx.store_path, include_expired) {
+            SnapshotResult::Ok {
+                pending,
+                settled,
+                expired_count,
+            } => (pending, settled, expired_count, false),
+            // The page still renders and says so; its poll of /pending.json
+            // fills in the rows once the store opens.
+            SnapshotResult::Busy | SnapshotResult::Unavailable => (Vec::new(), Vec::new(), 0, true),
+        };
+    Html(render_inbox_page(
+        &pending,
+        &settled,
+        unavailable,
+        expired_count,
+        include_expired,
+        &activity_csrf,
+        &state.identity,
+    ))
+    .into_response()
 }
 
 /// `GET /pending.json`: the current snapshot as JSON.
@@ -327,11 +334,17 @@ async fn pending_json(
     match take_snapshot(&state.ctx.store_path, include_expired) {
         SnapshotResult::Ok {
             pending,
+            settled,
             expired_count,
         } => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
-            json!({ "pending": crate::templates::pending_json_value(&pending), "expired_count": expired_count }).to_string(),
+            json!({
+                "pending": pending_json_value(&pending),
+                "settled": pending_json_value(&settled),
+                "expired_count": expired_count,
+            })
+            .to_string(),
         )
             .into_response(),
         SnapshotResult::Busy => store_busy(),
@@ -413,14 +426,7 @@ async fn approval_detail_get(
         view_digest.as_deref(),
         &state.identity,
     );
-    let page = if revocation_identity
-        && !view.attested
-        && !view.expired
-        && !matches!(
-            view.summary,
-            stellar_agent_core::approval::ApprovalSummaryView::Consumed { .. }
-                | stellar_agent_core::approval::ApprovalSummaryView::Rejected { .. }
-        ) {
+    let page = if revocation_identity && view.awaits_decision() {
         crate::templates::with_revocation_control(
             page,
             &state.ctx,

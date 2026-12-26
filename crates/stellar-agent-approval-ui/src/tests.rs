@@ -684,7 +684,8 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 }
 
 /// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs. A
-/// wanted change of a page text or a page script updates its digest here.
+/// change of a page or a script changes its digest here, so it is never
+/// unintended.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
@@ -700,7 +701,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent",
-        "138bd9d9093c856f84f49915ec3d6d1787250b530c7a51621e4a6f5335c4b0ed",
+        "3f6a4460cd99d5e5158500f2dfb52bc0cdc21b3b55e861f555f384cf0c859005",
     ),
     (
         "intent_pay",
@@ -720,19 +721,19 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent_intent",
-        "4ac295c97237d2aa3affd3e87bdc4b6f01d7b7c8fa2cc763b373de702b28d689",
+        "a34387bc2a59d8f597e6081ad97d7a3fbf034907bcf9973f6a17c1e319d25e33",
     ),
     (
         "app.js",
-        "24d1cafd019879000f9def3138ba39f0d8e7e33d51ae3d50f02475fcaef2d46c",
+        "089538002df44fae2017b1984c0da4b708beef70cf92b8ab602737910eebcbcb",
     ),
     (
         "app_shared.js",
-        "cb266f0ffc37f15349b36f1ca99109511f3ca9ac81b995663816c2f9773cc699",
+        "d138cdda1b39c57f5ca00fe2355313fe5facd9919f148fec484898ce80bf6bb4",
     ),
     (
         "mainnet-presence.js",
-        "dcea6cade09acca7c46e10a72a04fdc84161edfb70ced40f80860841395a5667",
+        "0149303d7841a71e075ae311ac7da1c421171d7716d8a6f4af486d1b49664235",
     ),
 ];
 
@@ -1071,8 +1072,9 @@ async fn approve_trustline_mints_verifiable_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let snapshot = body_json(resp).await;
-    assert_eq!(snapshot["pending"][0]["summary"]["kind"], "trustline");
-    assert_eq!(snapshot["pending"][0]["attested"], true);
+    assert_eq!(snapshot["pending"], serde_json::json!([]));
+    assert_eq!(snapshot["settled"][0]["summary"]["kind"], "trustline");
+    assert_eq!(snapshot["settled"][0]["attested"], true);
 }
 
 #[tokio::test]
@@ -1809,8 +1811,56 @@ async fn inbox_get_without_cookie_is_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// `?include_expired=1` on `/inbox` and `/pending.json` includes an already
-/// expired entry that the default (unset) query omits.
+/// The nonces of the inbox rows `entries`, in their order.
+fn nonces_of(entries: &serde_json::Value) -> Vec<&str> {
+    entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["approval_nonce"].as_str().unwrap())
+        .collect()
+}
+
+/// Both inbox sinks list an approved, a rejected and a spent entry as settled,
+/// and every undecided one as pending, also one that no page can approve. A
+/// settled row carries a memo's U+202E only as the visible escape.
+#[tokio::test]
+#[serial]
+async fn inbox_sinks_list_settled_entries_apart_from_waiting_ones() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("inbox-settled");
+    let cookie = h.bootstrap().await;
+    let [waiting, settled @ ..] =
+        fixtures::insert_payment_per_state(&h.store_path, Some("memo\u{202e}"));
+    let [inconsistent, passkey] = fixtures::insert_unapprovable(&h.store_path);
+
+    let response = h.router().oneshot(cookie_get("/inbox", &cookie)).await;
+    let island = json_island(&body_text(response.unwrap()).await, "pending-data");
+    assert_eq!(island["unavailable"], false);
+    let response = h
+        .router()
+        .oneshot(cookie_get("/pending.json", &cookie))
+        .await;
+    let body = body_text(response.unwrap()).await;
+    assert!(!body.contains('\u{202e}'), "{body}");
+    let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        poll["settled"][0]["summary"]["memo"]["value"],
+        r"memo\u{202e}"
+    );
+    for data in [&island, &poll] {
+        assert_eq!(
+            nonces_of(&data["pending"]),
+            [&waiting, &inconsistent, &passkey]
+        );
+        assert_eq!(nonces_of(&data["settled"]), settled);
+    }
+}
+
+/// `?include_expired=1` on `/inbox` and `/pending.json` lists an already
+/// expired entry as settled, which the default (unset) query omits.
 #[tokio::test]
 #[serial]
 async fn include_expired_query_flag_controls_expired_visibility() {
@@ -1830,7 +1880,8 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         .unwrap();
     let default_resp = h.router().oneshot(default_req).await.unwrap();
     let default_json = body_json(default_resp).await;
-    assert_eq!(default_json["pending"].as_array().unwrap().len(), 0);
+    assert_eq!(default_json["pending"], serde_json::json!([]));
+    assert_eq!(default_json["settled"], serde_json::json!([]));
     assert_eq!(default_json["expired_count"], 1);
 
     let included_req = Request::builder()
@@ -1841,11 +1892,8 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         .unwrap();
     let included_resp = h.router().oneshot(included_req).await.unwrap();
     let included_json = body_json(included_resp).await;
-    assert_eq!(included_json["pending"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        included_json["pending"][0]["approval_nonce"],
-        nonce.as_str()
-    );
+    assert_eq!(included_json["pending"], serde_json::json!([]));
+    assert_eq!(nonces_of(&included_json["settled"]), [nonce.as_str()]);
 
     // The inbox page follows the last choice in its query, else its own default.
     let page = async |include_expired: bool, uri: &str| {
@@ -2212,8 +2260,8 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
     let detail_resp = h.router().oneshot(detail_req).await.unwrap();
     assert_eq!(detail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // /inbox: a page, not a data endpoint — it still renders (empty list);
-    // the client-side poll of /pending.json recovers once the lock clears.
+    // /inbox: a page, not a data endpoint. It still renders, says that the
+    // list cannot be read, and does not claim that nothing waits.
     let inbox_req = Request::builder()
         .uri("/inbox")
         .header(header::HOST, HOST)
@@ -2222,9 +2270,16 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
         .unwrap();
     let inbox_resp = h.router().oneshot(inbox_req).await.unwrap();
     assert_eq!(inbox_resp.status(), StatusCode::OK);
-    let bytes = to_bytes(inbox_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(r#""pending":[]"#));
+    let html = body_text(inbox_resp).await;
+    assert_eq!(json_island(&html, "pending-data")["unavailable"], true);
+    assert!(html.contains(r#"id="empty-state" hidden>"#), "{html}");
+    let notice = "The list cannot be read right now. This page tries again.";
+    assert!(
+        html.contains(&format!(
+            r#"id="status" data-unavailable="{notice}">{notice}</p>"#
+        )),
+        "{html}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

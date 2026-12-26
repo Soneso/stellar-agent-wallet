@@ -11,7 +11,9 @@ use axum::{
     http::Request,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use stellar_agent_core::approval::{APPROVED_MESSAGE, protected_fixtures::ProtectedConsentFixture};
+use stellar_agent_core::approval::{
+    APPROVED_MESSAGE, fixtures, protected_fixtures::ProtectedConsentFixture,
+};
 use stellar_agent_test_support::webauthn::fixture_authenticator;
 use tower::ServiceExt as _;
 
@@ -1900,6 +1902,7 @@ async fn mainnet_detail_keeps_entry_outcomes() {
         let (status, html) = page_text(detail(&h.state, &h.session, &missing)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{mode}");
         assert!(html.contains("Approval not found"), "{mode} {html}");
+        assert!(html.contains(TRUST_LINE_LOOPBACK), "{mode} {html}");
 
         for outcome in ["expired", "rejected", "consumed"] {
             let mut h = Harness::new();
@@ -3125,16 +3128,18 @@ impl ConsentSessionGate for SecondReadGate {
 /// A busy second session read refuses as a busy policy, which answers the
 /// retriable busy body; any other refusal there is a consumed challenge.
 #[test]
+#[serial_test::serial]
 fn a_busy_second_session_read_passes_through() {
     let headers = HeaderMap::new();
     let busy =
         session_again(&SecondReadGate(StatusCode::SERVICE_UNAVAILABLE), &headers).unwrap_err();
     assert_eq!(busy.code(), "approval.presence_policy_busy");
-    let response = error_response(&busy);
+    let state = Harness::new().state;
+    let response = state.error_response(&busy);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let gone = session_again(&SecondReadGate(StatusCode::NOT_FOUND), &headers).unwrap_err();
     assert_eq!(gone.code(), "approval.presence_consumed");
-    assert_eq!(error_response(&gone).status(), StatusCode::CONFLICT);
+    assert_eq!(state.error_response(&gone).status(), StatusCode::CONFLICT);
 }
 
 /// The retriable busy body of a busy policy-state lock, with the text the
@@ -3471,6 +3476,104 @@ async fn signed_stored_page(so: &SignedOrigin) -> String {
     let (status, html) = page_text(response).await;
     assert_eq!(status, StatusCode::OK, "{html}");
     html
+}
+
+/// The page of an expired, rejected, spent or approved entry at a signed origin
+/// has nothing to press: no action, no way back and no activity value in its
+/// island. It does not ask to restart a command.
+#[tokio::test]
+#[serial_test::serial]
+async fn signed_origin_pages_of_settled_entries_offer_no_action() {
+    for (state, notice) in [
+        (
+            "expired",
+            "This request has expired. Ask the agent for a new request.",
+        ),
+        ("rejected", "This request was rejected. Nothing was signed."),
+        ("spent", "This approval was already spent on a submission."),
+        (
+            "approved",
+            "Already resolved. Consent for this request is recorded.",
+        ),
+    ] {
+        let so = SignedOrigin::new("signed-settled");
+        let path = so.fixture.store_path();
+        if state == "approved" {
+            let options = so.challenge().await;
+            let (_, body) = so
+                .post("assertion", &SignedOrigin::signed(&options, 3))
+                .await;
+            assert_eq!(body["status"], "attested", "{body}");
+        } else if state == "expired" {
+            fixtures::edit_inbox_row(&path, so.nonce(), fixtures::EXPIRE_ROW);
+        } else {
+            let mut store = PendingApprovalStore::open(path).unwrap();
+            let settled = if state == "rejected" {
+                store.reject(so.nonce(), now_ms().unwrap(), 3_600_000)
+            } else {
+                store.consume(
+                    so.nonce(),
+                    &"ab".repeat(32),
+                    stellar_agent_core::approval::ConsumedOutcome::Confirmed,
+                )
+            };
+            assert!(settled.unwrap(), "{state}");
+        }
+        let html = signed_stored_page(&so).await;
+        assert!(html.contains(notice), "{state}: {html}");
+        for absent in [
+            "<button",
+            "Back to inbox",
+            "activity_csrf",
+            "Restart the command",
+        ] {
+            assert!(!html.contains(absent), "{state} {absent}: {html}");
+        }
+    }
+}
+
+/// The not-found page at a signed origin does not claim to stay on the
+/// reader's machine.
+#[tokio::test]
+#[serial_test::serial]
+async fn signed_origin_not_found_page_claims_self_hosting() {
+    let so = SignedOrigin::new("signed-missing");
+    let mut store = PendingApprovalStore::open(so.fixture.store_path()).unwrap();
+    assert!(store.remove(so.nonce()).unwrap());
+    drop(store);
+    let page = format!("/approval/{}", so.nonce());
+    let (status, html) = page_text(so.send("GET", &page, None).await).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
+    assert!(html.contains(TRUST_LINE_SELF_HOSTED), "{html}");
+    assert!(!html.contains(TRUST_LINE_LOOPBACK), "{html}");
+}
+
+/// An entry of another OS user names the command to run only on the wallet
+/// host.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_foreign_entry_names_the_command_only_on_the_wallet_host() {
+    let foreign: fixtures::InboxRowEdit = |row| {
+        row["process_uid"] = "\"4294967294\"".parse().unwrap();
+    };
+    let request = json!({"consent_view_digest": ""});
+
+    let h = Harness::new();
+    fixtures::edit_inbox_row(&h.fixture.store_path(), &h.entry.approval_nonce, foreign);
+    let (_, local) = h.post("challenge", request.clone(), "").await;
+    let so = SignedOrigin::new("signed-foreign");
+    fixtures::edit_inbox_row(&so.fixture.store_path(), so.nonce(), foreign);
+    let (status, signed) = so.post("challenge", &request).await;
+
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    assert_eq!(local["status"], "user_mismatch", "{local}");
+    assert_eq!(signed["status"], "user_mismatch", "{signed}");
+    let local = local["message"].as_str().unwrap();
+    assert!(local.contains("run `approve serve`"), "{local}");
+    assert_eq!(
+        signed["message"],
+        "This request belongs to another user of the wallet host."
+    );
 }
 
 /// Every inbox response that reports a value approval follows its durable

@@ -761,9 +761,7 @@ async fn t2_serve_reject_then_commit_refused() {
     assert_eq!(reject_json["status"], "rejected");
 
     // The rejection tombstone is not expired yet (1h TTL), so the default
-    // (non-`include_expired`) pending.json listing — which filters only on
-    // expiry, not on kind — still reports it. This is the real behaviour of
-    // `routes::take_snapshot`, not an assumption.
+    // (non-`include_expired`) pending.json listing reports it as settled.
     let pending_resp = client
         .get(format!("{base}/pending.json"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -774,13 +772,13 @@ async fn t2_serve_reject_then_commit_refused() {
         .json()
         .await
         .expect("pending.json body must be JSON");
-    let tombstone = pending_json["pending"]
+    let tombstone = pending_json["settled"]
         .as_array()
-        .expect("pending.json carries a pending array")
+        .expect("pending.json carries a settled array")
         .iter()
         .find(|e| e["approval_nonce"] == approval_nonce)
         .unwrap_or_else(|| {
-            panic!("the rejected tombstone must still appear in pending.json: {pending_json}")
+            panic!("the rejected tombstone must appear as settled in pending.json: {pending_json}")
         });
     assert_eq!(tombstone["kind_name"], "Rejected");
     assert_eq!(tombstone["attested"], false);

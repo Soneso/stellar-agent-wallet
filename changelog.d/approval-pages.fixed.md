@@ -1,0 +1,12 @@
+- The approval inbox and its title badge count only the requests that wait for a decision. They counted approved, rejected and spent requests as well. The notifications of `approve serve` no longer count spent requests.
+- The approval inbox lists approved, rejected, spent and expired requests in their own section, `Settled or expired`. `/pending.json` returns them in `settled` and no longer in `pending`.
+- The approval inbox shows a notice when the list of requests cannot be read, and keeps the last known rows. It showed an empty inbox. A page whose session has ended says so and stops its polling.
+- The title of an approval inbox keeps the name of the wallet while it counts waiting requests.
+- The approval detail and consent pages show the reason that the policy rule gives.
+- An approval page at a signed origin names no local browser, and the only command it names is `stellar-agent approve revoke` on the wallet host. The page of a settled request there offers no action.
+- The page and the inbox row of a spent approval show its kind, its outcome and its reference. An inbox row of a settled request says `expired`, `approved`, `rejected` or `spent` instead of `approve within`. A row that says `cannot be approved` no longer says `approve within`.
+- An answer that arrives late no longer replaces a newer one in the approval inbox. It could hide a waiting request or end the polling of a live session.
+- A notification about one request says `1 approval pending`.
+- An inbox that lists expired requests no longer says that they are not shown.
+- `stellar-agent-core` provides `PendingApprovalView::awaits_decision(&self) -> bool`, which is true while a request is neither expired, approved, rejected nor spent.
+- `stellar_agent_approval_ui::render_inbox_shell` takes the waiting views, the settled views, an `unavailable` flag, the extra island fields of the listener, and the page identity. `DetailSurface::SignedOrigin` selects the detail page of a settled request at a signed origin. In `APP_SHARED_JS`, `startInbox(island, pollUrl)` runs an inbox page, and `renderRows(container, views, heading)` replaces `renderInbox`.

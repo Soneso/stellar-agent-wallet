@@ -1,13 +1,13 @@
 //! Server-rendered HTML for the approval-inbox pages.
 //!
-//! Three pages are rendered server-side: the inbox shell (`GET /inbox`), the
-//! per-approval detail page (`GET /approval/{nonce}`), and the session
-//! bootstrap page the successful bootstrap exchange returns. All embed dynamic
-//! values only through a `<script type="application/json">` data island (never
-//! inline JS); the browser does not execute `application/json` content, so the
-//! embedded values cannot escalate to script execution. All logic lives in the
-//! same-origin `/static/app.js` and `/static/session-bootstrap.js`, keeping the
-//! CSP at `script-src 'self'` with no `'unsafe-inline'`.
+//! The server renders the inbox shell (`GET /inbox`), the detail and protected
+//! consent pages of one approval (`GET /approval/{nonce}`), the not-found page,
+//! and the session bootstrap page the successful bootstrap exchange returns.
+//! A script reads its values only from a `<script type="application/json">`
+//! data island (never inline JS); the browser does not execute
+//! `application/json` content, so the embedded values cannot escalate to script
+//! execution. All logic lives in same-origin `/static/` files, keeping the CSP
+//! at `script-src 'self'` with no `'unsafe-inline'`.
 //!
 //! Every summary value that reaches the HTML body (asset codes, memos,
 //! addresses) passes through [`escape_value`]: control and direction-override
@@ -57,7 +57,8 @@ use stellar_agent_loopback_http::escape::json_data_island;
 // Page-local styling
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The approval inbox's own rules: the rows and the empty state.
+/// The approval inbox's own rules: the rows, the heading of the settled
+/// section and the empty state.
 ///
 /// Public because `stellar-agent-approval-remote` renders the same inbox from
 /// the same [`APP_SHARED_JS`](crate::APP_SHARED_JS) row markup; a second copy
@@ -90,6 +91,7 @@ pub const INBOX_STYLE: &str = r"
 .ap-exp b { font-weight: 700; }
 .ap-exp b.soon { color: var(--danger-ink); }
 .chev { color: var(--detail-blue-1); font-size: 18px; }
+#settled h2 { font-size: 15px; font-weight: 700; color: var(--ink-navy); margin: 28px 0 12px; }
 .empty { text-align: center; padding: 28px 0 6px; }
 .empty .buddy { width: 64px; margin: 0 auto; }
 .empty p { font-size: 13px; color: var(--muted-blue); margin-top: 8px; }
@@ -250,45 +252,71 @@ pub fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
     )
 }
 
-/// Render the inbox shell page.
-///
-/// Seeds the current snapshot into `#pending-data`; `/static/app.js` re-fetches
-/// `/pending.json` every two seconds and updates the rows and the title badge.
-///
-/// The empty state is always present in the markup, because `/static/app.js`
-/// composes rows through `createElement` and cannot introduce the brand mark
-/// itself. It carries the `hidden` attribute when the seeded snapshot has
-/// entries; the script toggles that attribute on every refresh.
+/// Render the inbox page of the loopback listener: [`render_inbox_shell`] with
+/// the count of expired entries, whether the page lists them, and the CSRF
+/// value of the session activity route.
 #[must_use]
 pub(crate) fn render_inbox_page(
     pending: &[PendingApprovalView],
+    settled: &[PendingApprovalView],
+    unavailable: bool,
     expired_count: usize,
     include_expired: bool,
     activity_csrf_hex: &str,
     identity: &PageIdentity,
 ) -> String {
-    let data = serde_json::json!({
-        "pending": pending_json_value(pending),
-        "expired_count": expired_count,
-        "include_expired": include_expired,
-        "activity_csrf": activity_csrf_hex,
-    });
-    render_inbox_shell(&data, pending.is_empty(), identity)
+    let surface_fields = serde_json::Map::from_iter([
+        ("expired_count".to_owned(), expired_count.into()),
+        ("include_expired".to_owned(), include_expired.into()),
+        ("activity_csrf".to_owned(), activity_csrf_hex.into()),
+    ]);
+    render_inbox_shell(pending, settled, unavailable, surface_fields, identity)
 }
 
-/// The inbox shell page of both approval surfaces, with `data` in its
-/// `#pending-data` island and the empty state hidden unless `pending_is_empty`.
+/// What `#status` says while the approval store cannot be read. The script
+/// reads it from the page's `data-unavailable` attribute for a failed poll.
+const LIST_UNAVAILABLE_NOTICE: &str = "The list cannot be read right now. This page tries again.";
+
+/// The inbox page of both approval surfaces.
+///
+/// The `#pending-data` island seeds the rows: `pending` holds the entries that
+/// await a decision, `settled` the others, and `surface_fields` what only one
+/// surface sends. `startInbox` in `/static/app-shared.js` renders them, then
+/// re-fetches `/pending.json` and updates the rows and the title badge.
+///
+/// With `unavailable` the store could not be read, so the page says that
+/// instead of claiming that nothing waits.
+///
+/// The empty state is always present in the markup, because the script
+/// composes rows through `createElement` and cannot introduce the brand mark
+/// itself. It is visible only when the list was read and nothing is pending;
+/// the script toggles its `hidden` attribute on every refresh.
 #[must_use]
 pub fn render_inbox_shell(
-    data: &serde_json::Value,
-    pending_is_empty: bool,
+    pending: &[PendingApprovalView],
+    settled: &[PendingApprovalView],
+    unavailable: bool,
+    surface_fields: serde_json::Map<String, serde_json::Value>,
     identity: &PageIdentity,
 ) -> String {
-    let data_island = json_data_island(data);
+    let mut data = surface_fields;
+    data.insert("pending".to_owned(), pending_json_value(pending));
+    data.insert("settled".to_owned(), pending_json_value(settled));
+    data.insert("unavailable".to_owned(), unavailable.into());
+    let data_island = json_data_island(&data.into());
     let title = identity.page_title("Approvals");
     let topbar = identity.topbar_html("Approvals");
     let empty_mark = identity.empty_state_mark_html();
-    let empty_hidden = if pending_is_empty { "" } else { " hidden" };
+    let empty_hidden = if pending.is_empty() && !unavailable {
+        ""
+    } else {
+        " hidden"
+    };
+    let status = if unavailable {
+        LIST_UNAVAILABLE_NOTICE
+    } else {
+        "Loading&hellip;"
+    };
 
     format!(
         r#"<!DOCTYPE html>
@@ -303,12 +331,13 @@ pub fn render_inbox_shell(
 {topbar}
   <main class="content">
     <h1>Pending approvals</h1>
-    <p class="sub" id="status">Loading&hellip;</p>
+    <p class="sub" id="status" data-unavailable="{LIST_UNAVAILABLE_NOTICE}">{status}</p>
     <div id="inbox"></div>
     <div class="empty" id="empty-state"{empty_hidden}>
       {empty_mark}
       <p>All caught up &mdash; no approvals waiting.</p>
     </div>
+    <div id="settled"></div>
   </main>
   <script type="application/json" id="pending-data">{data_island}</script>
   <script src="/static/app-shared.js"></script>
@@ -433,13 +462,28 @@ pub enum DetailSurface<'a> {
         /// Whether the listener has decision routes.
         decisions: bool,
     },
-    /// The remote-approval listener, which offers the decision buttons.
+    /// The standard-testnet remote listener, which offers the decision buttons.
     Remote,
+    /// A signed-origin listener. The page has no action and no way back,
+    /// because a decision there needs a passkey assertion this page cannot
+    /// make, and its texts place a command they name on the wallet host.
+    SignedOrigin,
 }
 
-/// Renders the per-approval detail page for the listener `surface`. A
-/// listener without decision routes, the single protected consent ceremony,
-/// renders the same card, notices and recorded consent with no action.
+impl DetailSurface<'_> {
+    /// Whether the page can post a decision.
+    fn takes_decisions(self) -> bool {
+        match self {
+            Self::Loopback { decisions, .. } => decisions,
+            Self::Remote => true,
+            Self::SignedOrigin => false,
+        }
+    }
+}
+
+/// Renders the per-approval detail page for the listener `surface`. A page
+/// that takes no decision, of a protected consent ceremony or at a signed
+/// origin, renders the same card and recorded consent with no action.
 #[must_use]
 pub fn render_detail_page_with(
     view: &PendingApprovalView,
@@ -450,14 +494,12 @@ pub fn render_detail_page_with(
     identity: &PageIdentity,
     surface: DetailSurface<'_>,
 ) -> String {
-    let decisions = match surface {
-        DetailSurface::Loopback { decisions, .. } => decisions,
-        DetailSurface::Remote => true,
-    };
+    let decisions = surface.takes_decisions();
     let approvable =
         decisions && kind_is_approvable(&view.summary) && !view.expired && !view.attested;
     let summary_html = render_summary_html(view);
     let context_html = render_context_header_html(context);
+    let reason_html = reason_block(view.reason.as_deref());
     // The full rule definition (context callout, signer table, policy table,
     // override warnings) is not dt/dd-shaped, so it renders as its own block
     // AFTER the `<dl>` closes rather than inside `summary_html`.
@@ -530,7 +572,7 @@ pub fn render_detail_page_with(
             "approvable": approvable,
             "view_digest": view_digest,
         }),
-        DetailSurface::Remote => serde_json::json!({
+        DetailSurface::Remote | DetailSurface::SignedOrigin => serde_json::json!({
             "nonce": view.approval_nonce,
             "csrf": csrf_hex,
             "approvable": approvable,
@@ -562,7 +604,7 @@ pub fn render_detail_page_with(
       {kind_head}
       {status_notice}
 {context_html}
-{summary_html}
+{reason_html}{summary_html}
       {rule_proposal_extra_html}
       {expiry_line}
       {actions}
@@ -612,6 +654,7 @@ pub(crate) fn render_presence_consent_page(
 ) -> String {
     let kind_head = kind_head_html(view);
     let context_html = render_context_header_html(context);
+    let reason_html = reason_block(view.reason.as_deref());
     let summary_html = intent.map_or_else(
         || render_summary_html(view),
         |intent| render_intent_html(&view.approval_nonce, intent),
@@ -654,14 +697,14 @@ pub(crate) fn render_presence_consent_page(
     <div class="decision">
       {kind_head}
 {context_html}
-{summary_html}
+{reason_html}{summary_html}
       {intent_html}
       {expiry_line}
       <div class="actions" id="actions">
         <button class="btn approve" id="presence-approve" type="button">Approve with passkey</button>
         {second}
       </div>
-      <p class="caution">Review this transaction in the local browser and approve with a pinned passkey.</p>
+      <p class="caution">Review this transaction and approve with a pinned passkey.</p>
       <div class="result" id="presence-result" role="status"></div>
     </div>
   </main>
@@ -718,7 +761,8 @@ fn kind_head_html(view: &PendingApprovalView) -> String {
 /// states where the request stands. A notice appears only when the entry
 /// cannot be approved, so it never competes with the decision. Only a
 /// `surface` with a reject route offers rejection in the expired notice;
-/// otherwise the notice points at a new request. An entry whose content
+/// otherwise the notice points at a new request, which only a reader at the
+/// wallet host can make with the command. An entry whose content
 /// contradicts its approval says so first, also with a recorded consent, and
 /// then names what is left to do. Only a protected profile keeps the durable
 /// record that `approve revoke` ends.
@@ -727,16 +771,15 @@ fn status_notice_html(
     context: &stellar_agent_core::approval::ApprovalContext,
     surface: DetailSurface<'_>,
 ) -> &'static str {
-    let rejectable = !matches!(
-        surface,
-        DetailSurface::Loopback {
-            decisions: false,
-            ..
-        }
-    );
+    let rejectable = surface.takes_decisions();
+    let signed_origin = matches!(surface, DetailSurface::SignedOrigin);
     if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
         if view.attested && context.requirements().is_protected() {
-            INCONSISTENT_REVOCABLE_NOTICE
+            if signed_origin {
+                INCONSISTENT_REVOCABLE_SIGNED_ORIGIN_NOTICE
+            } else {
+                INCONSISTENT_REVOCABLE_NOTICE
+            }
         } else if view.attested {
             INCONSISTENT_RECORDED_NOTICE
         } else if rejectable {
@@ -754,6 +797,8 @@ fn status_notice_html(
         r#"<div class="notice">This approval was already spent on a submission. There is nothing left to decide; ask the wallet what became of that transaction.</div>"#
     } else if view.expired && rejectable {
         r#"<div class="notice warn">This request has expired. It can only be rejected now.</div>"#
+    } else if view.expired && signed_origin {
+        r#"<div class="notice warn">This request has expired. Ask the agent for a new request.</div>"#
     } else if view.expired {
         r#"<div class="notice warn">This request has expired. Restart the command for a new request.</div>"#
     } else {
@@ -767,15 +812,7 @@ fn status_notice_html(
 /// Resolved or unavailable requests show absolute timestamps.
 #[must_use]
 pub fn render_expiry_html(view: &PendingApprovalView, renders_intent: bool) -> String {
-    if view.expired
-        || view.attested
-        || matches!(
-            view.summary,
-            ApprovalSummaryView::Rejected { .. }
-                | ApprovalSummaryView::Consumed { .. }
-                | ApprovalSummaryView::Inconsistent { .. }
-        )
-    {
+    if !view.awaits_decision() || matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
         format!(
             r#"<p class="expiry" id="expiry-line" data-created-ms="{created}" data-expires-ms="{expires}" data-expiry-form="absolute">
         Created <b id="created-text">{created} (unix ms)</b>. Expiry:
@@ -845,6 +882,18 @@ macro_rules! recorded_consent {
     };
 }
 
+/// Expands to [`INCONSISTENT_RECORDED_NOTICE`] followed by the command that
+/// ends the consent, and `$end` closes that sentence.
+macro_rules! revocable_notice {
+    ($end:literal) => {
+        inconsistent_notice!(
+            recorded_consent!(),
+            " To end it now, run <code>stellar-agent approve revoke</code>",
+            $end
+        )
+    };
+}
+
 /// The sentence for an [`ApprovalSummaryView::Inconsistent`] entry, whatever
 /// its kind. A surface without a reject action adds what the person can do.
 pub const INCONSISTENT_MESSAGE: &str = inconsistent_message!();
@@ -867,10 +916,11 @@ pub const INCONSISTENT_RECORDED_NOTICE: &str = inconsistent_notice!(recorded_con
 
 /// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, whose commit
 /// reads the durable record and not this entry.
-const INCONSISTENT_REVOCABLE_NOTICE: &str = inconsistent_notice!(
-    recorded_consent!(),
-    " To end it now, run <code>stellar-agent approve revoke</code>."
-);
+const INCONSISTENT_REVOCABLE_NOTICE: &str = revocable_notice!(".");
+
+/// [`INCONSISTENT_REVOCABLE_NOTICE`] at a signed origin, whose reader has no
+/// `stellar-agent` command at hand.
+const INCONSISTENT_REVOCABLE_SIGNED_ORIGIN_NOTICE: &str = revocable_notice!(" on the wallet host.");
 
 /// Commit compares the displayed simulated fee with the prepared charge.
 pub const SIMULATED_FEE_NOTE: &str = "checked at commit";
@@ -959,6 +1009,17 @@ fn fact_row(label: &str, value: &str) -> String {
         html_escape(label),
         escape_value(value)
     )
+}
+
+/// The reason the entry gives for asking the owner, as a facts grid of its own,
+/// or nothing for an entry without one.
+fn reason_block(reason: Option<&str>) -> String {
+    reason.map_or_else(String::new, |reason| {
+        format!(
+            "      <dl class=\"facts\">\n{}      </dl>\n",
+            fact_row("Reason", reason)
+        )
+    })
 }
 
 /// The facts grid of a summary: the nonce row, then `rows`.
@@ -1249,7 +1310,7 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             seq_num,
             memo,
         } => {
-            let mut rows = String::new();
+            let mut rows = fact_row("Amount", CLAIM_VALUE_NOTE);
             rows.push_str(&fact_row("Asset", CLAIM_VALUE_NOTE));
             rows.push_str(&fact_row("Source", source));
             rows.push_str(&fact_row("Memo", &memo.display()));
@@ -1259,8 +1320,7 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             ));
             rows.push_str(&fact_row("Simulated seq num", &seq_num.to_string()));
             format!(
-                "{}{}{}",
-                fact_row("Amount", CLAIM_VALUE_NOTE),
+                "{}{}",
                 address_block("Balance id", balance_id_strkey),
                 facts(&rows)
             )
@@ -1404,7 +1464,19 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
         ApprovalSummaryView::Rejected { original_kind_name } => {
             facts(&fact_row("Rejected kind", original_kind_name))
         }
-        // A spent (`Consumed`) entry has no summary of its own and renders
+        ApprovalSummaryView::Consumed {
+            original_kind_name,
+            tx_hash_redacted,
+            outcome,
+        } => {
+            let mut rows = fact_row("Spent kind", original_kind_name);
+            rows.push_str(&fact_row("Outcome", outcome));
+            // Not always a transaction hash: an x402 payment or a rule
+            // proposal is spent on a digest.
+            rows.push_str(&fact_row("Reference", tx_hash_redacted));
+            facts(&rows)
+        }
+        // `ApprovalSummaryView` is `#[non_exhaustive]`: a later kind renders
         // this placeholder.
         _ => facts("        <dt>Summary</dt><dd>(unrecognised kind)</dd>\n"),
     }
@@ -1868,9 +1940,7 @@ mod tests {
             assert!(!include_str!("web/presence.js").contains("Mainnet consent"));
             assert!(html.contains(&format!(r#"id="{present}""#)), "{mode:?}");
             assert!(!html.contains(&format!(r#"id="{absent}""#)), "{mode:?}");
-            assert!(html.contains(
-                "Review this transaction in the local browser and approve with a pinned passkey."
-            ));
+            assert!(html.contains("Review this transaction and approve with a pinned passkey."));
             assert!(!html.contains("</script><b>"), "{mode:?}");
             assert!(html.contains(r#"<script src="/static/app-shared.js"></script>"#));
             assert!(html.contains(r#"<script src="/static/mainnet-presence.js"></script>"#));
@@ -2298,6 +2368,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let html = render_inbox_page(
             &[payment_view(&dir, false, NOW_MS)],
+            &[],
+            false,
             0,
             false,
             "d",
@@ -2649,6 +2721,14 @@ mod tests {
             "a spent approval offers no approve button: {html}"
         );
         assert_eq!(kind_pill(&view).0, "SPENT (UNKNOWN)");
+        for row in [
+            "<dt>Spent kind</dt><dd>PaymentSimulated</dd>",
+            "<dt>Outcome</dt><dd>unknown</dd>",
+            "<dt>Reference</dt><dd>abababab...abababab</dd>",
+        ] {
+            assert!(html.contains(row), "missing {row}: {html}");
+        }
+        assert!(!html.contains("unrecognised kind"), "{html}");
     }
 
     #[test]
@@ -2956,11 +3036,19 @@ mod tests {
         vec![
             (
                 "inbox",
-                render_inbox_page(std::slice::from_ref(&view), 0, false, "d", identity),
+                render_inbox_page(
+                    std::slice::from_ref(&view),
+                    &[],
+                    false,
+                    0,
+                    false,
+                    "d",
+                    identity,
+                ),
             ),
             (
                 "empty inbox",
-                render_inbox_page(&[], 0, false, "d", identity),
+                render_inbox_page(&[], &[], false, 0, false, "d", identity),
             ),
             (
                 "detail",
@@ -3746,7 +3834,7 @@ mod tests {
     fn inbox_empty_state_is_visible_only_when_the_island_is_empty() {
         let dir = TempDir::new().unwrap();
 
-        let empty = render_inbox_page(&[], 0, false, "d", &neutral());
+        let empty = render_inbox_page(&[], &[], false, 0, false, "d", &neutral());
         assert!(
             empty.contains(r#"<div class="empty" id="empty-state">"#),
             "{empty}"
@@ -3755,6 +3843,8 @@ mod tests {
 
         let seeded = render_inbox_page(
             &[payment_view(&dir, false, NOW_MS)],
+            &[],
+            false,
             0,
             false,
             "d",
@@ -3771,13 +3861,13 @@ mod tests {
     /// deployment shows the empty-state copy with no mark at all.
     #[test]
     fn inbox_empty_state_mark_carries_its_own_state_when_enabled() {
-        let marked_html = render_inbox_page(&[], 0, false, "d", &marked());
+        let marked_html = render_inbox_page(&[], &[], false, 0, false, "d", &marked());
         assert!(
             marked_html.contains(r#"<span class="buddy-face" data-state="ok">"#),
             "{marked_html}"
         );
 
-        let neutral_html = render_inbox_page(&[], 0, false, "d", &neutral());
+        let neutral_html = render_inbox_page(&[], &[], false, 0, false, "d", &neutral());
         assert!(
             !neutral_html.contains(r#"<span class="buddy-face""#),
             "{neutral_html}"
@@ -3793,6 +3883,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let html = render_inbox_page(
             &[payment_view(&dir, false, NOW_MS)],
+            &[],
+            false,
             0,
             false,
             "d",
@@ -3978,10 +4070,14 @@ mod tests {
         );
         assert!(!html.contains(">Approve trustline</button>"));
     }
+    /// Every row of the claim summary stands inside its one facts list.
     #[test]
     fn claim_summary_says_asset_and_amount_are_not_signed() {
         let dir = TempDir::new().unwrap();
         let html = render_summary_html(&claim_view(&dir));
+        let (before, list) = html.split_once("<dl class=\"facts\">").unwrap();
+        assert!(!before.contains("<dt>"), "{html}");
+        assert!(list.contains("<dt>Amount</dt>"), "{html}");
         assert_eq!(
             html.matches("not part of the signed claim transaction")
                 .count(),
@@ -4072,7 +4168,15 @@ mod tests {
         assert!(!html.contains(OTHER_G), "{html}");
         assert!(!html.contains("10000 stroops"), "{html}");
 
-        let inbox = render_inbox_page(std::slice::from_ref(&view), 0, false, "d", &neutral());
+        let inbox = render_inbox_page(
+            std::slice::from_ref(&view),
+            &[],
+            false,
+            0,
+            false,
+            "d",
+            &neutral(),
+        );
         assert!(
             inbox.contains(r#""amount_stroops":"75000000000""#),
             "{inbox}"
@@ -4127,6 +4231,56 @@ mod tests {
         assert!(!html.contains(DEST_G), "{html}");
     }
 
+    /// Both pages show the reason once, escaped, in a list of its own between the
+    /// profile header and the summary, and no such row without a reason.
+    #[test]
+    #[serial_test::serial]
+    fn both_pages_show_the_reason_escaped_in_its_own_list() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let mut view = payment_view(&dir, false, NOW_MS);
+        let context = test_context();
+        let pages = |view: &PendingApprovalView| {
+            [
+                render_detail_page(
+                    view,
+                    &context,
+                    "aa",
+                    "bb",
+                    &ConsentState::NotSettled,
+                    None,
+                    &neutral(),
+                ),
+                render_presence_consent_page(
+                    view,
+                    &context,
+                    &serde_json::json!({}),
+                    None,
+                    None,
+                    ConsentPageMode::Inbox,
+                    &neutral(),
+                ),
+            ]
+        };
+        for html in pages(&view) {
+            assert!(!html.contains("<dt>Reason</dt>"), "{html}");
+        }
+        view.reason = Some("<b>large\u{202e}</b>".to_owned());
+        let list = format!(
+            "{}\n      <dl class=\"facts\">\n        <dt>Reason</dt>\
+             <dd>&lt;b&gt;large\\u{{202e}}&lt;/b&gt;</dd>\n      </dl>\n{}",
+            render_context_header_html(&context),
+            render_summary_html(&view)
+        );
+        for html in pages(&view) {
+            assert!(html.contains(&list), "{html}");
+            assert_eq!(html.matches("<dt>Reason</dt>").count(), 1, "{html}");
+            assert!(!html.contains('\u{202e}'), "{html}");
+        }
+    }
+
     /// The notice of a contradictory entry offers a rejection only where the
     /// page has one, and a revocation only where a durable record exists.
     #[test]
@@ -4163,6 +4317,8 @@ mod tests {
             (true, &test_context(), page(true), false, false),
             (true, &protected, page(true), false, true),
             (true, &protected, page(false), false, true),
+            (false, &protected, DetailSurface::SignedOrigin, false, false),
+            (true, &protected, DetailSurface::SignedOrigin, false, true),
         ] {
             view.attested = attested;
             let notice = status_notice_html(&view, context, surface);
@@ -4171,6 +4327,11 @@ mod tests {
             assert_eq!(notice.contains("Reject it."), reject, "{case}");
             assert_eq!(notice.contains("approve revoke"), revoke, "{case}");
             assert_eq!(notice.contains("already recorded"), attested, "{case}");
+            assert_eq!(
+                notice.contains("approve revoke</code> on the wallet host.</div>"),
+                revoke && matches!(surface, DetailSurface::SignedOrigin),
+                "{case}"
+            );
         }
     }
 
