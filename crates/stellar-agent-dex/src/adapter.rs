@@ -1,61 +1,5 @@
-//! Soroswap `trade` verb adapter implementing [`DefiAdapter`].
-//!
-//! # What this module does
-//!
-//! Implements `stellar_agent_defi::adapter::DefiAdapter` for the Soroswap
-//! ROUTER-DIRECT swap path, exposing the `trade` verb through the dispatch seam.
-//!
-//! Preview and submit both start with these steps, which send no request:
-//!
-//! 1. Validate [`TradeArgs`] and resolve the swap deadline.
-//! 2. Canonicalise token addresses to SEP-41/SAC C-strkeys.
-//! 3. Check the venue allowlist (Soroswap only), then refuse a mainnet
-//!    passphrase or endpoint.
-//!
-//! Preview then fetches the on-chain quote and builds a typed
-//! [`SwapPreview`](crate::preview::SwapPreview). It does not verify the router pin.
-//!
-//! Submit continues with the ordered trust gate:
-//!
-//! 4. Require a signer, matching chain and passphrase, and a distinct witness host.
-//! 5. Pin-verify the router WASM, before any other on-chain read.
-//! 6. Re-verify the slippage against a new quote.
-//! 7. Simulate the swap and refuse unless exactly 1 root auth entry is the wallet's.
-//! 8. Sign and send via `submit_signed_invoke` (ROUTER-DIRECT).
-//!
-//! # ROUTER-DIRECT submit pattern
-//!
-//! The swap is invoked as `InvokeContract(router,
-//! "swap_exact_tokens_for_tokens", [amount_in, amount_out_min, path,
-//! to=wallet, deadline])`.  The router calls `to.require_auth()` directly
-//! (`soroswap-core contracts/router/src/lib.rs`), producing
-//! exactly 1 wallet-credentialled root auth context in simulate.  The SAC
-//! `transfer(from=wallet)` is a sub-invocation COVERED by that
-//! single root entry.  Because the router creates a
-//! `SorobanCredentials::Address` entry for the wallet C-address,
-//! `submit_signed_invoke` requires exactly 1 rule ID:
-//! `.auth_rule_ids(&[ContextRuleId::new(0)])`, where `0` is the OZ bootstrap
-//! rule installed at deploy time.
-//!
-//! # Ordered trust gate of submit (load-bearing invariant)
-//!
-//! ```text
-//! 1. check_venue_allowed(router, network)?         // venue allowlist
-//! 2. refuse_mainnet_write(passphrase, url)?        // before the first request
-//! 3. refuse_request(ctx)?                         // chain and witness host
-//! 4. verify_soroswap_router_wasm(network, ...)?    // pin-verify FIRST
-//! 5. reverify_slippage(...)?                       // on-chain re-fetch
-//! 6. submit_signed_invoke(router, fn, args)        // swap execution (ROUTER-DIRECT)
-//! ```
-//!
-//! Enforced by `?`-early-return sequencing.
-//!
-//! # Behavior summary
-//!
-//! Slippage is explicit (absolute `amount_out_min`) and re-verified on-chain
-//! before signing; token paths are canonicalised; deadlines are bounded; the
-//! swap path is explicit; the venue is allowlisted; the router WASM is
-//! pin-verified; and the `trade` verb is exposed through the dispatch seam.
+//! The `trade` verb: checks, signs and submits a swap through the Soroswap
+//! router.
 
 use std::any::Any;
 use std::time::Duration;
@@ -91,32 +35,14 @@ use crate::sac::canonicalise_path;
 use crate::scval::encode_swap_args;
 use crate::venue::check_venue_allowed;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Operation label for `submit_signed_invoke` observability logs.
 const DEX_SUBMIT_OP_LABEL: &str = "dex_swap";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DexSwapAdapter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Soroswap `trade` verb adapter implementing [`DefiAdapter`].
-///
-/// Exposes the `"trade"` verb through the DeFi dispatch seam.
-///
-/// # Behavior summary
-///
-/// Slippage is explicit (absolute `amount_out_min`) and re-verified on-chain
-/// before signing; token paths are canonicalised; deadlines are bounded; the
-/// swap path is explicit; the venue is allowlisted; the router WASM is
-/// pin-verified; and the `trade` verb is exposed through the dispatch seam.
+/// The adapter of the `trade` verb.
 #[derive(Debug)]
 pub struct DexSwapAdapter;
 
 impl DexSwapAdapter {
-    /// Constructs a new `DexSwapAdapter`.
+    /// Creates the adapter.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -135,29 +61,17 @@ impl DefiAdapter for DexSwapAdapter {
         "trade"
     }
 
-    /// Produces a typed [`DefiPreview`] for a Soroswap swap.
+    /// Describes a swap. `args` must be a [`TradeArgs`].
     ///
-    /// # Preview flow
-    ///
-    /// 1. Fail-closed downcast to [`TradeArgs`].
-    /// 2. Validate the source, `amount_in > 0`, `amount_out_min >= 0`, the path
-    ///    length and the deadline. An omitted deadline defaults to 300 seconds ahead.
-    /// 3. Canonicalise token path to SEP-41/SAC addresses.
-    /// 4. Refuse an unsupported network, a router outside the venue allowlist,
-    ///    and a mainnet passphrase or endpoint.
-    /// 5. Bound the quote by the phase timeout and remaining swap lifetime.
-    /// 6. Fetch on-chain quote via `router_get_amounts_out` to populate
-    ///    `expected_out` in the preview (route + expected-output disclosure).
-    /// 7. Build preview with the fetched `expected_out`.
+    /// The router's code is not checked against its pin here. A quote that fails
+    /// does not fail the preview.
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] when one of the steps 1 to 5 refuses. No
-    /// request has been sent at that point. `submit` runs steps 2 to 5 as well
-    /// and refuses with the same error.
-    /// A quote-fetch failure is non-fatal at preview time (the preview is
-    /// returned with `expected_out: None`); the pre-sign re-verify gate in
-    /// `submit` is the fail-closed enforcement point.
+    /// Refuses invalid arguments, an unknown network, a router that is not allowed
+    /// and a mainnet passphrase or primary endpoint, all before any request. Only
+    /// `submit` checks the chain id against the passphrase, the secondary endpoint
+    /// and the router's code.
     async fn preview(
         &self,
         args: &(dyn Any + Send + Sync),
@@ -171,11 +85,6 @@ impl DefiAdapter for DexSwapAdapter {
 
         let trade = prepare_trade(trade_args, ctx)?;
 
-        // ── Fetch on-chain quote for expected-output disclosure ──────────────
-        // Non-fatal at preview time: a quote failure is surfaced as
-        // `expected_out: None` so the agent can see the route.  The fail-closed
-        // re-verify gate in `submit` is the enforcement point.
-        // Pin-verify is intentionally skipped at preview time (submit-only).
         let expected_out = bound_stage(
             SequentialRpcBudget::new(swap_timeout(phase_timeout(ctx), trade.deadline)?),
             "dex_preview",
@@ -192,7 +101,6 @@ impl DefiAdapter for DexSwapAdapter {
         .and_then(Result::ok)
         .and_then(|q| q.expected_out());
 
-        // ── Build preview ────────────────────────────────────────────────────
         let (_, defi_preview) = build_swap_preview(
             trade_args,
             trade.router_address,
@@ -205,77 +113,36 @@ impl DefiAdapter for DexSwapAdapter {
         Ok(defi_preview)
     }
 
-    /// Executes the Soroswap `swap_exact_tokens_for_tokens` call via
-    /// `submit_signed_invoke` (ROUTER-DIRECT), consuming the [`SubmitWitness`].
+    /// Signs and submits a swap. `args` must be a [`TradeArgs`].
     ///
-    /// # Submit flow
+    /// The order of the checks matters:
     ///
-    /// 1. Refuse a context without a submission recorder, then downcast to
-    ///    [`TradeArgs`] (fail-closed).
-    /// 2. Validate the arguments and canonicalise the path.
-    /// 3. Refuse an unsupported network, a router outside the venue allowlist,
-    ///    and a mainnet passphrase or endpoint.
-    /// 4. Require a signer, matching chain and passphrase, and a usable
-    ///    secondary on another host. Steps 5 to 8 share one read budget.
-    ///    The remaining swap lifetime caps this budget and the submission timeout.
-    /// 5. **Pin-verify router WASM FIRST** (ordered trust gate).
-    /// 6. **Slippage re-verify**: re-fetch on-chain quote.
-    /// 7. Encode `ScVal` args for `swap_exact_tokens_for_tokens`.
-    /// 8. **Multi-auth-entry guard**: simulate and
-    ///    count wallet-credentialled root auth entries (must be exactly 1).
-    /// 9. Build `HostFunction::InvokeContract(router, fn, args)` (ROUTER-DIRECT).
-    /// 10. Call `submit_signed_invoke` with `.target_contract(router)`,
-    ///     `.auth_address(wallet)`, and `.auth_rule_ids(&[ContextRuleId::new(0)])`.
-    /// 11. Drop witness after submit completes.
+    /// 1. The checks that need no request come first: the recorder, the arguments,
+    ///    the router, a mainnet target, the chain id and the secondary endpoint.
+    /// 2. The router's code is compared with its pin. Until then no answer of
+    ///    the router is trusted.
+    /// 3. A new quote must reach `amount_out_min`.
+    /// 4. A simulation must ask for exactly one authorization of the wallet.
     ///
-    /// # ROUTER-DIRECT auth model
-    ///
-    /// The router calls `to.require_auth()` at
-    /// `soroswap-core contracts/router/src/lib.rs`.
-    /// The SAC `transfer(from=wallet, to=pair, amount_in)` is
-    /// a sub-invocation COVERED by that single root auth entry (confirmed
-    /// empirically: exactly 1 wallet-credentialled root auth
-    /// context is produced in simulate).
-    ///
-    /// The `submit_signed_invoke` call convention for external contracts:
-    /// - `.target_contract(router)`: the contract to invoke; the auth digest
-    ///   is computed over `router.swap_exact_tokens_for_tokens(...)`, matching
-    ///   what on-chain `__check_auth` expects.
-    /// - `.auth_address(wallet)`: the credential address; used by
-    ///   `locate_smart_account_auth_entry` to find the wallet's auth entry.
-    /// - `.auth_rule_ids(&[ContextRuleId::new(0)])`: the OZ bootstrap rule
-    ///   (installed at deploy) that authorises all operations.
-    /// - `.sub_invocations(TokenTransfers(..))`: transfers of the input token
-    ///   (`path[0]`) from the wallet, totaling at most `amount_in`, to
-    ///   recipients the router chooses.
-    ///
-    /// Rule 0 accepts any context, so the declaration is what bounds the
-    /// signed tree: `submit_signed_invoke` refuses a simulated root other than
-    /// the router call this adapter built, and any sub-invocation outside that
-    /// declaration, before anything is signed.
+    /// Steps 2 to 4 share one time limit. The swap's deadline shortens it, and
+    /// also the time limit of the submission. The transaction itself has no time
+    /// bound. The router enforces the deadline on the ledger.
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] on any failure: [`DefiAdapterError::Network`] when
-    /// the endpoint gives no usable quote or authorization simulation, and
-    /// [`DefiAdapterError::InvalidArguments`] when its quote is below the minimum or
-    /// the authorization has another shape. A mainnet passphrase or
-    /// endpoint returns [`DefiAdapterError::MainnetWriteForbidden`] before the
-    /// first request.
-    ///
-    /// # Behavior summary
-    ///
-    /// Encodes an absolute `amount_out_min` (explicit slippage), re-fetches the
-    /// on-chain quote before signing, uses a canonicalised path, encodes a
-    /// bounded deadline, checks the venue allowlist and refuses a mainnet target
-    /// before pin-verify, and pin-verifies the router WASM FIRST before any state
-    /// read.
-    ///
-    /// # Note on `timeBounds.maxTime`
-    ///
-    /// `submit_signed_invoke` does not set `timeBounds.maxTime`. For Soroswap,
-    /// the on-chain `ensure_deadline` check in
-    /// `soroswap-core contracts/router/src/lib.rs` enforces the deadline.
+    /// - [`DefiAdapterError::MainnetWriteForbidden`] for a mainnet passphrase or a
+    ///   recognized mainnet endpoint, before the first request.
+    /// - [`DefiAdapterError::PinFailed`] when the router does not run the pinned
+    ///   code or its code cannot be read.
+    /// - [`DefiAdapterError::Network`] when the endpoint gives no usable quote or no
+    ///   simulation, or when the time limit of steps 2 to 4 runs out.
+    /// - [`DefiAdapterError::InvalidArguments`] when the arguments or the context
+    ///   are refused, a check finds the swap's deadline expired, the quote is below
+    ///   the minimum, or the swap does not ask for exactly one authorization of the
+    ///   wallet.
+    /// - Another [`DefiAdapterError`] when the recorder or the secondary endpoint is
+    ///   refused, or when the submission fails. If its outcome is unknown, the swap
+    ///   can still execute.
     async fn submit(
         &self,
         args: &(dyn Any + Send + Sync),
@@ -290,7 +157,6 @@ impl DefiAdapter for DexSwapAdapter {
             )
         })?;
 
-        // ── Fail-closed downcast ──────────────────────────────────────────
         let trade_args =
             args.downcast_ref::<TradeArgs>()
                 .ok_or_else(|| DefiAdapterError::InvalidArguments {
@@ -313,8 +179,6 @@ impl DefiAdapter for DexSwapAdapter {
             }
         };
 
-        // ── Pin-verify router WASM FIRST (ordered trust gate) ───────────
-        // `?`-early-return: nothing is read from the router until pin passes.
         bound_stage(
             budget,
             "dex_pin",
@@ -326,7 +190,6 @@ impl DefiAdapter for DexSwapAdapter {
             reason: format!("router WASM pin-verify failed: {e}"),
         })?;
 
-        // ── Slippage re-verify (pre-sign on-chain quote re-fetch) ─────────
         let expected_out = bound_stage(
             budget,
             "dex_quote",
@@ -354,26 +217,17 @@ impl DefiAdapter for DexSwapAdapter {
             }
         })?;
 
-        // ── Encode ScVal args for swap_exact_tokens_for_tokens ────────────
-        // Arg order: [amount_in, amount_out_min, path, to, deadline].
-        // Cited: soroswap-core contracts/router/src/lib.rs.
         let scval_args = encode_swap_args(
             trade_args.amount_in,
             trade_args.amount_out_min,
             &canonical_path,
-            &trade_args.from_address, // to = from_address (wallet smart-account)
+            &trade_args.from_address,
             deadline,
         )
         .map_err(|e| DefiAdapterError::InvalidArguments {
             reason: format!("ScVal encoding failed: {e}"),
         })?;
 
-        // ── Multi-auth-entry guard ───────────────────────────────────────
-        // Simulate the ROUTER-DIRECT swap and count wallet-credentialled root
-        // auth entries.  The Soroswap router calls `to.require_auth()` in
-        // `soroswap-core contracts/router/src/lib.rs`; the SAC
-        // `transfer(from=wallet)` is a sub-invocation covered by
-        // that single root entry.  Count must be exactly 1.
         bound_stage(
             budget,
             "dex_auth",
@@ -399,7 +253,6 @@ impl DefiAdapter for DexSwapAdapter {
             }
         })?;
 
-        // ── Log intent before submit ──────────────────────────────────────
         info!(
             verb = self.verb(),
             router_redacted = redact_strkey_first5_last5(router_address),
@@ -411,16 +264,6 @@ impl DefiAdapter for DexSwapAdapter {
             "Soroswap trade: submitting ROUTER-DIRECT via submit_signed_invoke"
         );
 
-        // ── Build HostFunction::InvokeContract(router, fn, args) ──────────
-        //
-        // ROUTER-DIRECT pattern: call the router contract directly with
-        // `to = wallet_c`.  The router calls `to.require_auth()`,
-        // producing exactly 1 wallet-credentialled root auth entry.  The SAC
-        // `transfer(from=wallet)` is a sub-invocation covered by
-        // that single root entry.  This mirrors the DeFindex adapter
-        // pattern exactly.
-        //
-        // Cited: soroswap-core contracts/router/src/lib.rs.
         use stellar_xdr::{HostFunction, InvokeContractArgs, ScSymbol, StringM, VecM};
 
         #[allow(
@@ -449,9 +292,6 @@ impl DefiAdapter for DexSwapAdapter {
             args: swap_args_vecm,
         });
 
-        // ── Declared sub-invocation ───────────────────────────────────────
-        // Any simulated subtree other than the router's transfer of the input
-        // token is refused before signing.
         #[allow(
             clippy::expect_used,
             reason = "validate_trade_args checks path.len() >= MIN_PATH_LEN and canonicalise_path yields valid C-strkeys"
@@ -463,44 +303,19 @@ impl DefiAdapter for DexSwapAdapter {
             .expect("canonicalise_path yields valid C-strkeys");
         let declared_transfers = declared_input_transfer(input_token, trade_args.amount_in);
 
-        // ── Determine secondary RPC URL ────────────────────────────────────
         let secondary_rpc_url = ctx
             .secondary_rpc
             .map(stellar_agent_network::StellarRpcClient::url);
 
-        // ── Submit via submit_signed_invoke (ROUTER-DIRECT) ───────────────
-        //
-        // ROUTER-DIRECT invocation produces exactly 1 wallet-credentialled
-        // root auth entry, confirmed by on-chain simulate via
-        // count_wallet_auth_entries above.
-        //
-        // The Soroswap router calls `to.require_auth()` in
-        // `soroswap-core contracts/router/src/lib.rs`,
-        // creating a SorobanCredentials::Address entry for the wallet.
-        // the smart-account submit path locates this entry
-        // by scanning for `SorobanCredentials::Address` matching the wallet.
-        //
-        // CALLER CONVENTION for external-contract calls:
-        // - `target_contract = router_address`: the contract being invoked;
-        //   used for re-simulate + envelope build (invoke.contract_address).
-        // - `auth_address = wallet_address`: the credential address that
-        //   needs to sign; used by `locate_smart_account_auth_entry` to find
-        //   the auth entry.
-        //
-        // `submit_signed_invoke` computes the auth digest over
-        // `router.swap_exact_tokens_for_tokens(...)`, which matches what the
-        // on-chain `__check_auth` expects (the invocation that called
-        // `to.require_auth()` is the router, not the wallet).
-        //
-        // `ContextRuleId::new(0)` is the OZ bootstrap rule installed at
-        // smart-account deploy time that authorises all operations.
+        // Rule 0 accepts any context, so the declared transfers are what limits
+        // the signed tree. `submit_signed_invoke` refuses any other root call or
+        // sub-invocation before it signs.
         let submit_result = submit_signed_invoke(
             SubmitInvokeArgs::builder()
                 .target_contract(router_address)
                 .auth_address(&trade_args.from_address)
-                // Rule 0 only: the bootstrap rule has no pins, so the
-                // submission carries no pinned-hash drift check (`pin_check`
-                // stays `None`); any other rule would be refused without one.
+                // Rule 0 pins no code, so no pin check is passed. Any other rule
+                // would be refused without one.
                 .auth_rule_ids(&[ContextRuleId::new(0)])
                 .host_function(host_function)
                 .sub_invocations(DeclaredSubInvocations::TokenTransfers(&declared_transfers))
@@ -518,14 +333,12 @@ impl DefiAdapter for DexSwapAdapter {
         )
         .await;
 
-        // ── Consume witness AFTER submit completes ────────────────────────
         let request_id = witness.request_id().to_owned();
-        drop(witness); // consumed here; gate ran before this point
+        drop(witness);
 
         if let Err(e) = submit_result {
-            // Caller-side Err-arm discipline: record the failure as a
-            // SaRawInvocation row (non-fatal, no-op unless a writer was
-            // threaded in).
+            // A failure can happen before the recorder has a row, so it gets a
+            // row of its own.
             if let Some(writer) = ctx.audit_writer.as_ref() {
                 let smart_account_redacted =
                     stellar_agent_core::observability::redact_strkey_first5_last5(
@@ -543,22 +356,17 @@ impl DefiAdapter for DexSwapAdapter {
             return Err(DefiAdapterError::from(&e));
         }
 
-        // The recorder wrote the pending row before the send; a reported
-        // success writes no further row.
+        // The recorder has written the rows of a confirmed swap.
         Ok(())
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Validation helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The transfers a swap authorizes under the router call.
+/// Declares the transfers that the swap may authorize: from the wallet, in the
+/// input token, together at most `amount_in`.
 ///
-/// The router moves the input token with `transfer(from = wallet, to = pair,
-/// amount_in)`. The pair is the router's choice, so the recipient stays open;
-/// the token is `canonical_path[0]`, and the transfers of it total at most the
-/// trade's `amount_in`.
+/// The router chooses the pair that receives the input token, so the recipient
+/// stays open. [`DeclaredSubInvocations::TokenTransfers`] states how the limit is
+/// enforced.
 fn declared_input_transfer(
     token: stellar_xdr::ScAddress,
     amount_in: i128,
@@ -570,8 +378,6 @@ fn declared_input_transfer(
     }]
 }
 
-/// Recompute the time left before handing off to the signing flow. Once a
-/// send starts, that flow owns confirmation and unresolved-outcome reporting.
 fn swap_timeout(timeout: Duration, deadline: u64) -> Result<Duration, DefiAdapterError> {
     let now = Duration::from_millis(now_unix_ms().map_err(TradeArgError::from)?);
     let remaining = Duration::from_secs(deadline).saturating_sub(now);
@@ -581,28 +387,28 @@ fn swap_timeout(timeout: Duration, deadline: u64) -> Result<Duration, DefiAdapte
     Ok(timeout.min(remaining))
 }
 
-/// Local trade refusals. The MCP client has a distinct source diagnostic.
+/// Refusal of the arguments of a swap or a quote.
 #[derive(Debug, thiserror::Error)]
 pub enum TradeArgError {
-    /// The wallet could not check the deadline.
+    /// The system clock could not be read.
     #[error(transparent)]
     Clock(#[from] stellar_agent_core::wallet::WalletLifecycleError),
-    /// The wallet must be a contract.
+    /// The smart-account address is not a `C...` address.
     #[error("from_address must be a C-strkey (contract address); G-strkeys are not supported")]
     Source,
-    /// The input must be positive.
+    /// The input amount is not positive.
     #[error("amount_in must be positive")]
     Input,
-    /// Zero accepts any output.
+    /// The minimum output is negative.
     #[error("amount_out_min must be >= 0")]
     Minimum,
-    /// The number of tokens in the supplied path.
+    /// The path has this many tokens, which is outside the limits.
     #[error("path length {0} is out of range [{MIN_PATH_LEN}, {MAX_PATH_LEN}]")]
     Path(usize),
-    /// The router requires a strictly future deadline.
+    /// The deadline has passed.
     #[error("deadline is in the past or at current time")]
     Expired,
-    /// The wallet bounds how long a swap can remain valid.
+    /// The deadline is more than [`MAX_DEADLINE_OFFSET_SECS`] ahead.
     #[error("deadline is too far in the future (max +{MAX_DEADLINE_OFFSET_SECS}s)")]
     TooFar,
 }
@@ -621,10 +427,14 @@ impl From<TradeArgError> for DefiAdapterError {
     }
 }
 
-/// Checks the common input of a quote and a swap.
+/// Checks the arguments that a quote and a swap have in common.
+///
+/// The maximum path length is not checked here, only in
+/// [`validate_trade_args`].
 ///
 /// # Errors
-/// Refuses a nonpositive input or fewer than two tokens.
+///
+/// Refuses an input amount that is not positive, and fewer than two tokens.
 pub fn validate_quote_args(amount_in: i128, path_len: usize) -> Result<(), TradeArgError> {
     if amount_in <= 0 {
         return Err(TradeArgError::Input);
@@ -635,10 +445,14 @@ pub fn validate_quote_args(amount_in: i128, path_len: usize) -> Result<(), Trade
     Ok(())
 }
 
-/// Checks the supplied arguments without starting the default deadline.
+/// Checks the arguments of a swap without a request.
+///
+/// It does not check the form of the tokens. See
+/// [`crate::sac::canonicalise_path`].
 ///
 /// # Errors
-/// Refuses an invalid source, amount, minimum, path length or deadline.
+///
+/// [`TradeArgError`] names the argument that is refused.
 pub fn validate_trade_args(args: &TradeArgs) -> Result<(), TradeArgError> {
     stellar_strkey::Contract::from_string(&args.from_address).map_err(|_| TradeArgError::Source)?;
     validate_quote_args(args.amount_in, args.path.len())?;
@@ -661,10 +475,15 @@ pub fn validate_trade_args(args: &TradeArgs) -> Result<(), TradeArgError> {
     Ok(())
 }
 
-/// Keeps the supplied deadline or starts the default after settlement.
+/// Returns the given deadline, or the default counted from now.
+///
+/// Call it after the policy gate, so that the gate does not use up the swap's
+/// lifetime. It does not check a given deadline.
 ///
 /// # Errors
-/// Returns the clock error if the default cannot be computed.
+///
+/// [`TradeArgError::Clock`] when the default is needed and the clock cannot be
+/// read.
 pub fn resolve_deadline(deadline: Option<u64>) -> Result<u64, TradeArgError> {
     match deadline {
         Some(value) => Ok(value),
@@ -672,7 +491,6 @@ pub fn resolve_deadline(deadline: Option<u64>) -> Result<u64, TradeArgError> {
     }
 }
 
-/// The values that `preview` and `submit` resolve before the first request.
 struct PreparedTrade<'a> {
     chain_id: &'a str,
     network_passphrase: &'a str,
@@ -681,13 +499,10 @@ struct PreparedTrade<'a> {
     deadline: u64,
 }
 
-/// Validates a trade and resolves its canonical path, router and deadline.
+/// Checks and resolves everything about a swap that needs no request.
 ///
-/// The function sends no request. The chain id and the passphrase come from the
-/// submit context. If the context has none, the pin supplies the chain id and
-/// the chain id determines the passphrase. SAC canonicalisation derives contract
-/// ids from the passphrase, not from the CAIP-2 id, and runs before the venue
-/// check. An omitted deadline becomes `now + DEFAULT_DEADLINE_OFFSET_SECS`.
+/// A missing chain id is the network of the pin. A missing passphrase follows from
+/// that chain id.
 fn prepare_trade<'a>(
     args: &TradeArgs,
     ctx: &DefiAdapterCtx<'a>,
@@ -726,10 +541,6 @@ fn prepare_trade<'a>(
         deadline,
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

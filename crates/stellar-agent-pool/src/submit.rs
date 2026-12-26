@@ -1,46 +1,4 @@
-//! Concurrent pooled-submission orchestration.
-//!
-//! [`submit_pooled`] is the single public entry point for submitting a classic
-//! Stellar transaction via a channel from the pool.  It:
-//!
-//! 1. Calls [`allocator::acquire`] to obtain a [`crate::pool::ChannelLease`] (or
-//!    returns [`PoolError::PoolExhausted`] IMMEDIATELY, with no queuing).
-//! 2. Reads the channel's sequence number from the endpoint when the lease does
-//!    not know it.
-//! 3. Applies a caller-supplied closure to a fresh [`ClassicOpBuilder`] whose
-//!    source account and sequence number come from the lease.
-//! 4. Re-derives the channel signing key from the pool master seed (caller reads
-//!    the seed ONCE per batch and passes the same seed for all concurrent calls;
-//!    never re-reads the keyring per submission).
-//! 5. Calls `build_and_sign` with the derived signer and submits the result via
-//!    `submit_transaction_and_wait`.
-//! 6. Calls [`allocator::release`] after a success. Every other end drops the
-//!    lease, which frees the channel and makes its sequence number unknown.
-//!
-//! # Sequence-number contract
-//!
-//! [`crate::pool::ChannelLease::sequence_number`] returns the channel's CURRENT on-chain
-//! account sequence when it is known.  [`ClassicOpBuilder::new`] accepts this value AS-IS;
-//! `stellar-baselib`'s `TransactionBuilder::build` auto-increments internally
-//! to produce a tx `seq_num = current_seq + 1`.
-//!
-//! Passing that number plus one to [`ClassicOpBuilder::new`] would
-//! produce `current_seq + 2` in the envelope and cause `tx_bad_seq`.
-//! This is locked by the regression test
-//! `builder.rs::builder_envelope_seq_num_is_caller_seq_plus_one`.
-//!
-//! # Lock discipline
-//!
-//! The pool lock is taken only inside [`allocator::acquire`] and when the lease
-//! ends.  Every `.await` is lock-free.  No `std::sync::MutexGuard` crosses an `.await` point.
-//!
-//! # Secret lifecycle
-//!
-//! The pool master seed is a `Zeroizing<[u8; 64]>` argument that the caller
-//! reads ONCE from the keyring (via [`crate::derive::load_pool_master_seed_from_keyring`])
-//! and passes by reference into every concurrent `submit_pooled` call.  Inside,
-//! the channel signing key is derived into a temporary `SoftwareSigningKey`
-//! that is dropped after `build_and_sign` returns, before the submit `.await`.
+//! Sends one classic transaction through a leased channel.
 
 use std::time::Duration;
 
@@ -57,120 +15,55 @@ use crate::derive::derive_channel_signer;
 use crate::error::PoolError;
 use crate::pool::{ChannelPool, TerminalOutcome};
 
-/// The result of a confirmed [`submit_pooled`] call.
-///
-/// All fields are public; there are no secret bytes.
+/// A confirmed pooled submission.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PoolSubmitResult {
-    /// The channel BIP-44 derivation index used for this submission.
+    /// Derivation index of the channel that sent the transaction.
     pub channel_index: u32,
-    /// The terminal outcome reported to the pool allocator.
+    /// [`TerminalOutcome::Success`]: every other outcome returns an error.
     pub outcome: TerminalOutcome,
-    /// On success, the on-chain confirmation from `submit_transaction_and_wait`.
+    /// The confirmation. `submit_pooled` always sets it.
     pub submission: Option<SubmissionResult>,
 }
 
-/// Submits a classic transaction through a pooled channel account.
+/// Sends one classic transaction through a leased channel and waits for its
+/// confirmation.
 ///
-/// The caller supplies:
+/// The channel is the source, pays the fee and is the only signer. Every operation
+/// must therefore have the channel as its source, and the channel must hold enough
+/// XLM.
 ///
-/// - `pool`: the [`ChannelPool`] (typically `Arc<ChannelPool>` shared across tasks).
-/// - `client`: an RPC client pointing at the target network.
-/// - `seed`: the 64-byte pool master BIP-39 seed, read ONCE per concurrent batch
-///   via [`crate::derive::load_pool_master_seed_from_keyring`] and shared by
-///   reference across all concurrent calls (avoids a keyring round-trip per
-///   submission).
-/// - `network_passphrase`: the Stellar network passphrase string.
-/// - `fee_per_op`: the per-operation fee in stroops.
-/// - `timeout`: how long to poll for on-chain confirmation.
-/// - `recorder`: records the submission and the value effects supplied by the caller.
-/// - `build_ops`: a synchronous closure that receives a mutable reference to a
-///   freshly-constructed [`ClassicOpBuilder`] and adds operations to it.  The
-///   builder is pre-configured with the channel's public key and current
-///   sequence number as the source.  When the closure returns an error, nothing
-///   is signed or sent.
+/// The caller has these obligations:
 ///
-/// # Concurrency guarantee
+/// - Read `seed` once with [`crate::derive::load_pool_master_seed_from_keyring`]
+///   and share it between concurrent calls.
+/// - Return an error from `build_ops` when an operation cannot be added. If the
+///   closure ignores that error, the transaction can go out without the operation.
+/// - Give a `recorder` that carries the value effects of `build_ops`. This
+///   function does not derive them from the operations.
+/// - Look up the receipt before sending the same operations again when the
+///   outcome is unknown. That is the case after a timeout or cancellation once
+///   sending may have started.
 ///
-/// `submit_pooled` returns [`PoolError::PoolExhausted`] IMMEDIATELY when all
-/// channels are in-flight.  It never queues or blocks waiting for a free channel.
-/// Each concurrent call owns a distinct [`crate::pool::ChannelLease`] for the
-/// entire acquire → sign → submit → release window.
-///
-/// # Sequence-number contract
-///
-/// A success advances the channel's sequence number by one.  After every other
-/// end, a canceled call included, the number is unknown, and the next call that
-/// takes the channel reads it from the endpoint before it builds.
-///
-/// # Lock discipline
-///
-/// The pool lock is taken and released inside [`allocator::acquire`] (before the
-/// first `.await`) and when the lease ends (after the last `.await`).
-/// No lock guard crosses an `.await` boundary.
-///
-/// # Mainnet
-///
-/// The pool rejects a mainnet passphrase or recognized mainnet URL before
-/// acquiring a channel, copying the seed or deriving a key.
+/// The function writes no `ChannelAcquired` or `ChannelReleased` audit row.
 ///
 /// # Errors
 ///
-/// - [`PoolError::Wallet`] wrapping
-///   [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`]
-///   for a mainnet passphrase or recognized mainnet URL.
-/// - [`PoolError::PoolExhausted`]: all channels in-flight; call returned immediately.
-/// - [`PoolError::DeriveFailed`]: channel key derivation failed.
-/// - [`PoolError::Wallet`]: `build_ops`, signing or submission failed.
-/// - [`PoolError::SequenceFetchFailed`]: the channel's sequence number was
-///   unknown and could not be read.  Nothing was sent.
+/// No error leaves a channel leased by this call. After an error with a leased
+/// channel, the next call that takes the channel first reads its sequence number
+/// from the endpoint.
 ///
-/// Every error leaves the channel free.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::{sync::Arc, time::Duration};
-///
-/// use stellar_agent_core::StellarAmount;
-/// use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
-/// use stellar_agent_network::StellarRpcClient;
-/// use stellar_agent_pool::{ChannelPool, ChannelRecord};
-/// use stellar_agent_pool::submit::submit_pooled;
-/// use zeroize::Zeroizing;
-///
-/// # async fn run(recorder: &dyn stellar_agent_network::SubmissionRecorder) -> Result<(), stellar_agent_pool::PoolError> {
-/// let channels = vec![ChannelRecord::new(1, "GABC...XYZ")];
-/// let pool = Arc::new(ChannelPool::from_records(channels, vec![100]).unwrap());
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org").unwrap();
-/// let seed = Zeroizing::new([0u8; 64]); // in production: from keyring
-///
-/// let result = submit_pooled(
-///     &pool,
-///     &client,
-///     &seed,
-///     "Test SDF Network ; September 2015",
-///     100,
-///     Duration::from_secs(60),
-///     recorder,
-///     |builder| {
-///         builder.payment(
-///             "GDST...DST",
-///             StellarAmount::from_stroops(1_000_000),
-///             &Asset::Native,
-///         )?;
-///         Ok(())
-///     },
-/// ).await?;
-/// println!("channel_index={}, outcome={:?}", result.channel_index, result.outcome);
-/// # Ok(())
-/// # }
-/// ```
+/// - [`PoolError::Wallet`] for a mainnet passphrase or recognized mainnet URL,
+///   before a channel is leased or the seed is copied.
+/// - [`PoolError::PoolExhausted`] when no channel is free. The call does not
+///   wait for one.
+/// - [`PoolError::SequenceFetchFailed`] when the channel's sequence number is
+///   unknown and cannot be read. Nothing was sent.
+/// - [`PoolError::DeriveFailed`] when the channel key cannot be derived. Nothing
+///   was sent.
+/// - [`PoolError::Wallet`] when `build_ops`, building, signing or submitting
+///   fails. Only an error of the submission can follow a send.
 #[allow(
     clippy::too_many_arguments,
     reason = "the submission contract includes an explicit recorder alongside the operation closure"
@@ -191,7 +84,6 @@ where
     stellar_agent_network::submit::refuse_mainnet_write(network_passphrase, client.url())
         .map_err(WalletError::Network)?;
 
-    // ── Step 1: acquire a free channel ──────────────────────────────────────
     // An early return or a canceled call drops the lease, which frees the
     // channel with an unknown sequence number.
     let mut lease = allocator::acquire(pool, None, "")?;
@@ -203,7 +95,6 @@ where
         "submit_pooled: channel acquired"
     );
 
-    // ── Step 2: read an unknown sequence number ─────────────────────────────
     // The read comes before the key derivation, so no key is held across it.
     let sequence_number = match lease.sequence_number() {
         Some(known) => known,
@@ -220,18 +111,14 @@ where
         }
     };
 
-    // ── Step 3: build the transaction ───────────────────────────────────────
     let mut builder = ClassicOpBuilder::new(
         public_key.as_str(),
-        sequence_number, // do NOT add 1 here; builder does it internally
+        sequence_number,
         network_passphrase,
         fee_per_op,
     );
     build_ops(&mut builder)?;
 
-    // ── Step 4: re-derive the channel signing key ────────────────────────────
-    // derive_channel_signer takes the seed by value, and the caller's seed
-    // serves further calls, so each call copies it.
     #[cfg(feature = "test-hooks")]
     SEED_COPIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut seed_copy = Zeroizing::new([0u8; 64]);
@@ -244,7 +131,6 @@ where
         );
     })?;
 
-    // ── Step 5: sign and submit ──────────────────────────────────────────────
     let signed_xdr = builder.build_and_sign(&signer).await.inspect_err(|_| {
         tracing::warn!(
             index = channel_index,
@@ -252,6 +138,7 @@ where
         );
     })?;
 
+    // Wipes the channel key before the wait for confirmation.
     drop(signer);
 
     let submission_result = submit_transaction_and_wait(
@@ -264,7 +151,6 @@ where
     )
     .await;
 
-    // ── Step 6: end the lease ───────────────────────────────────────────────
     let submission = submission_result.inspect_err(|_| {
         tracing::warn!(
             channel = %redact_strkey_first5_last5(&public_key),

@@ -1,21 +1,12 @@
-//! Shared `ScVal`-encoding primitives for the DeFi protocol adapter crates.
-//!
-//! The DeFindex and DEX adapters each build Soroban `InvokeContractArgs`
-//! for their own protocol's contract calls. The two primitives below cover the
-//! encoding steps that do not vary by protocol (contract-address resolution
-//! and `i128` encoding), so one implementation backs both adapters
-//! instead of separate copies. Protocol-specific
-//! argument shapes (which fields, in which order) stay in each protocol
-//! crate's own `scval` module.
+//! `ScVal` encodings that the protocol crates share.
 
 use stellar_xdr::{ContractId, Hash, Int128Parts, ScAddress, ScVal};
 
-/// Converts a contract C-strkey to a [`ScAddress::Contract`].
+/// Converts a `C...` address to an [`ScAddress`].
 ///
 /// # Errors
 ///
-/// Returns [`stellar_strkey::DecodeError`] when `address` is not a valid
-/// Stellar C-strkey.
+/// [`stellar_strkey::DecodeError`] when `address` is not a contract address.
 pub fn contract_strkey_to_sc_address(
     address: &str,
 ) -> Result<ScAddress, stellar_strkey::DecodeError> {
@@ -23,9 +14,7 @@ pub fn contract_strkey_to_sc_address(
     Ok(ScAddress::Contract(ContractId(Hash(contract.0))))
 }
 
-/// Encodes an `i128` value as `ScVal::I128(Int128Parts { hi, lo })`.
-///
-/// Encoding per stellar-xdr `types.rs`: `lo = v as u64`, `hi = (v >> 64) as i64`.
+/// Encodes an `i128` as an `ScVal`.
 #[must_use]
 pub fn encode_i128(v: i128) -> ScVal {
     ScVal::I128(Int128Parts {

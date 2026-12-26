@@ -1,37 +1,21 @@
-//! `ChannelPool`, `Channel`, and `ChannelLease`: the pool's runtime state.
+//! Runtime state of the pool: which channels are leased, and their sequence
+//! numbers.
 //!
-//! The pool holds an `Arc<Mutex<PoolState>>` that tracks per-channel runtime
-//! state: sequence number and free/in-flight status.  The lock is a
-//! synchronous in-memory critical section and is NEVER held across an
-//! async `.await` boundary.
-//!
-//! # Lock discipline
-//!
-//! All pool operations that need the lock:
-//!
-//! 1. Take the lock (`std::sync::Mutex`).
-//! 2. Mutate in-memory state.
-//! 3. Release the lock (drop the guard) **before** any `await`.
-//!
-//! `acquire()` and the drop of a lease both comply: they swap in-memory
-//! values only; no I/O happens while the lock is held.
-//!
-//! # Sequence numbers
-//!
-//! A channel's number is known after its construction and after a success,
-//! which advances it by one. After every other end of a lease it is unknown:
+//! A channel's number is known after its construction. A success advances a known
+//! number by one. Any other end of a lease makes it unknown, because
 //! the transaction may or may not have used its number. The next holder of the
 //! channel reads the number from the endpoint while it holds the lease.
+//! If the earlier transaction is still pending, the endpoint can report the
+//! old number. The two transactions can then collide, and the network can refuse one
+//! of them.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use stellar_agent_core::profile::schema::PoolChannelRecord;
 
 use crate::error::PoolError;
-// Internal alias for readability within this module.
 use PoolChannelRecord as ChannelRecord;
 
-/// Validates that `size` is within [`ChannelPool::MIN_SIZE`]..=[`ChannelPool::MAX_SIZE`].
 pub(crate) fn validate_pool_size(size: usize) -> Result<(), PoolError> {
     if !(ChannelPool::MIN_SIZE..=ChannelPool::MAX_SIZE).contains(&size) {
         return Err(PoolError::SizeOutOfRange);
@@ -39,108 +23,61 @@ pub(crate) fn validate_pool_size(size: usize) -> Result<(), PoolError> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ChannelStatus
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runtime status of a single channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChannelStatus {
-    /// The channel is available for allocation.
     Free,
-    /// The channel has been allocated to an in-flight submission.
     InFlight,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ChannelEntry (internal)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Internal per-channel runtime state (behind the pool lock).
 #[derive(Debug, Clone)]
 struct ChannelEntry {
-    /// BIP-44 derivation index for this channel (`m/44'/148'/index'`).
     index: u32,
-    /// The `G...` Stellar strkey (cached from config; no secret).
     public_key: String,
-    /// On-chain sequence number, or `None` when only the endpoint knows it.
+    /// Last sequence number that the ledger used for this account, or `None` when
+    /// it must be read from the endpoint.
     sequence_number: Option<i64>,
-    /// Current runtime status.
     status: ChannelStatus,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PoolState (behind the Arc<Mutex>)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Mutable pool state protected by a `std::sync::Mutex`.
-///
-/// Never accessed without the mutex.  All mutations happen inside a sync lock
-/// guard that is dropped before any `await`.
 #[derive(Debug)]
 struct PoolState {
-    /// Per-channel runtime entries, in derivation-index order.
     channels: Vec<ChannelEntry>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ChannelLease
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A handle to an exclusively-acquired pool channel.
+/// Exclusive use of one channel for one transaction.
 ///
-/// Created by [`ChannelPool::acquire`].  While a `ChannelLease` is alive, the
-/// corresponding channel is marked `InFlight` in the pool and cannot be
-/// acquired by another caller.
-///
-/// Dropping the lease frees the channel and makes its sequence number unknown.
-/// [`ChannelPool::release`] ends a lease with an outcome, so that a success
-/// keeps the number.
+/// End it with [`ChannelPool::release`] or [`crate::allocator::release`], so that
+/// a success keeps the sequence number. A dropped lease, also one of a canceled
+/// future, frees the channel and makes its number unknown.
 #[derive(Debug)]
 pub struct ChannelLease {
-    /// The pool the channel returns to.
     pool: ChannelPool,
-    /// BIP-44 derivation index.
     index: u32,
-    /// `G...` public key strkey.
     public_key: String,
-    /// The channel's on-chain sequence number, or `None` when it is unknown.
     sequence_number: Option<i64>,
-    /// The number the channel gets when the lease ends: `None` unless
-    /// [`ChannelPool::release`] reports a success.
+    /// The number the channel gets when the lease ends. Only a success that
+    /// [`ChannelPool::release`] reports sets it.
     next_sequence_number: Option<i64>,
 }
 
 impl ChannelLease {
-    /// The BIP-44 account index (`m/44'/148'/index'`) for this channel.
+    /// Derivation index of the channel key (`m/44'/148'/index'`).
     #[must_use]
     pub fn index(&self) -> u32 {
         self.index
     }
 
-    /// The `G...` Stellar strkey of this channel.
+    /// `G...` address of the channel.
     #[must_use]
     pub fn public_key(&self) -> &str {
         &self.public_key
     }
 
-    /// The on-chain sequence number of this channel, or `None` when it is
-    /// unknown.
+    /// Sequence number of the channel, or `None` when it is unknown.
     ///
-    /// The number is unknown after a lease that ended without a success.  Read
-    /// it with [`stellar_agent_network::fetch_account`] while holding the lease.
-    ///
-    /// Pass a known value **AS-IS** to `ClassicOpBuilder::new` as the
-    /// `sequence_number` argument.  The builder's internal
-    /// `Account::increment_sequence_number` (stellar-baselib `transaction_builder`)
-    /// auto-increments to produce an on-chain `tx.seq_num` of
-    /// `sequence_number + 1`.
-    ///
-    /// **Do NOT add 1 at the call site.**  Passing the number plus one would
-    /// cause the envelope to carry `current_seq + 2`, which Stellar core rejects
-    /// with `tx_bad_seq`.  The regression test
-    /// `builder.rs::builder_envelope_seq_num_is_caller_seq_plus_one` locks this
-    /// invariant.
+    /// Read an unknown number with [`stellar_agent_network::fetch_account`] while
+    /// you hold the lease. Pass the number unchanged to `ClassicOpBuilder::new`.
+    /// The builder adds one, so adding one here as well fails with `tx_bad_seq`.
     #[must_use]
     pub fn sequence_number(&self) -> Option<i64> {
         self.sequence_number
@@ -162,98 +99,64 @@ impl Drop for ChannelLease {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TerminalOutcome
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The outcome of a pooled submission, reported back to the pool on release.
+/// How a submission ended, reported to the pool on release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalOutcome {
-    /// The transaction was confirmed on-chain.
-    ///
-    /// The pool advances a known sequence number of the channel by 1.  An
-    /// unknown one stays unknown.
+    /// The transaction was confirmed. The pool advances a known sequence number
+    /// by one, if representable. An unknown number stays unknown.
     Success,
 
-    /// The transaction was rejected with `tx_bad_seq`.
-    ///
-    /// The channel's sequence number becomes unknown.
+    /// The transaction was refused with `tx_bad_seq`. The channel's sequence
+    /// number becomes unknown.
     TxBadSeq,
 
-    /// The transaction failed for a reason other than `tx_bad_seq`.
+    /// The submission failed for another reason, or its outcome is unknown.
     ///
-    /// The channel's sequence number becomes unknown, because a transaction
-    /// that fails on the ledger uses its number and one that never reaches the
-    /// ledger does not.
+    /// The channel's sequence number becomes unknown. A transaction that fails on
+    /// the ledger uses its number, and one that never reaches it does not.
     Failed,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ChannelPool
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A channel-account pool with credit-as-capability allocation.
+/// A pool of channel accounts that leases each channel to one caller at a time.
 ///
-/// `ChannelPool` holds N Stellar accounts whose sequence numbers are managed
-/// in-pool for concurrent submission.  A channel pays the fees of its
-/// transactions, and the pool does not check its balance.  Each channel is
-/// SEP-5-derived (`m/44'/148'/<index>'`) from a pool master seed held in the
-/// OS keyring; only the public keys and sequence numbers are held in memory.
+/// Clones share the same state. The exclusion holds inside one process, for one
+/// pool and its clones. Another process, or a second pool built from the same
+/// records, can lease the same channel. When both use the same next sequence
+/// number, the network can refuse one of the two transactions.
 ///
-/// # Concurrency guarantee
-///
-/// `acquire()` returns a `ChannelLease` IMMEDIATELY if a free channel exists,
-/// or [`PoolError::PoolExhausted`] IMMEDIATELY if all channels are in-flight.
-/// The pool NEVER queues beyond its capacity.
-///
-/// # Lock discipline
-///
-/// Internal state is protected by a `std::sync::Mutex`.  The lock is taken
-/// only for synchronous in-memory operations; it is NEVER held across an
-/// `.await` boundary.
-///
-/// # Thread-safety
-///
-/// `ChannelPool` is `Send + Sync` because `Arc<Mutex<PoolState>>` is.
+/// The pool holds addresses and sequence numbers, and no key. A channel pays the
+/// fees of its transactions, and the pool does not check its balance.
 #[derive(Debug, Clone)]
 pub struct ChannelPool {
-    /// Shared, lock-protected runtime state.
+    /// Locked for in-memory work only, never across an `.await`. Audit writes and
+    /// requests happen after the lock is released.
     state: Arc<Mutex<PoolState>>,
-    /// Total number of channels in this pool.
     pool_size: usize,
 }
 
 impl ChannelPool {
-    /// The minimum valid pool size.
     const MIN_SIZE: usize = 1;
 
-    /// The maximum valid pool size.
+    /// The maximum number of channels in a pool.
     ///
-    /// Each channel requires 1 signature in the sandwich envelope.  The funder
-    /// also produces 1 signature, so the envelope carries N+1 signatures total.
-    /// `attach_signature` packs into `VecM<DecoratedSignature, 20>`
-    /// (`stellar-agent-network/src/signing/envelope_signing.rs`), therefore
-    /// N+1 ≤ 20 → N ≤ 19.
-    ///
-    /// Note: the 100-op classic-tx limit (N×3 ≤ 100 → N ≤ 33) is the looser
-    /// bound; the 20-signature `VecM` cap is the binding constraint.
+    /// The transaction that creates the pool carries one signature per channel
+    /// and one of the funder. An envelope holds at most 20 signatures.
     pub const MAX_SIZE: usize = 19;
 
-    /// Constructs a `ChannelPool` from a vec of pre-built `ChannelRecord`s
-    /// and their sequence numbers.
+    /// Builds a pool from channel records and their sequence numbers, in the
+    /// same order.
     ///
-    /// This is the post-`pool init` construction path: the init module builds
-    /// the channels from derivation + submits the sandwich, then passes the
-    /// records + initial sequences here.
+    /// The caller supplies unique derivation indices, unique addresses and the
+    /// current sequence numbers from the ledger. None of this is checked. The end
+    /// of a lease finds its channel by index, so a duplicate index frees the wrong
+    /// channel. A duplicate address lets two callers use one
+    /// account at the same time.
     ///
     /// # Errors
     ///
-    /// Returns [`PoolError::SizeOutOfRange`] if `channels.len()` is outside
-    /// `1..=19`.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`PoolError::SizeOutOfRange`] when the number of records is not 1
+    ///   through [`ChannelPool::MAX_SIZE`].
+    /// - [`PoolError::InitFailed`] when the two lists differ in length.
     pub fn from_records(
         channels: Vec<ChannelRecord>,
         sequence_numbers: Vec<i64>,
@@ -287,37 +190,18 @@ impl ChannelPool {
         })
     }
 
-    /// Locks the pool state.
-    ///
-    /// A poisoned lock is used as it is: no critical section leaves a channel
-    /// half written, and a lease must return its channel during a panic.
+    /// Uses a poisoned lock as it is: no critical section leaves a channel half
+    /// written, and a lease must return its channel during a panic.
     fn state(&self) -> MutexGuard<'_, PoolState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Acquires a free channel, returning a [`ChannelLease`].
-    ///
-    /// The channel is marked `InFlight` while the lease is held.  Report a
-    /// success with [`ChannelPool::release`]; a dropped lease frees the channel
-    /// with an unknown sequence number.
-    ///
-    /// Returns [`PoolError::PoolExhausted`] IMMEDIATELY when all channels are
-    /// in-flight.  The pool NEVER blocks or queues.
+    /// Leases a free channel. [`ChannelLease`] states how the lease ends.
     ///
     /// # Errors
     ///
-    /// Returns [`PoolError::PoolExhausted`] if no free channel is available.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use stellar_agent_pool::pool::ChannelPool;
-    /// # use stellar_agent_pool::ChannelRecord;
-    /// # let channels = vec![ChannelRecord::new(1, "GABC...XYZ")];
-    /// # let pool = ChannelPool::from_records(channels, vec![100]).unwrap();
-    /// let lease = pool.acquire().unwrap();
-    /// // ... submit transaction using lease.public_key() and lease.sequence_number() ...
-    /// ```
+    /// [`PoolError::PoolExhausted`] when no channel is free. The call does not
+    /// wait for one.
     pub fn acquire(&self) -> Result<ChannelLease, PoolError> {
         let mut state = self.state();
         let entry = state
@@ -342,27 +226,11 @@ impl ChannelPool {
         }
     }
 
-    /// Releases a channel lease back to the pool with the outcome of its
-    /// transaction.
+    /// Ends a lease and tells the pool how its transaction ended.
     ///
-    /// [`TerminalOutcome::Success`] advances a known sequence number by 1 and
-    /// leaves an unknown one unknown.  Every other outcome makes it unknown, as
-    /// dropping the lease does.
-    ///
+    /// [`TerminalOutcome`] states the effect of `outcome` on the sequence number.
     /// A lease of another pool returns its channel to that pool with an unknown
-    /// number and leaves this one unchanged.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use stellar_agent_pool::pool::{ChannelPool, TerminalOutcome};
-    /// # use stellar_agent_pool::ChannelRecord;
-    /// # let channels = vec![ChannelRecord::new(1, "GABC...XYZ")];
-    /// # let pool = ChannelPool::from_records(channels, vec![100]).unwrap();
-    /// let lease = pool.acquire().unwrap();
-    /// // ... submit transaction ...
-    /// pool.release(lease, TerminalOutcome::Success);
-    /// ```
+    /// number and leaves this pool unchanged.
     pub fn release(&self, mut lease: ChannelLease, outcome: TerminalOutcome) {
         if !Arc::ptr_eq(&self.state, &lease.pool.state) {
             tracing::warn!(

@@ -1,37 +1,15 @@
-//! Sponsored-reserve pool initialisation: the CAP-33 sandwich builder and submit.
+//! Creates the channel accounts of a pool in one transaction (CAP-33).
 //!
-//! `init_pool` builds a single Stellar classic transaction containing
-//! N (Begin, CreateAccount, End) operation triples (one per channel) and
-//! submits it to the network.  After a successful submission all N channel
-//! accounts exist on-chain with the funder as their reserve sponsor.
-//!
-//! # CAP-33 sandwich shape
-//!
-//! For each channel `i` in `1..=N`, the transaction contains:
+//! The transaction holds these three operations for each channel:
 //!
 //! ```text
-//! op[3i-3]: BeginSponsoringFutureReserves { source=funder, sponsoredID=channel_i }
-//! op[3i-2]: CreateAccount { source=funder, dest=channel_i, starting_balance=0 }
-//! op[3i-1]: EndSponsoringFutureReserves { source=channel_i }
+//! BeginSponsoringFutureReserves { source: funder, sponsoredID: channel }
+//! CreateAccount { source: funder, destination: channel, startingBalance: 0 }
+//! EndSponsoringFutureReserves { source: channel }
 //! ```
 //!
-//! The full transaction is signed by:
-//!
-//! - The **funder** (`Profile.mcp_signer_default` keyring entry): one signature
-//!   covering the transaction sequence + all Begin/Create ops.
-//! - **Each channel** (`pool_master`-derived key at `m/44'/148'/i'`): one
-//!   signature each covering only its own `EndSponsoringFutureReserves`.
-//!
-//! Triples are strictly sequential, NOT grouped, to comply with CAP-33:
-//! `txBAD_SPONSORSHIP` fires if any Begin is open when a second Begin appears.
-//! The invariant is `cap-0033.md`: 1:1 Begin/End within a transaction.
-//!
-//! # Byte-layout citations
-//!
-//! - CAP-33 §"Sponsoring Account Creation".
-//! - `startingBalance >= 0` permitted per CAP-33.
-//! - 1:1 Begin/End required: `cap-0033.md`.
-//! - No nested sponsorship: `cap-0033.md`.
+//! The channel is the source of its `End` operation, so each channel signs
+//! next to the funder. Every signature covers the whole transaction.
 
 use std::time::Duration;
 
@@ -49,57 +27,56 @@ use crate::pool::ChannelPool;
 use crate::pool::validate_pool_size;
 use PoolChannelRecord as ChannelRecord;
 
-/// Operations per channel in a CAP-33 sponsored-reserve triple
-/// (`BeginSponsoringFutureReserves`, `CreateAccount`, `EndSponsoringFutureReserves`).
 const OPS_PER_CHANNEL: u32 = 3;
 
-/// Parameters for `init_pool`.
+/// Parameters of [`init_pool`].
 ///
-/// All secrets are passed as `Zeroizing` wrappers so they are cleared on drop.
+/// The three channel lists run in parallel: entry `i` of each describes the
+/// same channel. [`init_pool`] checks only that their lengths match. A wrong
+/// index would be stored with an address that its key does not control.
 pub struct InitParams<'a> {
-    /// Funder's G-strkey (transaction source + Begin/Create op source).
+    /// Address of the funder: transaction source and reserve sponsor.
     pub funder_strkey: &'a str,
-    /// Funder's current on-chain sequence number.
+    /// Current sequence number of the funder on the ledger, not the next one.
     pub funder_sequence: i64,
-    /// Funder signing key (`Profile.mcp_signer_default` keyring entry).
+    /// Signing key of the funder.
     pub funder_signer: &'a dyn Signer,
-    /// Per-channel signing keys, one per channel in derivation-index order.
-    ///
-    /// Each key is used to sign the channel's `EndSponsoringFutureReserves` op.
+    /// Signing key of each channel.
     pub channel_signers: Vec<SoftwareSigningKey>,
-    /// Per-channel G-strkeys, in derivation-index order.
-    ///
-    /// Derived from the pool master at `m/44'/148'/<index>'` before calling.
+    /// `G...` address of each channel.
     pub channel_strkeys: Vec<String>,
-    /// BIP-44 derivation indices for the channels, in order.
-    ///
-    /// Pool channels use indices `1..=N`.
+    /// Derivation index of each channel. The CLI uses `1..=N`.
     pub channel_indices: Vec<u32>,
-    /// Stellar network passphrase.
+    /// Passphrase of the target network. Mainnet is refused.
     pub network_passphrase: &'a str,
-    /// Base fee in stroops per operation; the transaction fee is this fee
-    /// times the operation count (three operations per channel).
+    /// Fee per operation, in stroops. [`total_init_fee`] gives the total.
     pub fee_per_op: u32,
-    /// Durable receipt and audit recorder, invoked before the transaction leaves.
+    /// Writes the durable receipt and the audit record before the send.
     pub recorder: &'a dyn SubmissionRecorder,
-    /// Monotonic initialization attempt, carried as a memo ID for receipt identity.
+    /// Number of this attempt, sent as the memo ID.
+    ///
+    /// Increase it for each new attempt. The transaction hash then differs, so
+    /// each attempt keeps its own receipt.
     pub attempt: u64,
-    /// Deadline for confirmation after the send.
+    /// How long to wait for confirmation after the send.
     pub timeout: Duration,
 }
 
-/// The result of a successful `init_pool` call.
+/// The confirmed result of [`init_pool`].
 pub struct InitResult {
-    /// The `G...` strkeys of the newly-created channel accounts.
+    /// Index and address of each new channel, in the order of [`InitParams`].
+    ///
+    /// Sequence numbers are not included. Fetch them before
+    /// [`ChannelPool::from_records`].
     pub channel_records: Vec<ChannelRecord>,
-    /// The transaction hash of the confirmed sandwich transaction.
+    /// Hash of the confirmed transaction.
     pub tx_hash: String,
-    /// The ledger sequence at which the transaction was confirmed.
+    /// Ledger that confirmed the transaction.
     pub ledger: u32,
 }
 
-/// Computes the transaction fee for 1 through [`ChannelPool::MAX_SIZE`] channels.
-/// Each channel contributes three operations.
+/// Returns the total fee, in stroops, of the transaction that creates
+/// `channel_count` channels.
 ///
 /// # Examples
 ///
@@ -112,8 +89,9 @@ pub struct InitResult {
 ///
 /// # Errors
 ///
-/// Returns [`PoolError::SizeOutOfRange`] for an unsupported channel count, or
-/// [`PoolError::FeeOverflow`] when the total does not fit the transaction fee field.
+/// - [`PoolError::SizeOutOfRange`] when `channel_count` is not 1 through
+///   [`ChannelPool::MAX_SIZE`].
+/// - [`PoolError::FeeOverflow`] when the total does not fit in `u32`.
 pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, PoolError> {
     validate_pool_size(channel_count)?;
     let op_count = channel_count as u32 * OPS_PER_CHANNEL;
@@ -123,30 +101,22 @@ pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, Pool
         .map_err(|_| PoolError::FeeOverflow { op_count })
 }
 
-/// Builds and submits the CAP-33 sponsored-reserve sandwich transaction.
+/// Creates the channel accounts, with the funder as sponsor of their reserves.
 ///
-/// Creates N channel accounts on-chain with the funder as their reserve
-/// sponsor.  The transaction is multi-signed by the funder and each channel.
+/// The new accounts hold no XLM. Fund each one before it is the source of a
+/// transaction, because the source pays the fee.
 ///
 /// # Errors
 ///
-/// Returns [`PoolError::Wallet`] for a mainnet passphrase or recognized
-/// mainnet URL before checking the channel count or signing.
+/// Every error except a failed submission returns before anything is sent.
 ///
-/// Returns [`PoolError::SizeOutOfRange`] if the number of channels is `0` or
-/// `> ChannelPool::MAX_SIZE` (currently 19, bounded by the 20-signature `VecM`
-/// cap).
-///
-/// Returns [`PoolError::FeeOverflow`] if `fee_per_op` times the operation
-/// count does not fit the transaction's `u32` fee field; nothing is built,
-/// signed, or sent.
-///
-/// Returns [`PoolError::Wallet`] for a submission failure, preserving the
-/// signed request and its envelope hash.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`PoolError::Wallet`] for a mainnet passphrase or recognized mainnet URL,
+///   checked first, or for a failed submission. A submission that timed out can
+///   still apply, so look up its receipt before a new attempt.
+/// - [`PoolError::SizeOutOfRange`] or [`PoolError::FeeOverflow`], as
+///   [`total_init_fee`] returns them, before anything is signed.
+/// - [`PoolError::InitFailed`] when the channel lists differ in length, or when
+///   the transaction cannot be built or signed.
 pub async fn init_pool(
     client: &StellarRpcClient,
     params: InitParams<'_>,
@@ -180,15 +150,9 @@ pub async fn init_pool(
         .memo(&stellar_xdr::Memo::Id(params.attempt))
         .map_err(PoolError::Wallet)?;
 
-    // Build N strictly-sequential (Begin, Create, End) triples.
-    //
-    // CAP-33 invariant: Begin MUST be immediately followed by a matching End
-    // before the next Begin.  Triples are NOT grouped (all-Begins first would
-    // fail with BEGIN_SPONSORING_FUTURE_RESERVES_RECURSIVE on the second Begin).
-    //
-    // Byte-layout: cap-0033.md (See module-level docs).
+    // Each `End` follows its own `Begin`. A sponsorship still open when the
+    // transaction ends fails it with `txBAD_SPONSORSHIP`.
     for channel_strkey in params.channel_strkeys.iter() {
-        // op[3i-3]: Begin (source=funder, sponsoredID=channel_i)
         builder
             .begin_sponsoring_future_reserves(params.funder_strkey, channel_strkey)
             .map_err(|e| PoolError::InitFailed {
@@ -199,8 +163,7 @@ pub async fn init_pool(
                 ),
             })?;
 
-        // op[3i-2]: CreateAccount (source=funder, dest=channel_i, balance=0)
-        // cap-0033.md: startingBalance >= 0 permitted when sponsored.
+        // Zero balance is valid here because the funder sponsors the reserve.
         builder
             .create_account_sponsored(params.funder_strkey, channel_strkey)
             .map_err(|e| PoolError::InitFailed {
@@ -211,7 +174,6 @@ pub async fn init_pool(
                 ),
             })?;
 
-        // op[3i-1]: End (source=channel_i, the newly created account)
         builder
             .end_sponsoring_future_reserves(channel_strkey)
             .map_err(|e| PoolError::InitFailed {
@@ -223,18 +185,12 @@ pub async fn init_pool(
             })?;
     }
 
-    // Build the signer list: funder first, then each channel in order.
-    // The funder signs the transaction sequence + all Begin/Create ops.
-    // Each channel signs only its own EndSponsoringFutureReserves op.
-    // All signers produce one DecoratedSignature each; the multi-sign loop
-    // appends them to the envelope in sequence.
     let mut signer_refs: Vec<&dyn Signer> = Vec::with_capacity(1 + n);
     signer_refs.push(params.funder_signer);
     for channel_signer in &params.channel_signers {
         signer_refs.push(channel_signer);
     }
 
-    // Build and multi-sign.
     let signed_xdr = builder
         .build_and_sign_multi(&signer_refs)
         .await
@@ -242,7 +198,6 @@ pub async fn init_pool(
             detail: format!("sandwich build_and_sign_multi failed: {e}"),
         })?;
 
-    // Submit and wait for confirmation.
     let submission = submit_transaction_and_wait(
         client,
         &signed_xdr,
@@ -253,7 +208,6 @@ pub async fn init_pool(
     )
     .await?;
 
-    // Build channel records (public keys + indices).
     let channel_records: Vec<ChannelRecord> = params
         .channel_strkeys
         .iter()
@@ -267,10 +221,6 @@ pub async fn init_pool(
         ledger: submission.ledger,
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Sandwich structure verifier (for tests)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies that a base64 XDR envelope contains exactly `n` sequential
 /// (Begin, CreateAccount, End) triples with the correct per-operation sources.

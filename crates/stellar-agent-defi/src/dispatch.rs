@@ -1,108 +1,47 @@
-//! DeFi dispatch-verb seam with a capability-witness submit hand-off.
-//!
-//! # What this module does
-//!
-//! Provides the registration and routing types by which a DeFi adapter exposes
-//! a verb (`vault`, `trade`) to the existing MCP/CLI
-//! dispatch, and enforces that the submit hand-off is reachable ONLY through a
-//! capability witness.
-//!
-//! # Authorization invariant (structural, not convention)
-//!
-//! The [`SubmitWitness`] type is constructible ONLY by [`dispatch_gate`] from a
-//! `GateOutcome::Allow` result. An adapter that did not call `dispatch_gate`
-//! has no `SubmitWitness` to hand to `submit`; the code does not compile.
-//! Skip-the-gate is **unrepresentable**, not merely discouraged.
-//!
-//! This structural guarantee is the substrate foundation that DeFi adapter
-//! crates inherit, and it is exercised end-to-end by the test-only mock
-//! adapter.
-//!
-//! # Live verbs
-//!
-//! The registry contains exactly `{"vault", "trade"}`.
-//!
-//! # `#[must_use]` discipline
-//!
-//! `SubmitWitness` and `GateOutcome` carry `#[must_use]`, mirroring the
-//! `#[must_use]` capability-witness discipline used at the MCP commit handler.
+//! Registered DeFi verbs and the witness that an adapter needs to submit.
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmitWitness (capability witness)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Capability witness for the DeFi submit hand-off.
+/// Proof that [`dispatch_gate`] accepted the verb.
 ///
-/// A `SubmitWitness` is constructible **only** by [`dispatch_gate`] from a
-/// `GateOutcome::Allow` result. Holding a `SubmitWitness` proves that
-/// `dispatch_gate` ran and returned `Allow` for the current request.
-///
-/// An adapter that did not call `dispatch_gate` has no `SubmitWitness` to pass
-/// to [`crate::adapter::DefiAdapter::submit`], because the code does not
-/// compile. Skip-the-gate is structurally unrepresentable.
-///
-/// # Security
-///
-/// This type is the DeFi analogue of the capability witness that must be
-/// passed through the MCP commit handler before signing. The `#[must_use]`
-/// attribute mirrors the capability-witness discipline used at the MCP commit
-/// handler so that a dropped witness becomes a compile-time warning.
-///
-/// # Multi-layer release-build guard
-///
-/// 1. The `test-helpers` feature is NOT in any default feature set.
-/// 2. `stellar-agent-mcp` / `stellar-agent-cli` do not pull `test-helpers` on
-///    a non-dev dependency edge.
-/// 3. `assert_live_verbs_eq` verifies the live-verb set against the expected
-///    set.
+/// [`crate::adapter::DefiAdapter::submit`] takes this value, so no submission
+/// runs without that check. The witness does not name the verb, and it does not
+/// prove that the policy gate ran. The caller runs the policy gate before it asks
+/// for a witness, and passes the witness only to the adapter of that verb.
 #[must_use]
 #[derive(Debug)]
 pub struct SubmitWitness {
-    /// Request ID that matches the originating gate call, for tracing.
     request_id: String,
 }
 
 impl SubmitWitness {
-    /// Returns the request ID this witness was issued for.
+    /// Returns the identifier passed to [`dispatch_gate`].
+    ///
+    /// The adapters log it in full before they call `submit_signed_invoke`. When that
+    /// call returns an error and the context has an audit writer, they attempt to
+    /// write a `sa_raw_invocation` row with it. An earlier refusal writes no such row
+    /// but can leave the log event. Give the submission recorder the same ID, so
+    /// that all rows of one call can be matched.
     #[must_use]
     pub fn request_id(&self) -> &str {
         &self.request_id
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GateOutcome (output of dispatch_gate)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Outcome returned by [`dispatch_gate`].
-///
-/// `Allow` carries a [`SubmitWitness`] that proves the gate ran.
+/// The answer of [`dispatch_gate`].
 #[must_use]
 #[derive(Debug)]
 pub enum GateOutcome {
-    /// The gate passed; the witness is ready to hand to `submit`.
+    /// The verb is registered.
     Allow(SubmitWitness),
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// dispatch_gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The DeFi dispatch gate: validates a verb request and produces a
-/// [`GateOutcome`].
+/// Checks that `verb` is registered and issues the witness for one submit.
 ///
-/// Performs a verb-registry check. When the verb is registered, returns
-/// `GateOutcome::Allow(SubmitWitness { … })`.
+/// `request_id` names the submission in log events and in the audit log. Pass a
+/// value that may appear there in full.
 ///
 /// # Errors
 ///
-/// - [`GateError::UnknownVerb`]: `verb` is not in the live-verb registry.
-///
-/// # Security
-///
-/// The `SubmitWitness` inside `GateOutcome::Allow` can only be constructed
-/// here. An adapter that skips this call has no witness to pass to
-/// `DefiAdapter::submit`.
+/// [`GateError::UnknownVerb`] when `verb` is not registered.
 pub fn dispatch_gate(
     verb: &'static str,
     request_id: impl Into<String>,
@@ -119,30 +58,19 @@ pub fn dispatch_gate(
     }))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GateError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by [`dispatch_gate`].
+/// Refusal of [`dispatch_gate`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GateError {
-    /// No adapter registered for the requested verb.
+    /// No adapter is registered for the verb.
     #[error("no DeFi adapter registered for verb '{verb}'")]
     UnknownVerb {
-        /// The unrecognized verb string.
+        /// The refused verb.
         verb: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Live-verb registry
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the set of live verb identifiers registered by `stellar-agent-defi`.
-///
-/// The registry contains exactly `{"vault", "trade"}`, representing the
-/// DeFindex vault adapter and the Soroswap DEX swap adapter.
+/// `vault` is the DeFindex adapter and `trade` the Soroswap adapter.
 #[must_use]
 fn live_verb_registry() -> &'static [&'static str] {
     &["vault", "trade"]
@@ -172,10 +100,6 @@ pub fn assert_live_verbs_eq(expected: &[&str]) {
         "live-verb registry mismatch: got {got:?}, expected {want:?}"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test-only mock adapter
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod mock {
@@ -261,10 +185,6 @@ pub mod mock {
             .map_err(|e| e.to_string())
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

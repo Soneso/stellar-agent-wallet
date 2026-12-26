@@ -1,36 +1,16 @@
-//! Value-carrying policy-gate leg construction for the `trade` verb.
-//!
-//! [`dex_trade_value_leg`] is shared by the `stellar_dex_trade` MCP tool and
-//! the `stellar-agent trade` CLI subcommand, so both verbs size their
-//! `PolicyEngine::evaluate_with_value` gate from the identical send-side leg.
-//! Both call sites pass the SAME parsed `qty_in` / canonicalised path they
-//! later place into `TradeArgs` and sign (the single-decode invariant: the
-//! effect sized by policy is exactly the effect signed).
+//! The value that the policy gate judges for a swap.
 
 use stellar_agent_core::policy::v1::{ActionKind, ValueLeg};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// dex_trade_value_leg: pure leg-construction helper (single-decode invariant)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds the single debit [`ValueLeg`] for the `trade` verb's
-/// value-carrying policy gate.
+/// Returns the value leg of a swap: the most that can leave the wallet, in the
+/// input token.
 ///
-/// The leg carries the SEND side of the swap (the value leaving the wallet),
-/// never the receive side: `amount = Some(qty_in)`, `asset` is the send
-/// asset (`canonical_path`'s first element), and `destination` is the
-/// Soroswap router address (the only on-chain counterparty contract this
-/// call is ever routed through).
+/// The destination is the router that the wallet calls. The router is
+/// expected to send the tokens to the pair.
 ///
-/// `canonical_path` may (structurally) be shorter than 2 elements at this
-/// call site (the `[2, 5]` length bound is enforced later, inside
-/// `DexSwapAdapter::submit`), so `asset` degrades to `None` rather than
-/// panicking when `canonical_path` is empty; the adapter's own length check
-/// still fail-closes the call before any signing occurs.
-///
-/// Callers pass the SAME `qty_in` / `canonical_path` used to construct
-/// `TradeArgs` (the single-decode invariant). This is a pure function so it
-/// can be unit-tested directly without exercising the async handler.
+/// Pass the same amount and resolved path that go into
+/// [`crate::abi::TradeArgs`]. The policy then judges the value that is signed.
+/// For an empty path the leg has no asset, and the swap itself is refused later.
 #[must_use]
 pub fn dex_trade_value_leg(
     qty_in: i128,
@@ -44,10 +24,6 @@ pub fn dex_trade_value_leg(
         destination: Some(router_address.to_owned()),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

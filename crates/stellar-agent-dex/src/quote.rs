@@ -1,38 +1,4 @@
-//! On-chain `router_get_amounts_out` quote and pre-sign slippage re-verify.
-//!
-//! # What this module does
-//!
-//! Calls `router_get_amounts_out(amount_in, path)` on the Soroswap router via
-//! a read-only simulate transaction and decodes the `Vec<i128>` return value.
-//!
-//! # Slippage re-verify
-//!
-//! [`reverify_slippage`] is the pre-sign re-check.  It:
-//!
-//! 1. Re-fetches the on-chain quote immediately before signing.
-//! 2. Checks that the expected output amount >= `amount_out_min`.
-//!
-//! The freshness guarantee is the immediate re-fetch itself: `fetch_quote` is
-//! called unconditionally inside `reverify_slippage`, so the quote checked is
-//! always the one just fetched.  The on-chain `amount_out_min` enforced by the
-//! router at execution time is the hard floor.
-//!
-//! Fail-closed: an absent quote or one below the absolute floor → refuse.
-//!
-//! NOTE: this is a sandwich/front-run floor check using the SAME
-//! `get_amounts_out` routine the swap uses.  It is NOT an independent price
-//! oracle; an independent price-oracle sanity check is deferred.
-//!
-//! # ABI provenance
-//!
-//! `router_get_amounts_out(amount_in, path)`:
-//! - Trait at `soroswap-core contracts/router/src/lib.rs`.
-//! - Impl at `soroswap-core contracts/router/src/lib.rs`:
-//!   `soroswap_library::get_amounts_out(e, factory, amount_in, path)`.
-//! - Returns `Result<Vec<i128>, _>`.
-//!
-//! The slippage re-verify re-fetches the on-chain quote before signing and
-//! fails closed.
+//! Quotes of the Soroswap router, and the price check before signing.
 
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_defi::simulate::{
@@ -43,113 +9,91 @@ use tracing::debug;
 
 use crate::scval::encode_get_amounts_out_args;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// QuoteError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by the on-chain quote fetch or slippage re-verify gate.
-///
-/// All variants carry non-sensitive diagnostic information.  The `Display`
-/// impl never leaks a full `C…` address or private data.
+/// Failure of a quote or of the price check. No message contains an address in
+/// full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum QuoteError {
-    /// ScVal argument encoding failed.
+    /// A token of the path is not a `C...` address, or the path is too long.
     #[error("quote argument encoding failed: {reason}")]
     ArgEncoding {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
 
-    /// The simulate transaction could not be built.
+    /// The router address is not a `C...` address.
     #[error("quote simulate-tx build failed: {reason}")]
     TxBuildFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
 
-    /// The `router_get_amounts_out` simulate call failed.
+    /// The request failed, or the router refused the call.
     #[error("router_get_amounts_out simulate failed: {reason}")]
     SimulateFailed {
-        /// Non-sensitive reason (no RPC URL in message).
+        /// The cause.
         reason: String,
     },
 
-    /// The simulate returned no result value.
+    /// The router returned no amounts.
     #[error("router_get_amounts_out simulate returned no result")]
     NoResult,
 
-    /// The return value could not be decoded as `Vec<i128>`.
+    /// The answer is not a list of `i128` values.
     #[error("router_get_amounts_out return value decode failed: {reason}")]
     DecodeFailed {
-        /// Non-sensitive reason.
+        /// The cause.
         reason: String,
     },
 
-    /// The expected output amount is below `amount_out_min`.
-    ///
-    /// Fail-closed on slippage.
+    /// The quoted output is below the minimum of the swap.
     #[error(
         "qty_out_min (amount_out_min) must not exceed the current quoted output; refresh the \
          quote and choose a satisfiable minimum."
     )]
     SlippageExceeded,
 
-    /// The quote path returned fewer amounts than expected (should be path.len()).
+    /// The router did not return one amount per token of the path.
     #[error("router_get_amounts_out returned {got} amounts for path of length {expected}")]
     AmountsLengthMismatch {
-        /// Number of amounts returned.
+        /// Number of returned amounts.
         got: usize,
-        /// Number expected (= path length).
+        /// Number of tokens in the path.
         expected: usize,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// QuoteResult
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Result of an on-chain `router_get_amounts_out` call.
-///
-/// The `amounts` vector has one entry per token in the path:
-/// `amounts[0]` = `amount_in`, `amounts[n-1]` = expected output.
+/// The amounts that a swap would move at the current reserves.
 #[derive(Debug, Clone)]
 pub struct QuoteResult {
-    /// Per-hop amounts returned by `get_amounts_out`.
-    /// `amounts.last()` is the expected output for the swap.
+    /// One amount per token of the path, from input to output.
     pub amounts: Vec<i128>,
 }
 
 impl QuoteResult {
-    /// Returns the expected output amount (last element of `amounts`).
-    ///
-    /// Returns `None` if `amounts` is empty.
+    /// Returns the output amount, or `None` when `amounts` is empty.
     #[must_use]
     pub fn expected_out(&self) -> Option<i128> {
         self.amounts.last().copied()
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// fetch_quote
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Calls `router_get_amounts_out(amount_in, path)` via a read-only simulate.
+/// Asks the router what a swap would return now.
 ///
-/// Returns a [`QuoteResult`] with the per-hop amounts.
+/// The caller has these obligations:
 ///
-/// # Arguments
+/// - Pass a path from [`crate::sac::canonicalise_path`].
+/// - Check the router's code first when the answer decides about a signature.
+///   See [`crate::pins::verify_soroswap_router_wasm`].
+/// - Bound the time when the caller has a deadline. The call has only the limit of
+///   [`simulate_invoke_returning_scval`].
 ///
-/// - `router_address`: Soroswap router C-strkey.
-/// - `amount_in`: exact input token amount.
-/// - `path`: canonicalised token path (C-strkeys).
-/// - `rpc_url`: primary Soroban RPC URL.
-/// - `_network_passphrase`: Unused (retained in the public signature;
-///   read-only simulation does not sign).
+/// `_network_passphrase` has no effect.
 ///
 /// # Errors
 ///
-/// Returns [`QuoteError`] on any encoding, simulate, or decode failure.
+/// [`QuoteError`] when the call fails, or when the answer does not hold one
+/// amount per token.
 pub async fn fetch_quote(
     router_address: &str,
     amount_in: i128,
@@ -157,13 +101,11 @@ pub async fn fetch_quote(
     rpc_url: &str,
     _network_passphrase: &str,
 ) -> Result<QuoteResult, QuoteError> {
-    // Encode `router_get_amounts_out` args: [amount_in, path].
     let args =
         encode_get_amounts_out_args(amount_in, path).map_err(|e| QuoteError::ArgEncoding {
             reason: e.to_string(),
         })?;
 
-    // Invoke via the shared read-only simulate scaffold in stellar-agent-defi.
     let result_scval =
         simulate_invoke_returning_scval(router_address, "router_get_amounts_out", args, rpc_url)
             .await
@@ -175,7 +117,6 @@ pub async fn fetch_quote(
                 },
                 SimulateError::NoResult => QuoteError::NoResult,
                 SimulateError::DecodeFailed { reason } => QuoteError::DecodeFailed { reason },
-                // SimulateError is #[non_exhaustive]; forward any future variants as SimulateFailed.
                 other => QuoteError::SimulateFailed {
                     reason: format!("simulate call failed: {other}"),
                 },
@@ -203,28 +144,17 @@ pub async fn fetch_quote(
     Ok(QuoteResult { amounts })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// reverify_slippage
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Pre-sign slippage re-verify gate.
+/// Fetches a new quote and refuses when it is below `amount_out_min`.
 ///
-/// Re-fetches the on-chain quote immediately before signing, then checks
-/// that the expected output >= `amount_out_min`.
-///
-/// Fail-closed: returns `Err` when the slippage floor is not met or on any
-/// quote-fetch failure.
-///
-/// # Freshness guarantee
-///
-/// Freshness comes from the immediate re-fetch: `fetch_quote` is called
-/// unconditionally at the start of this function, so the quote checked is the
-/// one just fetched.  The on-chain `amount_out_min` enforced by the router at
-/// execution time is the hard floor.
+/// Call it right before signing. It stops a swap that the current price already
+/// fails. It is no independent price check: the quote comes from the router, over
+/// one endpoint. The floor that the router enforces on the ledger remains the
+/// protection against a price that moves afterwards.
 ///
 /// # Errors
 ///
-/// Returns [`QuoteError`] on any failure.
+/// [`QuoteError::SlippageExceeded`] when the quote is below the minimum. Any
+/// failure of [`fetch_quote`] refuses as well.
 pub async fn reverify_slippage(
     router_address: &str,
     amount_in: i128,
@@ -233,13 +163,9 @@ pub async fn reverify_slippage(
     rpc_url: &str,
     network_passphrase: &str,
 ) -> Result<i128, QuoteError> {
-    // Re-fetch immediately: the freshness guarantee is the immediate re-fetch,
-    // not a post-fetch age check.  See function-level rustdoc for rationale.
     let quote = fetch_quote(router_address, amount_in, path, rpc_url, network_passphrase).await?;
 
-    // Slippage check: expected output must meet the absolute floor.
-    // `fetch_quote` guarantees `amounts.len() == path.len()`, so non-empty paths
-    // always yield `Some`; empty paths from direct callers fail closed with NoResult.
+    // `None` only for an empty path.
     let expected_out = quote.expected_out().ok_or(QuoteError::NoResult)?;
     check_slippage(expected_out, amount_out_min)?;
 
@@ -248,16 +174,6 @@ pub async fn reverify_slippage(
     Ok(expected_out)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Enforces the slippage floor: the expected output must be at least
-/// `amount_out_min`.
-///
-/// # Errors
-///
-/// Returns [`QuoteError::SlippageExceeded`] when `expected_out < amount_out_min`.
 fn check_slippage(expected_out: i128, amount_out_min: i128) -> Result<(), QuoteError> {
     if expected_out < amount_out_min {
         return Err(QuoteError::SlippageExceeded);
@@ -265,14 +181,6 @@ fn check_slippage(expected_out: i128, amount_out_min: i128) -> Result<(), QuoteE
     Ok(())
 }
 
-/// Decodes a `Vec<i128>` from the `router_get_amounts_out` return value.
-///
-/// The router returns `ScVal::Vec(Some([ScVal::I128(...), ...]))`.
-///
-/// # ABI provenance
-///
-/// Return type is `Vec<i128>` (Rust), which encodes as `ScVal::Vec` with
-/// each element `ScVal::I128(Int128Parts)` per soroban-sdk.
 fn decode_amounts_vec(val: &ScVal) -> Result<Vec<i128>, QuoteError> {
     match val {
         ScVal::Vec(Some(vec)) => vec
@@ -293,10 +201,6 @@ fn decode_amounts_vec(val: &ScVal) -> Result<Vec<i128>, QuoteError> {
         }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

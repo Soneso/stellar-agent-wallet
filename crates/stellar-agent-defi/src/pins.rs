@@ -1,30 +1,8 @@
-//! Contract-pin framework for DeFi adapters.
+//! Contract pins: the code a DeFi contract must run before the wallet signs.
 //!
-//! # What this module does
-//!
-//! Maintains per-profile, per-network, versioned `DefiContractPin` records and
-//! provides a sign-time verification gate:
-//!
-//! - **Sign-time gate** (`verify_pin_for_sign`): the only `Ok(())` path is a
-//!   confirmed on-chain WASM hash that matches the pin.  Every other outcome
-//!   (`Sac`, `ExternalRef`, `Absent`, Drift, Unavailable) maps to
-//!   `Err` directly.  "Proceed on Unavailable/absent/SAC/external reference"
-//!   is unrepresentable by type.
-//!
-//! # Key invariants
-//!
-//! - `wasm_hash: [u8; 32]` holds the FULL 32-byte deployed WASM hash; this is
-//!   public deployment identity, not a secret.  Log and error surfaces redact to
-//!   first-8 hex per the redaction rules (strkeys to first-5-last-5, WASM hashes
-//!   to first-8 hex).
-//! - `contract_address` is a `C…` strkey.  Log surfaces redact to
-//!   first-5-last-5 per the redaction rules.
-//! - The `Unavailable` error variant carries a typed wire-code (a `&'static str`
-//!   constant), never a stringified RPC error.
-//! - Full WASM hashes and contract addresses NEVER appear in `Display`, `Debug`,
-//!   log events, or panic messages on this module's public types.
-//! - An on-chain hash that fails to match the pin appears in no error and no
-//!   log event, whole or as a fragment.
+//! Errors and log events shorten an address to its first and last five
+//! characters and a code hash to its first 8 bytes. A hash that failed the
+//! comparison appears in none of them.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use thiserror::Error;
@@ -32,83 +10,32 @@ use tracing::{debug, warn};
 
 use stellar_agent_network::WasmHashFetch;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DefiContractPin
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A per-profile, per-network, versioned pin identifying a deployed DeFi
-/// contract by its address and on-chain WASM hash.
+/// A deployed contract, identified by its address and the hash of its code.
 ///
-/// The `wasm_hash` field is the FULL 32-byte deployment identity.  It is public
-/// (not a secret) but log and error surfaces redact it to first-8 hex per
-/// the redaction rules (strkeys to first-5-last-5, WASM hashes to first-8 hex).
-/// `contract_address` is a `C…` strkey redacted to first-5-last-5 at info level.
-///
-/// # Debug output
-///
-/// The derived `Debug` would expose the full contract address and 32-byte WASM
-/// hash in log events.  A manual `Debug` impl renders only the redacted forms
-/// (first-5-last-5 address, first-8 hash hex) so `tracing::debug!(?pin)` cannot
-/// leak the full values.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_defi::pins::DefiContractPin;
-///
-/// let pin = DefiContractPin::new(
-///     "defindex", "v1", "default", "stellar:testnet",
-///     "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-///     [0u8; 32], "895845f",
-/// );
-/// assert_eq!(pin.protocol, "defindex");
-/// ```
+/// `Debug` shortens the address and the hash, so that logging a pin does not
+/// expose them in full.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct DefiContractPin {
-    /// Protocol identifier (e.g. `"defindex"`, `"soroswap"`).
+    /// Protocol identifier, such as `defindex` or `soroswap`.
     pub protocol: String,
-    /// Protocol version (e.g. `"v1"`, `"v2"`).
+    /// Protocol version, such as `v1`.
     pub version: String,
-    /// Profile name under which this pin is active.
+    /// Name of the profile that uses the pin.
     pub profile: String,
-    /// CAIP-2 network identifier (e.g. `stellar:testnet`, `stellar:pubnet`).
+    /// Network identifier, such as `stellar:testnet`.
     pub network: String,
-    /// Deployed contract address as a `C…` strkey.
-    ///
-    /// Log surfaces redact to first-5-last-5.  The full value is kept here
-    /// for the fetch-and-compare gate.
+    /// Full `C...` address of the contract.
     pub contract_address: String,
-    /// Full 32-byte on-chain WASM hash.
-    ///
-    /// Log and error surfaces redact to first-8 hex.  Full hash is kept for
-    /// the compare step in `verify_pin_for_sign`.
+    /// SHA-256 hash of the contract's Wasm code, all 32 bytes.
     pub wasm_hash: [u8; 32],
-    /// ABI source-provenance: the git commit SHA (or other identifier) of the
-    /// clone from which the ABI was bound (distinct from the deployed WASM hash).
-    ///
-    /// Example: a short git revision of the bound contract source, such as `"895845f"`.
+    /// Revision of the contract source from which the wallet's calls were
+    /// written. Informational: no check compares it.
     pub abi_source_provenance: String,
 }
 
 impl DefiContractPin {
-    /// Constructs a `DefiContractPin` with all required fields.
-    ///
-    /// Provided because `DefiContractPin` is `#[non_exhaustive]`; external
-    /// callers cannot use struct-literal syntax and must use this constructor.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_defi::pins::DefiContractPin;
-    ///
-    /// let pin = DefiContractPin::new(
-    ///     "defindex", "v1", "default", "stellar:testnet",
-    ///     "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-    ///     [0u8; 32], "895845f",
-    /// );
-    /// assert_eq!(pin.protocol, "defindex");
-    /// ```
+    /// Builds a pin. The values are not checked.
     #[must_use]
     pub fn new(
         protocol: impl Into<String>,
@@ -130,18 +57,12 @@ impl DefiContractPin {
         }
     }
 
-    /// Returns a redacted representation of `contract_address` for use in
-    /// log events: first 5 and last 5 characters separated by `"..."`.
-    ///
-    /// Implements first-5-last-5 redaction for `C…` strkeys at info level.
+    /// Returns the contract address as its first and last five characters.
     #[must_use]
     pub fn redacted_address(&self) -> String {
         redact_strkey_first5_last5(&self.contract_address)
     }
 
-    /// Returns the first 8 bytes of `wasm_hash` as a lowercase hex string.
-    ///
-    /// Implements WASM hash redaction for log/error surfaces.
     #[must_use]
     fn pin_hash_first8_hex(&self) -> String {
         hash_first8_hex(&self.wasm_hash)
@@ -149,13 +70,6 @@ impl DefiContractPin {
 }
 
 impl std::fmt::Debug for DefiContractPin {
-    /// Renders redacted forms of sensitive fields.
-    ///
-    /// - `contract_address` → first-5-last-5 (e.g. `"CAAAA...AD2KM"`)
-    /// - `wasm_hash` → first-8 bytes as lowercase hex (e.g. `"deadbeef..."`)
-    ///
-    /// Non-sensitive fields (`protocol`, `version`, `profile`, `network`,
-    /// `abi_source_provenance`) render verbatim.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DefiContractPin")
             .field("protocol", &self.protocol)
@@ -172,136 +86,92 @@ impl std::fmt::Debug for DefiContractPin {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PinVerifyError (sign-time gate error, fail-closed by type)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by `verify_pin_for_sign`.
-///
-/// Every variant maps to a refused sign; `Ok(())` is the only proceed-to-sign
-/// path.  The "proceed on Unavailable/absent/SAC/external reference" branch is
-/// unrepresentable.
-///
-/// Contract addresses render first-5-last-5. A drift refusal names the pin
-/// alone, the first-8 hex of the pinned hash; no variant holds any part of an
-/// on-chain hash it refused.
+/// Refusal of [`verify_pin_for_sign`]. The caller must not sign.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PinVerifyError {
-    /// The on-chain WASM hash does not match the pin.
+    /// The contract runs other code than the pin names.
     ///
-    /// The variant carries the pin: the redacted contract address and the
-    /// first-8 hex of the pinned `wasm_hash`.
+    /// Only the pinned hash is reported.
     #[error(
         "DeFi executable must match the pinned executable for {contract_redacted}: \
          pinned={pinned_first8}"
     )]
     Drift {
-        /// First-5-last-5 redacted contract address.
+        /// Shortened contract address.
         contract_redacted: String,
-        /// First-8 hex of the pinned `wasm_hash`.
+        /// First 8 bytes of the pinned hash, as hex.
         pinned_first8: String,
     },
 
-    /// The contract is a Stellar Asset Contract (SAC); DeFi adapters only accept
-    /// ordinary WASM contracts.
-    ///
-    /// The `contract_redacted` field carries first-5-last-5 of the address.
-    /// `wire_code` is `WIRE_CODE_SAC` for machine-stable MCP-envelope mapping.
+    /// The contract is a Stellar Asset Contract, which has no Wasm code to
+    /// compare.
     #[error(
         "DeFi contract pin refused: {contract_redacted} is a Stellar Asset Contract (SAC), not a WASM contract (wire_code={wire_code})"
     )]
     IsSac {
-        /// First-5-last-5 redacted contract address.
+        /// Shortened contract address.
         contract_redacted: String,
-        /// Typed machine-stable wire-code; always `WIRE_CODE_SAC`.
+        /// Stable code `defi.pin.sac`.
         wire_code: &'static str,
     },
 
-    /// The contract's executable is a CAP-85 external reference: the owner
-    /// named in the contract instance decides, and can change at any time,
-    /// which Wasm runs.
+    /// The contract's executable is an external reference (CAP-85).
     ///
-    /// The wallet does not sign against owner-managed code, even when the
-    /// owner's tag entry currently resolves to the pinned hash, because the
-    /// owner can repoint it after the check. `owner_redacted` is first-5-last-5
-    /// (or `<unsupported address>`); `tag` is the owner-chosen tag rendered
-    /// escaped and bounded. `wire_code` is [`WIRE_CODE_EXTERNAL_REF`].
+    /// Its owner decides which code runs and can change it after the check. The
+    /// refusal therefore also applies when the reference resolves to the pinned
+    /// hash.
     #[error(
         "DeFi contract pin refused: the executable of {contract_redacted} is an external reference managed by {owner_redacted} under tag \"{tag}\"; the wallet does not sign against owner-managed code (wire_code={wire_code})"
     )]
     ExternalRef {
-        /// First-5-last-5 redacted contract address.
+        /// Shortened contract address.
         contract_redacted: String,
-        /// First-5-last-5 redacted executable owner.
+        /// Shortened address of the owner, or `<unsupported address>`.
         owner_redacted: String,
-        /// Escaped, bounded rendering of the owner-chosen tag.
+        /// Tag chosen by the owner, escaped and cut to a fixed length.
         tag: String,
-        /// Typed machine-stable wire-code; always [`WIRE_CODE_EXTERNAL_REF`].
+        /// Stable code [`WIRE_CODE_EXTERNAL_REF`].
         wire_code: &'static str,
     },
 
-    /// The contract was not found on-chain (absent ledger entry).
-    ///
-    /// Refusing is fail-closed: the wallet cannot verify the contract identity.
-    /// `wire_code` is `WIRE_CODE_ABSENT` for machine-stable MCP-envelope mapping.
+    /// The ledger has no contract at this address.
     #[error(
         "DeFi contract pin refused: {contract_redacted} is absent from the ledger (wire_code={wire_code})"
     )]
     Absent {
-        /// First-5-last-5 redacted contract address.
+        /// Shortened contract address.
         contract_redacted: String,
-        /// Typed machine-stable wire-code; always `WIRE_CODE_ABSENT`.
+        /// Stable code `defi.pin.absent`.
         wire_code: &'static str,
     },
 
-    /// The WASM-hash fetch failed or returned an error from the RPC layer.
+    /// The fetch returned a result that this version does not know.
     ///
-    /// `wire_code` is a typed constant (`&'static str`), never a stringified RPC
-    /// error, per the redaction rules.
+    /// A request that fails never gets here: the caller has no fetch result to
+    /// pass and refuses on its own.
     #[error(
         "DeFi contract pin unavailable for {contract_redacted}: \
          fetch failed (wire_code={wire_code})"
     )]
     Unavailable {
-        /// First-5-last-5 redacted contract address.
+        /// Shortened contract address.
         contract_redacted: String,
-        /// Typed wire-code identifying the failure class (e.g. `"rpc.timeout"`).
+        /// Stable code `defi.pin.fetch_failed`.
         wire_code: &'static str,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sign-time gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Sign-time gate: verifies the on-chain WASM hash against the pin.
+/// Checks that a contract runs the pinned code, and must pass before signing.
 ///
-/// Returns `Ok(())` ONLY when `fetch` resolves to `WasmHashFetch::Wasm` whose
-/// bytes match the pin's `wasm_hash` exactly.  Every other outcome
-/// (`Sac`, `ExternalRef`, `Absent`, Drift, Unavailable/fetch-error) returns
-/// `Err`.
-///
-/// This is **fail-closed by type**: `PinVerifyError` has no "proceed anyway"
-/// variant; callers cannot reach submit without an `Ok(())`.
+/// `fetch` is the current result of
+/// [`stellar_agent_network::fetch_contract_wasm_hash`] for the pinned address.
+/// This function cannot tell which address the result belongs to.
 ///
 /// # Errors
 ///
-/// - [`PinVerifyError::Drift`]: on-chain hash does not match the pin.
-/// - [`PinVerifyError::IsSac`]: contract is a Stellar Asset Contract.
-/// - [`PinVerifyError::ExternalRef`]: the contract's executable is an
-///   owner-managed external reference, whatever hash it currently resolves to.
-/// - [`PinVerifyError::Absent`]: contract not found on-chain.
-/// - [`PinVerifyError::Unavailable`]: fetch failed (RPC error).
-///
-/// # Design note
-///
-/// The `fetch` parameter accepts the `WasmHashFetch` outcome returned by
-/// `stellar_agent_network::fetch_contract_wasm_hash`.  `Absent`, `Sac` and
-/// `ExternalRef` map directly to `Err`; no outcome other than a matching
-/// `Wasm` hash reaches `Ok(())`, and no zero value stands in for a missing
-/// hash.  `stellar-agent-smart-account`'s verifier install path likewise
-/// refuses to pin a contract with no Wasm code.
+/// Everything except the pinned hash is refused, with the
+/// [`PinVerifyError`] variant that names the reason.
 pub fn verify_pin_for_sign(
     pin: &DefiContractPin,
     fetch: &WasmHashFetch,
@@ -311,8 +181,8 @@ pub fn verify_pin_for_sign(
 
     match fetch {
         WasmHashFetch::Wasm(observed) => {
-            // Full 32-byte compare: any partial-match gate (e.g. first-8 bytes only)
-            // would be a security weakness, because 8-byte collisions are trivially cheap.
+            // All 32 bytes: the 8 displayed bytes alone are far weaker against
+            // code that is built to match them.
             if *observed == pin.wasm_hash {
                 debug!(
                     contract_redacted = %contract_redacted,
@@ -321,8 +191,7 @@ pub fn verify_pin_for_sign(
                 );
                 Ok(())
             } else {
-                // The on-chain hash failed to match, so the warning and the
-                // error name the pin alone.
+                // The observed hash stays out of the log and the error.
                 warn!(
                     contract_redacted = %contract_redacted,
                     pinned_first8 = %pinned_first8,
@@ -334,12 +203,6 @@ pub fn verify_pin_for_sign(
                 })
             }
         }
-        // SAC: DeFi adapters only accept WASM contracts. Fail-closed.
-        //
-        // ContractExecutable::StellarAsset is the on-chain variant for Stellar
-        // Asset Contracts (SACs) in stellar-xdr's `ContractExecutable` enum.
-        // DeFi adapters refuse SACs directly because they require a pinned
-        // WASM executable.
         WasmHashFetch::Sac => {
             warn!(
                 contract_redacted = %contract_redacted,
@@ -350,9 +213,6 @@ pub fn verify_pin_for_sign(
                 wire_code: WIRE_CODE_SAC,
             })
         }
-        // External reference: the owner can repoint the executable at any
-        // time, so a resolved hash equal to the pin proves nothing about the
-        // code that runs when the transaction lands. Fail-closed.
         WasmHashFetch::ExternalRef(external) => {
             let owner_redacted = external.owner_redacted();
             let tag = external.tag_display();
@@ -369,7 +229,6 @@ pub fn verify_pin_for_sign(
                 wire_code: WIRE_CODE_EXTERNAL_REF,
             })
         }
-        // Absent: the contract is not deployed. Fail-closed.
         WasmHashFetch::Absent => {
             warn!(
                 contract_redacted = %contract_redacted,
@@ -380,15 +239,6 @@ pub fn verify_pin_for_sign(
                 wire_code: WIRE_CODE_ABSENT,
             })
         }
-        // WasmHashFetch is #[non_exhaustive]; fail-closed on any unknown variant.
-        // This arm is intentionally unreachable with the current upstream variants
-        // but required by the #[non_exhaustive] attribute.
-        //
-        // NOTE: Any future `WasmHashFetch` variant added upstream MUST be
-        // deliberately triaged here before merging.  Routing unknown variants
-        // to `PinVerifyError::Unavailable` (fail-closed) is the intentional
-        // default. The sign-time gate must never silently proceed on an
-        // unrecognized on-chain state.
         _ => {
             warn!(
                 contract_redacted = %contract_redacted,
@@ -402,36 +252,13 @@ pub fn verify_pin_for_sign(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire-code constants for Unavailable carriers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed wire-code: contract is a Stellar Asset Contract.
 const WIRE_CODE_SAC: &str = "defi.pin.sac";
-/// Typed wire-code: contract not found on-chain.
 const WIRE_CODE_ABSENT: &str = "defi.pin.absent";
-/// Typed wire-code: the contract's executable is an owner-managed CAP-85
-/// external reference.
+/// Code of the refusal of a contract whose executable is an external reference.
 pub const WIRE_CODE_EXTERNAL_REF: &str = "defi.pin.external_ref";
-/// Typed wire-code: RPC fetch failed.
 const WIRE_CODE_FETCH_FAILED: &str = "defi.pin.fetch_failed";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal redaction helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-// `redact_strkey_first5_last5` is imported from
-// `stellar_agent_core::observability::redact_strkey_first5_last5` at the top
-// of this file.  That function is the canonical implementation shared across
-// all workspace crates.
-
-/// The first 8 bytes of a 32-byte hash as lowercase hex (16 chars), the
-/// first-8 form the log and error surfaces carry.
 pub(crate) use stellar_agent_core::hex::wasm_hash_first8_hex as hash_first8_hex;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

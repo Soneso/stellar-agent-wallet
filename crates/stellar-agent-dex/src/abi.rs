@@ -1,154 +1,54 @@
-//! Wallet-authored Soroswap router ABI types.
-//!
-//! # What this module does
-//!
-//! Re-declares the public Soroswap router ABI types as wallet-authored Rust
-//! types.  No Soroswap source is vendored; these are independent re-declarations
-//! of the wire interface, cited to the canonical source.
-//!
-//! # ABI provenance
-//!
-//! Cited from `soroswap-core contracts/router/src/lib.rs`:
-//!
-//! - Trait `swap_exact_tokens_for_tokens`:
-//!   `fn swap_exact_tokens_for_tokens(e, amount_in: i128, amount_out_min: i128,`
-//!   `path: Vec<Address>, to: Address, deadline: u64) -> Result<Vec<i128>, _>`
-//! - Impl: single `to.require_auth()`; then `ensure_deadline`;
-//!   then `get_amounts_out`; then final-amount >= `amount_out_min` check.
-//! - Trait `router_get_amounts_out`:
-//!   `fn router_get_amounts_out(e, amount_in: i128, path: Vec<Address>) -> Result<Vec<i128>, _>`
-//! - Impl: calls `soroswap_library::get_amounts_out(e, factory, amount_in, path)`.
-//! - `ensure_deadline`: panics when `ledger_timestamp >= deadline`.
-//!
-//! # ScVal encoding citation
-//!
-//! The `swap_exact_tokens_for_tokens` arguments are positional (NOT a
-//! `#[contracttype]` struct), so they encode as an ordered `InvokeContractArgs.args`
-//! vector, NOT a sorted `ScVal::Map`.  Arg order:
-//! `[amount_in, amount_out_min, path, to, deadline]`.
-//!
-//! Per `soroban-sdk-macros src/derive_fn.rs`: function
-//! parameters in a `#[contractimpl]` fn are passed as `ScVal` items in
-//! **declaration order** in `InvokeContractArgs.args`.
-//!
-//! - `amount_in: i128` → `ScVal::I128(Int128Parts { hi, lo })`.
-//! - `amount_out_min: i128` → `ScVal::I128(Int128Parts { hi, lo })`.
-//! - `path: Vec<Address>` → `ScVal::Vec(Some([ScVal::Address(...), ...]))`.
-//! - `to: Address` → `ScVal::Address(ScAddress::Contract(...))`.
-//! - `deadline: u64` → `ScVal::U64(value)`.
-//!
-//! `router_get_amounts_out` args: `[amount_in, path]` (same encoding rules).
-//!
-//! # Percent-string refusal
-//!
-//! The `amount_out_min` field is a required `i128`.  Any attempt to pass a
-//! percent string is a structural refusal at the parse boundary (`i128` type).
-//! The wallet does NOT convert a percent to an absolute on the caller's behalf.
-//!
-//! # Behaviour
-//!
-//! Requires an absolute `amount_out_min`; uses a typed path with ambiguous
-//! inputs refused; bounds the `u64` deadline.
+//! Arguments and limits of a swap through the Soroswap router.
 
-/// Maximum deadline offset in seconds from now.
+/// Furthest deadline that the wallet accepts, in seconds from now.
 ///
-/// A deadline that is more than `MAX_DEADLINE_OFFSET_SECS` seconds in the
-/// future is refused as excessively far.  Prevents an agent from accidentally
-/// setting year 2999 as the deadline.
-///
-/// Enforces a bounded Unix deadline.
-pub const MAX_DEADLINE_OFFSET_SECS: u64 = 3_600; // 1 hour
+/// It limits how long a signed swap can still execute at an old price.
+pub const MAX_DEADLINE_OFFSET_SECS: u64 = 3_600;
 
-/// Default deadline offset in seconds from the current time.
-///
-/// Applied when the caller passes `deadline: None`.
-///
-/// Default is `now + 300s`.
+/// Deadline of a swap that names none, in seconds from now.
 pub const DEFAULT_DEADLINE_OFFSET_SECS: u64 = 300;
 
-/// Minimum path length for a swap (input token + at least one output token).
+/// The input token and the output token.
 pub(super) const MIN_PATH_LEN: usize = 2;
 
-/// Maximum path length.  Arbitrarily bounded to prevent abuse.
+/// A limit of the wallet, not of the router. It bounds the work that one swap can
+/// cause.
 pub(super) const MAX_PATH_LEN: usize = 5;
 
-/// Soroswap router function name for `swap_exact_tokens_for_tokens`.
-///
-/// Cited from `soroswap-core contracts/router/src/lib.rs`.
 pub(crate) const SWAP_FN: &str = "swap_exact_tokens_for_tokens";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TradeArgs: typed arguments for the `trade` verb
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed arguments for the Soroswap `trade` (swap) verb.
-///
-/// Passed as `&dyn Any` through the `DefiAdapter::preview` / `submit` boundary;
-/// the downcast is fail-closed.
-///
-/// # Slippage
-///
-/// `amount_out_min` is a **required absolute** `i128`.  Passing a percent string
-/// is structurally unrepresentable; use [`TradeArgs::amount_out_min`] only.
-///
-/// # Behaviour
-///
-/// Requires an explicit absolute `amount_out_min`, a bounded deadline, and an
-/// explicit swap path.
+/// Arguments of the `trade` verb.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TradeArgs {
-    /// The wallet smart-account address submitting the operation.
-    ///
-    /// Must be a **C-strkey** (contract address).  G-strkeys are not
-    /// supported: the wallet smart-account is always deployed as a contract
-    /// (C-strkey).  Validated early by `validate_trade_args`, which parses it
-    /// with `stellar_strkey::Contract::from_string` (rejecting G-strkeys).
-    ///
-    /// This is the `to` address in the router `swap_exact_tokens_for_tokens`
-    /// call (soroswap-core contracts/router/src/lib.rs).
+    /// `C...` address of the smart account. It pays the input and receives the
+    /// output.
     pub from_address: String,
 
-    /// Exact amount of input tokens to swap (in the input token's native base
-    /// units, `7` decimals for standard SAC tokens).
-    ///
-    /// Must be positive (`> 0`).
+    /// Exact input amount, in base units of the input token. Must be positive.
     pub amount_in: i128,
 
-    /// Minimum amount of output tokens to receive.
+    /// Least output amount to accept, in base units of the output token.
     ///
-    /// This is an **absolute floor**.  A
-    /// percent string is a structural refusal at the parse boundary (`i128` type).
-    /// The wallet does NOT compute a percent into an absolute on the caller's
-    /// behalf; the caller must derive the absolute from a prior `quote`.
+    /// The router enforces this floor when the swap executes. It is an absolute
+    /// amount: a percentage does not parse. Zero is valid and accepts any
+    /// output, so derive the value from a quote.
     pub amount_out_min: i128,
 
-    /// Ordered token addresses in the swap path (minimum 2, maximum 5).
+    /// Tokens of the swap, from input to output, with the hops between them.
     ///
-    /// First element is the input token, last element is the output token.
-    /// Intermediate elements are hop tokens if a direct pair does not exist.
-    ///
-    /// Each element must be a valid SEP-41/SAC contract address (C-strkey) or
-    /// a classic asset `CODE:ISSUER` that canonicalises to a SAC.
-    ///
-    /// Canonicalisation runs BEFORE policy eval / allowlist / path-build.
+    /// It holds 2 to 5 entries in a form that
+    /// [`crate::sac::canonicalise_token`] accepts. The caller makes sure that each
+    /// `C...` address is a token contract (SEP-41), because the wallet does not
+    /// check it.
     pub path: Vec<String>,
 
-    /// Optional Unix timestamp deadline (seconds).
+    /// Unix time in seconds at which the swap expires.
     ///
-    /// When `None`, the wallet uses `now + DEFAULT_DEADLINE_OFFSET_SECS`.
-    ///
-    /// The value is refused when `> now + MAX_DEADLINE_OFFSET_SECS`.
-    /// The value is refused when `<= now` (already expired).
-    ///
-    /// On-chain enforcement: Soroswap router `ensure_deadline`
-    /// at `contracts/router/src/lib.rs`.
+    /// It must lie in the future, at most [`MAX_DEADLINE_OFFSET_SECS`] ahead.
+    /// `None` means [`DEFAULT_DEADLINE_OFFSET_SECS`] from now.
     #[serde(default)]
     pub deadline: Option<u64>,
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

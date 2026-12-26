@@ -1,160 +1,59 @@
-//! SAC (Stellar Asset Contract) canonicalisation helper.
-//!
-//! # What this module does
-//!
-//! Derives the SAC contract address for a Stellar classic asset
-//! (`code:issuer` pair) using `stellar_agent_core::asset_id::CanonicalAsset::sac_contract_id`.
-//!
-//! # Byte-layout citation
-//!
-//! The preimage byte layout is:
-//!
-//! ```text
-//! HashIdPreimage::ContractId {
-//!   network_id: SHA256(network_passphrase),   // [u8; 32]
-//!   contract_id_preimage: ContractIdPreimage::Asset(Asset { ... }),
-//! }
-//! ```
-//!
-//! Cited from `stellar-xdr` `src/curr/generated.rs`:
-//! - `HashIdPreimage::ContractId` (XDR type `HashIDPreimage` arm
-//!   `HashIDPreimageContractID { hashIDPreimageContractID }`).
-//! - `ContractIdPreimage::Asset` (XDR type `ContractIDPreimage`
-//!   arm `ContractIDPreimageAsset`), encoding an `Asset`.
-//! - `Asset` encoding: `AlphaNum4` or `AlphaNum12` struct per XDR spec, with
-//!   `AssetCode4`/`AssetCode12` + `AccountID (Ed25519 PublicKey)`.
-//!
-//! Cross-check: `stellar-cli cmd/soroban-cli/src/utils.rs` implements the same
-//! algorithm (`network_id = SHA256(passphrase)`, `preimage =
-//! ContractIdPreimage::Asset(asset)`, `hash = SHA256(preimage.to_xdr())`).
-//!
-//! # Known-answer test vector
-//!
-//! XLM SAC on testnet:
-//! - Asset: native XLM (`Asset::Native`)
-//! - Network passphrase: `Test SDF Network ; September 2015`
-//! - Expected SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-//!
-//! Source: `soroswap-core/public/tokens.json:testnet:assets[0]:contract`
-//! (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`).
-//! Independently verified via `stellar contract id asset --asset native --network testnet`
-//! (CLI result: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`).
-//!
-//! # Canonicalisation runs BEFORE policy eval
-//!
-//! Token addresses are canonicalised to SEP-41/SAC contract addresses BEFORE
-//! any policy evaluation, venue allowlist check, or path building.
+//! Resolves the token names of a swap to contract addresses.
 
 use stellar_agent_core::asset_id::CanonicalAsset;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SacError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by SAC canonicalisation.
-///
-/// All variants carry non-sensitive diagnostic information.  The `Display`
-/// impl never leaks a full address, private key, or sensitive bytes.
+/// Refusal of a token name. No message contains an address in full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SacError {
-    /// The issuer is not a valid G-strkey ed25519 public key.
+    /// The issuer is not a `G...` address.
     #[error("SAC issuer is not a valid G-strkey: {reason}")]
     InvalidIssuer {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// The asset code is not valid (empty, too long, or contains invalid chars).
+    /// The asset code is not 1 to 12 ASCII letters and digits.
     #[error("SAC asset code is invalid: {reason}")]
     InvalidCode {
-        /// Non-sensitive reason.
+        /// What is wrong with it.
         reason: &'static str,
     },
 
-    /// The input is a bare code with no issuer and no native marker.
+    /// The token is an asset code without an issuer.
     ///
-    /// Ambiguous bare code is refused; the caller must supply a full
-    /// `CODE:ISSUER` or `native`.
+    /// Anyone can issue an asset under any code, so the wallet does not guess.
     #[error(
         "ambiguous asset: a bare asset code with no issuer cannot be canonicalised to a SAC; \
          supply CODE:ISSUER or use a C-strkey SAC address directly"
     )]
     AmbiguousBareCode,
 
-    /// The input string does not match any recognised format (C-strkey, native,
-    /// CODE:ISSUER).
+    /// The token has none of the accepted forms.
     #[error("unrecognised token format; supply a C-strkey SAC address, 'native', or 'CODE:ISSUER'")]
     UnrecognisedFormat,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Canonicalises a token identifier to a SEP-41/SAC contract address (C-strkey).
+/// Returns the contract address of a token.
 ///
-/// Accepts three input forms:
+/// It accepts a `C...` address, `native` in any case, and `CODE:ISSUER`. For
+/// the last two it derives the address of the Stellar Asset Contract on the
+/// network of `network_passphrase`. A `C...` address gives the same contract, and
+/// nothing here checks that it is a token.
 ///
-/// 1. **C-strkey contract address**: returned as-is after strkey validation.
-/// 2. **`"native"` (case-insensitive)**: derived via SAC preimage for native XLM.
-/// 3. **`"CODE:ISSUER"` classic asset**: derived via SAC preimage.
-///
-/// Ambiguous inputs (bare code with no issuer, non-canonicalising strings) are
-/// refused with [`SacError::AmbiguousBareCode`] or [`SacError::UnrecognisedFormat`].
-///
-/// # Canonicalisation order
-///
-/// MUST run BEFORE policy eval, venue allowlist, and path building.
-///
-/// # Algorithm (byte-layout claim)
-///
-/// For `native` or `CODE:ISSUER`:
-/// ```text
-/// network_id = SHA256(network_passphrase.as_bytes())
-/// preimage = HashIdPreimage::ContractId {
-///   network_id,
-///   contract_id_preimage: ContractIdPreimage::Asset(asset),
-/// }
-/// contract_id = SHA256(preimage.to_xdr(Limits::none()))
-/// return stellar_strkey::Contract(contract_id).to_string()
-/// ```
-///
-/// Byte-layout cited from:
-/// - `stellar-xdr` `src/curr/generated.rs`
-///   (`HashIdPreimage::ContractId` XDR shape).
-/// - `stellar-xdr` `src/curr/generated.rs`
-///   (`ContractIdPreimage::Asset` XDR shape).
-/// - `stellar-cli cmd/soroban-cli/src/utils.rs` (canonical reference
-///   implementation, same algorithm).
-///
-/// Cross-check: `stellar-agent-smart-account/src/deployment/address.rs`
-/// uses the structurally identical `ContractIdPreimage::Address` path.
+/// Resolve the tokens before the policy gate, and sign the resolved addresses.
+/// The policy then judges the same tokens that the swap moves.
 ///
 /// # Errors
 ///
-/// Returns [`SacError`] on any input-validation or encoding failure.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_dex::sac::canonicalise_token;
-///
-/// // C-strkey passed through as-is.
-/// let addr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
-/// let passphrase = "Test SDF Network ; September 2015";
-/// let result = canonicalise_token(addr, passphrase).unwrap();
-/// assert_eq!(result, addr);
-/// ```
+/// [`SacError`] when the token has another form, or an invalid code or issuer.
 pub fn canonicalise_token(token: &str, network_passphrase: &str) -> Result<String, SacError> {
     let token = token.trim();
 
-    // ── 1. Already a C-strkey? Return validated. ──────────────────────────
     if let Ok(contract) = stellar_strkey::Contract::from_string(token) {
         return Ok(format!("{}", stellar_strkey::Strkey::Contract(contract)));
     }
 
-    // ── 2. "native" (XLM SAC) ────────────────────────────────────────────
     if token.eq_ignore_ascii_case("native") {
         return Ok(derive_validated_sac(
             &CanonicalAsset::Native,
@@ -162,7 +61,6 @@ pub fn canonicalise_token(token: &str, network_passphrase: &str) -> Result<Strin
         ));
     }
 
-    // ── 3. "CODE:ISSUER" classic asset ───────────────────────────────────
     if let Some(pos) = token.find(':') {
         let code = &token[..pos];
         let issuer_str = &token[pos + 1..];
@@ -170,8 +68,6 @@ pub fn canonicalise_token(token: &str, network_passphrase: &str) -> Result<Strin
         return Ok(derive_validated_sac(&asset, network_passphrase));
     }
 
-    // ── 4. Bare code (no issuer), ambiguous, refuse ──────────────────────
-    // Bare codes cannot be unambiguously mapped to a SAC without an issuer.
     if !token.is_empty()
         && token
             .chars()
@@ -183,14 +79,11 @@ pub fn canonicalise_token(token: &str, network_passphrase: &str) -> Result<Strin
     Err(SacError::UnrecognisedFormat)
 }
 
-/// Canonicalises every token in `tokens`, returning the C-strkey addresses in order.
-///
-/// Runs BEFORE policy eval / allowlist / path-build.
-/// Fails on the first canonicalisation error.
+/// Resolves each token of a path with [`canonicalise_token`], in order.
 ///
 /// # Errors
 ///
-/// Returns [`SacError`] on any canonicalisation failure.
+/// [`SacError`] of the first token that is refused.
 pub fn canonicalise_path(
     tokens: &[String],
     network_passphrase: &str,
@@ -201,12 +94,6 @@ pub fn canonicalise_path(
         .collect()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Derives the SAC C-strkey for a validated `CanonicalAsset::Native` or
-/// `CanonicalAsset::Classic` via `stellar-agent-core`.
 #[allow(
     clippy::expect_used,
     reason = "CanonicalAsset::Native and validated Classic always encode a fixed-size SAC preimage"
@@ -217,9 +104,7 @@ fn derive_validated_sac(asset: &CanonicalAsset, network_passphrase: &str) -> Str
         .expect("validated Native or Classic asset always derives a SAC contract id")
 }
 
-/// Validates a `CODE:ISSUER` classic asset and builds a [`CanonicalAsset::Classic`].
 fn parse_classic_asset(code: &str, issuer_str: &str) -> Result<CanonicalAsset, SacError> {
-    // Validate issuer G-strkey first so refusal messages stay unchanged.
     let issuer_pk = stellar_strkey::ed25519::PublicKey::from_string(issuer_str).map_err(|e| {
         SacError::InvalidIssuer {
             reason: format!("issuer parse failed: {e}"),
@@ -237,8 +122,6 @@ fn parse_classic_asset(code: &str, issuer_str: &str) -> Result<CanonicalAsset, S
             reason: "asset code exceeds 12 characters",
         });
     }
-    // Canonical Stellar asset-code rule is `^[a-zA-Z0-9]{1,12}$`; reject any
-    // non-alphanumeric byte before constructing the canonical asset.
     if !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(SacError::InvalidCode {
             reason: "asset code must be ASCII alphanumeric",
@@ -252,10 +135,6 @@ fn parse_classic_asset(code: &str, issuer_str: &str) -> Result<CanonicalAsset, S
     Ok(CanonicalAsset::classic(code, &issuer_pk.to_string())
         .expect("validated classic code and canonical issuer construct CanonicalAsset"))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

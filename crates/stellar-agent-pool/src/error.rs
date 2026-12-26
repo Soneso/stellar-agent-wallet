@@ -1,112 +1,89 @@
-//! Pool error type.
-//!
-//! All public-facing errors from the channel-account pool are expressed as
-//! [`PoolError`] variants.  Internal operations use [`stellar_agent_core::WalletError`]
-//! and map into `PoolError` at the pool boundary.
+//! The error type of the channel-account pool.
 
 use thiserror::Error;
 
-/// Errors produced by the channel-account pool.
-///
-/// `#[non_exhaustive]` because new error cases may be added as the pool API
-/// evolves.
+/// Errors of the channel-account pool.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PoolError {
-    /// All pool channels are currently in-flight; no free channel is available.
+    /// Every channel of the pool is leased.
     ///
-    /// Returned IMMEDIATELY at capacity; the pool NEVER queues beyond its
-    /// size.  The caller should retry after releasing a lease or reduce
-    /// concurrent submission throughput.
-    ///
-    /// Wire code: `resource.pool_exhausted`.
+    /// The pool never waits for a channel. Retry after a lease ends.
     #[error("resource.pool_exhausted: all {pool_size} pool channels are in-flight")]
     PoolExhausted {
-        /// Total number of channels in the pool (for diagnostic context).
+        /// Number of channels in the pool.
         pool_size: usize,
     },
 
-    /// Pool initialisation failed; the sponsored-reserve sandwich transaction
-    /// was rejected by the network or timed out.
+    /// The pool could not be set up, for a reason other than a network error.
     ///
-    /// The `detail` field contains a redacted error description (no keys,
-    /// no raw RPC URL).
+    /// Covers a master seed that cannot be read, input lists of different
+    /// lengths, and an initialization transaction that cannot be built or
+    /// signed. This crate returns it only before anything is sent.
     #[error("pool.init_failed: {detail}")]
     InitFailed {
-        /// Redacted detail string (no key material).
+        /// The cause, without key material.
         detail: String,
     },
 
-    /// Fetching the on-chain sequence number for a channel failed.
+    /// The sequence number of a leased channel was unknown and could not be read.
     ///
-    /// `submit_pooled` returns it when it takes a channel whose number is
-    /// unknown.  Nothing was sent, and the channel is free again.
+    /// [`crate::submit_pooled`] returns it before it sends anything. It ends
+    /// the lease and leaves the number unknown.
     #[error("pool.sequence_fetch_failed: channel[{channel_index}] {channel_redacted}: {reason}")]
     SequenceFetchFailed {
-        /// BIP-44 derivation index of the channel whose fetch failed.
-        ///
-        /// Carried for diagnostics so the operator can identify which channel
-        /// needs attention without decoding the redacted strkey.
+        /// Derivation index of the channel.
         channel_index: u32,
-        /// Redacted channel G-strkey (first-5-last-5).
+        /// Address of the channel, first five and last five characters.
         channel_redacted: String,
-        /// Redacted reason string.
+        /// Text of the network error.
         reason: String,
     },
 
-    /// The requested pool size is out of range.
-    ///
-    /// Valid range: `1..=19`.  The upper bound is the 20-signature `VecM` cap
-    /// on the sandwich envelope: N+1 signatures (funder + each channel) must fit
-    /// within 20, so N ≤ 19.
-    ///
-    /// Wire code: `pool.size_out_of_range`.
+    /// The pool size is outside 1 through [`crate::ChannelPool::MAX_SIZE`].
     #[error(
         "pool.size_out_of_range: pool size (--size) must be an integer from 1 through 19 so all \
          transaction signatures fit"
     )]
     SizeOutOfRange,
 
-    /// The per-operation fee times the sandwich's operation count does not
-    /// fit the transaction's `u32` fee field.
-    ///
-    /// Returned by `init_pool` before anything is built, signed, or sent.
+    /// The fee per operation times the operation count exceeds `u32`, the
+    /// transaction's fee field.
     #[error(
         "pool.fee_overflow: classic_fee_per_op_stroops multiplied by the operation count must \
          fit in u32; lower classic_fee_per_op_stroops."
     )]
     FeeOverflow {
-        /// Operations in the sandwich transaction.
+        /// Operations in the initialization transaction.
         op_count: u32,
     },
 
-    /// Pool has not been initialised.
+    /// The profile has no pool yet.
     ///
-    /// The CLI returns it when the profile holds no pool configuration.
+    /// For callers that look a pool up in a profile. No function of this crate
+    /// returns it.
     #[error("pool.not_initialised: run `pool init --size N` first")]
     NotInitialised,
 
-    /// Pool is already initialised for this profile.
+    /// The profile already has a pool master seed.
     ///
-    /// `pool init` refuses to overwrite an existing pool master because doing
-    /// so would orphan all previously funded channel accounts.  To re-initialise,
-    /// pass `--force` explicitly.
-    ///
-    /// Wire code: `pool.already_initialised`.
+    /// A new seed cannot derive the keys of the existing channels, so their
+    /// accounts become unreachable. For callers that create the seed. No
+    /// function of this crate returns it.
     #[error(
         "pool.already_initialised: a pool master key already exists for this profile; \
          use --force to overwrite (this orphans existing funded channels)"
     )]
     AlreadyInitialised,
 
-    /// The channel index is outside the hardened derivation range.
+    /// The channel index is 2^31 or more, outside the hardened range.
     ///
     /// The variant keeps neither the refused index nor the derivation error
     /// that holds it.
     #[error("pool.derive_failed: channel index must be less than 2147483648")]
     DeriveFailed,
 
-    /// An underlying wallet error propagated from network / signing / core.
+    /// A mainnet refusal, or an error while signing or submitting.
     #[error("pool.wallet_error: {0}")]
     Wallet(#[from] stellar_agent_core::WalletError),
 }
