@@ -5400,7 +5400,7 @@ impl PersistedWindowStore {
 
     fn write_atomic(&self, key: &[u8; 32], wire: &WireFile) -> Result<(), WindowStoreError> {
         let body = serde_json::to_vec(wire).map_err(|e| WindowStoreError::Invalid {
-            detail: format!("failed to serialise store body: {e}"),
+            detail: format!("failed to serialize store body: {e}"),
         })?;
         let tag = compute_tag(key, &body)?;
         self.write_atomic_raw(&tag, &body)
@@ -5702,7 +5702,7 @@ fn increment_generation(generation: u64) -> Result<u64, WindowStoreError> {
 /// stays identical across the prepared and compacted representations.
 fn body_digest(wire: &WireFile) -> Result<String, WindowStoreError> {
     let body = serde_json::to_vec(wire).map_err(|e| WindowStoreError::Invalid {
-        detail: format!("failed to serialise committed store body: {e}"),
+        detail: format!("failed to serialize committed store body: {e}"),
     })?;
     Ok(stellar_agent_core::hex::encode(
         &<Sha256 as sha2::Digest>::digest(&body),
@@ -5717,7 +5717,7 @@ fn write_generation(entry_ref: &KeyringEntryRef, wire: &WireFile) -> Result<(), 
         body_sha256: body_digest(wire)?,
     };
     let value = serde_json::to_string(&committed).map_err(|e| WindowStoreError::Invalid {
-        detail: format!("failed to serialise generation commitment: {e}"),
+        detail: format!("failed to serialize generation commitment: {e}"),
     })?;
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         WindowStoreError::Keyring {

@@ -538,8 +538,15 @@ impl CounterpartyResolver for StellarTomlResolver {
                         );
                         continue;
                     }
+                    let Ok(body) = String::from_utf8(body) else {
+                        tracing::debug!(
+                            file = %file_name,
+                            "counterparty cache body is not valid UTF-8, skipping"
+                        );
+                        continue;
+                    };
                     // A valid tag does not establish that the body passes SEP-1 validation.
-                    let accounts = match parse_minimal_sep1(&String::from_utf8_lossy(&body)) {
+                    let accounts = match parse_minimal_sep1(&body) {
                         Ok(sep1) => sep1.accounts,
                         Err(err) => {
                             tracing::debug!(
@@ -2233,6 +2240,40 @@ mod tests {
         let listed = resolver.list_cached().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].home_domain, "my-bank.com");
+    }
+
+    /// The listing skips an authenticated body that is not valid UTF-8, even
+    /// where a lossy decode would parse, and keeps the other entries.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listing_skips_a_body_that_is_not_utf8() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
+        let profile_name = "non-utf8-listing";
+        let key = [0x11_u8; HMAC_KEY_LEN];
+        set_cache_key_value(profile_name, &base64_encode_key(&key));
+        let dir = TempDir::new().unwrap();
+        let fetched_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (home_domain, body) in [
+            ("broken.example", &b"VERSION = \"2.0.0\" # \xff\n"[..]),
+            ("intact.example", &b"VERSION = \"2.0.0\"\n"[..]),
+        ] {
+            write_entry(dir.path(), home_domain, &key, fetched_at, body, 0);
+        }
+        let resolver = StellarTomlResolver::new(
+            profile_name,
+            KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
+            dir.path(),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let listed = resolver.list_cached().await.unwrap();
+        let domains: Vec<_> = listed.iter().map(|b| b.home_domain.as_str()).collect();
+        assert_eq!(domains, ["intact.example"]);
     }
 
     /// A cache path whose existence cannot be determined is an error, not an

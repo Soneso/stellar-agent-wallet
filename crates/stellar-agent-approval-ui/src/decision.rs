@@ -396,10 +396,13 @@ pub trait IntentLookup: Send + Sync {
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError>;
 }
 
-/// Whether consent to `kind` needs a durable record on this context's chain:
+/// Whether consent to `kind` needs a durable record under `context`:
 /// a protected payment, claim, trustline or x402 approval.
-pub(crate) fn needs_durable_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    ctx.context.requirements().is_protected() && approved_kind(kind).is_some()
+pub(crate) fn needs_durable_consent(
+    context: &stellar_agent_core::approval::ApprovalContext,
+    kind: &ApprovalKind,
+) -> bool {
+    context.requirements().is_protected() && approved_kind(kind).is_some()
 }
 
 /// The durable record kind of a value approval kind.
@@ -486,7 +489,7 @@ pub fn check_consent_origin(
 
 /// Whether the context's recording publishes consent to `kind`.
 fn publishes_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    needs_durable_consent(ctx, kind)
+    needs_durable_consent(&ctx.context, kind)
         && ctx
             .consent
             .as_ref()
@@ -500,7 +503,7 @@ pub(crate) fn precheck_consent(
     ctx: &DecisionContext,
     entry: &PendingApproval,
 ) -> Result<Option<EvidenceReservation>, WalletError> {
-    if !needs_durable_consent(ctx, &entry.kind) {
+    if !needs_durable_consent(&ctx.context, &entry.kind) {
         return Ok(None);
     }
     ctx.consent
@@ -511,14 +514,20 @@ pub(crate) fn precheck_consent(
         .precheck(entry)
 }
 
-/// Rechecks revocation for every protected durable kind, including unpublished consent.
-fn check_consent_revocation(
-    ctx: &DecisionContext,
+/// Rechecks revocation for every protected durable kind, including unpublished
+/// consent. The browser decision and `approve --id` run it once the audit row
+/// is prepared.
+///
+/// # Errors
+/// The revocation or the read refusal of [`ConsentRecording::check_revocation`],
+/// and `approval.presence_unavailable` for such a kind without a recording.
+pub fn check_consent_revocation(
+    context: &stellar_agent_core::approval::ApprovalContext,
     entry: &PendingApproval,
+    recording: Option<&dyn ConsentRecording>,
 ) -> Result<(), WalletError> {
-    if needs_durable_consent(ctx, &entry.kind) {
-        ctx.consent
-            .as_ref()
+    if needs_durable_consent(context, &entry.kind) {
+        recording
             .ok_or(WalletError::Approval(
                 stellar_agent_core::ApprovalFailure::PresenceUnavailable,
             ))?
@@ -700,7 +709,7 @@ fn complete_admitted(
 ) -> Result<(), Outcome> {
     if !store
         .get(nonce)
-        .is_some_and(|entry| needs_durable_consent(ctx, &entry.kind))
+        .is_some_and(|entry| needs_durable_consent(&ctx.context, &entry.kind))
     {
         return Ok(());
     }
@@ -1628,7 +1637,7 @@ fn apply_approve(
 
     if let Some(entry) = store.get(nonce) {
         // Missing recording refuses before origin inspection or any key read.
-        if ctx.consent.is_none() && needs_durable_consent(ctx, &entry.kind) {
+        if ctx.consent.is_none() && needs_durable_consent(&ctx.context, &entry.kind) {
             tracing::warn!("approve: no durable consent recording for a protected value approval");
             return Outcome::Unavailable;
         }
@@ -1775,7 +1784,7 @@ fn apply_approve(
     if let Err(error) = check_consent_origin(&ctx.context, &store, &entry, ctx.consent.as_deref()) {
         return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
     }
-    if let Err(error) = check_consent_revocation(ctx, &entry) {
+    if let Err(error) = check_consent_revocation(&ctx.context, &entry, ctx.consent.as_deref()) {
         return entry_outcome(&error);
     }
     let grant_override = ctx.grant_store_path_override.clone();

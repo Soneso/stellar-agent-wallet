@@ -81,17 +81,19 @@ use std::time::{Duration, UNIX_EPOCH};
 use clap::Args;
 use serde::Serialize;
 
+use stellar_agent_approval_ui::decision::{check_consent_origin, check_consent_revocation};
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trustline_limit};
 use stellar_agent_core::approval::{
     APPROVED_MESSAGE, ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover,
-    ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
+    ConsentAudit, ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
     DEFAULT_RETRY_BACKOFF, OperatorRowSink, PendingApproval, PendingApprovalStore,
     PresenceApprovalAuthority, RuleProposalContextType, RuleProposalSignerKind, Surface,
     ToolsetGrantRequest, attest::attest_and_persist_with_row, classic_entry_summary,
     load_and_validate_entry, load_attestation_key, open_with_retry, presence_consent_subject,
     process_uid_for_attestation, try_decode_spending_limit_params,
 };
+use stellar_agent_core::audit_log::audit_writer_refusal;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
 use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
@@ -720,7 +722,7 @@ fn recover_durable_consent(
         return Ok(store);
     };
     init_platform_keyring_store()?;
-    stellar_agent_approval_ui::decision::check_consent_origin(
+    check_consent_origin(
         context,
         &store,
         &entry,
@@ -863,13 +865,16 @@ fn approve_with_consent_row(
 }
 
 /// Writes the consent row and persists the approval `authorization` admits,
-/// in that order.
+/// in that order. The origin of the consent and a durable revocation are
+/// checked after the last wait for the audit log.
 ///
 /// # Errors
 ///
 /// The acquisition refusal of [`acquire_operator_row_sink`], a poisoned writer
-/// mutex, or any error of `attest_and_persist_with_row`. Nothing is persisted when the
-/// row is refused.
+/// mutex, the [`audit_writer_refusal`] of a row that cannot be prepared, the
+/// refusals of [`check_consent_origin`] and [`check_consent_revocation`], or any
+/// error of `attest_and_persist_with_row`. A refusal before the row writes no row,
+/// and nothing is persisted when the row is refused.
 fn record_consent(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
@@ -915,31 +920,32 @@ fn record_consent(
         OperatorRowSink::Outbox(_) => ConsentRowOutcome::Queued,
     };
     let mut guard = None;
-    let audit = sink.audit(&mut guard).ok_or_else(|| {
-        tracing::error!(
-            event_kind = "approval_attested",
-            "approve: audit writer mutex poisoned; refusing the approval"
-        );
-        WalletError::Validation(ValidationError::AuditWriterOpenFailed {
-            profile: profile_name.to_owned(),
-        })
-    })?;
-    stellar_agent_approval_ui::decision::check_consent_origin(
-        context,
-        store,
-        entry,
-        Some(&super::consent_record::DurableConsents::new(
-            profile_name,
-            profile,
-        )),
-    )?;
+    let audit = sink
+        .audit(&mut guard)
+        .ok_or_else(|| {
+            tracing::error!(
+                event_kind = "approval_attested",
+                "approve: audit writer mutex poisoned; refusing the approval"
+            );
+            WalletError::Validation(ValidationError::AuditWriterOpenFailed {
+                profile: profile_name.to_owned(),
+            })
+        })?
+        .prepare()
+        .map_err(|error| audit_writer_refusal(profile_name, &error))?;
+    // Another process can change the profile while the audit log waits, and a
+    // caller that holds no policy guard keeps no revocation out. The row is
+    // prepared, so no wait for the log follows these two checks.
+    let consents = super::consent_record::DurableConsents::new(profile_name, profile);
+    check_consent_origin(context, store, entry, Some(&consents))?;
+    check_consent_revocation(context, entry, Some(&consents))?;
     let (attestation, outbox_row) = attest_and_persist_with_row(
         store,
         entry,
         key_bytes,
         &context.binding(),
         Surface::Cli,
-        audit,
+        ConsentAudit::Prepared(audit),
         authorization,
         persist_grant,
     )?;
@@ -2024,6 +2030,60 @@ mod tests {
             );
             assert!(record(&fixture, &entry.approval_nonce).consent.is_none());
             assert_eq!(driver::ceremonies().len(), 1);
+        }
+
+        /// A revocation that commits while the consent waits for the audit log
+        /// refuses with no row written or queued. The consent holds no policy
+        /// guard here, because the guard of `approve --id` keeps a revocation out.
+        #[tokio::test]
+        #[serial]
+        async fn a_revocation_during_the_log_wait_refuses_without_a_row() {
+            let fixture = fixture("approve-log-wait-revocation");
+            let entry = fixture.payment(300_000);
+            let pending = park(&fixture, &entry);
+            let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
+            let authority = PresenceApprovalAuthority::for_profile(fixture.name()).unwrap();
+            let _driver = driver::install(driver::fixture_credential());
+            let presence = acquire_presence_with_mode(
+                &entry,
+                &context,
+                &authority,
+                &fixture.store_path(),
+                OpenMode::Private,
+            )
+            .await
+            .unwrap();
+            let policy = fixture.current_policy();
+            let _server = draining_server(fixture.name(), fixture.profile());
+            let window = PersistedWindowStore::for_profile(fixture.name());
+            let profile = fixture.profile().clone();
+            stellar_agent_core::audit_log::outbox::test_seam::change_during_wait(
+                &fixture.audit_path(),
+                move || {
+                    ApprovalRecorder::new(&window, &profile, &mut Rows, "revoke-during-log-wait")
+                        .revoke(pending.id)
+                        .unwrap();
+                },
+            )
+            .unwrap();
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            let error = record_consent(
+                &mut store,
+                &entry,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
+                &context,
+                fixture.profile(),
+                ConsentAuthorization::Presence {
+                    presence,
+                    policy: &policy,
+                },
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "network.protected_authorization_refused");
+            assert_nothing_persisted(&store, &entry.approval_nonce);
+            assert!(consent_rows(fixture.profile()).is_empty());
+            assert_eq!(inspect_outbox(&fixture.audit_path()).unwrap().pending, 0);
         }
 
         #[tokio::test]
@@ -4237,6 +4297,33 @@ mod tests {
         (store, entry)
     }
 
+    /// Opens the log of `profile`, named `name`, as the draining writer of
+    /// another process does: under a registry entry of its own.
+    fn draining_server(
+        name: &str,
+        profile: &Profile,
+    ) -> std::sync::Arc<std::sync::Mutex<AuditWriter>> {
+        AuditWriterRegistry::get_or_open_keyed(
+            &format!("{name}-server"),
+            &profile.audit_log_path,
+            stellar_agent_network::keyring::keyed_audit_access(
+                profile,
+                name,
+                stellar_agent_core::audit_log::BindingCheck::Enforce,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A protected testnet profile to store under `name`.
+    fn protected_profile(name: &str) -> Profile {
+        Profile::builder_testnet_named(name, "svc", TEST_G, "n-svc", "n-acct")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .with_noop_engine()
+            .build()
+    }
+
     fn consent_rows(profile: &Profile) -> Vec<serde_json::Value> {
         std::fs::read_to_string(&profile.audit_log_path)
             .unwrap_or_default()
@@ -4275,11 +4362,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let name = "approve-protected";
         let profile = consent_profile(name, &dir, true);
-        let protected = Profile::builder_testnet_named(name, "svc", TEST_G, "n-svc", "n-acct")
-            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-            .with_noop_engine()
-            .build();
-        stellar_agent_core::profile::loader::save(name, &protected).unwrap();
+        stellar_agent_core::profile::loader::save(name, &protected_profile(name)).unwrap();
 
         let (mut store, payment) = pending_store(&dir);
         let err = approve_in_process(name, &profile, &mut store, &payment).unwrap_err();
@@ -4314,6 +4397,36 @@ mod tests {
                 .exists(),
             "refused toolset gate stores no grant"
         );
+    }
+
+    /// A profile that becomes protected while the row waits for the log refuses
+    /// the ordinary consent, and no row is written or queued.
+    #[test]
+    #[serial]
+    fn a_profile_protected_during_the_log_wait_refuses_without_a_row() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "approve-protected-in-wait";
+        let profile = consent_profile(name, &dir, true);
+        stellar_agent_core::profile::loader::save(name, &profile).unwrap();
+        let _server = draining_server(name, &profile);
+        let (mut store, entry) = pending_store(&dir);
+        stellar_agent_core::audit_log::outbox::test_seam::change_during_wait(
+            &profile.audit_log_path,
+            move || {
+                stellar_agent_core::profile::loader::save(name, &protected_profile(name)).unwrap();
+            },
+        )
+        .unwrap();
+
+        let err = approve_in_process(name, &profile, &mut store, &entry).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &entry.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+        assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 0);
     }
 
     #[test]
@@ -4418,21 +4531,7 @@ mod tests {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = consent_profile("approve-queued", &dir, true);
-        // Another process's draining writer: same log, its own registry entry.
-        let holder = || {
-            AuditWriterRegistry::get_or_open_keyed(
-                "approve-queued-server",
-                &profile.audit_log_path,
-                stellar_agent_network::keyring::keyed_audit_access(
-                    &profile,
-                    "approve-queued",
-                    stellar_agent_core::audit_log::BindingCheck::Enforce,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-        };
-        let _server = holder();
+        let _server = draining_server("approve-queued", &profile);
         assert!(
             drain_lock_is_held(
                 &profile.audit_log_path,
@@ -4486,7 +4585,7 @@ mod tests {
             "the draining writer still holds the drain lock"
         );
 
-        let _again = holder();
+        let _again = draining_server("approve-queued", &profile);
         assert_eq!(
             consent_rows(&profile).len(),
             1,
@@ -4776,17 +4875,7 @@ mod tests {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = consent_profile("approve-outbox-fails", &dir, true);
-        let _server = AuditWriterRegistry::get_or_open_keyed(
-            "approve-outbox-fails-server",
-            &profile.audit_log_path,
-            stellar_agent_network::keyring::keyed_audit_access(
-                &profile,
-                "approve-outbox-fails",
-                stellar_agent_core::audit_log::BindingCheck::Enforce,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let _server = draining_server("approve-outbox-fails", &profile);
 
         let (mut store, entry) = pending_store(&dir);
         let outbox = AuditOutbox::for_log(

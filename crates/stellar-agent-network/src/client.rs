@@ -1279,8 +1279,9 @@ pub(crate) fn leaves_sequence_unused(result: &TransactionResultResult, fee_bump:
 ///
 /// - `MissingError` for an `ERROR` answer without a result, and
 ///   `InvalidResponse` when that result does not decode.
-/// - `UnexpectedTransactionStatus` for an `ERROR` answer with a success result.
-///   The answer contradicts itself, so it decides nothing about the transaction.
+/// - `UnexpectedTransactionStatus` for an `ERROR` answer with a success result,
+///   or with the inner result of a fee bump for an envelope that is none. The
+///   answer contradicts itself, so it decides nothing about the transaction.
 /// - `UnexpectedTransactionStatus("TRY_AGAIN_LATER")` for a
 ///   `TRY_AGAIN_LATER` answer: the endpoint did not take the transaction, and
 ///   [`is_retryable_send_error`](crate::retry::is_retryable_send_error) resends it.
@@ -1313,7 +1314,9 @@ pub(crate) fn accepted_hash(
                 .map_err(|_| stellar_rpc_client::Error::InvalidResponse)
             })
             .map(|result| result.result)?;
-        if crate::submit::is_success_result(&result) {
+        let foreign_inner_result =
+            !fee_bump && matches!(result, TransactionResultResult::TxFeeBumpInnerFailed(_));
+        if crate::submit::is_success_result(&result) || foreign_inner_result {
             return Err(stellar_rpc_client::Error::UnexpectedTransactionStatus(
                 format!("{status} with the result {}", result.name()),
             ));
@@ -3218,10 +3221,13 @@ mod tests {
                     // pause starts in the task poll that reads the answer.
                     for (pauses, until) in [(1, start + RECHECK_INTERVAL), (2, deadline)] {
                         wait_until("the pause after an answer", || {
-                            confirmation_trace::snapshot().sleeps.len() == pauses
+                            probe.finished()
+                                || confirmation_trace::snapshot().sleeps.len() == pauses
                         })
                         .await;
-                        wake_at(&probe, until, "the end of the pause", || {}).await;
+                        if !probe.finished() {
+                            wake_at(&probe, until, "the end of the pause", || {}).await;
+                        }
                     }
                 },
             )

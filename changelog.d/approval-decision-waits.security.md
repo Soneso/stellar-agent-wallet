@@ -1,3 +1,4 @@
 - A passkey that is revoked while an approval waits for the audit log no longer approves. Authorization, origin and revocation are checked after that wait. A refused approval writes no row.
 - The page of an approved clawback opt-in checks the receipt of the shown request alone and refuses a forged one with `approval.presence_invalid`. Previously another valid opt-in for the same asset made it show as approved. The trustline gates still accept any valid opt-in.
 - A rejection at a signed approval origin writes `approval_rejected_remote` with the pseudonym of the passkey that rejected. Previously it wrote `approval_rejected` without a passkey.
+- `approve --id` checks the stored profile and a revocation after its last wait for the audit log. Previously it still approved when the profile became protected during that wait.

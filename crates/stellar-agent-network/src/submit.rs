@@ -1928,6 +1928,9 @@ pub mod confirmation_trace {
     };
     use tokio::time::Instant;
 
+    /// The pause between two polls, for a test that moves the clock to its end.
+    pub const POLL_INTERVAL: std::time::Duration = super::POLL_INTERVAL;
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Branch {
         BeforeRequest,

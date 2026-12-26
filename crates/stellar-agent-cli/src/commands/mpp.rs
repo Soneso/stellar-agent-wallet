@@ -272,8 +272,10 @@ struct MppStateArgs {
 enum MppStateCommand {
     /// Delete finished authorizations that expired more than 30 days ago.
     ///
-    /// An authorization with an unknown outcome stays. The audit log stores a hash of your
-    /// reason, not its text.
+    /// An authorization with the status `indeterminate` stays. An expired one with the status
+    /// `authorizing` gets that status and stays too. Any other expired one that nobody settled
+    /// counts as finished and is deleted after the 30 days, even if its payment may have happened.
+    /// The audit log stores a hash of your reason, not its text.
     Prune(MppPruneArgs),
 }
 

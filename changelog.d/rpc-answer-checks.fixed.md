@@ -23,3 +23,6 @@
   longer waits for that number.
 - A cross-check answer beyond the length limit reports an invalid answer
   instead of a transport failure.
+- A send answered with `ERROR` and the inner result of a fee bump, for a
+  transaction that is none, reports `submission.tx_timeout` with the transaction
+  hash.

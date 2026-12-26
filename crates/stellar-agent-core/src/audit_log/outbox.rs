@@ -1386,7 +1386,7 @@ fn wait_for_outbox(
                 }
                 if !waiting {
                     waiting = true;
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-helpers"))]
                     test_seam::run_contended(lock_path);
                     tracing::debug!(
                         lock = %basename(lock_path),
@@ -4557,7 +4557,6 @@ pub mod test_seam {
     }
 
     /// A hook one append runs once, keyed by a path.
-    #[cfg(test)]
     type Hook = Box<dyn FnOnce() + Send>;
 
     #[cfg(test)]
@@ -4615,7 +4614,6 @@ pub mod test_seam {
     }
 
     /// Hooks run by the first contended attempt on an outbox lock.
-    #[cfg(test)]
     static CONTENDED: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
 
     /// Runs `hook` once, under the outbox lock, after the next append to
@@ -4629,14 +4627,30 @@ pub mod test_seam {
 
     /// Runs `hook` once when an acquisition of the lock at `lock_path` first
     /// finds it held.
-    #[cfg(test)]
     pub(crate) fn on_contended(lock_path: &Path, hook: impl FnOnce() + Send + 'static) {
         if let Ok(mut armed) = CONTENDED.lock() {
             armed.push((lock_path.to_path_buf(), Box::new(hook)));
         }
     }
 
-    #[cfg(test)]
+    /// Holds the outbox lock of the log at `log_path` until an acquisition
+    /// waits for it, then runs `change` and releases the lock.
+    ///
+    /// # Errors
+    /// The refusals of [`hold_audit_lock`](crate::audit_log::test_helpers::hold_audit_lock).
+    pub fn change_during_wait(
+        log_path: &Path,
+        change: impl FnOnce() + Send + 'static,
+    ) -> Result<(), super::WriterError> {
+        let lock_path = super::outbox_lock_path(log_path);
+        let held = crate::audit_log::test_helpers::hold_audit_lock(&lock_path)?;
+        on_contended(&lock_path, move || {
+            change();
+            drop(held);
+        });
+        Ok(())
+    }
+
     fn run(hooks: &Mutex<Vec<(PathBuf, Hook)>>, path: &Path) {
         let hook = hooks.lock().ok().and_then(|mut armed| {
             let index = armed
@@ -4654,7 +4668,6 @@ pub mod test_seam {
         run(&ADMITTED, outbox_path);
     }
 
-    #[cfg(test)]
     pub(super) fn run_contended(lock_path: &Path) {
         run(&CONTENDED, lock_path);
     }

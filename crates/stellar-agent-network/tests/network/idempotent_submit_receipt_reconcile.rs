@@ -819,12 +819,17 @@ async fn reconcile_receipt_reports_a_refused_credential() {
 /// When the first-miss anchor is set and a second NOT_FOUND arrives with
 /// `latest_ledger` equal to the anchor (no new ledger has closed), the 2-poll
 /// confirmation rule is not yet satisfied: `reconcile_receipt` returns
-/// `Success` without demoting to `Reorged`.
-///
-/// Exercises the `health.latest_ledger < first_miss_ledger.saturating_add(1)`
-/// branch in `reconcile_receipt`'s NOT_FOUND arm.
+/// `Success` without demoting to `Reorged`, also at the highest ledger number.
 #[tokio::test]
 async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() {
+    for anchor in [3000, u32::MAX] {
+        assert_no_demotion_without_a_ledger_advance(anchor).await;
+    }
+}
+
+/// Reconciles a receipt whose first miss and second miss are both at ledger
+/// `anchor`.
+async fn assert_no_demotion_without_a_ledger_advance(anchor: u32) {
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir, "reconcile-no-ledger-advance");
 
@@ -836,12 +841,11 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .finalize(hash, ReceiptStatus::Success, Some(FAKE_LEDGER))
         .unwrap();
 
-    // Pre-set the first-miss anchor to ledger 3000.
-    store.mark_reorg_pending(hash, 3000).unwrap();
+    store.mark_reorg_pending(hash, anchor).unwrap();
     let mid = store.get(hash).unwrap().unwrap();
-    assert_eq!(mid.reorg_pending_at_ledger, Some(3000));
+    assert_eq!(mid.reorg_pending_at_ledger, Some(anchor));
 
-    // Second NOT_FOUND with latest_ledger=3000 (same as anchor; no ledger closed).
+    // The second NOT_FOUND names the anchor as the latest ledger: none closed.
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -849,7 +853,7 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .and(body_partial_json(json!({"method": "getTransaction"})))
         .respond_with(EchoIdResponder::new(json!({
             "status": "NOT_FOUND",
-            "latestLedger": 3000,
+            "latestLedger": anchor,
             "latestLedgerCloseTime": "1700000002",
             "oldestLedger": 50,
             "ledgerRetentionWindow": 2950
@@ -863,7 +867,7 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .and(body_partial_json(json!({"method": "getHealth"})))
         .respond_with(EchoIdResponder::new(json!({
             "status": "healthy",
-            "latestLedger": 3000,
+            "latestLedger": anchor,
             "oldestLedger": 50,
             "ledgerRetentionWindow": 2950
         })))

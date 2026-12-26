@@ -890,14 +890,40 @@ async fn a_send_with_a_refused_credential_keeps_the_hash() {
     }
 }
 
-/// A send answered with `ERROR` and a success result contradicts itself, so
-/// the outcome is unknown and the error keeps the hash.
+/// A send answered with `ERROR` and a success result contradicts itself, as
+/// does the inner result of a fee bump for a plain transaction. The outcome is
+/// unknown and the error keeps the hash.
 #[tokio::test]
-async fn a_send_error_with_a_success_result_leaves_the_outcome_unknown() {
+async fn a_send_error_that_contradicts_itself_leaves_the_outcome_unknown() {
     use stellar_xdr::{
-        Limits, TransactionResult, TransactionResultExt, TransactionResultResult, WriteXdr as _,
+        Hash, InnerTransactionResult, InnerTransactionResultExt, InnerTransactionResultPair,
+        InnerTransactionResultResult, TransactionResultResult,
     };
 
+    let inner_failure = InnerTransactionResultPair {
+        transaction_hash: Hash([0xab; 32]),
+        result: InnerTransactionResult {
+            fee_charged: 0,
+            result: InnerTransactionResultResult::TxBadAuth,
+            ext: InnerTransactionResultExt::V0,
+        },
+    };
+    for result in [
+        TransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+        TransactionResultResult::TxFeeBumpInnerFailed(inner_failure),
+    ] {
+        assert_send_error_leaves_the_outcome_unknown(result).await;
+    }
+}
+
+/// Sends a plain transaction that the endpoint answers with `ERROR` and
+/// `result`, and asserts an unknown outcome that names the result.
+async fn assert_send_error_leaves_the_outcome_unknown(
+    result: stellar_xdr::TransactionResultResult,
+) {
+    use stellar_xdr::{Limits, TransactionResult, TransactionResultExt, WriteXdr as _};
+
+    let name = result.name();
     let envelope = build_envelope(1014);
     let server = MockServer::start().await;
     mount_probe_and_signers(&server, &envelope).await;
@@ -906,7 +932,7 @@ async fn a_send_error_with_a_success_result_leaves_the_outcome_unknown() {
     answer["errorResultXdr"] = json!(
         TransactionResult {
             fee_charged: 100,
-            result: TransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+            result,
             ext: TransactionResultExt::V0,
         }
         .to_xdr_base64(Limits::none())
@@ -934,7 +960,7 @@ async fn a_send_error_with_a_success_result_leaves_the_outcome_unknown() {
     assert!(
         recorder
             .lost_answer()
-            .contains("ERROR with the result TxSuccess")
+            .contains(&format!("ERROR with the result {name}"))
     );
 }
 
@@ -972,14 +998,19 @@ async fn a_poll_with_a_refused_credential_goes_on_to_the_deadline() {
             None,
         ),
         |probe| async move {
-            // The first pause lasts one poll interval of two seconds, the second
-            // one ends at the deadline.
-            for (pauses, until) in [(1, start + Duration::from_secs(2)), (2, deadline)] {
+            // The first pause lasts one poll interval, the second one ends at the
+            // deadline.
+            for (pauses, until) in [
+                (1, start + confirmation_trace::POLL_INTERVAL),
+                (2, deadline),
+            ] {
                 wait_until("the pause after a poll", || {
-                    confirmation_trace::snapshot().sleeps.len() == pauses
+                    probe.finished() || confirmation_trace::snapshot().sleeps.len() == pauses
                 })
                 .await;
-                wake_at(&probe, until, "the end of the pause", || {}).await;
+                if !probe.finished() {
+                    wake_at(&probe, until, "the end of the pause", || {}).await;
+                }
             }
         },
     )

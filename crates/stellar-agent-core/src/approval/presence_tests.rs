@@ -3608,15 +3608,11 @@ fn presence_persists_after_audit_outbox_unlocks() {
 }
 
 fn attest_with_held_outbox(expire: bool, draining: bool) {
-    use crate::audit_log::outbox::outbox_lock_path;
     let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let mut entry = fixture.payment(DEFAULT_TTL_MS);
     entry.created_at_unix_ms -= PRESENCE_CHALLENGE_TTL_MS;
     let (_anchors, mut writer, outbox) = anchored_writer_and_outbox(&fixture.audit_path());
-    let lock =
-        crate::audit_log::test_helpers::hold_audit_lock(&outbox_lock_path(&fixture.audit_path()))
-            .unwrap();
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms()).unwrap();
     let before = std::fs::read(fixture.store_path()).unwrap();
@@ -3647,15 +3643,12 @@ fn attest_with_held_outbox(expire: bool, draining: bool) {
     .unwrap();
     let deadline = presence.deadline;
     let nonce = entry.approval_nonce.clone();
-    crate::audit_log::outbox::test_seam::on_contended(
-        &outbox_lock_path(&fixture.audit_path()),
-        move || {
-            if expire {
-                crate::approval::attest::consent_test_seam::advance_clock(&nonce, deadline);
-            }
-            drop(lock);
-        },
-    );
+    crate::audit_log::outbox::test_seam::change_during_wait(&fixture.audit_path(), move || {
+        if expire {
+            crate::approval::attest::consent_test_seam::advance_clock(&nonce, deadline);
+        }
+    })
+    .unwrap();
     assert!(
         Instant::now() < presence.deadline,
         "proof is alive at entry"

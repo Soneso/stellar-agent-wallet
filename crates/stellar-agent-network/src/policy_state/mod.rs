@@ -382,7 +382,7 @@ pub enum WindowStoreError {
 
     /// The store file's HMAC tag does not match the recomputed value.
     /// Possible causes include tampering, corruption or a stale key.
-    #[error("policy window-state store HMAC mismatch — possible tampering or rotation")]
+    #[error("policy window-state store HMAC mismatch: possible tampering or rotation")]
     HmacMismatch,
 
     /// The file's generation or body differs from the keyring commitment,

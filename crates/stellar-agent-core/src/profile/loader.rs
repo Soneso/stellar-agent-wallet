@@ -2565,8 +2565,8 @@ pub enum ProfileSaveError {
     /// The OS-conventional state directory could not be determined.
     #[error("could not determine profile directory: {0}")]
     NoStateDir(#[from] super::schema::StateDirError),
-    /// Serialisation to TOML failed.
-    #[error("failed to serialise profile to TOML: {0}")]
+    /// Serialization to TOML failed.
+    #[error("failed to serialize profile to TOML: {0}")]
     Serialize(#[from] toml::ser::Error),
     /// An I/O error occurred.
     #[error("I/O error writing profile: {0}")]

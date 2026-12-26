@@ -1647,7 +1647,7 @@ pub async fn reconcile_receipt(
                         Some(first_miss_ledger) => {
                             // Second (or later) NOT_FOUND.  Check whether at
                             // least one ledger has closed since the first miss.
-                            if health.latest_ledger >= first_miss_ledger.saturating_add(1) {
+                            if health.latest_ledger > first_miss_ledger {
                                 // Ledger advance makes the repeated miss a plausible reorganization.
                                 tracing::warn!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),

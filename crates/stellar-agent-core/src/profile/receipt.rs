@@ -2971,7 +2971,7 @@ fn persist_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptS
     tests::PERSIST_CALLS.set(tests::PERSIST_CALLS.get() + 1);
     let json = serde_json::to_string_pretty(&guard.map).map_err(|_| ReceiptStoreError::Json {
         path: guard.file_path.clone(),
-        detail: "could not be serialised".to_owned(),
+        detail: "could not be serialized".to_owned(),
     })?;
 
     let dir = guard

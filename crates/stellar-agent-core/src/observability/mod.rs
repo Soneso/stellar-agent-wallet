@@ -89,6 +89,9 @@
 //!   event formats, so active spans still redact normally without recursing.
 //! * Fields whose names start with `log.` (injected by the `tracing-log` bridge)
 //!   are silently skipped in `FieldCollector` so they do not appear in output.
+//!   Both formats show such a record under the target it was logged with. The
+//!   `Full` formatter of the pretty format does so through the `tracing-log`
+//!   feature of `tracing-subscriber`.
 
 pub mod redact;
 pub use redact::{
@@ -106,13 +109,13 @@ use crate::audit_log::redact::redact_account_strkeys_first5_last5;
 use crate::timefmt::epoch_to_datetime;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
+use tracing_log::NormalizeEvent as _;
 
 use tracing_subscriber::{
     EnvFilter,
     fmt::{self, FmtContext, FormatEvent, FormatFields, FormattedFields, format::Writer},
     layer::{Context, Layer, SubscriberExt},
     registry::LookupSpan,
-    util::SubscriberInitExt,
 };
 
 /// Target string used for the "Layer 2 fired" warning.
@@ -419,7 +422,7 @@ pub enum InitError {
     #[error("failed to install log-crate bridge: {0}")]
     LogBridge(#[source] tracing_log::log_tracer::SetLoggerError),
 
-    /// The tracing subscriber `try_init` call failed because a global tracing
+    /// The tracing subscriber could not be installed because a global tracing
     /// subscriber is already installed.
     ///
     /// Repeated default initialization fails earlier with [`Self::LogBridge`]
@@ -428,7 +431,7 @@ pub enum InitError {
     /// `log`-crate logger, or [`SubscriberConfig::install_log_bridge`] set to
     /// `false`.
     #[error("failed to install tracing subscriber: {0}")]
-    Init(#[source] tracing_subscriber::util::TryInitError),
+    Init(#[source] tracing::subscriber::SetGlobalDefaultError),
 }
 
 // ── Field collection ─────────────────────────────────────────────────────────
@@ -465,12 +468,9 @@ enum RedactedValue {
 ///
 /// Fields whose names start with `log.` are silently dropped.  These are
 /// injected by the `tracing-log` bridge (`tracing_log::LogTracer`) and carry
-/// metadata (`log.target`, `log.module_path`, `log.file`, `log.line`) that the
-/// upstream `DefaultVisitor` also suppresses when `tracing-subscriber` has its
-/// `tracing-log` feature (verified at
-/// `tracing-subscriber/src/fmt/format/mod.rs` lines 1306–1311, commit
-/// `54ede4d`).  Surfacing them inline would clutter every bridged `log::*`
-/// event.
+/// metadata (`log.target`, `log.module_path`, `log.file`, `log.line`). Both
+/// event formatters write the target from the event's normalized metadata, so
+/// the fields would only repeat it.
 #[derive(Default)]
 struct FieldCollector {
     /// Collected fields after redaction, in recording order.
@@ -822,7 +822,13 @@ where
         }
 
         write!(writer, ",\"target\":")?;
-        write_json_str(&mut writer, event.metadata().target())?;
+        // A record of the `log` crate reaches this formatter under the bridge's
+        // own target; the normalized metadata names the one it was logged with.
+        let normalized = event.normalized_metadata();
+        let target = normalized
+            .as_ref()
+            .map_or_else(|| event.metadata().target(), |metadata| metadata.target());
+        write_json_str(&mut writer, target)?;
 
         if !span_chain.is_empty() {
             // `scope()` starts at the innermost span.
@@ -1656,8 +1662,8 @@ impl std::fmt::Debug for SubscriberConfig {
 ///   expression and `RUST_LOG` is unset or also invalid.
 /// - [`InitError::LogBridge`] if `LogTracer::init()` fails (including on a
 ///   second call in the same process).
-/// - [`InitError::Init`] if `try_init` fails when a global tracing subscriber
-///   is already installed without a `log`-crate logger.
+/// - [`InitError::Init`] if a global tracing subscriber is already installed
+///   without a `log`-crate logger.
 ///
 /// # Examples
 ///
@@ -1696,8 +1702,7 @@ pub fn init_subscriber(log_format_override: Option<&str>) -> Result<(), InitErro
 /// - [`InitError::LogBridge`] if `LogTracer::init()` fails (when
 ///   [`SubscriberConfig::install_log_bridge`] is `true`, including on a
 ///   repeated default call).
-/// - [`InitError::Init`] if `try_init` fails because a global tracing
-///   subscriber is already installed.
+/// - [`InitError::Init`] if a global tracing subscriber is already installed.
 ///
 /// # Examples
 ///
@@ -1735,15 +1740,16 @@ pub fn init_subscriber_with(config: SubscriberConfig) -> Result<(), InitError> {
     let no_color = std::env::var_os(env_var::NO_COLOR).is_some();
     let use_ansi = resolve_ansi(is_tty, no_color);
 
-    // 4. Compose and install.
-    build_subscriber(
+    // 4. Compose and install. `SubscriberInitExt::try_init` would install a
+    //    second `log` bridge, which fails after step 2 and ignores
+    //    `install_log_bridge`.
+    let subscriber = build_subscriber(
         config.filter_override,
         config.format_override,
         config.writer_factory,
         use_ansi,
-    )?
-    .try_init()
-    .map_err(InitError::Init)?;
+    )?;
+    tracing::subscriber::set_global_default(subscriber).map_err(InitError::Init)?;
     SUBSCRIBER_INSTALLED.store(true, Ordering::Release);
 
     Ok(())

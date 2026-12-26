@@ -424,7 +424,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         };
         if !store.get(nonce).is_some_and(|entry| {
             entry.attestation_blob_b64.is_some()
-                && crate::decision::needs_durable_consent(context, &entry.kind)
+                && crate::decision::needs_durable_consent(&context.context, &entry.kind)
         }) {
             return error;
         }
@@ -1221,7 +1221,7 @@ fn render_detail<G: ConsentSessionGate>(
             Mode::Inbox(context)
                 if consent != ConsentState::NotSettled
                     && store.get(nonce).is_some_and(|entry| {
-                        crate::decision::needs_durable_consent(context, &entry.kind)
+                        crate::decision::needs_durable_consent(&context.context, &entry.kind)
                     }) =>
             {
                 // The inbox shows a value approval only once its durable
