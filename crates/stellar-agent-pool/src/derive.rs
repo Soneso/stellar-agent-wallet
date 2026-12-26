@@ -127,8 +127,8 @@ pub fn load_pool_master_seed_from_keyring(
 ///
 /// # Secret discipline
 ///
-/// - `seed` is consumed by value into a `Zeroizing` wrapper so the caller's
-///   copy is zeroed on entry.
+/// - `seed` is consumed by value, and this function wipes its own value on
+///   return.
 /// - The intermediate `DerivedAccount` extracts its `SecretBox<[u8; 32]>` into
 ///   a `Zeroizing<[u8; 32]>` for the `SoftwareSigningKey` constructor.
 /// - After this function returns, the only live copy of the secret is inside
@@ -152,8 +152,7 @@ pub fn load_pool_master_seed_from_keyring(
 /// ```
 #[allow(
     clippy::needless_pass_by_value,
-    reason = "ownership of `seed` is required so its Zeroizing<> Drop fires when this \
-              function returns, clearing the caller's stack copy"
+    reason = "ownership of `seed` lets this function wipe its own value"
 )]
 pub fn derive_channel_signer(
     seed: Zeroizing<[u8; 64]>,

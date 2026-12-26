@@ -295,7 +295,8 @@ async fn run_benchmark() {
         TIMEOUT,
         &recordings.recorder(),
         |builder| {
-            let _ = builder.payment(&dest, StellarAmount::from_stroops(1), &Asset::Native);
+            builder.payment(&dest, StellarAmount::from_stroops(1), &Asset::Native)?;
+            Ok(())
         },
     )
     .await;
@@ -336,25 +337,16 @@ async fn run_benchmark() {
                 TIMEOUT,
                 &recordings.recorder(),
                 |builder| {
-                    let _ = builder.payment(
-                        &dest_clone,
-                        StellarAmount::from_stroops(1),
-                        &Asset::Native,
-                    );
+                    builder.payment(&dest_clone, StellarAmount::from_stroops(1), &Asset::Native)?;
+                    Ok(())
                 },
             )
             .await
             {
                 Ok(_) => SubmitOutcome::Success,
                 Err(PoolError::PoolExhausted { .. }) => SubmitOutcome::PoolExhausted,
-                Err(e) => {
-                    let msg = e.to_string().to_lowercase();
-                    if msg.contains("tx_bad_seq") || msg.contains("txbadseq") {
-                        SubmitOutcome::TxBadSeq
-                    } else {
-                        SubmitOutcome::OtherFailure
-                    }
-                }
+                Err(e) if recording::is_stale_sequence(&e) => SubmitOutcome::TxBadSeq,
+                Err(_) => SubmitOutcome::OtherFailure,
             }
         });
     }

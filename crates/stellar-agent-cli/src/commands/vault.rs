@@ -346,6 +346,14 @@ where
         Ok(inspection) => inspection,
         Err(e) => {
             let (code, message) = match e {
+                // The refusal of a profile, in the words of the refusals above.
+                VaultInspectionError::UnknownChain => {
+                    return crate::commands::submission_record::render_defi_submit_error(
+                        &e.into(),
+                        "vault",
+                        "vault.submit_failed",
+                    );
+                }
                 VaultInspectionError::Divergent(_) => (DIVERGENCE_CODE, e.to_string()),
                 VaultInspectionError::Pin(e) => (
                     "vault.wasm_pin_failed",

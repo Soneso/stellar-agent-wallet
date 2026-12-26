@@ -131,7 +131,9 @@ impl DefiOperation<'_> {
         let mut ctx: DefiAdapterCtx<'_> = self.ctx;
         let verb = self.adapter.verb();
         let prefix = if verb == "trade" { "dex" } else { verb };
-        let GateOutcome::Allow(witness) = dispatch_gate(verb, &ctx.pin.contract_address)
+        // The adapter's failure row and the recorder's rows carry the same ID.
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let GateOutcome::Allow(witness) = dispatch_gate(verb, request_id.as_str())
             .map_err(|e| Envelope::err_raw(format!("{prefix}.gate_error"), e.to_string()))?;
         let audit =
             super::value_audit::require_value_audit_writer(self.profile, &self.profile_name)
@@ -156,6 +158,7 @@ impl DefiOperation<'_> {
             chain_id: &ctx.pin.network,
             effects: Some(&self.effects),
             audit: Some(audit),
+            request_id,
             now_ms,
             sac_payment: None,
         })
@@ -1549,6 +1552,109 @@ mod tests {
         }
     }
 
+    /// An adapter that sends `envelope` under the recorder and keeps the request ID
+    /// of its witness, which a real adapter writes to its failure row.
+    #[derive(Debug)]
+    struct SendingAdapter {
+        envelope: String,
+        witness_id: Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl DefiAdapter for SendingAdapter {
+        fn verb(&self) -> &'static str {
+            "trade"
+        }
+
+        async fn preview(
+            &self,
+            _args: &(dyn std::any::Any + Send + Sync),
+            _ctx: &DefiAdapterCtx<'_>,
+        ) -> Result<
+            stellar_agent_defi::adapter::DefiPreview,
+            stellar_agent_defi::adapter::DefiAdapterError,
+        > {
+            panic!("the submission asks for no preview")
+        }
+
+        async fn submit(
+            &self,
+            _args: &(dyn std::any::Any + Send + Sync),
+            ctx: &DefiAdapterCtx<'_>,
+            witness: stellar_agent_defi::dispatch::SubmitWitness,
+        ) -> Result<(), stellar_agent_defi::adapter::DefiAdapterError> {
+            stellar_agent_network::submit_transaction_and_wait(
+                ctx.primary_rpc,
+                &self.envelope,
+                std::time::Duration::from_secs(5),
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                None,
+                ctx.submission_recorder,
+            )
+            .await
+            .expect("the endpoint applies the envelope");
+            *self.witness_id.lock().unwrap() = witness.request_id().to_owned();
+            Ok(())
+        }
+    }
+
+    /// The recorder's row and the adapter's witness carry one request ID, and it is
+    /// not the address of the contract.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_defi_submission_uses_one_request_id() {
+        const NAME: &str = "defi-request-id";
+        const SEED: [u8; 32] = [0x9b; 32];
+        let (home, _guard) = intent_gate_fixture::home();
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(SEED);
+        let endpoint = stellar_agent_test_support::auth_tree_rpc::AuthTreeRpc::new(
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash([1; 32]))),
+        )
+        .account(&source)
+        .start()
+        .await;
+        let mut profile =
+            crate::test_rpc::witness_profile(NAME, &endpoint.uri(), None, home.path());
+        crate::common::identity_fixture::enroll_signer_seed(NAME, &mut profile, SEED);
+        let pin = stellar_agent_defi::pins::DefiContractPin::new(
+            "soroswap",
+            "router-direct",
+            "default",
+            "stellar:testnet",
+            "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
+            [0; 32],
+            "soroswap-core",
+        );
+        let rpc = StellarRpcClient::new(&endpoint.uri()).unwrap();
+        let adapter = SendingAdapter {
+            envelope: stellar_agent_test_support::SignedTestEnvelope::builder(SEED)
+                .build()
+                .envelope_xdr()
+                .to_owned(),
+            witness_id: Mutex::default(),
+        };
+        let operation = DefiOperation {
+            profile: &profile,
+            profile_name: NAME.to_owned(),
+            adapter: &adapter,
+            ctx: DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None),
+            tool: "stellar_dex_trade",
+            verb: "trade",
+            effects: payment_effects(&source),
+        };
+        let sent = operation
+            .submit_defi(&(), stellar_agent_core::timefmt::now_unix_ms().unwrap())
+            .await;
+        assert!(sent.is_ok(), "{:?}", sent.map_err(|refusal| refusal.error));
+
+        let rows = crate::test_rpc::audit_rows(&profile, "value_action_pending");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let witness_id = adapter.witness_id.lock().unwrap().clone();
+        assert_eq!(rows[0]["request_id"], witness_id);
+        assert_ne!(witness_id, pin.contract_address);
+    }
+
     /// `build_recorder` given a payment leg whose destination is lowercase
     /// refuses `validation.address_invalid` before it writes a receipt, a
     /// hold, or an audit row.
@@ -1578,6 +1684,7 @@ mod tests {
             effects: Some(&effects),
             unvalued: None,
             audit: None,
+            request_id: "request".to_owned(),
             now_ms: 1_900_000_000_000,
             sac_payment: None,
         }) else {

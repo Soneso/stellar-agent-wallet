@@ -6285,6 +6285,7 @@ mod tests {
                         legs: vec![],
                         audit: Some(audit),
                         nonce_id: None,
+                        request_id: "request".to_owned(),
                         now_ms: 1_000,
                         provenance: Some(test_provenance()),
                         pre_exposure_ledger: None,

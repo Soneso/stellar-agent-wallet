@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
 use stellar_agent_core::rpc_budget::{SequentialRpcBudget, bound_stage};
 use stellar_agent_defi::adapter::{DefiAdapterCtx, DefiAdapterError};
@@ -69,6 +70,12 @@ impl VaultInspection {
 /// The step an inspection failed at.
 #[derive(Debug, thiserror::Error)]
 pub enum VaultInspectionError {
+    /// The context names no chain, or one this wallet does not know.
+    #[error(
+        "chain_id must be stellar:testnet or stellar:mainnet; choose a profile of one of \
+         these networks."
+    )]
+    UnknownChain,
     /// The code hash is not the pinned one, or could not be read.
     #[error("vault WASM pin-verify failed: {0}")]
     Pin(DefindexPinError),
@@ -96,7 +103,9 @@ impl From<VaultInspectionError> for DefiAdapterError {
         let reason = error.to_string();
         match error {
             VaultInspectionError::Pin(_) => Self::PinFailed { reason },
-            VaultInspectionError::AssetCount(_) => Self::InvalidArguments { reason },
+            VaultInspectionError::UnknownChain | VaultInspectionError::AssetCount(_) => {
+                Self::InvalidArguments { reason }
+            }
             VaultInspectionError::Divergent(_) => Self::SigningRefusal {
                 wire_code: DIVERGENCE_CODE,
                 message: reason,
@@ -111,20 +120,25 @@ impl From<VaultInspectionError> for DefiAdapterError {
 /// Inspects the vault of `call` for the caller's checks and the preview.
 ///
 /// The timeout of `ctx` bounds the whole sequence of requests. Each strategy is
-/// compared with the pinned Blend hash. A strategy whose lookup fails counts as no
+/// compared with the pinned Blend hash of the chain in `ctx`. A strategy whose lookup fails counts as no
 /// Blend strategy. When the timeout elapses during a lookup, the inspection fails
 /// with [`VaultInspectionError::Assets`], so the preview hides no strategy.
 ///
 /// # Errors
 ///
-/// [`VaultInspectionError`] for the first step that fails.
+/// [`VaultInspectionError::UnknownChain`] before any request when `ctx` names no
+/// chain or an unknown one, otherwise [`VaultInspectionError`] for the first step
+/// that fails.
 pub async fn inspect_vault<C: VaultCall>(
     call: &C,
     ctx: &DefiAdapterCtx<'_>,
 ) -> Result<VaultInspection, VaultInspectionError> {
+    let chain: Caip2 = ctx
+        .chain_id
+        .and_then(|chain_id| chain_id.parse().ok())
+        .ok_or(VaultInspectionError::UnknownChain)?;
     let budget = SequentialRpcBudget::new(phase_timeout(ctx));
     let mut inspection = read_vault(call, ctx, budget).await?;
-    let chain_id = ctx.chain_id.unwrap_or_default();
     for asset in &mut inspection.assets {
         for strategy in &mut asset.strategies {
             let lookup = bound_stage(
@@ -140,7 +154,7 @@ pub async fn inspect_vault<C: VaultCall>(
             })?;
             strategy.is_blend_strategy = matches!(
                 lookup,
-                Ok(WasmHashFetch::Wasm(hash)) if is_blend_strategy(&hash, chain_id)
+                Ok(WasmHashFetch::Wasm(hash)) if is_blend_strategy(&hash, chain)
             );
         }
     }
@@ -278,7 +292,9 @@ mod tests {
 
     use super::*;
     use crate::adapter::tests::{deposit_args, test_pin};
-    use crate::pins::DEFINDEX_VAULT_WASM_HASH;
+    use crate::pins::{
+        BLEND_STRATEGY_WASM_HASH_PUBNET, BLEND_STRATEGY_WASM_HASH_TESTNET, DEFINDEX_VAULT_WASM_HASH,
+    };
     use crate::scval::encode_c_strkey_address;
     use std::sync::{Mutex, mpsc};
     use stellar_agent_test_support::echo_id_responder::{
@@ -288,8 +304,9 @@ mod tests {
         Probe, RpcAnswers, drive_call, let_io_run, wait_until,
     };
     use stellar_agent_test_support::xdr_fixtures::{
-        contract_instance_responder, defindex_asset_scval, defindex_strategy_scval,
-        defindex_vault_storage, with_defindex_value,
+        contract_instance_ledger_entries_json, contract_instance_responder, defindex_asset_scval,
+        defindex_strategy_scval, defindex_vault_storage, ledger_entry_from_response_json,
+        with_defindex_value,
     };
     use stellar_xdr::{ScMap, ScMapEntry, ScVal};
     use tokio::time::Instant;
@@ -642,6 +659,50 @@ mod tests {
         let outcome = read(servers, 2, 60, &[]).await;
         assert!(!outcome.result.unwrap().is_upgradable);
         assert_eq!(outcome.requests, [2, 2]);
+    }
+
+    /// A strategy is a Blend strategy only under the hash pinned for the chain of the
+    /// context. A context without a known chain is refused before any request.
+    #[tokio::test]
+    async fn the_chain_of_the_context_selects_the_blend_hash() {
+        let runs_code = |address: &str, code: [u8; 32]| {
+            ledger_entry_from_response_json(&contract_instance_ledger_entries_json(address, code))
+        };
+        let server = reports(storage(&[(USDC, &[FIRST, SECOND])]))
+            .with_entry(runs_code(FIRST, BLEND_STRATEGY_WASM_HASH_TESTNET))
+            .with_entry(runs_code(SECOND, BLEND_STRATEGY_WASM_HASH_PUBNET))
+            .serve()
+            .await;
+        let rpc = StellarRpcClient::new(&server.uri()).unwrap();
+        let pin = test_pin();
+        let inspect = async |chain_id: Option<&str>| {
+            let ctx =
+                DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, chain_id, None, None);
+            inspect_vault(&deposit_args(), &ctx).await
+        };
+        for chain_id in [None, Some("stellar:pubnet")] {
+            let refused = inspect(chain_id).await.unwrap_err();
+            assert!(
+                matches!(refused, VaultInspectionError::UnknownChain),
+                "{refused:?}"
+            );
+            assert!(matches!(
+                DefiAdapterError::from(refused),
+                DefiAdapterError::InvalidArguments { .. }
+            ));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        for (chain_id, blend) in [
+            ("stellar:testnet", [true, false]),
+            ("stellar:mainnet", [false, true]),
+        ] {
+            let inspection = inspect(Some(chain_id)).await.unwrap();
+            let detected = inspection.assets[0]
+                .strategies
+                .iter()
+                .map(|strategy| strategy.is_blend_strategy);
+            assert!(detected.eq(blend), "{chain_id}");
+        }
     }
 
     /// The strategies of the first asset of [`vault`].

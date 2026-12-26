@@ -317,25 +317,20 @@ mod live {
                     SUBMIT_TIMEOUT,
                     &crate::common::RecorderFixture::new().recorder(),
                     |builder| {
-                        let _ = builder.payment(
+                        builder.payment(
                             &dest_clone,
                             StellarAmount::from_stroops(1),
                             &Asset::Native,
-                        );
+                        )?;
+                        Ok(())
                     },
                 )
                 .await
                 {
                     Ok(_) => Outcome::Success,
                     Err(PoolError::PoolExhausted { .. }) => Outcome::PoolExhausted,
-                    Err(e) => {
-                        let msg = e.to_string().to_lowercase();
-                        if msg.contains("tx_bad_seq") || msg.contains("txbadseq") {
-                            Outcome::TxBadSeq
-                        } else {
-                            Outcome::OtherFailure
-                        }
-                    }
+                    Err(e) if crate::common::is_stale_sequence(&e) => Outcome::TxBadSeq,
+                    Err(_) => Outcome::OtherFailure,
                 }
             });
         }

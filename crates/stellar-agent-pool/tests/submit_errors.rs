@@ -1,27 +1,9 @@
 //! Error and retry path tests for `submit_pooled`.
 //!
 //! The existing `concurrent_submit.rs` covers only the SUCCESS path.
-//! This file covers:
-//!
-//! 1. `tx_bad_seq` path: `getTransaction` returns FAILED with `TxBadSeq` XDR →
-//!    `submit_pooled` returns `Err(PoolError::Wallet(...))` with the typed
-//!    `SequenceNumberStale` code AND triggers the allocator's sequence-re-fetch
-//!    branch (which tries to call `getAccount` against the mock — that fails, so
-//!    the re-fetch returns `SequenceFetchFailed`).
-//!
-//! 2. Generic submission failure: `getTransaction` returns FAILED with a
-//!    non-TxBadSeq XDR → `submit_pooled` returns `Err(PoolError::Wallet(...))`.
-//!
-//! 3. Pool exhaustion: all channels in-flight → `PoolExhausted` returned
-//!    immediately (already covered in `concurrent_submit.rs`, re-verified here
-//!    for the `submit_pooled` entry point).
-//!
-//! 4. `is_tx_bad_seq` private helper: the typed primary arm and fallback
-//!    substring arm are covered by in-file unit tests in `submit.rs`.  The
-//!    end-to-end tests `submit_pooled_tx_bad_seq_*` in this file exercise the
-//!    helper through `submit_pooled`'s public behaviour.  The test
-//!    `sequence_number_stale_has_stable_code` asserts the `WalletError::code()`
-//!    contract that the typed arm depends on.
+//! This file covers the end of a lease after each failure: the channel is free,
+//! the caller gets the submission's own error, and the next submission reads the
+//! channel's sequence number from the endpoint.
 //!
 //! # Mock RPC shape
 //!
@@ -40,28 +22,36 @@
 )]
 
 mod common;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
 use stellar_xdr::{
-    AccountEntry, AccountEntryExt, AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits,
-    PublicKey, SequenceNumber, String32, Thresholds, TransactionResult, TransactionResultExt,
-    TransactionResultResult, Uint256, VecM, WriteXdr,
+    Limits, ReadXdr, TransactionEnvelope, TransactionResult, TransactionResultExt,
+    TransactionResultResult, WriteXdr,
 };
-use wiremock::matchers::{body_partial_json, method, path};
-use wiremock::{Mock, MockServer};
+use tokio::sync::Notify;
+use wiremock::matchers::{any, body_partial_json, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use stellar_agent_core::WalletError;
-use stellar_agent_core::error::SubmissionError;
+use stellar_agent_core::error::{SubmissionError, ValidationError};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer as _;
 use stellar_agent_pool::derive::derive_channel_signer;
 use stellar_agent_pool::pool::{ChannelPool, TerminalOutcome};
 use stellar_agent_pool::submit::submit_pooled;
-use stellar_agent_pool::{ChannelRecord, PoolError};
+use stellar_agent_pool::{ChannelRecord, PoolError, PoolSubmitResult};
+use stellar_agent_test_support::echo_id_responder::{rpc_requests, sent_envelopes};
 use stellar_agent_test_support::rejected_value::{assert_no_marker, assert_no_marker_in_text};
-use stellar_agent_test_support::signed_envelope::{get_network_result, ledger_entries_result_for};
+use stellar_agent_test_support::signed_envelope::{
+    get_network_result, ledger_entries_result_for, send_transaction_hash_hex,
+};
+use stellar_agent_test_support::xdr_fixtures::{
+    account_entry_xdr_with_seq, account_ledger_key_xdr,
+};
 use stellar_agent_test_support::{EchoIdResponder, SubmissionEchoResponder};
 use zeroize::Zeroizing;
 
@@ -135,7 +125,7 @@ fn refused_channel_index_stays_out_of_the_events_and_the_error() {
             FEE_PER_OP,
             TIMEOUT,
             &recording.recorder(),
-            |_| {},
+            |_| Ok(()),
         )));
     });
     let error = returned
@@ -182,13 +172,12 @@ fn refused_channel_key_stays_out_of_the_events_and_the_error() {
             TIMEOUT,
             &recording.recorder(),
             |builder| {
-                builder
-                    .payment(
-                        DEST_KEY,
-                        stellar_agent_core::StellarAmount::from_stroops(1),
-                        &stellar_agent_network::builder::Asset::Native,
-                    )
-                    .expect("the payment operation is valid");
+                builder.payment(
+                    DEST_KEY,
+                    stellar_agent_core::StellarAmount::from_stroops(1),
+                    &stellar_agent_network::builder::Asset::Native,
+                )?;
+                Ok(())
             },
         )));
     });
@@ -245,210 +234,306 @@ fn tx_failed_result_xdr() -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// tx_bad_seq path
+// The sequence number after a submission
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `submit_pooled` returns an error when `getTransaction` responds with a
-/// FAILED+TxBadSeq result XDR.
+/// An endpoint over a ledger that holds the fixture pool's channel.
 ///
-/// The allocator's `tx_bad_seq` branch attempts a sequence re-fetch via
-/// `fetch_account` after the channel is freed.  The mock answers the
-/// pre-send signer fetch and then reports the account as absent, so the
-/// re-fetch fails and `submit_pooled` surfaces
-/// `PoolError::SequenceFetchFailed` (the allocator::release error from
-/// the re-fetch, which propagates through `submit_pooled`).
-///
-/// After the call, the channel is free (the re-fetch failure does not leave
-/// it in-flight).
-#[tokio::test(flavor = "multi_thread")]
-async fn submit_pooled_tx_bad_seq_triggers_refetch_path() {
-    let server = MockServer::start().await;
-    let tx_hash = "d".repeat(64);
-    let result_xdr = tx_bad_seq_result_xdr();
-    let channel = channel_key().await;
+/// It applies each transaction when it receives it: a sequence number other
+/// than the next one is `TxBadSeq` and uses nothing, and every other
+/// transaction uses its number, also when it fails.
+struct ChannelLedger {
+    channel: String,
+    /// The channel's number on the ledger.
+    sequence: Mutex<i64>,
+    /// How many of the next transactions fail on the ledger.
+    failures: AtomicUsize,
+    /// `getTransaction` knows no transaction while this is set.
+    silent: AtomicBool,
+    /// The `getTransaction` answer for each transaction hash.
+    outcomes: Mutex<HashMap<String, serde_json::Value>>,
+    /// Signals that a transaction is applied.
+    applied: Notify,
+}
 
-    mount_network_probe(&server).await;
+impl ChannelLedger {
+    /// Serves the ledger with the channel at `sequence`.
+    async fn serve(sequence: i64, failures: usize) -> (Arc<Self>, MockServer) {
+        let ledger = Arc::new(Self {
+            channel: channel_key().await,
+            sequence: Mutex::new(sequence),
+            failures: AtomicUsize::new(failures),
+            silent: AtomicBool::new(false),
+            outcomes: Mutex::default(),
+            applied: Notify::new(),
+        });
+        let server = MockServer::start().await;
+        let responder = Arc::clone(&ledger);
+        Mock::given(any())
+            .respond_with(move |request: &Request| responder.answer(request))
+            .mount(&server)
+            .await;
+        (ledger, server)
+    }
 
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "sendTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "hash": tx_hash,
-                "status": "PENDING",
-                "latestLedger": 1000,
-                "latestLedgerCloseTime": "1234567890"
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
+    /// Applies the transaction of a `sendTransaction` request.
+    fn apply(&self, body: &serde_json::Value) {
+        let mut sequence = self.sequence.lock().unwrap();
+        let outcome = if envelope_sequence(body["params"]["transaction"].as_str().unwrap())
+            != *sequence + 1
+        {
+            json!({"status": "FAILED", "resultXdr": tx_bad_seq_result_xdr()})
+        } else {
+            *sequence += 1;
+            let failures = self.failures.load(Ordering::SeqCst);
+            if failures > 0 {
+                self.failures.store(failures - 1, Ordering::SeqCst);
+                json!({"status": "FAILED", "resultXdr": tx_failed_result_xdr()})
+            } else {
+                json!({"status": "SUCCESS", "ledger": 1005})
+            }
+        };
+        self.outcomes
+            .lock()
+            .unwrap()
+            .insert(send_transaction_hash_hex(body, TESTNET_PASSPHRASE), outcome);
+        self.applied.notify_one();
+    }
 
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "status": "FAILED",
-                "txHash": tx_hash,
-                "ledger": null,
-                "resultXdr": result_xdr,
-                "resultMetaXdr": null
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
+    fn answer(&self, request: &Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let result = match body["method"].as_str().unwrap() {
+            "getNetwork" => get_network_result(TESTNET_PASSPHRASE),
+            "getLedgerEntries" => account_result(&self.channel, *self.sequence.lock().unwrap()),
+            "sendTransaction" => {
+                self.apply(&body);
+                json!({"hash": "", "status": "PENDING", "latestLedger": 1000,
+                    "latestLedgerCloseTime": "1234567890"})
+            }
+            "getTransaction" if self.silent.load(Ordering::SeqCst) => {
+                json!({"status": "NOT_FOUND"})
+            }
+            "getTransaction" => {
+                let mut outcome =
+                    self.outcomes.lock().unwrap()[body["params"]["hash"].as_str().unwrap()].clone();
+                outcome["txHash"] = json!("");
+                outcome
+            }
+            other => panic!("unexpected request {other}"),
+        };
+        SubmissionEchoResponder::new(result, TESTNET_PASSPHRASE).respond(request)
+    }
+}
 
-    // The pre-send signer fetch is answered once. The sequence re-fetch that
-    // follows the TxBadSeq rejection queries the same account and finds
-    // nothing, which is the re-fetch failure this test is about.
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(ledger_entries_result_for(&[
-            channel.as_str()
-        ])))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
+/// The `getLedgerEntries` result that reports `channel` at `sequence`.
+fn account_result(channel: &str, sequence: i64) -> serde_json::Value {
+    json!({
+        "entries": [{
+            "key": account_ledger_key_xdr(channel),
+            "xdr": account_entry_xdr_with_seq(channel, 10_000_000, 0, sequence),
+            "lastModifiedLedgerSeq": 1000
+        }],
+        "latestLedger": 1001
+    })
+}
 
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(
-            json!({ "entries": [], "latestLedger": 1001 }),
-        ))
-        .mount(&server)
-        .await;
+fn envelope_sequence(xdr: &str) -> i64 {
+    match TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap() {
+        TransactionEnvelope::Tx(v1) => v1.tx.seq_num.0,
+        other => panic!("expected a V1 envelope, got {other:?}"),
+    }
+}
 
-    let pool = make_pool_1().await;
-    let seed = mock_seed();
-    let client = StellarRpcClient::new(&server.uri()).expect("mock URL must be valid");
+/// The sequence number of each transaction `server` received, in order.
+async fn sent_sequences(server: &MockServer) -> Vec<i64> {
+    sent_envelopes(&rpc_requests(server).await)
+        .map(envelope_sequence)
+        .collect()
+}
 
-    let result = submit_pooled(
-        &pool,
-        &client,
-        &seed,
+/// Submits a payment of one stroop through `pool`.
+async fn submit(pool: &ChannelPool, server: &MockServer) -> Result<PoolSubmitResult, PoolError> {
+    submit_pooled(
+        pool,
+        &StellarRpcClient::new(&server.uri()).unwrap(),
+        &mock_seed(),
         TESTNET_PASSPHRASE,
         FEE_PER_OP,
         TIMEOUT,
-        &crate::common::RecorderFixture::new().recorder(),
+        &common::RecorderFixture::new().recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
-    .await;
+    .await
+}
 
-    // The TxBadSeq path returns an error.  The exact variant depends on whether
-    // the re-fetch succeeds or fails; with the 500 mock, the re-fetch fails so
-    // we get SequenceFetchFailed (from allocator::release propagating its error).
-    assert!(result.is_err(), "submit_pooled must return Err on TxBadSeq");
+/// A transaction that fails on the ledger uses its number, and one with a
+/// stale number uses none. The next call reads the number in both cases, and
+/// its success advances the number that was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_call_after_a_failure_uses_the_number_read_anew() {
+    for (on_ledger, failures, sent) in [
+        (INITIAL_SEQ, 1, [INITIAL_SEQ + 1, INITIAL_SEQ + 2]),
+        (999, 0, [INITIAL_SEQ + 1, 1000]),
+    ] {
+        let (_ledger, server) = ChannelLedger::serve(on_ledger, failures).await;
+        let pool = make_pool_1().await;
 
-    // Verify the channel was freed regardless of the re-fetch outcome.
-    assert!(
-        pool.acquire().is_ok(),
-        "channel must be free after TxBadSeq release (even with re-fetch failure)"
+        let failed = submit(&pool, &server).await;
+        assert!(matches!(failed, Err(PoolError::Wallet(_))), "{failed:?}");
+        submit(&pool, &server).await.unwrap();
+
+        assert_eq!(sent_sequences(&server).await, sent);
+        assert_eq!(pool.acquire().unwrap().sequence_number(), Some(sent[1]));
+    }
+}
+
+/// A canceled call frees its channel, and the next call reads the number that
+/// the canceled transaction used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canceled_call_returns_its_channel() {
+    let (ledger, server) = ChannelLedger::serve(INITIAL_SEQ, 0).await;
+    ledger.silent.store(true, Ordering::SeqCst);
+    let pool = make_pool_1().await;
+
+    tokio::select! {
+        result = submit(&pool, &server) => panic!("the call must be waiting, got {result:?}"),
+        () = ledger.applied.notified() => {}
+    }
+    ledger.silent.store(false, Ordering::SeqCst);
+    submit(&pool, &server).await.unwrap();
+
+    assert_eq!(
+        sent_sequences(&server).await,
+        [INITIAL_SEQ + 1, INITIAL_SEQ + 2]
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Generic submission failure path
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `submit_pooled` returns `Err(PoolError::Wallet(...))` when `getTransaction`
-/// responds with a FAILED+TxFailed (non-TxBadSeq) result XDR.
-///
-/// The pool channel is freed without a sequence re-fetch, and the pool is
-/// fully free afterwards.
+/// Two tasks share one channel while transactions fail on the ledger. Every
+/// transaction carries the next number, so no task used a number that the
+/// other one had replaced.
 #[tokio::test(flavor = "multi_thread")]
-async fn submit_pooled_generic_failed_returns_wallet_error() {
-    let server = MockServer::start().await;
-    let tx_hash = "e".repeat(64);
-    let result_xdr = tx_failed_result_xdr();
-    let channel = channel_key().await;
-
-    mount_network_probe(&server).await;
-
-    // The pre-send signer fetch: the channel account reports its own master
-    // key, which is the key that signed the envelope.
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(ledger_entries_result_for(&[
-            channel.as_str()
-        ])))
-        .mount(&server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "sendTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "hash": tx_hash,
-                "status": "PENDING",
-                "latestLedger": 1000,
-                "latestLedgerCloseTime": "1234567890"
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "status": "FAILED",
-                "txHash": tx_hash,
-                "ledger": null,
-                "resultXdr": result_xdr,
-                "resultMetaXdr": null
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
-
+async fn two_tasks_on_one_channel_never_overwrite_the_number() {
+    const PER_TASK: usize = 3;
+    const FAILURES: usize = 2;
+    let (_ledger, server) = ChannelLedger::serve(INITIAL_SEQ, FAILURES).await;
     let pool = make_pool_1().await;
-    let seed = mock_seed();
-    let client = StellarRpcClient::new(&server.uri()).expect("mock URL must be valid");
+    let task = || async {
+        let mut failed = 0;
+        for _ in 0..PER_TASK {
+            loop {
+                match submit(&pool, &server).await {
+                    Ok(_) => break,
+                    Err(PoolError::PoolExhausted { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        failed
+    };
 
-    let result = submit_pooled(
-        &pool,
-        &client,
-        &seed,
-        TESTNET_PASSPHRASE,
-        FEE_PER_OP,
-        TIMEOUT,
-        &crate::common::RecorderFixture::new().recorder(),
-        |builder| {
-            let _ = builder.payment(
-                DEST_KEY,
-                stellar_agent_core::StellarAmount::from_stroops(1),
-                &stellar_agent_network::builder::Asset::Native,
-            );
-        },
-    )
-    .await;
+    // A channel that never comes back would keep both tasks waiting.
+    let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(task(), task())
+    })
+    .await
+    .expect("every call returns the channel");
 
-    // Non-TxBadSeq failure → PoolError::Wallet.
-    match &result {
-        Err(PoolError::Wallet(_)) => {}
-        other => panic!("expected PoolError::Wallet for FAILED+TxFailed, got: {other:?}"),
-    }
-
-    // Pool must be fully free; no sequence re-fetch is performed for non-TxBadSeq.
-    assert!(
-        pool.acquire().is_ok(),
-        "channel must be free after generic failure"
+    assert_eq!(first + second, FAILURES);
+    let last = INITIAL_SEQ + 2 * PER_TASK as i64;
+    assert_eq!(
+        sent_sequences(&server).await,
+        (INITIAL_SEQ + 1..=last).collect::<Vec<_>>()
     );
+    assert_eq!(pool.acquire().unwrap().sequence_number(), Some(last));
+}
+
+/// A failed submission returns its own error although the endpoint no longer
+/// reports the channel. The next call needs the number, cannot read it, sends
+/// nothing and leaves the channel free with an unknown number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_submission_keeps_its_error_when_the_endpoint_is_gone() {
+    let (_ledger, server) = ChannelLedger::serve(999, 0).await;
+    // The first answer is the signer read before the send.
+    Mock::given(body_partial_json(json!({"method": "getLedgerEntries"})))
+        .respond_with(EchoIdResponder::new(account_result(
+            &channel_key().await,
+            INITIAL_SEQ,
+        )))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(body_partial_json(json!({"method": "getLedgerEntries"})))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let pool = make_pool_1().await;
+
+    let failed = submit(&pool, &server).await;
+    assert!(
+        matches!(&failed, Err(PoolError::Wallet(error)) if matches!(
+            error.inner(),
+            WalletError::Submission(SubmissionError::SequenceNumberStale)
+        )),
+        "{failed:?}"
+    );
+
+    let unread = submit(&pool, &server).await;
+    assert!(
+        matches!(
+            unread,
+            Err(PoolError::SequenceFetchFailed {
+                channel_index: CHANNEL_INDEX,
+                ..
+            })
+        ),
+        "{unread:?}"
+    );
+    assert_eq!(sent_sequences(&server).await, [INITIAL_SEQ + 1]);
+    assert_eq!(pool.acquire().unwrap().sequence_number(), None);
+}
+
+/// The testnet tests and the benchmark count a stale number whether the
+/// endpoint refuses it at the send or the ledger refuses it later, and count
+/// no other failure as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_number_is_recognized_in_every_form() {
+    for (on_ledger, failures, refused_send, stale) in [
+        (999, 0, None, true),
+        (INITIAL_SEQ, 0, Some(tx_bad_seq_result_xdr()), true),
+        (INITIAL_SEQ, 1, None, false),
+        (INITIAL_SEQ, 0, Some(tx_failed_result_xdr()), false),
+    ] {
+        let (_ledger, server) = ChannelLedger::serve(on_ledger, failures).await;
+        if let Some(result_xdr) = refused_send {
+            Mock::given(body_partial_json(json!({"method": "sendTransaction"})))
+                .respond_with(SubmissionEchoResponder::new(
+                    json!({"hash": "", "status": "ERROR", "errorResultXdr": result_xdr,
+                        "latestLedger": 1000, "latestLedgerCloseTime": "1234567890"}),
+                    TESTNET_PASSPHRASE,
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+
+        let error = submit(&make_pool_1().await, &server).await.unwrap_err();
+
+        assert_eq!(common::is_stale_sequence(&error), stale, "{error:?}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -478,7 +563,7 @@ async fn submit_pooled_pool_exhausted_no_rpc_call() {
             FEE_PER_OP,
             TIMEOUT,
             &crate::common::RecorderFixture::new().recorder(),
-            |_| {},
+            |_| Ok(()),
         )
         .await
     })
@@ -490,203 +575,7 @@ async fn submit_pooled_pool_exhausted_no_rpc_call() {
         "must be PoolExhausted, got: {result:?}"
     );
 
-    pool.release(lease, TerminalOutcome::Failed, None);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// is_tx_bad_seq: typed match and fallback substring
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `SubmissionError::SequenceNumberStale` carries a stable `WalletError::code()`
-/// value that the `is_tx_bad_seq` typed primary arm depends on.
-///
-/// The Display string must NOT contain `"tx_bad_seq"`, confirming that the typed
-/// arm is required — the fallback substring arm alone would not recognise this
-/// variant.
-#[test]
-fn sequence_number_stale_has_stable_code() {
-    let e = WalletError::Submission(SubmissionError::SequenceNumberStale);
-    assert_eq!(
-        e.code(),
-        "submission.sequence_number_stale",
-        "SequenceNumberStale must have the stable code expected by is_tx_bad_seq"
-    );
-    assert!(
-        !e.to_string().to_lowercase().contains("tx_bad_seq"),
-        "SequenceNumberStale Display string must not contain 'tx_bad_seq'; \
-         the typed arm is necessary because the fallback alone would not catch it"
-    );
-}
-
-/// A `WalletError` with a non-submission code does NOT match tx_bad_seq.
-///
-/// Confirms that `is_tx_bad_seq` is conservative (no false positives for
-/// unrelated errors).  The `submit_pooled` generic-failure branch relies on
-/// this not misfiring.
-#[test]
-fn wallet_error_non_submission_is_not_tx_bad_seq() {
-    use stellar_agent_core::error::NetworkError;
-    let e = WalletError::Network(NetworkError::RpcUnreachable {
-        url: "redacted".to_owned(),
-        reason: "timeout".to_owned(),
-    });
-    // If this were treated as tx_bad_seq, a network error would incorrectly
-    // trigger a sequence re-fetch.  The code must start with "submission." or
-    // "ledger." per is_tx_bad_seq — a "network." code must not match.
-    assert!(
-        !e.code().starts_with("submission."),
-        "RpcUnreachable code must not start with 'submission.'"
-    );
-    assert!(
-        !e.code().starts_with("ledger."),
-        "RpcUnreachable code must not start with 'ledger.'"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// tx_bad_seq with successful re-fetch (getAccount succeeds)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds a `LedgerKey::Account` XDR base64 string for `address`.
-fn account_ledger_key_xdr(address: &str) -> String {
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none())
-        .expect("LedgerKey XDR encode must succeed")
-}
-
-/// Builds a `LedgerEntryData::Account` XDR base64 string for `address`
-/// with `seq_num` as the sequence number and a zero native balance.
-fn account_entry_data_xdr(address: &str, seq_num: i64) -> String {
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let entry = AccountEntry {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-        balance: 10_000_000, // 1 XLM in stroops (non-zero so parse succeeds)
-        seq_num: SequenceNumber(seq_num),
-        num_sub_entries: 0,
-        inflation_dest: None,
-        flags: 0,
-        home_domain: String32::default(),
-        thresholds: Thresholds([1, 0, 0, 0]),
-        signers: VecM::default(),
-        ext: AccountEntryExt::V0,
-    };
-    LedgerEntryData::Account(entry)
-        .to_xdr_base64(Limits::none())
-        .expect("LedgerEntryData XDR encode must succeed")
-}
-
-/// When `getTransaction` returns FAILED+TxBadSeq and the `getLedgerEntries`
-/// re-fetch succeeds, `submit_pooled` returns `Err(PoolError::Wallet(...))` (the
-/// tx_bad_seq rejection) and the pool's cached sequence is updated to the value
-/// from the `getLedgerEntries` response.
-///
-/// The mock `getLedgerEntries` response returns an account entry with `seq_num = 999`.
-/// After submit_pooled returns, the channel must be free with seq == 999.
-#[tokio::test(flavor = "multi_thread")]
-async fn submit_pooled_tx_bad_seq_with_successful_refetch_updates_sequence() {
-    let server = MockServer::start().await;
-    let tx_hash = "f".repeat(64);
-    let result_xdr = tx_bad_seq_result_xdr();
-    let channel = channel_key().await;
-
-    // The channel account with seq=999: the same body answers the pre-send
-    // signer fetch (the account's own master key is its sole signer) and the
-    // sequence re-fetch that follows the TxBadSeq rejection.
-    let key_xdr = account_ledger_key_xdr(&channel);
-    let entry_xdr = account_entry_data_xdr(&channel, 999);
-
-    mount_network_probe(&server).await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "sendTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "hash": tx_hash,
-                "status": "PENDING",
-                "latestLedger": 1000,
-                "latestLedgerCloseTime": "1234567890"
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getTransaction"})))
-        .respond_with(SubmissionEchoResponder::new(
-            json!({
-                "status": "FAILED",
-                "txHash": tx_hash,
-                "ledger": null,
-                "resultXdr": result_xdr,
-                "resultMetaXdr": null
-            }),
-            TESTNET_PASSPHRASE,
-        ))
-        .mount(&server)
-        .await;
-
-    // The getLedgerEntries call from the TxBadSeq re-fetch path returns
-    // an account entry with sequence number 999.
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(json!({
-            "entries": [
-                {
-                    "key": key_xdr,
-                    "xdr": entry_xdr,
-                    "lastModifiedLedgerSeq": 1000
-                }
-            ],
-            "latestLedger": 1001
-        })))
-        .mount(&server)
-        .await;
-
-    let pool = Arc::new(make_pool_1().await);
-    let seed = mock_seed();
-    let client = Arc::new(StellarRpcClient::new(&server.uri()).expect("mock URL must be valid"));
-
-    let result = submit_pooled(
-        &pool,
-        &client,
-        &seed,
-        TESTNET_PASSPHRASE,
-        FEE_PER_OP,
-        TIMEOUT,
-        &crate::common::RecorderFixture::new().recorder(),
-        |builder| {
-            let _ = builder.payment(
-                DEST_KEY,
-                stellar_agent_core::StellarAmount::from_stroops(1),
-                &stellar_agent_network::builder::Asset::Native,
-            );
-        },
-    )
-    .await;
-
-    // TxBadSeq → Err (the submission was rejected by the ledger).
-    assert!(result.is_err(), "submit_pooled must return Err on TxBadSeq");
-
-    // Channel must be free after the re-fetch.
-    let lease = pool.acquire().expect("channel must be free after failure");
-
-    // Cached sequence must be updated to 999 from the getLedgerEntries re-fetch.
-    assert_eq!(
-        lease.sequence_number(),
-        999,
-        "cached sequence must be updated to 999 from the getLedgerEntries re-fetch"
-    );
+    pool.release(lease, TerminalOutcome::Failed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -696,9 +585,7 @@ async fn submit_pooled_tx_bad_seq_with_successful_refetch_updates_sequence() {
 /// `submit_pooled` returns `Err(PoolError::DeriveFailed)` when the channel's
 /// BIP-44 derivation index is >= 2^31 (the hardened-key upper bound).
 ///
-/// The pool releases the channel with `TerminalOutcome::Failed` before
-/// returning, so the pool is fully free afterwards and the sequence number
-/// is unchanged.
+/// The channel is free afterwards and its sequence number is unknown.
 ///
 /// `derive_channel_signer` calls `Sep5Wallet::derive_account(index)` which
 /// returns `DeriveError::IndexOutOfRange` for any index >= 0x8000_0000.
@@ -727,11 +614,12 @@ async fn submit_pooled_derive_failed_releases_channel() {
         TIMEOUT,
         &crate::common::RecorderFixture::new().recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
     .await;
@@ -742,14 +630,7 @@ async fn submit_pooled_derive_failed_releases_channel() {
         other => panic!("expected PoolError::DeriveFailed for out-of-range index, got: {other:?}"),
     }
 
-    // Channel must be released with Failed outcome; pool is free.
-    let lease = pool.acquire().expect("channel must be free after failure");
-    // Sequence number must not change (no transaction was submitted).
-    assert_eq!(
-        lease.sequence_number(),
-        INITIAL_SEQ,
-        "sequence must not change after derivation failure"
-    );
+    assert_eq!(pool.acquire().unwrap().sequence_number(), None);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -760,9 +641,8 @@ async fn submit_pooled_derive_failed_releases_channel() {
 /// fails because the closure adds no operations to the builder.
 ///
 /// `ClassicOpBuilder::build` returns `WalletError::Internal` when called with
-/// zero operations.  The pool channel must be freed with `TerminalOutcome::Failed`
-/// (no sequence-number advance, no re-fetch) because the transaction was never
-/// submitted.
+/// zero operations.  The channel is free afterwards and its sequence number is
+/// unknown.
 #[tokio::test]
 async fn submit_pooled_build_and_sign_failure_releases_channel() {
     // Use a loopback URL: no network I/O should occur because build_and_sign
@@ -780,7 +660,7 @@ async fn submit_pooled_build_and_sign_failure_releases_channel() {
         TIMEOUT,
         &crate::common::RecorderFixture::new().recorder(),
         // Empty closure — no ops added. build_and_sign must fail.
-        |_builder| {},
+        |_builder| Ok(()),
     )
     .await;
 
@@ -790,13 +670,48 @@ async fn submit_pooled_build_and_sign_failure_releases_channel() {
         other => panic!("expected PoolError::Wallet for build_and_sign failure, got: {other:?}"),
     }
 
-    // Channel must be free; sequence must be unchanged (Failed outcome).
-    let lease = pool.acquire().expect("channel must be free after failure");
-    assert_eq!(
-        lease.sequence_number(),
-        INITIAL_SEQ,
-        "sequence must not change after build_and_sign failure (no ledger involvement)"
+    assert_eq!(pool.acquire().unwrap().sequence_number(), None);
+}
+
+/// A batch with a refused operation is not sent without it: the closure's
+/// error comes back, no request is made and the channel is free.
+#[tokio::test]
+async fn a_refused_operation_sends_nothing() {
+    let (_ledger, server) = ChannelLedger::serve(INITIAL_SEQ, 0).await;
+    let pool = make_pool_1().await;
+
+    let result = submit_pooled(
+        &pool,
+        &StellarRpcClient::new(&server.uri()).unwrap(),
+        &mock_seed(),
+        TESTNET_PASSPHRASE,
+        FEE_PER_OP,
+        TIMEOUT,
+        &common::RecorderFixture::new().recorder(),
+        |builder| {
+            for destination in [DEST_KEY, "not-an-address"] {
+                builder.payment(
+                    destination,
+                    stellar_agent_core::StellarAmount::from_stroops(1),
+                    &stellar_agent_network::builder::Asset::Native,
+                )?;
+            }
+            Ok(())
+        },
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PoolError::Wallet(WalletError::Validation(
+                ValidationError::AddressInvalid { .. }
+            )))
+        ),
+        "{result:?}"
     );
+    assert!(rpc_requests(&server).await.is_empty());
+    assert!(pool.acquire().is_ok(), "channel must be free after failure");
 }
 
 /// A pooled timeout keeps the exact submission identity and its pending audit
@@ -834,13 +749,12 @@ async fn pooled_timeout_is_recorded_and_reconcilable() {
             Duration::from_secs(2),
             &recorder,
             |builder| {
-                builder
-                    .payment(
-                        DEST_KEY,
-                        stellar_agent_core::StellarAmount::from_stroops(1),
-                        &stellar_agent_network::builder::Asset::Native,
-                    )
-                    .unwrap();
+                builder.payment(
+                    DEST_KEY,
+                    stellar_agent_core::StellarAmount::from_stroops(1),
+                    &stellar_agent_network::builder::Asset::Native,
+                )?;
+                Ok(())
             },
         ),
     )

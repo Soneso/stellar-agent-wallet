@@ -1940,6 +1940,7 @@ impl PaymentSession<'_> {
                         unvalued: (effects.is_none() && loaded.verified.is_some())
                             .then_some(OpaqueReason::RawTransactionSignature),
                         audit,
+                        request_id: uuid::Uuid::new_v4().to_string(),
                         now_ms,
                         sac_payment: result.sac_payment.clone(),
                     },

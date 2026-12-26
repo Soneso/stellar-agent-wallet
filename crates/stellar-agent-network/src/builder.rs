@@ -11,6 +11,7 @@ use stellar_agent_core::StellarAmount;
 use stellar_agent_core::classic_address::{MUXED_ISSUER_REASON, require_account_id};
 use stellar_agent_core::error::{InternalError, ProtocolError, ValidationError, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 use stellar_baselib::account::{Account, AccountBehavior};
 use stellar_baselib::asset::{Asset as BaselibAsset, AssetBehavior};
 use stellar_baselib::operation::Operation as BaselibOperation;
@@ -299,6 +300,27 @@ impl Asset {
 // ─────────────────────────────────────────────────────────────────────────────
 // ClassicOpBuilder
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The fee of a classic transaction: `fee_per_op` times its operation count.
+///
+/// # Errors
+///
+/// - [`ValidationError::OperationCountExceeded`] for more than
+///   [`MAX_TRANSACTION_OPERATIONS`] operations.
+/// - [`ValidationError::FeeTotalOverflow`] when the product does not fit the `u32`
+///   fee field of a transaction.
+pub fn total_classic_fee(fee_per_op: u32, op_count: usize) -> Result<u32, ValidationError> {
+    let count = u32::try_from(op_count)
+        .ok()
+        .filter(|count| *count <= MAX_TRANSACTION_OPERATIONS)
+        .ok_or(ValidationError::OperationCountExceeded {
+            op_count,
+            max_ops: MAX_TRANSACTION_OPERATIONS,
+        })?;
+    fee_per_op
+        .checked_mul(count)
+        .ok_or(ValidationError::FeeTotalOverflow { op_count: count })
+}
 
 /// Window in seconds used by [`ClassicOpBuilder::with_short_timebounds`].
 pub const SHORT_TIMEBOUNDS_DELTA_SECS: u64 = 30;
@@ -920,6 +942,7 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Internal`] if no signers or no operations are supplied.
+    /// - [`WalletError::Validation`] as in [`ClassicOpBuilder::build`].
     /// - Signing refusals from [`crate::signing::envelope_signing::attach_signature`].
     /// - [`WalletError::Protocol`] on XDR failures.
     /// - [`WalletError::Auth`] or [`WalletError::WalletState`] from any signer.
@@ -1120,6 +1143,8 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Internal`] if no operations have been added.
+    /// - [`WalletError::Validation`] for more operations than a transaction can hold,
+    ///   or a total fee above `u32::MAX`; see [`total_classic_fee`].
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] on
     ///   source-account construction, envelope conversion or XDR serialization failure.
     ///
@@ -1152,6 +1177,7 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Internal`] if no operations have been added.
+    /// - [`WalletError::Validation`] as in [`ClassicOpBuilder::build`].
     /// - Signing refusals from [`crate::signing::envelope_signing::attach_signature`].
     /// - [`WalletError::Protocol`] on XDR failures.
     /// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
@@ -1201,6 +1227,9 @@ impl ClassicOpBuilder {
                 detail: "ClassicOpBuilder::build called with no operations".to_owned(),
             }));
         }
+
+        // `TransactionBuilder::build` of stellar-baselib panics on both faults.
+        total_classic_fee(self.fee, self.operations.len())?;
 
         // stellar-baselib Account requires a mutable borrow for TransactionBuilder.
         let seq_str = self.sequence_number.to_string();
@@ -2958,6 +2987,48 @@ mod tests {
             }
             other => panic!("expected Payment op, got: {other:?}"),
         }
+    }
+
+    /// stellar-baselib panics on 101 operations and on a total fee above `u32::MAX`,
+    /// so the builder refuses both before it. The limits themselves build.
+    #[test]
+    fn a_transaction_beyond_the_protocol_limits_is_refused() {
+        let build = |fee_per_op: u32, op_count: usize| {
+            let mut builder = ClassicOpBuilder::new(
+                TEST_SOURCE,
+                101,
+                "Test SDF Network ; September 2015",
+                fee_per_op,
+            );
+            for _ in 0..op_count {
+                builder
+                    .payment(TEST_DEST, StellarAmount::from_stroops(1), &Asset::Native)
+                    .unwrap();
+            }
+            builder.build()
+        };
+        for (fee_per_op, op_count) in [(100, 100), (u32::MAX, 1), (u32::MAX / 3, 3)] {
+            build(fee_per_op, op_count).unwrap();
+        }
+        let too_many = build(100, 101).unwrap_err();
+        assert!(
+            matches!(
+                too_many,
+                WalletError::Validation(ValidationError::OperationCountExceeded {
+                    op_count: 101,
+                    max_ops: 100,
+                })
+            ),
+            "{too_many:?}"
+        );
+        let too_expensive = build(u32::MAX / 3 + 1, 3).unwrap_err();
+        assert!(
+            matches!(
+                too_expensive,
+                WalletError::Validation(ValidationError::FeeTotalOverflow { op_count: 3 })
+            ),
+            "{too_expensive:?}"
+        );
     }
 
     use stellar_agent_test_support::rejected_value::assert_no_marker;

@@ -51,12 +51,13 @@
 //! Absent = upgradable = fail toward refusal.
 
 use stellar_agent_core::scval::scval_variant_name;
-use stellar_agent_network::StellarRpcClient;
-use stellar_agent_xdr_limits::untrusted_decode_limits;
-use stellar_strkey::Contract;
+use stellar_agent_network::{
+    EntryFetchError, MalformedEntryReason, StellarRpcClient, contract_instance_ledger_key,
+    fetch_entry_for_key,
+};
 use stellar_xdr::{
-    ContractDataDurability, ContractExecutable, Hash, LedgerEntryData, LedgerKey,
-    LedgerKeyContractData, ReadXdr, ScAddress, ScMap, ScSymbol, ScVal, ScVec, StringM, VecM,
+    ContractDataEntry, ContractExecutable, Hash, LedgerEntryData, ScAddress, ScMap, ScSymbol,
+    ScVal, ScVec, StringM, VecM,
 };
 
 use crate::abi::{WalletAssetStrategySet, WalletStrategy};
@@ -288,60 +289,54 @@ pub fn read_vault_assets(
 
 /// Fetches and decodes a vault's contract-instance storage map from RPC.
 ///
-/// The storage is returned only when the executable of the same instance is the
-/// pinned vault Wasm.
+/// The storage is returned only when the entry is the one of `vault_address` and the
+/// executable of the same instance is the pinned vault Wasm.
 ///
 /// An instance without a storage map yields an empty one, in which every key
 /// is absent.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError::Pin`] for an instance under other code, and
-/// another [`VaultStorageFetchError`] on any RPC or XDR failure.
+/// - [`VaultStorageFetchError::InvalidAddress`]: `vault_address` is not a C-strkey.
+/// - [`VaultStorageFetchError::LedgerFetchFailed`]: the request fails.
+/// - [`VaultStorageFetchError::InstanceNotFound`]: the endpoint returns no entry
+///   under the requested key.
+/// - [`VaultStorageFetchError::XdrError`]: the entry does not decode, belongs to
+///   another key, or holds no contract instance.
+/// - [`VaultStorageFetchError::Pin`]: the instance runs other code.
 pub async fn fetch_vault_instance_storage(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
 ) -> Result<ScMap, VaultStorageFetchError> {
-    let instance_key = build_instance_ledger_key(vault_address)?;
-    let response = primary_rpc
-        .get_ledger_entries(&[instance_key])
-        .await
-        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
-            reason: format!("{e}"),
-        })?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Err(VaultStorageFetchError::InstanceNotFound);
-    }
-
-    // Bound depth + length: the RPC server is untrusted. `untrusted_decode_limits`
-    // bounds depth (`XDR_DECODE_MAX_DEPTH`) and length (input byte count),
-    // refusing a depth-bomb DoS.
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        &entries[0].xdr,
-        untrusted_decode_limits(entries[0].xdr.len()),
-    )
-    .map_err(|e| VaultStorageFetchError::XdrError {
-        reason: format!("LedgerEntryData decode: {e}"),
+    let key = contract_instance_ledger_key(vault_address).map_err(|e| {
+        VaultStorageFetchError::InvalidAddress {
+            reason: e.to_string(),
+        }
     })?;
+    let entry = fetch_entry_for_key(
+        primary_rpc,
+        &key,
+        MalformedEntryReason::InstanceEntryUndecodable,
+    )
+    .await
+    .map_err(|e| match e {
+        EntryFetchError::Network(e) => VaultStorageFetchError::LedgerFetchFailed {
+            reason: e.to_string(),
+        },
+        EntryFetchError::Malformed(reason) => VaultStorageFetchError::XdrError {
+            reason: reason.to_string(),
+        },
+    })?
+    .ok_or(VaultStorageFetchError::InstanceNotFound)?;
 
-    let contract_data = match entry_data {
-        LedgerEntryData::ContractData(cd) => cd,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ContractData entry".to_owned(),
-            });
-        }
-    };
-
-    let instance = match contract_data.val {
-        ScVal::ContractInstance(ci) => ci,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ScVal::ContractInstance in instance entry".to_owned(),
-            });
-        }
+    let LedgerEntryData::ContractData(ContractDataEntry {
+        val: ScVal::ContractInstance(instance),
+        ..
+    }) = entry
+    else {
+        return Err(VaultStorageFetchError::XdrError {
+            reason: MalformedEntryReason::NotContractInstance.to_string(),
+        });
     };
 
     match instance.executable {
@@ -358,19 +353,6 @@ pub async fn fetch_vault_instance_storage(
             Err(VaultStorageFetchError::Pin(DefindexPinError::ExternalRef))
         }
     }
-}
-
-fn build_instance_ledger_key(vault_address: &str) -> Result<LedgerKey, VaultStorageFetchError> {
-    let contract = Contract::from_string(vault_address).map_err(|e| {
-        VaultStorageFetchError::InvalidAddress {
-            reason: format!("{e}"),
-        }
-    })?;
-    Ok(LedgerKey::ContractData(LedgerKeyContractData {
-        contract: ScAddress::Contract(stellar_xdr::ContractId(Hash(contract.0))),
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-    }))
 }
 
 #[allow(
@@ -639,25 +621,42 @@ pub(crate) mod tests {
     }
 
     const TEST_VAULT_ADDR: &str = "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
+    const OTHER_VAULT_ADDR: &str = "CCLV4H7WTLJQ7ATLHBBQV2WW3OINF3FOY5XZ7VPHZO7NH3D2ZS4GFSF6";
 
-    fn non_contract_data_entry() -> LedgerEntryData {
-        LedgerEntryData::Ttl(stellar_xdr::TtlEntry {
-            key_hash: Hash([0u8; 32]),
-            live_until_ledger_seq: 100,
-        })
-    }
-
-    fn non_instance_contract_data_entry() -> LedgerEntryData {
-        LedgerEntryData::ContractData(stellar_xdr::ContractDataEntry {
+    /// The entry under the instance key of `contract`, with `val` as its value.
+    fn instance_entry(contract: &str, val: ScVal) -> LedgerEntryData {
+        LedgerEntryData::ContractData(ContractDataEntry {
             ext: stellar_xdr::ExtensionPoint::V0,
-            contract: ScAddress::Contract(stellar_xdr::ContractId(Hash([0u8; 32]))),
+            contract: stellar_agent_defi::scval::contract_strkey_to_sc_address(contract).unwrap(),
             key: ScVal::LedgerKeyContractInstance,
-            durability: ContractDataDurability::Persistent,
-            val: ScVal::Bool(false),
+            durability: stellar_xdr::ContractDataDurability::Persistent,
+            val,
         })
     }
 
-    async fn serve_single_ledger_entry<F, Fut, T>(entry: LedgerEntryData, run: F) -> T
+    fn runs(executable: ContractExecutable) -> ScVal {
+        ScVal::ContractInstance(stellar_xdr::ScContractInstance {
+            executable,
+            storage: None,
+        })
+    }
+
+    /// Reads the storage of [`TEST_VAULT_ADDR`] from an endpoint that answers with
+    /// `entry` under the instance key of `key_contract`.
+    async fn refusal(key_contract: &str, entry: LedgerEntryData) -> VaultStorageFetchError {
+        serve_single_ledger_entry(key_contract, entry, |rpc| async move {
+            fetch_vault_instance_storage(TEST_VAULT_ADDR, &rpc)
+                .await
+                .expect_err("the entry must be refused")
+        })
+        .await
+    }
+
+    async fn serve_single_ledger_entry<F, Fut, T>(
+        key_contract: &str,
+        entry: LedgerEntryData,
+        run: F,
+    ) -> T
     where
         F: FnOnce(StellarRpcClient) -> Fut,
         Fut: std::future::Future<Output = T>,
@@ -669,7 +668,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let key_b64 = build_instance_ledger_key(TEST_VAULT_ADDR)
+        let key_b64 = contract_instance_ledger_key(key_contract)
             .unwrap()
             .to_xdr_base64(Limits::none())
             .unwrap();
@@ -727,21 +726,50 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fetch_vault_instance_storage_names_a_wrong_entry_kind() {
+        let ttl = LedgerEntryData::Ttl(stellar_xdr::TtlEntry {
+            key_hash: Hash([0u8; 32]),
+            live_until_ledger_seq: 100,
+        });
         for (entry, reason) in [
-            (non_contract_data_entry(), "expected ContractData entry"),
+            (ttl, "ledger entry data belongs to another key"),
             (
-                non_instance_contract_data_entry(),
-                "expected ScVal::ContractInstance in instance entry",
+                instance_entry(TEST_VAULT_ADDR, ScVal::Bool(false)),
+                "value under the instance key is not a contract instance",
             ),
         ] {
-            let err = serve_single_ledger_entry(entry, |rpc| async move {
-                fetch_vault_instance_storage(TEST_VAULT_ADDR, &rpc)
-                    .await
-                    .expect_err("a wrong entry kind must fail")
-            })
-            .await;
-            assert_bounded_reason(err, reason);
+            assert_bounded_reason(refusal(TEST_VAULT_ADDR, entry).await, reason);
         }
+    }
+
+    /// The instance of another vault under the pinned code gives no storage, whether
+    /// the endpoint names its real key or the requested one.
+    #[tokio::test]
+    async fn fetch_vault_instance_storage_refuses_the_entry_of_another_vault() {
+        let other = instance_entry(
+            OTHER_VAULT_ADDR,
+            runs(ContractExecutable::Wasm(Hash(DEFINDEX_VAULT_WASM_HASH))),
+        );
+        let under_its_own_key = refusal(OTHER_VAULT_ADDR, other.clone()).await;
+        assert!(
+            matches!(under_its_own_key, VaultStorageFetchError::InstanceNotFound),
+            "{under_its_own_key:?}"
+        );
+        assert_bounded_reason(
+            refusal(TEST_VAULT_ADDR, other).await,
+            "ledger entry data belongs to another key",
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_vault_instance_storage_refuses_an_address_that_is_no_contract() {
+        let rpc = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let err = fetch_vault_instance_storage("not-a-strkey", &rpc)
+            .await
+            .expect_err("an invalid address must fail");
+        assert!(
+            matches!(err, VaultStorageFetchError::InvalidAddress { .. }),
+            "{err:?}"
+        );
     }
 
     /// An instance under other code yields no storage, only the refusal of the pin
@@ -769,21 +797,10 @@ pub(crate) mod tests {
                  choose a vault without an external executable reference.",
             ),
         ] {
-            let entry = LedgerEntryData::ContractData(stellar_xdr::ContractDataEntry {
-                ext: stellar_xdr::ExtensionPoint::V0,
-                contract: ScAddress::Contract(stellar_xdr::ContractId(Hash([0; 32]))),
-                key: ScVal::LedgerKeyContractInstance,
-                durability: ContractDataDurability::Persistent,
-                val: ScVal::ContractInstance(stellar_xdr::ScContractInstance {
-                    executable,
-                    storage: None,
-                }),
-            });
-            let err = serve_single_ledger_entry(entry, |rpc| async move {
-                fetch_vault_instance_storage(TEST_VAULT_ADDR, &rpc)
-                    .await
-                    .expect_err("other code must fail")
-            })
+            let err = refusal(
+                TEST_VAULT_ADDR,
+                instance_entry(TEST_VAULT_ADDR, runs(executable)),
+            )
             .await;
             assert!(matches!(err, VaultStorageFetchError::Pin(_)), "{err:?}");
             assert_eq!(err.to_string(), reason);
@@ -889,24 +906,6 @@ pub(crate) mod tests {
             }
             other => panic!("expected Vec; got {other:?}"),
         }
-    }
-
-    // ── build_instance_ledger_key rejects invalid strkeys ────────────────────
-
-    #[test]
-    fn invalid_vault_address_returns_error() {
-        let result = build_instance_ledger_key("not-a-strkey");
-        assert!(matches!(
-            result,
-            Err(VaultStorageFetchError::InvalidAddress { .. })
-        ));
-    }
-
-    #[test]
-    fn valid_vault_address_succeeds() {
-        let result =
-            build_instance_ledger_key("CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN");
-        assert!(result.is_ok(), "valid C-strkey must parse: {result:?}");
     }
 
     // ── decode_asset_strategy_set_scval ─────────────────────────────────────
@@ -1084,50 +1083,5 @@ pub(crate) mod tests {
         let result = decode_asset_strategy_set_scval(&val)
             .expect("ScVal::Vec(None) strategies must decode to empty list");
         assert!(result.strategies.is_empty(), "strategies must be empty");
-    }
-
-    // ── DoS: depth-bomb is rejected by untrusted_decode_limits ──────────────
-
-    #[test]
-    fn ledger_entry_data_decode_rejects_depth_bomb() {
-        use stellar_xdr::{
-            ContractDataDurability, ContractDataEntry, ContractId, ExtensionPoint, Hash,
-            LedgerEntryData, ScAddress, ScVal, ScVec, WriteXdr,
-        };
-
-        // Build an (XDR_DECODE_MAX_DEPTH + 1)-level nested ScVal::Vec
-        // iteratively (no recursion in the builder), wrapped in a
-        // LedgerEntryData::ContractData. The structure is valid XDR but its
-        // decode depth exceeds `XDR_DECODE_MAX_DEPTH`, which
-        // `untrusted_decode_limits` enforces in `fetch_vault_instance_storage`.
-        let mut val = ScVal::Void;
-        for _ in 0..=stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH {
-            let inner: stellar_xdr::VecM<ScVal> =
-                vec![val].try_into().expect("single-element VecM");
-            val = ScVal::Vec(Some(ScVec(inner)));
-        }
-        let entry = LedgerEntryData::ContractData(ContractDataEntry {
-            ext: ExtensionPoint::V0,
-            contract: ScAddress::Contract(ContractId(Hash([0u8; 32]))),
-            key: ScVal::LedgerKeyContractInstance,
-            durability: ContractDataDurability::Persistent,
-            val,
-        });
-        // Encode with Limits::none() on the write side. The value is valid XDR,
-        // just nested past the read-side depth bound.
-        let bomb_b64 = entry
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .expect("write side with no limits must succeed");
-
-        // The bounded decode must reject the depth-bomb.
-        let decode_result = LedgerEntryData::from_xdr_base64(
-            &bomb_b64,
-            stellar_agent_xdr_limits::untrusted_decode_limits(bomb_b64.len()),
-        );
-        assert!(
-            decode_result.is_err(),
-            "a depth-bomb LedgerEntryData must be rejected by untrusted_decode_limits; \
-             a reversion to Limits::none() would let this succeed"
-        );
     }
 }

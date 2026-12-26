@@ -83,10 +83,10 @@ use crate::abi::{
     DEFAULT_DEADLINE_OFFSET_SECS, MAX_DEADLINE_OFFSET_SECS, MAX_PATH_LEN, MIN_PATH_LEN, SWAP_FN,
     TradeArgs,
 };
-use crate::auth_guard::count_wallet_auth_entries;
+use crate::auth_guard::{AuthGuardError, count_wallet_auth_entries};
 use crate::pins::{passphrase_for_network, pinned_router_for_network, verify_soroswap_router_wasm};
 use crate::preview::build_swap_preview;
-use crate::quote::{fetch_quote, reverify_slippage};
+use crate::quote::{QuoteError, fetch_quote, reverify_slippage};
 use crate::sac::canonicalise_path;
 use crate::scval::encode_swap_args;
 use crate::venue::check_venue_allowed;
@@ -256,7 +256,10 @@ impl DefiAdapter for DexSwapAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`DefiAdapterError`] on any failure. A mainnet passphrase or
+    /// Returns [`DefiAdapterError`] on any failure: [`DefiAdapterError::Network`] when
+    /// the endpoint gives no usable quote or authorization simulation, and
+    /// [`DefiAdapterError::InvalidArguments`] when its quote is below the minimum or
+    /// the authorization has another shape. A mainnet passphrase or
     /// endpoint returns [`DefiAdapterError::MainnetWriteForbidden`] before the
     /// first request.
     ///
@@ -338,8 +341,17 @@ impl DefiAdapter for DexSwapAdapter {
         )
         .await
         .map_err(elapsed)?
-        .map_err(|e| DefiAdapterError::InvalidArguments {
-            reason: format!("slippage re-verify failed: {e}"),
+        .map_err(|e| {
+            let reason = format!("slippage re-verify failed: {e}");
+            match e {
+                QuoteError::SimulateFailed { .. }
+                | QuoteError::NoResult
+                | QuoteError::DecodeFailed { .. }
+                | QuoteError::AmountsLengthMismatch { .. } => DefiAdapterError::Network { reason },
+                QuoteError::ArgEncoding { .. }
+                | QuoteError::TxBuildFailed { .. }
+                | QuoteError::SlippageExceeded => DefiAdapterError::InvalidArguments { reason },
+            }
         })?;
 
         // ── Encode ScVal args for swap_exact_tokens_for_tokens ────────────
@@ -374,8 +386,17 @@ impl DefiAdapter for DexSwapAdapter {
         )
         .await
         .map_err(elapsed)?
-        .map_err(|e| DefiAdapterError::InvalidArguments {
-            reason: format!("multi-auth-entry guard failed: {e}"),
+        .map_err(|e| {
+            let reason = format!("multi-auth-entry guard failed: {e}");
+            match e {
+                AuthGuardError::SimulateFailed { .. } => DefiAdapterError::Network { reason },
+                AuthGuardError::InvalidWalletAddress { .. }
+                | AuthGuardError::InvalidRouterAddress { .. }
+                | AuthGuardError::NoWalletEntry
+                | AuthGuardError::UnexpectedMultipleEntries { .. } => {
+                    DefiAdapterError::InvalidArguments { reason }
+                }
+            }
         })?;
 
         // ── Log intent before submit ──────────────────────────────────────

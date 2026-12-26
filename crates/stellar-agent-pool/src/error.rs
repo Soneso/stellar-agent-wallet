@@ -39,7 +39,8 @@ pub enum PoolError {
 
     /// Fetching the on-chain sequence number for a channel failed.
     ///
-    /// Occurs during pool refresh or `tx_bad_seq` reconciliation.
+    /// `submit_pooled` returns it when it takes a channel whose number is
+    /// unknown.  Nothing was sent, and the channel is free again.
     #[error("pool.sequence_fetch_failed: channel[{channel_index}] {channel_redacted}: {reason}")]
     SequenceFetchFailed {
         /// BIP-44 derivation index of the channel whose fetch failed.
@@ -81,8 +82,7 @@ pub enum PoolError {
 
     /// Pool has not been initialised.
     ///
-    /// Returned when acquire is called on a pool that has not been funded via
-    /// `pool init`.
+    /// The CLI returns it when the profile holds no pool configuration.
     #[error("pool.not_initialised: run `pool init --size N` first")]
     NotInitialised,
 

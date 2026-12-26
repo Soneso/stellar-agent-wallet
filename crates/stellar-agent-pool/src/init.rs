@@ -38,7 +38,9 @@ use std::time::Duration;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::schema::PoolChannelRecord;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::{ClassicOpBuilder, SoftwareSigningKey, submit_transaction_and_wait};
+use stellar_agent_network::{
+    ClassicOpBuilder, SoftwareSigningKey, submit_transaction_and_wait, total_classic_fee,
+};
 use stellar_agent_network::{StellarRpcClient, SubmissionRecorder};
 
 use crate::error::PoolError;
@@ -115,9 +117,10 @@ pub struct InitResult {
 pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, PoolError> {
     validate_pool_size(channel_count)?;
     let op_count = channel_count as u32 * OPS_PER_CHANNEL;
-    fee_per_op
-        .checked_mul(op_count)
-        .ok_or(PoolError::FeeOverflow { op_count })
+    // The checked pool size keeps the count within a transaction, so only the
+    // product can fail.
+    total_classic_fee(fee_per_op, op_count as usize)
+        .map_err(|_| PoolError::FeeOverflow { op_count })
 }
 
 /// Builds and submits the CAP-33 sponsored-reserve sandwich transaction.

@@ -13,11 +13,17 @@
 //! 2. Mutate in-memory state.
 //! 3. Release the lock (drop the guard) **before** any `await`.
 //!
-//! `acquire()` and `release()` both comply: they operate on an already-taken
-//! lock guard for an in-memory swap only; no I/O happens while the lock is
-//! held.
+//! `acquire()` and the drop of a lease both comply: they swap in-memory
+//! values only; no I/O happens while the lock is held.
+//!
+//! # Sequence numbers
+//!
+//! A channel's number is known after its construction and after a success,
+//! which advances it by one. After every other end of a lease it is unknown:
+//! the transaction may or may not have used its number. The next holder of the
+//! channel reads the number from the endpoint while it holds the lease.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use stellar_agent_core::profile::schema::PoolChannelRecord;
 
@@ -57,9 +63,8 @@ struct ChannelEntry {
     index: u32,
     /// The `G...` Stellar strkey (cached from config; no secret).
     public_key: String,
-    /// Cached on-chain sequence number (incremented locally on success;
-    /// re-fetched on `tx_bad_seq`).
-    sequence_number: i64,
+    /// On-chain sequence number, or `None` when only the endpoint knows it.
+    sequence_number: Option<i64>,
     /// Current runtime status.
     status: ChannelStatus,
 }
@@ -84,25 +89,26 @@ struct PoolState {
 
 /// A handle to an exclusively-acquired pool channel.
 ///
-/// Created by [`ChannelPool::acquire`] and consumed by [`ChannelPool::release`].
-/// While a `ChannelLease` is alive, the corresponding channel is marked
-/// `InFlight` in the pool and cannot be acquired by another caller.
+/// Created by [`ChannelPool::acquire`].  While a `ChannelLease` is alive, the
+/// corresponding channel is marked `InFlight` in the pool and cannot be
+/// acquired by another caller.
 ///
-/// # Invariant
-///
-/// A lease MUST be returned via [`ChannelPool::release`] (not dropped
-/// silently), so the channel transitions back to `Free` and the pool
-/// accounting stays correct.  Dropping without releasing leaves the channel
-/// permanently `InFlight`.
+/// Dropping the lease frees the channel and makes its sequence number unknown.
+/// [`ChannelPool::release`] ends a lease with an outcome, so that a success
+/// keeps the number.
 #[derive(Debug)]
 pub struct ChannelLease {
+    /// The pool the channel returns to.
+    pool: ChannelPool,
     /// BIP-44 derivation index.
     index: u32,
     /// `G...` public key strkey.
     public_key: String,
-    /// Cached sequence number at the time of acquisition.
-    /// The caller uses this as the transaction `seq_num` field.
-    sequence_number: i64,
+    /// The channel's on-chain sequence number, or `None` when it is unknown.
+    sequence_number: Option<i64>,
+    /// The number the channel gets when the lease ends: `None` unless
+    /// [`ChannelPool::release`] reports a success.
+    next_sequence_number: Option<i64>,
 }
 
 impl ChannelLease {
@@ -118,22 +124,41 @@ impl ChannelLease {
         &self.public_key
     }
 
-    /// The cached on-chain sequence number for this channel at acquisition time.
+    /// The on-chain sequence number of this channel, or `None` when it is
+    /// unknown.
     ///
-    /// Pass this value **AS-IS** to `ClassicOpBuilder::new` as the
+    /// The number is unknown after a lease that ended without a success.  Read
+    /// it with [`stellar_agent_network::fetch_account`] while holding the lease.
+    ///
+    /// Pass a known value **AS-IS** to `ClassicOpBuilder::new` as the
     /// `sequence_number` argument.  The builder's internal
     /// `Account::increment_sequence_number` (stellar-baselib `transaction_builder`)
     /// auto-increments to produce an on-chain `tx.seq_num` of
     /// `sequence_number + 1`.
     ///
-    /// **Do NOT add 1 at the call site.**  Passing `sequence_number() + 1` would
+    /// **Do NOT add 1 at the call site.**  Passing the number plus one would
     /// cause the envelope to carry `current_seq + 2`, which Stellar core rejects
     /// with `tx_bad_seq`.  The regression test
     /// `builder.rs::builder_envelope_seq_num_is_caller_seq_plus_one` locks this
     /// invariant.
     #[must_use]
-    pub fn sequence_number(&self) -> i64 {
+    pub fn sequence_number(&self) -> Option<i64> {
         self.sequence_number
+    }
+
+    /// Stores the number the endpoint reports, so that a success advances it.
+    pub(crate) fn set_sequence_number(&mut self, sequence_number: i64) {
+        self.sequence_number = Some(sequence_number);
+    }
+}
+
+impl Drop for ChannelLease {
+    fn drop(&mut self) {
+        let mut state = self.pool.state();
+        if let Some(channel) = state.channels.iter_mut().find(|c| c.index == self.index) {
+            channel.sequence_number = self.next_sequence_number;
+            channel.status = ChannelStatus::Free;
+        }
     }
 }
 
@@ -146,21 +171,20 @@ impl ChannelLease {
 pub enum TerminalOutcome {
     /// The transaction was confirmed on-chain.
     ///
-    /// The pool advances the cached sequence number by 1.
+    /// The pool advances a known sequence number of the channel by 1.  An
+    /// unknown one stays unknown.
     Success,
 
     /// The transaction was rejected with `tx_bad_seq`.
     ///
-    /// The pool schedules a sequence re-fetch for this channel on the next
-    /// opportunity (the caller may supply a freshly-fetched sequence, or pass
-    /// `None` to indicate the pool should re-fetch).
+    /// The channel's sequence number becomes unknown.
     TxBadSeq,
 
     /// The transaction failed for a reason other than `tx_bad_seq`.
     ///
-    /// The pool marks the channel free without advancing the sequence (the
-    /// sequence is unchanged because the transaction was rejected before
-    /// the ledger consumed the sequence slot).
+    /// The channel's sequence number becomes unknown, because a transaction
+    /// that fails on the ledger uses its number and one that never reaches the
+    /// ledger does not.
     Failed,
 }
 
@@ -170,8 +194,9 @@ pub enum TerminalOutcome {
 
 /// A channel-account pool with credit-as-capability allocation.
 ///
-/// `ChannelPool` holds N pre-funded Stellar accounts whose sequence numbers
-/// are managed in-pool for concurrent submission.  Each channel is
+/// `ChannelPool` holds N Stellar accounts whose sequence numbers are managed
+/// in-pool for concurrent submission.  A channel pays the fees of its
+/// transactions, and the pool does not check its balance.  Each channel is
 /// SEP-5-derived (`m/44'/148'/<index>'`) from a pool master seed held in the
 /// OS keyring; only the public keys and sequence numbers are held in memory.
 ///
@@ -251,7 +276,7 @@ impl ChannelPool {
             .map(|(rec, seq)| ChannelEntry {
                 index: rec.index,
                 public_key: rec.public_key,
-                sequence_number: seq,
+                sequence_number: Some(seq),
                 status: ChannelStatus::Free,
             })
             .collect();
@@ -262,10 +287,19 @@ impl ChannelPool {
         })
     }
 
+    /// Locks the pool state.
+    ///
+    /// A poisoned lock is used as it is: no critical section leaves a channel
+    /// half written, and a lease must return its channel during a panic.
+    fn state(&self) -> MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Acquires a free channel, returning a [`ChannelLease`].
     ///
-    /// The channel is marked `InFlight` while the lease is held.  The caller
-    /// MUST call [`ChannelPool::release`] after the submission completes.
+    /// The channel is marked `InFlight` while the lease is held.  Report a
+    /// success with [`ChannelPool::release`]; a dropped lease frees the channel
+    /// with an unknown sequence number.
     ///
     /// Returns [`PoolError::PoolExhausted`] IMMEDIATELY when all channels are
     /// in-flight.  The pool NEVER blocks or queues.
@@ -273,11 +307,6 @@ impl ChannelPool {
     /// # Errors
     ///
     /// Returns [`PoolError::PoolExhausted`] if no free channel is available.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
     ///
     /// # Examples
     ///
@@ -290,8 +319,7 @@ impl ChannelPool {
     /// // ... submit transaction using lease.public_key() and lease.sequence_number() ...
     /// ```
     pub fn acquire(&self) -> Result<ChannelLease, PoolError> {
-        #[allow(clippy::expect_used)]
-        let mut state = self.state.lock().expect("pool lock poisoned");
+        let mut state = self.state();
         let entry = state
             .channels
             .iter_mut()
@@ -301,9 +329,11 @@ impl ChannelPool {
             Some(channel) => {
                 channel.status = ChannelStatus::InFlight;
                 Ok(ChannelLease {
+                    pool: self.clone(),
                     index: channel.index,
                     public_key: channel.public_key.clone(),
                     sequence_number: channel.sequence_number,
+                    next_sequence_number: None,
                 })
             }
             None => Err(PoolError::PoolExhausted {
@@ -312,27 +342,15 @@ impl ChannelPool {
         }
     }
 
-    /// Releases a channel lease back to the pool.
+    /// Releases a channel lease back to the pool with the outcome of its
+    /// transaction.
     ///
-    /// The `outcome` drives how the cached sequence number is updated:
+    /// [`TerminalOutcome::Success`] advances a known sequence number by 1 and
+    /// leaves an unknown one unknown.  Every other outcome makes it unknown, as
+    /// dropping the lease does.
     ///
-    /// - [`TerminalOutcome::Success`]: increments the cached sequence by 1.
-    /// - [`TerminalOutcome::TxBadSeq`]: marks the sequence as stale; the caller
-    ///   should re-fetch via `fetch_account` and call
-    ///   [`ChannelPool::update_sequence`] before the next acquire.  If a
-    ///   fresh sequence is already known (e.g. from the `tx_bad_seq` response),
-    ///   the caller may pass it via `fresh_sequence`.
-    /// - [`TerminalOutcome::Failed`]: returns the channel to `Free` without
-    ///   advancing the sequence (the transaction was rejected before consuming
-    ///   a sequence slot).
-    ///
-    /// If the channel identified by `lease.index` is not found (should not
-    /// happen in practice), this is a no-op.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
+    /// A lease of another pool returns its channel to that pool with an unknown
+    /// number and leaves this one unchanged.
     ///
     /// # Examples
     ///
@@ -343,69 +361,17 @@ impl ChannelPool {
     /// # let pool = ChannelPool::from_records(channels, vec![100]).unwrap();
     /// let lease = pool.acquire().unwrap();
     /// // ... submit transaction ...
-    /// pool.release(lease, TerminalOutcome::Success, None);
+    /// pool.release(lease, TerminalOutcome::Success);
     /// ```
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "ChannelLease is consumed to prevent double-release: taking it \
-                  by value ensures the caller cannot re-use the lease after release"
-    )]
-    pub fn release(
-        &self,
-        lease: ChannelLease,
-        outcome: TerminalOutcome,
-        fresh_sequence: Option<i64>,
-    ) {
-        #[allow(clippy::expect_used)]
-        let mut state = self.state.lock().expect("pool lock poisoned");
-        if let Some(channel) = state.channels.iter_mut().find(|c| c.index == lease.index) {
-            match outcome {
-                TerminalOutcome::Success => {
-                    channel.sequence_number += 1;
-                    channel.status = ChannelStatus::Free;
-                }
-                TerminalOutcome::TxBadSeq => {
-                    // If caller already has the fresh sequence, apply it now.
-                    if let Some(seq) = fresh_sequence {
-                        channel.sequence_number = seq;
-                    }
-                    // Free the channel; when `fresh_sequence` is None, the
-                    // caller supplies a fresh sequence via `update_sequence` or
-                    // calls `allocator::release`, which re-fetches immediately.
-                    channel.status = ChannelStatus::Free;
-                }
-                TerminalOutcome::Failed => {
-                    // Sequence is unchanged (tx rejected before ledger consumed it).
-                    channel.status = ChannelStatus::Free;
-                }
-            }
-        } else {
-            // The lease index was not found in the pool.  This should not happen
-            // in normal use (leases come from `acquire` which only hands out valid
-            // indices), but if it does, emit a warning so the discrepancy is
-            // visible rather than silently leaking an InFlight slot.
+    pub fn release(&self, mut lease: ChannelLease, outcome: TerminalOutcome) {
+        if !Arc::ptr_eq(&self.state, &lease.pool.state) {
             tracing::warn!(
                 index = lease.index,
-                "pool release: lease index not found; InFlight slot not reclaimed"
+                "pool release: the lease belongs to another pool; its channel returns there"
             );
+        } else if outcome == TerminalOutcome::Success {
+            lease.next_sequence_number = lease.sequence_number.and_then(|n| n.checked_add(1));
         }
-    }
-
-    /// Updates the cached sequence number for a channel by its derivation index.
-    ///
-    /// Called after a `tx_bad_seq` re-fetch to inject the corrected on-chain
-    /// sequence into the pool.  If no channel with `index` exists, this is a
-    /// no-op.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (only if a previous thread
-    /// panicked while holding the lock, which does not happen in normal use).
-    pub fn update_sequence(&self, index: u32, fresh_sequence: i64) {
-        #[allow(clippy::expect_used)]
-        let mut state = self.state.lock().expect("pool lock poisoned");
-        if let Some(channel) = state.channels.iter_mut().find(|c| c.index == index) {
-            channel.sequence_number = fresh_sequence;
-        }
+        drop(lease);
     }
 }

@@ -31,8 +31,6 @@ stellar-agent-defi    = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-smart-account = { workspace = true }
 stellar-xdr           = { workspace = true }
-stellar-strkey        = { workspace = true }
-stellar-agent-xdr-limits = { workspace = true }
 thiserror             = { workspace = true }
 serde                 = { workspace = true }
 tracing               = { workspace = true }
@@ -49,6 +47,7 @@ stellar-agent-network       = { workspace = true, features = ["test-helpers"] }
 serde_json                  = { workspace = true }
 wiremock                    = { workspace = true }
 tokio                       = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+stellar-strkey              = { workspace = true }
 zeroize                     = { workspace = true }
 
 [lints]

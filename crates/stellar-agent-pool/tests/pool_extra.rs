@@ -1,6 +1,5 @@
 //! Unit tests for uncovered `ChannelPool` methods:
-//! `from_records` error paths, `update_sequence`,
-//! and the `release` no-op path when a lease index is not found.
+//! `from_records` error paths, and the `release` of another pool's lease.
 
 #![allow(
     clippy::unwrap_used,
@@ -60,80 +59,21 @@ fn from_records_seq_len_mismatch_returns_init_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// update_sequence
+// release: a lease of another pool
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `update_sequence` updates the cached sequence for the identified channel.
+/// A lease released into another pool returns its channel to its own pool,
+/// with an unknown number, and changes nothing in the other one, although both
+/// hold a channel of the same index.
 #[test]
-fn update_sequence_applies_to_correct_channel() {
-    let channels = vec![ChannelRecord::new(1, KEY_A), ChannelRecord::new(2, KEY_B)];
-    let pool = ChannelPool::from_records(channels, vec![100, 200]).unwrap();
+fn release_of_another_pools_lease_returns_it_to_its_own_pool() {
+    let owner = ChannelPool::from_records(vec![ChannelRecord::new(1, KEY_A)], vec![100]).unwrap();
+    let other = ChannelPool::from_records(vec![ChannelRecord::new(1, KEY_B)], vec![200]).unwrap();
 
-    pool.update_sequence(1, 999);
+    other.release(owner.acquire().unwrap(), TerminalOutcome::Success);
 
-    let ch1 = pool.acquire().unwrap();
-    let ch2 = pool.acquire().unwrap();
-    assert_eq!(ch1.index(), 1);
-    assert_eq!(ch2.index(), 2);
-    assert_eq!(ch1.sequence_number(), 999, "channel 1 seq must be updated");
-    assert_eq!(
-        ch2.sequence_number(),
-        200,
-        "channel 2 seq must be unchanged"
-    );
-}
-
-/// `update_sequence` with a non-existent index is a no-op (does not panic).
-#[test]
-fn update_sequence_unknown_index_is_noop() {
-    let pool = ChannelPool::from_records(vec![ChannelRecord::new(1, KEY_A)], vec![100]).unwrap();
-
-    // Index 99 does not exist in the pool.
-    pool.update_sequence(99, 999);
-
-    let lease = pool.acquire().unwrap();
-    assert_eq!(
-        lease.sequence_number(),
-        100,
-        "seq must be unchanged for unknown index"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// release: lease index not found (no-op / tracing warn path)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `release` with a `ChannelLease` whose index is not in the pool is a no-op.
-///
-/// This exercises the else-branch in `release` where the channel is not found,
-/// which emits a tracing warn and does nothing else.  The pool state must be
-/// unchanged.
-#[test]
-fn release_unknown_lease_index_is_noop() {
-    // Build a real pool and acquire a lease to get a valid ChannelLease struct,
-    // then drop the first pool and try to release into a different pool that
-    // does not contain that channel index.
-    let pool_a = ChannelPool::from_records(vec![ChannelRecord::new(1, KEY_A)], vec![100]).unwrap();
-    let lease = pool_a.acquire().unwrap();
-
-    // pool_b contains only index 2; releasing index 1 into it is a no-op.
-    let pool_b = ChannelPool::from_records(vec![ChannelRecord::new(2, KEY_B)], vec![200]).unwrap();
-
-    let other = pool_b.acquire().expect("pool_b must initially be free");
-    pool_b.release(other, TerminalOutcome::Failed, None);
-
-    // Release into the wrong pool — must not panic, must be a no-op.
-    pool_b.release(lease, TerminalOutcome::Success, None);
-
-    let other = pool_b.acquire().expect("pool_b must remain free");
-    assert_eq!(other.index(), 2);
-    assert_eq!(
-        other.sequence_number(),
-        200,
-        "channel 2 seq must be unchanged"
-    );
-    assert!(matches!(
-        pool_a.acquire(),
-        Err(PoolError::PoolExhausted { pool_size: 1 })
-    ));
+    let lease = other.acquire().expect("the other pool's channel is free");
+    assert_eq!(lease.sequence_number(), Some(200));
+    let lease = owner.acquire().expect("the channel is back in its pool");
+    assert_eq!(lease.sequence_number(), None);
 }

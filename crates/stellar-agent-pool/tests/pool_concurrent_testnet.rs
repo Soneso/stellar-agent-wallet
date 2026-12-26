@@ -325,11 +325,12 @@ mod live {
             SUBMIT_TIMEOUT,
             &crate::common::RecorderFixture::new().recorder(),
             |builder| {
-                let _ = builder.payment(
+                builder.payment(
                     &dest,
                     StellarAmount::from_stroops(PAYMENT_STROOPS),
                     &Asset::Native,
-                );
+                )?;
+                Ok(())
             },
         )
         .await;
@@ -372,11 +373,12 @@ mod live {
                         SUBMIT_TIMEOUT,
                         &crate::common::RecorderFixture::new().recorder(),
                         |builder| {
-                            let _ = builder.payment(
+                            builder.payment(
                                 &dest_clone,
                                 StellarAmount::from_stroops(PAYMENT_STROOPS),
                                 &Asset::Native,
-                            );
+                            )?;
+                            Ok(())
                         },
                     )
                     .await;
@@ -387,17 +389,13 @@ mod live {
             while let Some(join_result) = join_set.join_next().await {
                 match join_result {
                     Ok(Ok(())) => total_success += 1,
-                    Ok(Err(e)) => {
-                        let msg = e.to_string().to_lowercase();
-                        if msg.contains("tx_bad_seq") || msg.contains("txbadseq") {
-                            total_tx_bad_seq += 1;
-                            eprintln!("tx_bad_seq in round {round}: {e}");
-                        } else {
-                            panic!(
-                                "submit_pooled failed with non-tx_bad_seq error in round {round}: {e}"
-                            );
-                        }
+                    Ok(Err(e)) if crate::common::is_stale_sequence(&e) => {
+                        total_tx_bad_seq += 1;
+                        eprintln!("tx_bad_seq in round {round}: {e}");
                     }
+                    Ok(Err(e)) => panic!(
+                        "submit_pooled failed with non-tx_bad_seq error in round {round}: {e}"
+                    ),
                     Err(e) => panic!("task join error in round {round}: {e}"),
                 }
             }

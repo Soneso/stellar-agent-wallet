@@ -343,11 +343,12 @@ async fn concurrent_submit_k4_distinct_channels_correct_seq_nums() {
                     // Hold the InFlight lease until all K tasks have acquired.
                     rendezvous_clone.wait();
                     // 1-stroop XLM payment; mock RPC does not validate balances.
-                    let _ = builder.payment(
+                    builder.payment(
                         DEST_KEY,
                         stellar_agent_core::StellarAmount::from_stroops(1),
                         &stellar_agent_network::builder::Asset::Native,
-                    );
+                    )?;
+                    Ok(())
                 },
             )
             .await?;
@@ -397,11 +398,9 @@ async fn concurrent_submit_k4_distinct_channels_correct_seq_nums() {
     for lease in leases {
         assert_eq!(
             lease.sequence_number(),
-            INITIAL_SEQ + 1,
-            "channel[{}] cached seq must be INITIAL_SEQ+1={} after Success release; got {}",
-            lease.index(),
-            INITIAL_SEQ + 1,
-            lease.sequence_number()
+            Some(INITIAL_SEQ + 1),
+            "channel[{}] must hold INITIAL_SEQ+1 after a Success release",
+            lease.index()
         );
     }
 
@@ -496,11 +495,12 @@ async fn single_submit_mock_rpc_seq_num_correct() {
         SUBMIT_TIMEOUT,
         &crate::common::RecorderFixture::new().recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
     .await
@@ -556,7 +556,7 @@ async fn submit_pooled_pool_exhausted_immediate() {
             FEE_PER_OP,
             SUBMIT_TIMEOUT,
             &crate::common::RecorderFixture::new().recorder(),
-            |_builder| {}, // no ops — never reaches build_and_sign
+            |_builder| Ok(()), // no ops — never reaches build_and_sign
         )
         .await
     })
@@ -572,6 +572,6 @@ async fn submit_pooled_pool_exhausted_immediate() {
     );
 
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
 }

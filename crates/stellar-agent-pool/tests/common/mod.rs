@@ -5,8 +5,10 @@
 )]
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::audit_log::writer::AuditWriter;
+use stellar_agent_core::error::{SignedRequest, SubmissionError, WalletError};
 use stellar_agent_core::profile::{receipt::ReceiptStore, schema::Profile};
 use stellar_agent_network::{WalletSubmissionRecorder, policy_state::PersistedWindowStore};
+use stellar_agent_pool::PoolError;
 
 pub struct RecorderFixture {
     pub dir: tempfile::TempDir,
@@ -34,11 +36,10 @@ impl RecorderFixture {
     )]
     pub fn assert_timeout<T>(
         &self,
-        result: Result<T, stellar_agent_pool::PoolError>,
+        result: Result<T, PoolError>,
         expected_seconds: u64,
     ) -> stellar_agent_core::profile::receipt::SubmissionReceipt {
-        use stellar_agent_core::error::{SignedRequest, SubmissionError, WalletError};
-        let Err(stellar_agent_pool::PoolError::Wallet(error)) = result else {
+        let Err(PoolError::Wallet(error)) = result else {
             panic!("expected a wallet timeout")
         };
         let [receipt] = <[_; 1]>::try_from(self.receipts.all().unwrap()).unwrap();
@@ -112,6 +113,30 @@ impl RecorderFixture {
             "pool-test-request",
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
         )
+    }
+}
+
+/// Reports whether the network refused a submission because of a stale
+/// sequence number.
+///
+/// A transaction that fails on the ledger gives
+/// [`SubmissionError::SequenceNumberStale`]. An endpoint that refuses the
+/// transaction at `sendTransaction` gives [`SubmissionError::TxMalformed`],
+/// whose detail holds the result name `TxBadSeq` only as text.
+#[allow(
+    dead_code,
+    reason = "only the submit and testnet tests and the example classify failures"
+)]
+pub fn is_stale_sequence(error: &PoolError) -> bool {
+    let PoolError::Wallet(error) = error else {
+        return false;
+    };
+    match error.inner() {
+        WalletError::Submission(SubmissionError::SequenceNumberStale) => true,
+        WalletError::Submission(SubmissionError::TxMalformed { detail }) => {
+            detail.contains("TxBadSeq")
+        }
+        _ => false,
     }
 }
 

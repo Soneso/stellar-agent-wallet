@@ -154,7 +154,7 @@ async fn n4_m8_exactly_n_succeed_m_minus_n_exhausted_immediately() {
 
     // ── Release all N leases ─────────────────────────────────────────────────
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Success, None);
+        pool.release(lease, TerminalOutcome::Success);
     }
 
     // Assertion 4: pool fully restored after release.
@@ -189,7 +189,7 @@ async fn acquire_returns_exhausted_immediately_when_full() {
 
     // Cleanup.
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
 }
 
@@ -206,7 +206,7 @@ async fn released_channel_is_immediately_re_acquirable() {
     // Release one.
     let released_index = leases[0].index();
     let lease_to_release = leases.remove(0);
-    pool.release(lease_to_release, TerminalOutcome::Success, None);
+    pool.release(lease_to_release, TerminalOutcome::Success);
 
     // Re-acquire must succeed and return the freed channel.
     let new_lease = pool.acquire().expect("must succeed after release");
@@ -222,9 +222,9 @@ async fn released_channel_is_immediately_re_acquirable() {
     );
 
     // Cleanup.
-    pool.release(new_lease, TerminalOutcome::Failed, None);
+    pool.release(new_lease, TerminalOutcome::Failed);
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
     let _restored: Vec<_> = (0..4)
         .map(|_| pool.acquire().expect("released channel"))
@@ -240,51 +240,34 @@ async fn success_release_increments_sequence() {
     let lease = pool.acquire().expect("must succeed");
     let original_seq = lease.sequence_number();
     let index = lease.index();
-    pool.release(lease, TerminalOutcome::Success, None);
+    pool.release(lease, TerminalOutcome::Success);
 
     let ch = pool.acquire().expect("released channel");
     assert_eq!(ch.index(), index);
     assert_eq!(
         ch.sequence_number(),
-        original_seq + 1,
+        original_seq.map(|n| n + 1),
         "Success release must increment sequence by 1"
     );
 }
 
-/// After a `TerminalOutcome::Failed` release, the cached sequence is unchanged.
+/// A lease that ends without a success makes the number of its own channel
+/// unknown and leaves the numbers of the other channels alone.
 #[tokio::test]
-async fn failed_release_does_not_change_sequence() {
-    let pool = make_pool_n4();
+async fn a_failed_release_affects_its_own_channel_only() {
+    for outcome in [TerminalOutcome::Failed, TerminalOutcome::TxBadSeq] {
+        let pool = make_pool_n4();
 
-    let lease = pool.acquire().expect("must succeed");
-    let original_seq = lease.sequence_number();
-    let index = lease.index();
-    pool.release(lease, TerminalOutcome::Failed, None);
+        let lease = pool.acquire().expect("must succeed");
+        let index = lease.index();
+        pool.release(lease, outcome);
 
-    let ch = pool.acquire().expect("released channel");
-    assert_eq!(ch.index(), index);
-    assert_eq!(
-        ch.sequence_number(),
-        original_seq,
-        "Failed release must leave the sequence unchanged"
-    );
-}
-
-/// A `TerminalOutcome::TxBadSeq` release with a fresh sequence applies it.
-#[tokio::test]
-async fn txbadseq_release_with_fresh_seq_applies_it() {
-    let pool = make_pool_n4();
-
-    let lease = pool.acquire().expect("must succeed");
-    let index = lease.index();
-    let fresh_seq = 999i64;
-    pool.release(lease, TerminalOutcome::TxBadSeq, Some(fresh_seq));
-
-    let ch = pool.acquire().expect("released channel");
-    assert_eq!(ch.index(), index);
-    assert_eq!(
-        ch.sequence_number(),
-        fresh_seq,
-        "TxBadSeq release with fresh_sequence must apply the fresh sequence"
-    );
+        let leases: Vec<ChannelLease> = (0..4)
+            .map(|_| pool.acquire().expect("every channel is free"))
+            .collect();
+        for lease in leases {
+            let expected = (lease.index() != index).then_some(100);
+            assert_eq!(lease.sequence_number(), expected, "{outcome:?}");
+        }
+    }
 }

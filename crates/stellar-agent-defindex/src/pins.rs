@@ -31,8 +31,9 @@
 //!
 //! ## Pubnet
 //!
-//! Pubnet pins are TBD (not yet verified on-chain; set conservatively to
-//! the same hash as testnet, to be re-verified at pubnet launch).
+//! The Blend strategy has its own pin, from
+//! `apps/contracts/public/mainnet.contracts.json`. The vault has none: the hash above
+//! applies to every network and is verified on testnet only.
 //!
 //! ## ABI note: GPL-3.0
 //!
@@ -41,7 +42,7 @@
 //! GPL boundary clear.
 
 use stellar_agent_core::hex::decode_hex32_const;
-use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_defi::pins::DefiContractPin;
 use stellar_agent_network::{StellarRpcClient, WasmHashFetch, fetch_contract_wasm_hash};
 
@@ -71,7 +72,7 @@ pub const DEFINDEX_VAULT_WASM_HASH: [u8; 32] =
 /// Used for Blend-strategy detection via WASM-hash match.
 /// The strategy `name` field is caller-supplied/untrusted and MUST NOT be
 /// used for detection.  Only WASM-hash match is authoritative.
-const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
+pub(crate) const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
     decode_hex32_const(b"0b1f49e25e7863f06acbf5d18caf82c9ad4140a46521e209221a08aa8940a6a1");
 
 /// DeFindex Blend strategy WASM hash on pubnet.
@@ -80,7 +81,7 @@ const BLEND_STRATEGY_WASM_HASH_TESTNET: [u8; 32] =
 /// `hashes.blend_strategy` (the DeFindex contracts repository).
 ///
 /// Used for Blend-strategy detection via WASM-hash match.
-const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
+pub(crate) const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
     decode_hex32_const(b"11329c2469455f5a3815af1383c0cdddb69215b1668a17ef097516cde85da988");
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -151,7 +152,7 @@ pub fn vault_contract_pin(vault_address: &str, network: &str) -> DefiContractPin
 }
 
 /// Returns `true` if the strategy WASM hash matches the pinned Blend strategy
-/// hash for `network`.
+/// hash for `chain`. A chain without a pinned hash has no Blend strategy.
 ///
 /// # Blend-strategy detection
 ///
@@ -160,12 +161,12 @@ pub fn vault_contract_pin(vault_address: &str, network: &str) -> DefiContractPin
 ///
 /// The returned bool is used to set [`crate::abi::WalletStrategy::is_blend_strategy`].
 #[must_use]
-pub fn is_blend_strategy(strategy_wasm_hash: &[u8; 32], network: &str) -> bool {
-    let pinned = match network {
-        "pubnet" | "stellar:pubnet" | MAINNET_PASSPHRASE => &BLEND_STRATEGY_WASM_HASH_PUBNET,
-        _ => &BLEND_STRATEGY_WASM_HASH_TESTNET,
-    };
-    strategy_wasm_hash == pinned
+pub fn is_blend_strategy(strategy_wasm_hash: &[u8; 32], chain: Caip2) -> bool {
+    match chain {
+        Caip2::Testnet => strategy_wasm_hash == &BLEND_STRATEGY_WASM_HASH_TESTNET,
+        Caip2::Mainnet => strategy_wasm_hash == &BLEND_STRATEGY_WASM_HASH_PUBNET,
+        _ => false,
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -251,48 +252,18 @@ mod tests {
     // ── Blend-strategy detection ─────────────────────────────────────────────
 
     #[test]
-    fn blend_strategy_detected_on_testnet() {
-        assert!(is_blend_strategy(
-            &BLEND_STRATEGY_WASM_HASH_TESTNET,
-            "testnet"
-        ));
-    }
-
-    #[test]
-    fn blend_strategy_detected_on_pubnet() {
-        assert!(is_blend_strategy(
-            &BLEND_STRATEGY_WASM_HASH_PUBNET,
-            MAINNET_PASSPHRASE
-        ));
-        assert!(is_blend_strategy(
-            &BLEND_STRATEGY_WASM_HASH_PUBNET,
-            "pubnet"
-        ));
-    }
-
-    #[test]
-    fn testnet_blend_hash_not_detected_as_pubnet_blend() {
-        // Hashes differ between testnet and pubnet for blend_strategy.
-        // Testnet: 0b1f49e2…, pubnet: 11329c24…
-        assert!(
-            !is_blend_strategy(&BLEND_STRATEGY_WASM_HASH_TESTNET, "pubnet"),
-            "testnet blend hash must not match pubnet"
-        );
-    }
-
-    #[test]
-    fn pubnet_blend_hash_not_detected_as_testnet_blend() {
-        assert!(
-            !is_blend_strategy(&BLEND_STRATEGY_WASM_HASH_PUBNET, "testnet"),
-            "pubnet blend hash must not match testnet"
-        );
-    }
-
-    #[test]
-    fn random_hash_is_not_blend_strategy() {
-        let random_hash = [0u8; 32];
-        assert!(!is_blend_strategy(&random_hash, "testnet"));
-        assert!(!is_blend_strategy(&random_hash, "pubnet"));
+    fn a_blend_hash_is_detected_on_its_own_network_only() {
+        for (chain, testnet, mainnet) in
+            [(Caip2::Testnet, true, false), (Caip2::Mainnet, false, true)]
+        {
+            for (hash, expected) in [
+                (BLEND_STRATEGY_WASM_HASH_TESTNET, testnet),
+                (BLEND_STRATEGY_WASM_HASH_PUBNET, mainnet),
+                ([0; 32], false),
+            ] {
+                assert_eq!(is_blend_strategy(&hash, chain), expected, "{chain}");
+            }
+        }
     }
 
     // ── Pin refusals (mocked getLedgerEntries) ───────────────────────────────

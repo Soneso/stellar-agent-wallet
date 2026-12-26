@@ -884,7 +884,8 @@ the signed policy names the asset, so the operator signs it there. Retry after a
 |---|---|---|
 | `fees.percentile_exceeds_cap` | Fee exceeds cap. | Follow the remedy below. |
 | `validation.classic_fee_cap_required` | Protected classic fee cap missing. | Operator sets the signed cap. |
-| `validation.fee_total_overflow` | Pool fee overflows. | Lower the profile fee. |
+| `validation.fee_total_overflow` | The total fee of a classic transaction does not fit its fee field. | Lower the fee per operation. |
+| `validation.operation_count_exceeded` | A classic transaction holds more than 100 operations. | Split it into several transactions. |
 | `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. On a standard profile without a signed cap, the bound is 1,000,000 stroops. This also applies to payments to a contract address. | Prepare the transaction again with a lower fee. |
 | `validation.contract_transfer_fee_cap_required` | A payment to a C address on a protected profile, and the signed policy sets no total cap. | Operator sets `contract_transfer_max_fee_stroops` in the signed policy. |
 
@@ -917,11 +918,17 @@ Resolver fee failures become `network.protected_authorization_refused`. Over-cap
 fees retain `fees.percentile_exceeds_cap`; total overflow uses
 `validation.fee_total_overflow`.
 
-`validation.fee_total_overflow` means the `pool init` per-operation fee times
-the operation count exceeds the transaction fee limit. Nothing was built,
-signed, or sent. This is not agent-recoverable. The operator lowers
-`classic_fee_per_op_stroops`. A fresh refusal leaves no initialization checkpoint.
-An existing checkpoint remains resumable, without consuming a retry attempt.
+`validation.fee_total_overflow` means the per-operation fee of a classic
+transaction times its operation count exceeds 4294967295 stroops. The wallet
+checks every classic transaction it builds, those of `pool init` included.
+Nothing was signed or sent. Lower an explicit fee. A fee from the profile is not
+agent-recoverable: the operator lowers `classic_fee_per_op_stroops`. A fresh
+`pool init` refusal leaves no initialization checkpoint. An existing checkpoint
+remains resumable, without consuming a retry attempt.
+
+`validation.operation_count_exceeded` means a classic transaction holds more than
+100 operations, the most the network accepts. Nothing was signed or sent. The
+message names the count. Split the operations into several transactions.
 
 ## Toolset codes
 

@@ -233,7 +233,11 @@ pub async fn fetch_contract_wasm_hash(
     secondary_rpc: Option<&StellarRpcClient>,
     contract_address: &str,
 ) -> Result<WasmHashFetch, FetchContractWasmHashError> {
-    let key = contract_instance_ledger_key(contract_address)?;
+    let key = contract_instance_ledger_key(contract_address).map_err(|_| {
+        FetchContractWasmHashError::InvalidAddress {
+            reason: "the address must be a C-strkey".to_owned(),
+        }
+    })?;
     let contract_redacted = redact_strkey_first5_last5(contract_address);
 
     match secondary_rpc {
@@ -327,6 +331,8 @@ pub enum FetchContractWasmHashError {
 pub enum MalformedEntryReason {
     /// A returned entry's `key` does not decode as a `LedgerKey`.
     EntryKeyUndecodable,
+    /// A returned entry's data belongs to another key than the entry names.
+    EntryForAnotherKey,
     /// The entry under the contract-instance key does not decode.
     InstanceEntryUndecodable,
     /// The value under the contract-instance key is not a contract instance.
@@ -343,6 +349,7 @@ impl MalformedEntryReason {
     const fn as_str(self) -> &'static str {
         match self {
             Self::EntryKeyUndecodable => "ledger entry key does not decode",
+            Self::EntryForAnotherKey => "ledger entry data belongs to another key",
             Self::InstanceEntryUndecodable => "contract instance entry does not decode",
             Self::NotContractInstance => "value under the instance key is not a contract instance",
             Self::TagEntryUndecodable => "executable tag entry does not decode",
@@ -358,16 +365,23 @@ impl fmt::Display for MalformedEntryReason {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
+// Ledger entry fetches and decoding
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Failure of one endpoint's fetch, before the contract context is attached.
-enum SingleFetchError {
-    Network(NetworkError),
+/// Failure of one endpoint's fetch of one ledger entry.
+///
+/// It names no contract: the caller attaches its own context.
+#[derive(Debug, thiserror::Error)]
+pub enum EntryFetchError {
+    /// The request failed.
+    #[error(transparent)]
+    Network(#[from] NetworkError),
+    /// The endpoint returned an entry that fails a shape check.
+    #[error("malformed ledger entry: {0}")]
     Malformed(MalformedEntryReason),
 }
 
-impl SingleFetchError {
+impl EntryFetchError {
     fn into_error(self, contract_redacted: &str) -> FetchContractWasmHashError {
         match self {
             Self::Network(source) => FetchContractWasmHashError::Unavailable {
@@ -382,27 +396,20 @@ impl SingleFetchError {
     }
 }
 
-impl From<NetworkError> for SingleFetchError {
-    fn from(e: NetworkError) -> Self {
-        Self::Network(e)
-    }
-}
-
 /// Fetches the [`WasmHashFetch`] outcome for a single contract-instance key
 /// from one RPC endpoint, resolving an external reference at the same
 /// endpoint.
 async fn fetch_single_wasm_hash(
     client: &StellarRpcClient,
     key: &LedgerKey,
-) -> Result<WasmHashFetch, SingleFetchError> {
+) -> Result<WasmHashFetch, EntryFetchError> {
     let Some(entry_data) =
         fetch_entry_for_key(client, key, MalformedEntryReason::InstanceEntryUndecodable).await?
     else {
         return Ok(WasmHashFetch::Absent);
     };
 
-    let executable =
-        decode_instance_executable(&entry_data).map_err(SingleFetchError::Malformed)?;
+    let executable = decode_instance_executable(&entry_data).map_err(EntryFetchError::Malformed)?;
 
     match executable {
         ContractExecutable::Wasm(Hash(bytes)) => Ok(WasmHashFetch::Wasm(*bytes)),
@@ -418,7 +425,7 @@ async fn fetch_single_wasm_hash(
             {
                 None => None,
                 Some(tag_entry) => {
-                    Some(decode_tag_hash(&tag_entry).map_err(SingleFetchError::Malformed)?)
+                    Some(decode_tag_hash(&tag_entry).map_err(EntryFetchError::Malformed)?)
                 }
             };
             Ok(WasmHashFetch::ExternalRef(ExternalRefExecutable {
@@ -579,29 +586,41 @@ async fn fetch_entries_by_key(
 }
 
 /// Requests `key` from one endpoint and returns the decoded data of the entry
-/// whose own key equals `key`, or `None` when the endpoint returned no such
-/// entry.
+/// under `key`, or `None` when the endpoint returned no such entry.
 ///
 /// Both the entry key and the entry data come from an untrusted RPC response
 /// and are decoded under the depth- and length-bounded untrusted-decode
 /// limits, so a crafted depth-bomb is rejected without exhausting the stack.
-/// A returned key that does not decode is `EntryKeyUndecodable`; the matched
-/// entry's data that does not decode is `undecodable`.
-async fn fetch_entry_for_key(
+/// The data names its own key, which must equal `key` too: an endpoint can
+/// return the data of another entry under the requested key.
+///
+/// # Errors
+///
+/// - [`EntryFetchError::Network`]: the request fails.
+/// - [`EntryFetchError::Malformed`]: a returned key does not decode
+///   ([`MalformedEntryReason::EntryKeyUndecodable`]), the matched entry's data
+///   does not decode (`undecodable`), or the data belongs to another key
+///   ([`MalformedEntryReason::EntryForAnotherKey`]).
+pub async fn fetch_entry_for_key(
     client: &StellarRpcClient,
     key: &LedgerKey,
     undecodable: MalformedEntryReason,
-) -> Result<Option<LedgerEntryData>, SingleFetchError> {
+) -> Result<Option<LedgerEntryData>, EntryFetchError> {
     let response = client.get_ledger_entries(std::slice::from_ref(key)).await?;
 
     for entry_result in response.entries.unwrap_or_default() {
         let entry_key = decode_untrusted_ledger_key(&entry_result.key)
-            .map_err(|_| SingleFetchError::Malformed(MalformedEntryReason::EntryKeyUndecodable))?;
+            .map_err(|_| EntryFetchError::Malformed(MalformedEntryReason::EntryKeyUndecodable))?;
         if &entry_key != key {
             continue;
         }
         let data = decode_untrusted_entry_data(&entry_result.xdr)
-            .map_err(|_| SingleFetchError::Malformed(undecodable))?;
+            .map_err(|_| EntryFetchError::Malformed(undecodable))?;
+        if &data.to_key() != key {
+            return Err(EntryFetchError::Malformed(
+                MalformedEntryReason::EntryForAnotherKey,
+            ));
+        }
         return Ok(Some(data));
     }
 
@@ -609,14 +628,14 @@ async fn fetch_entry_for_key(
 }
 
 /// Constructs a `LedgerKey::ContractData` for the contract-instance slot.
-fn contract_instance_ledger_key(
+///
+/// # Errors
+///
+/// The decode error of a `contract_address` that is not a C-strkey.
+pub fn contract_instance_ledger_key(
     contract_address: &str,
-) -> Result<LedgerKey, FetchContractWasmHashError> {
-    let contract = stellar_strkey::Contract::from_string(contract_address).map_err(|_| {
-        FetchContractWasmHashError::InvalidAddress {
-            reason: "the address must be a C-strkey".to_owned(),
-        }
-    })?;
+) -> Result<LedgerKey, stellar_strkey::DecodeError> {
+    let contract = stellar_strkey::Contract::from_string(contract_address)?;
 
     let hash = Hash(contract.0);
     let sc_addr = ScAddress::Contract(ContractId(hash));
@@ -1133,6 +1152,38 @@ mod tests {
                 })
             ),
             "expected Malformed(EntryKeyUndecodable); got {result:?}"
+        );
+    }
+
+    /// The data of another contract's instance is refused, although the endpoint
+    /// returns it under the requested key.
+    #[tokio::test]
+    async fn the_data_of_another_entry_under_the_requested_key_is_malformed() {
+        let mut returned = entry(&xdr_fixtures::contract_instance_ledger_entries_json(
+            TEST_CONTRACT,
+            [0u8; 32],
+        ));
+        returned["xdr"] = entry(&xdr_fixtures::contract_instance_ledger_entries_json(
+            OWNER, [0u8; 32],
+        ))["xdr"]
+            .clone();
+        let server = KeyedLedgerEntriesResponder::new()
+            .with_entry(returned)
+            .serve()
+            .await;
+        let primary = StellarRpcClient::new(&server.uri()).expect("valid URL");
+
+        let result = fetch_contract_wasm_hash(&primary, None, TEST_CONTRACT).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(FetchContractWasmHashError::Malformed {
+                    reason: MalformedEntryReason::EntryForAnotherKey,
+                    ..
+                })
+            ),
+            "expected Malformed(EntryForAnotherKey); got {result:?}"
         );
     }
 

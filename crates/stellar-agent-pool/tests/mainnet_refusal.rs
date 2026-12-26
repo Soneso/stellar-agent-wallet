@@ -59,11 +59,12 @@ async fn submit(pool: &ChannelPool, url: &str, passphrase: &str) -> (Result<(), 
         Duration::from_secs(1),
         &fixture.recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
     .await
