@@ -49,7 +49,7 @@ use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, DEFAULT_NONCE_TTL_MS, DispatchOutcome, commit_path_error_result,
-    ledger_err_result, mint_nonce, nonce_id_prefix,
+    ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -568,12 +568,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         let nonce_b64 = nonce.to_base64();

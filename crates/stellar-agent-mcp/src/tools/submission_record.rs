@@ -28,7 +28,10 @@ use stellar_agent_network::{
     StellarRpcClient, SubmitGrant, WalletSubmissionRecorder, enrolled_keyring_signer,
 };
 
-use super::common::{DispatchOutcome, ToolError, business_error_result, profile_bound_descriptor};
+use super::common::{
+    DispatchOutcome, ToolError, business_error_result, policy_clock_result,
+    profile_bound_descriptor,
+};
 use crate::server::WalletServer;
 
 /// Builds the primary RPC client and, when the call names one, the secondary.
@@ -145,12 +148,8 @@ impl WalletServer {
         ctx.sequence_floor = Some(&sequence_floor_hook);
         ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
 
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("clock_error: {e}"),
-                None,
-            ))
-        })?;
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
+            .map_err(|error| ToolError::Business(policy_clock_result(&error)))?;
         let recorder = build_recorder(
             CommitRecord {
                 policy_decision: dispatch_outcome.audit_decision(),

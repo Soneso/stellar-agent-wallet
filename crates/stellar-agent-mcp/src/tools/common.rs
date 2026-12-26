@@ -299,7 +299,8 @@ fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
 }
 
 /// The tool result of [`policy_clock_refusal`]. The clock reads of the
-/// classic operations and the toolsets return it for an unreadable core clock.
+/// classic operations, the DeFi submissions and the toolsets return it for an
+/// unreadable core clock.
 pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
@@ -4122,7 +4123,8 @@ fn envelope_decode_error_kind(
 /// `subject` holds the bytes the commit call authenticates: the envelope text,
 /// the subject of a contract payment, or the authorization id of an MPP charge.
 ///
-/// The inner result is the one of `mint`, so each tool keeps its own refusal.
+/// The inner result is the one of `mint`; [`nonce_mint_error_result`] builds the
+/// answer of its error.
 ///
 /// # Errors
 ///
@@ -4382,6 +4384,23 @@ fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolRes
             "nonce expired or invalid; re-simulate to obtain a fresh nonce",
         ),
         other => business_error_result(other.wire_code(), other.to_string()),
+    }
+}
+
+/// Builds the business-error envelope of a preparation that cannot mint its nonce.
+///
+/// A nonce key at a reserved place, or equal to the owner public key, gets the
+/// refusal of the commit, so both steps name the same cause. Every other cause
+/// answers `other`, the tool's own refusal, or `nonce.mint_failed` without one.
+pub(super) fn nonce_mint_error_result(
+    err: &NonceError,
+    other: Option<rmcp::model::CallToolResult>,
+) -> rmcp::model::CallToolResult {
+    match err {
+        NonceError::ReservedKeyCoordinate(_) | NonceError::KeyMatchesOwnerPublicKey => {
+            nonce_verification_error_result(err)
+        }
+        _ => other.unwrap_or_else(|| business_error_result("nonce.mint_failed", err.to_string())),
     }
 }
 
@@ -20901,6 +20920,97 @@ pub(crate) mod tests {
             }
         }
 
+        /// Runs `prepare` once for each nonce key that the mint refuses. A
+        /// reserved place and an owner key answer the code and text of that
+        /// refusal; a missing key answers `other`.
+        async fn assert_mint_refusals(
+            server: &mut WalletServer,
+            other: &str,
+            prepare: impl AsyncFn(&WalletServer) -> rmcp::model::CallToolResult,
+        ) {
+            use base64::Engine as _;
+            const NAME: &str = "nonce-refusal";
+            let owner_key = [0x44; 32];
+            let equal_key = KeyringEntryRef::new(NAME, "equal-to-owner-key");
+            put(
+                &KeyringEntryRef::default_owner_key(NAME),
+                &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
+            );
+            put(
+                &equal_key,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(owner_key),
+            );
+            for (nonce_key, code) in [
+                (
+                    KeyringEntryRef::new("stellar-agent-policy-window-other", "default-policy-pin"),
+                    "validation.policy_pin_coordinate",
+                ),
+                (
+                    KeyringEntryRef::new("stellar-agent-toolsets", "pin-key"),
+                    "validation.installation_key_coordinate",
+                ),
+                (
+                    KeyringEntryRef::default_owner_key("other"),
+                    "validation.key_matches_owner_public_key",
+                ),
+                (equal_key, "validation.key_matches_owner_public_key"),
+                (KeyringEntryRef::new(NAME, "missing"), other),
+            ] {
+                let mut profile = server.security_profile().clone();
+                profile.mcp_nonce_key_alias = nonce_key;
+                let mint = stellar_agent_nonce::NonceMint::from_profile(&profile, NAME).unwrap();
+                let refusal = mint.has_usable_key();
+                server.nonce_mint = Arc::new(mint);
+                let (answered, message, text) = assert_business_envelope(&prepare(server).await);
+                assert_eq!(answered, code, "{text}");
+                if code != other {
+                    assert_eq!(message, refusal.unwrap_err().to_string(), "{text}");
+                }
+            }
+        }
+
+        /// Every preparation that mints a nonce names a refused nonce key as the
+        /// commit does, and keeps its own code for another cause.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn every_preparation_names_a_refused_nonce_key() {
+            for tool in Tool::ALL {
+                let mut run = ClassicRun::allowed(tool).await;
+                let prepared = tool.prepare_args(&run.f);
+                assert_mint_refusals(&mut run.f.server, "nonce.mint_failed", async |server| {
+                    let mut args = prepared.clone();
+                    args["business_id"] = serde_json::json!(fresh_business_id());
+                    tool.prepare(server, &args).await
+                })
+                .await;
+            }
+
+            const MPP_PROFILE: &str = "mpp-nonce-refusal";
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(home.path());
+            keyring_mock::install().unwrap();
+            let payer = crate::tools::mainnet_entry_refusal_tests::SOURCE_G;
+            let rpc = wiremock::MockServer::start().await;
+            crate::tools::x402_create_payment::approval_tests::mount_rpc(&rpc, payer).await;
+            let mut server = WalletServer::new(
+                Profile::builder_testnet_named(MPP_PROFILE, "svc", payer, "n-svc", "n-acct")
+                    .with_noop_engine()
+                    .rpc_url(rpc.uri())
+                    .build(),
+            )
+            .unwrap();
+            let challenge = crate::tools::mpp::tests::challenge(payer);
+            assert_mint_refusals(&mut server, "mpp.state_unavailable", async |server| {
+                server
+                    .call_stellar_mpp_charge_prepare(MPP_PROFILE.to_owned(), challenge.clone())
+                    .await
+                    .unwrap()
+            })
+            .await;
+        }
+
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
@@ -20937,7 +21047,7 @@ pub(crate) mod tests {
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
                 assert!(
                     !is_consumed(&stored_approval(&run.f, &run.entry.approval_nonce).unwrap()),
-                    "{tool:?}: no tombstone without a send"
+                    "{tool:?}: a canonical record keeps the approval for a retry"
                 );
                 // The mint spent the approval nonce on its durable record
                 // although nothing was sent.

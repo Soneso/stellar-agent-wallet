@@ -33,7 +33,7 @@ use crate::{
     tools::common::{
         DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
         commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key, mint_nonce,
-        policy_denial_error_result, verify_nonce_hmac,
+        nonce_mint_error_result, policy_denial_error_result, verify_nonce_hmac,
     },
 };
 
@@ -257,7 +257,7 @@ impl WalletServer {
         .await?
         {
             Ok(nonce) => nonce,
-            Err(_) => return Ok(mpp_state_error()),
+            Err(err) => return Ok(nonce_mint_error_result(&err, Some(mpp_state_error()))),
         };
         Ok(success(json!({
             "authorization": preview,

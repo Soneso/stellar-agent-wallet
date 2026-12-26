@@ -19,7 +19,7 @@ use crate::tools::canonical_commit::candidate_hook;
 use crate::tools::canonical_commit::check_toolset_candidate;
 use crate::tools::common::{
     DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError, commit_path_error_result, decode_commit_args,
-    ledger_err_result, mint_nonce, nonce_id_prefix, validate_g_strkey,
+    ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result, validate_g_strkey,
     validate_payment_destination, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpMemoTextArgument;
@@ -1891,12 +1891,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         let nonce_b64 = nonce.to_base64();

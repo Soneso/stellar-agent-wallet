@@ -10863,7 +10863,9 @@ pub(crate) mod tests {
         /// Consumed record: a receipt mark that fails or a send refused after
         /// the consume finds the record used; the helper logs that once and the
         /// submit's code stays. A failed mark identifies the envelope by hash
-        /// without claiming an unknown outcome.
+        /// without claiming an unknown outcome. The approval repair then marks
+        /// the receipt, because the consumed authorization counts as exposed,
+        /// and keeps the approval for the operation's retry.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
@@ -10920,7 +10922,11 @@ pub(crate) mod tests {
             let [held] = receipts.as_slice() else {
                 panic!("expected one retained receipt")
             };
-            assert!(!held.submitted);
+            assert!(held.submitted);
+            assert!(!held.approval_consumed);
+            let entries = fixture.pending_entries();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind_name, "PaymentSimulated", "{entries:?}");
             assert_eq!(
                 run.envelope["error"]["details"]["envelope_hash"],
                 held.envelope_hash

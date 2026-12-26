@@ -1480,7 +1480,10 @@ impl WalletSubmissionRecorder<'_> {
 
     /// Attempts the unknown operation outcome and the approval consumption after exposure.
     ///
-    /// The receipt needs no change: its claim already wrote it as submitted.
+    /// The receipt needs no change here. The claim of an exposed submission wrote
+    /// it as submitted. After a consumption whose receipt mark failed, the
+    /// approval repair reads the exposure from the ended attempt and tries the
+    /// mark again. An approval that a canonical retry still needs stays.
     /// `code` is the wire code the operation attempt records for the refusal.
     fn retain_exposed_refusal(&self, intent: &SubmissionIntent, code: Option<&str>) {
         self.end_sent_attempt(intent, code);
@@ -1619,10 +1622,9 @@ impl WalletSubmissionRecorder<'_> {
         if let Err(error) = self.mark_submitted(&intent.envelope_hash, ReceiptStore::mark_submitted)
         {
             let refusal = receipt_store_refusal(&error);
-            if exposed {
+            // The consumption already recorded the exposure of an attached attempt.
+            if exposed || (consuming && self.operation.is_some()) {
                 self.retain_exposed_refusal(intent, Some(refusal.code()));
-            } else if consuming && self.operation.is_some() {
-                self.end_sent_attempt(intent, Some(refusal.code()));
             } else {
                 self.end_unsent_attempt(refusal.code());
                 self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);

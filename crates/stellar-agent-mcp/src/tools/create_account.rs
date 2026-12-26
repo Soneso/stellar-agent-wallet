@@ -16,7 +16,7 @@ use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, ClassicCommit, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
     business_error_result, commit_path_error_result, ledger_err_result, mint_nonce,
-    nonce_id_prefix, validate_g_strkey, validate_plain_account,
+    nonce_id_prefix, nonce_mint_error_result, validate_g_strkey, validate_plain_account,
 };
 use crate::tools::pay::{CommitAction, PaymentCommit};
 use stellar_agent_core::StellarAmount;
@@ -468,12 +468,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         // Emit structured audit event with nonce_id (the first 8 base64

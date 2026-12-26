@@ -199,8 +199,8 @@ pub(super) use no_approval_route;
 macro_rules! approvable_transactions {
     () => {
         "Only one payment, path payment, account creation or trustline change can wait for an \
-         approval; for anything else report policy.approval_required_unsupported. Each call counts \
-         against the spending limits again."
+         approval; for anything else report policy.approval_required_unsupported. Each signed call \
+         counts against the spending limits again."
     };
 }
 pub(super) use approvable_transactions;
@@ -242,9 +242,9 @@ macro_rules! x402_payment {
             "A new business_id for the same order can pay twice. \
              An answer with status replayed signed nothing and is no receipt: operation.state is \
              what the wallet has stored, and payload_released there means handed out, not paid. \
-             next wait: ask stellar_transaction_status with business_id; next none: the operation \
-             has ended. When an error says that a retry could pay twice, do not call again: tell \
-             the owner."
+             next approve: the owner has to approve first; next wait: ask \
+             stellar_transaction_status with business_id; next none: the operation has ended. \
+             When an error says that a retry could pay twice, do not call again: tell the owner."
         )
     };
 }

@@ -288,6 +288,10 @@ fn other_source_trustline(operation: &ValuedOperation, wallet: &str) -> bool {
             .is_some_and(|source| source.base_account() != wallet)
 }
 
+/// The `limit_stroops` argument of a `ChangeTrust` that removes its line. The
+/// network deletes the trustline at a limit of 0, so the operation opens none.
+const REMOVED_TRUSTLINE_LIMIT: &str = "0";
+
 /// Whether `operation` is the trustline operation of a pool share
 /// `ChangeTrust`.
 fn is_pool_share(operation: &ValuedOperation) -> bool {
@@ -868,8 +872,9 @@ impl WalletServer {
                     (args["asset_code"].as_str(), args["asset_issuer"].as_str())
             {
                 let line = format!("{code}:{issuer}");
-                // A limit of 0 removes the line.
-                if args["limit_stroops"] != "0" && !opened_trustlines.contains(&line) {
+                if args["limit_stroops"] != REMOVED_TRUSTLINE_LIMIT
+                    && !opened_trustlines.contains(&line)
+                {
                     opened_trustlines.push(line);
                 }
                 if let Ok(asset) = Asset::from_code_and_issuer(code, issuer)

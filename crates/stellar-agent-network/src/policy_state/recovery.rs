@@ -60,6 +60,11 @@ const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
 /// Stellar RPC provider rate-limit error code in the JSON-RPC server error range.
 const RPC_RATE_LIMIT_CODE: i32 = -32001;
 
+/// The code of a pass that lacks an answer it needs to decide. The refusal of
+/// [`RecoveryError::NeedsEvidence`] and the one inside a report share it, so
+/// callers match one code.
+const NEEDS_EVIDENCE_CODE: &str = "recovery.needs_evidence";
+
 /// The caller that runs a recovery pass, as the audit row of a checked
 /// subject names it. A closed set, so no request text reaches that row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +319,7 @@ impl RecoveryError {
         match self {
             Self::Store(error) => error.submission_code(),
             Self::EndpointIdentity(error) | Self::Writer(error) => error.code(),
-            Self::NeedsEvidence(_) => "recovery.needs_evidence",
+            Self::NeedsEvidence(_) => NEEDS_EVIDENCE_CODE,
             Self::Context { source, .. } => source.code(),
         }
     }
@@ -2960,7 +2965,7 @@ async fn recover_reported(
     report.attempts = RecoveryReport::read(&status, tx_hash, now_ms)?.attempts;
     if report.missing.is_some() {
         report.refusal = Some(RecoveryRefusal {
-            code: "recovery.needs_evidence",
+            code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
         });
     } else if refused {
@@ -3112,7 +3117,7 @@ async fn recover_detached(
         report.missing = budget.failure;
         if budget.failure.is_some() {
             report.refusal = Some(RecoveryRefusal {
-                code: "recovery.needs_evidence",
+                code: NEEDS_EVIDENCE_CODE,
                 state_unavailable: false,
             });
         }
@@ -3334,7 +3339,7 @@ async fn recover_detached(
     report.missing = budget.failure;
     if report.missing.is_some() {
         report.refusal = Some(RecoveryRefusal {
-            code: "recovery.needs_evidence",
+            code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
         });
     }

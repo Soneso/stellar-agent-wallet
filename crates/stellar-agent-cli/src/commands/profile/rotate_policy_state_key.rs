@@ -181,12 +181,14 @@ fn run_with_dependencies(
 
 /// The error the command reports for a failed rotation.
 ///
-/// - A key refusal keeps its own code, such as `auth.keyring_platform_error` or
+/// - A key refusal, and a failed key write without a store file, keep their own
+///   code, such as `auth.keyring_platform_error` or
 ///   `validation.key_matches_owner_public_key`.
 /// - State that names another network, or no verifiable one, reports the code of
 ///   that refusal, and other unverifiable state `submission.record_unavailable`.
-/// - A held lock, a failed tag and every failure after the key write report
-///   `internal.unexpected_state` with a `policy_window_state.*` text.
+/// - A held lock, a failed tag, every failure after the key write and, when a
+///   store file exists, a failed key write report `internal.unexpected_state`
+///   with a `policy_window_state.*` text.
 fn rotation_refusal(error: RotateKeyError) -> WalletError {
     let detail = match error {
         RotateKeyError::Key(error) | RotateKeyError::KeyWrite(error) => return error,
