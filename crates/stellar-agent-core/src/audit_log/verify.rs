@@ -181,7 +181,7 @@ pub struct FileVerifyResult {
 /// inspection `audit verify` runs beside it.
 ///
 /// Warnings do not invalidate the hash chain and do not cause verification to
-/// fail. They are surfaced for operator investigation in deterministic CLI JSON.
+/// fail. `audit verify` prints them for the operator to investigate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -697,7 +697,7 @@ Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 
 - Signing: No local signing or key access; Friendbot funds the account.
 - Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
-- Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or a plain-text message for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
+- Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or the [error line](index.md#output-format) for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
   A successful response must contain a 64-digit hexadecimal transaction hash; otherwise the command returns `network.rpc_unreachable`.
   It then polls the account through RPC, returning `network.friendbot_funding_not_confirmed` if the final poll finds no account; other errors propagate unchanged.
   `data.funding_confirmed_after_ms` measures this verification time, excluding the Friendbot request; it does not measure a balance increase or transaction finality.
@@ -707,7 +707,7 @@ Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 |---|---|---|---|
 | `--account <G_STRKEY>` | Account to fund | yes | none |
 | `--network <NETWORK>` | `testnet`, `futurenet`, or `mainnet` (mainnet refused at dispatch) | optional | `testnet` |
-| `--friendbot-url <URL>` | Override the Friendbot endpoint. The default is independent of `--network`; for `futurenet`, supply `https://friendbot-futurenet.stellar.org`. | optional | `https://friendbot.stellar.org` (testnet) |
+| `--friendbot-url <URL>` | Override the Friendbot endpoint. The account is still verified through `--rpc-url`. | optional | derived from `--network` (`https://friendbot.stellar.org` / `https://friendbot-futurenet.stellar.org`) |
 | `--friendbot-url-unchecked` | Bypass the URL allow-list (development/test escape hatch) | optional | `false` |
 | `--rpc-url <URL>` | RPC endpoint for account-read verification. Choose an endpoint on the network targeted by the Friendbot URL. | optional | derived from `--network` (`https://soroban-testnet.stellar.org` / `https://rpc-futurenet.stellar.org`) |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
@@ -886,7 +886,7 @@ With a retained receipt, a submission that reserved no spending answers
 | `<HASH>` (positional) | Transaction hash, 64 lowercase hex characters: the `error.details.tx_hash` a timed-out submission reports | one of `<HASH>` and `--business-id` | none |
 | `--business-id <ID>` | Business id of the retained operation to report, on either network; with `<HASH>`, both must name the same operation | one of `<HASH>` and `--business-id` | none |
 | `--profile <NAME>` | Profile whose submission records and spending window are reconciled | optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
+| `--output <FORMAT>` | `json`, or `table` for [one line per field](index.md#output-format) | optional | `json` |
 | `--retry-recovery` | Start one new bounded evidence run for a stopped mainnet or protected testnet attempt with current protection and verified enablement | optional | off |
 
 Neither selector refuses with `validation.usage_error`, a malformed hash with
@@ -1344,7 +1344,7 @@ without a matching clear row, the call refuses with `submission.not_clearable`.
 | `--profile <NAME>` | Profile whose record and spending window are cleared | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--acknowledge` | Record the operator's decision to clear, and reconcile before clearing; clearing establishes no chain outcome | yes | `false` |
 | `--acknowledge-unbounded` | Accept that this untimed transaction can still apply after its unlinked untimed window entries stop counting against windowed limits. Bound signed-intent legs and total-budget debits stay charged | For untimed holds and untimed exposed attempts in any operation state on every network. For a protected exposure without a window record, also for a sent `pending`, `ambiguous` or `failed` receipt without a time bound. Also required to resume an untimed clear | `false` |
-| `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
+| `--output <FORMAT>` | `json`, or `table` for [one line per field](index.md#output-format) | optional | `json` |
 
 `--acknowledge` is required because the wallet cannot establish what became of
 the transaction: clearing is the operator's judgment, made from a block

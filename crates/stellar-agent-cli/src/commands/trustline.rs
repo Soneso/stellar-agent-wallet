@@ -75,6 +75,7 @@ use stellar_agent_stablecoin::{
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
 use crate::commands::policy_engine::trustline_policy_args;
 use crate::common::business_entry::{entry_business_id, write_replay};
+use crate::common::help;
 use crate::common::profile_access::{
     ProfileAccessError, ProfileOrigin, injected_profile_load, reconcile_loaded_profile,
 };
@@ -94,47 +95,29 @@ use crate::common::{ResolvedProfileName, resolve_profile_name};
 /// - `"CODE:ISSUER"` — explicit code+issuer pair.
 /// - `"C…"` (56-char C-strkey SAC address) — deferred (returns a typed error).
 #[derive(Debug, Args)]
+#[command(after_help = "Example:\n  stellar-agent trustline --from GACCOUNT --asset USDC")]
 pub(crate) struct TrustlineArgs {
-    /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
 
-    /// G-strkey of the account that will hold the trustline.
+    /// G address that holds the trustline; the enrolled signer.
     #[arg(long)]
     pub(crate) from: String,
 
-    /// Asset descriptor.
-    ///
-    /// Grammar:
-    /// - `"USDC"` — bare code, resolved via pin table.
-    /// - `"USDC:G…ISSUER"` — explicit code+issuer.
-    /// - `"C…"` (56-char) — SAC address (deferred; returns a typed error).
+    /// `USDC` or `EURC` for the known asset, or `CODE:ISSUER`.
     #[arg(long)]
     pub(crate) asset: String,
 
-    /// Optional explicit trustline limit in stroops.
-    ///
-    /// `0` removes the trustline.  Absent → Stellar default (`i64::MAX`, unlimited).
-    #[arg(long)]
+    /// Highest balance in stroops; 0 removes the trustline. Default: no limit.
+    #[arg(long, value_name = "STROOPS")]
     pub(crate) limit_stroops: Option<i64>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
-    ///
-    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
-    #[arg(long = "fee")]
+    #[arg(long = "fee", value_name = "STROOPS|auto[:pNN]", help = help::FEE)]
     pub(crate) classic_base: Option<String>,
 
-    /// Timeout in seconds for the send and the confirmation poll.
-    /// Default: the profile's `submit_timeout_seconds`, then 60.
-    /// The endpoint checks and the reads before the send run under a fixed
-    /// 30-second budget instead.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", help = help::TIMEOUT)]
     pub(crate) timeout_seconds: Option<u64>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id prints the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
-    #[arg(long = "business-id", value_name = "ID")]
+    #[arg(long = "business-id", value_name = "ID", help = help::BUSINESS_ID)]
     pub(crate) business_id: Option<String>,
 }
 

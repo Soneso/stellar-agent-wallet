@@ -17,26 +17,25 @@ use stellar_agent_network::policy_state::operations::OperationAudit;
 use stellar_agent_network::policy_state::{PersistedWindowStore, WindowStoreError};
 
 use crate::commands::smart_account::common::open_audit_writer;
+use crate::common::help;
 use crate::common::profile_access::{
     ProfileOrigin, load_profile_reconciled, profile_access_envelope,
 };
-use crate::common::render::{escape_for_terminal, render_json};
+use crate::common::render::{escape_for_terminal, print_error, print_success};
 use crate::common::resolve_profile_name;
 
 /// Arguments for `approve revoke`.
 #[derive(Debug, Args)]
 pub(crate) struct RevokeArgs {
-    /// The existing approval's inbox nonce; a nonce may begin with `-`.
-    #[arg(long, value_name = "NONCE", allow_hyphen_values = true)]
+    #[arg(long, value_name = "NONCE", allow_hyphen_values = true, help = help::APPROVAL_ID)]
     pub(crate) id: String,
-    /// The profile name, resolved through the standard profile selection.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
-    /// Output format: `json` or one field per line with `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(crate) output: OutputFormat,
 }
 
+/// Projects a durable record into the view the command and the inbox report.
 fn project(view: &ApprovalView) -> RevocationView {
     let record = &view.record;
     RevocationView {
@@ -285,6 +284,8 @@ impl RevocationCalls for HeldRevocations<'_> {
     }
 }
 
+/// Renders the view as one `name: value` line per field; an absent time prints
+/// `none`.
 fn render_view(view: &RevocationView) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
     [
@@ -308,21 +309,15 @@ fn render_view(view: &RevocationView) -> String {
     .join("\n")
 }
 
+/// Prints the view or the refusal in the selected format and returns the exit
+/// code.
 fn print_result(result: Result<RevocationView, RevocationFailure>, output: OutputFormat) -> i32 {
     match result {
-        Ok(view) => {
-            if output == OutputFormat::Table {
-                #[allow(clippy::print_stdout, reason = "CLI output")]
-                {
-                    println!("{}", render_view(&view));
-                }
-            } else {
-                render_json(&Envelope::ok(view));
-            }
-            0
-        }
+        Ok(view) => print_success(&mut std::io::stdout(), view, output, |view| {
+            Ok(render_view(view))
+        }),
         Err(error) => {
-            render_json(&Envelope::<()>::err_raw(error.code, error.message));
+            print_error(&Envelope::err_raw(error.code, error.message), output);
             1
         }
     }
@@ -330,18 +325,19 @@ fn print_result(result: Result<RevocationView, RevocationFailure>, output: Outpu
 
 /// Revokes an existing durable approval in the selected profile.
 ///
-/// Returns zero for a view, including no-ops, and one for a refusal.
+/// Returns zero for a view, including no-ops, and one for a refusal or for
+/// output that cannot be written.
 pub(crate) fn run(args: &RevokeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,
         Err(error) => {
-            render_json(&profile_access_envelope(&error));
+            print_error(&profile_access_envelope(&error), args.output);
             return 1;
         }
     };
     if let Err(error) = stellar_agent_network::keyring::init_platform_keyring_store() {
-        render_json(&Envelope::<()>::err(&error));
+        print_error(&Envelope::err(&error), args.output);
         return 1;
     }
     let access = DurableRevocations {

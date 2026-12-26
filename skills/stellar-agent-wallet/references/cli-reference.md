@@ -95,7 +95,7 @@ See the [MCP tools reference](mcp-tools.md#transport-and-identity) for those rul
 
 ### Output envelope and exit codes
 
-Every command prints one JSON object on stdout by default. A command that accepts `--output table` prints a table instead when that format is selected. Exit code `0` means success, and exit code `1` means an error. Three `profile` commands add codes: `profile policy-check` exits `3` or `65`, `profile apply-fragment` exits `65` on a refusal, and `profile enable-mainnet --state` exits `3` when the enablement is absent. `stellar-agent-mcp` exits `2` on a usage refusal and `3` on a second shutdown event. The standard envelope is:
+Every command prints one JSON object on stdout by default. With `--output table`, a command that accepts the option prints its result as a table and a refusal as the line `Error: <code> — <message>`, apart from these exceptions. `pool init`, `profile init`, and `smart-account rules`, `list-rules` and `list-intents` print their result as JSON in both formats. `pool init`, `profile init` and the `smart-account` commands other than `execute` print refusals as JSON in both formats, and `smart-account execute` does so for a submission whose outcome is unknown. `audit verify`, `tx status` and `tx receipt clear` print one `name: value` line per field of `data`, such as `per_file.0.path: ...`; null and an empty list print as `-`. Usage errors of the option parser stay JSON. Exit code `0` means success, and exit code `1` means an error. Three `profile` commands add codes: `profile policy-check` exits `3` or `65`, `profile apply-fragment` exits `65` on a refusal, and `profile enable-mainnet --state` exits `3` when the enablement is absent. `stellar-agent-mcp` exits `2` on a usage refusal and `3` on a second shutdown event. The standard envelope is:
 
 ```json
 {"ok": true, "data": { ... }, "request_id": "..."}
@@ -662,7 +662,7 @@ unset WALLET_SK
 |---|---|---|
 | `--account <G_STRKEY>` (required) | Account to fund | none |
 | `--network <NETWORK>` | `testnet`, `futurenet`, or `mainnet` (mainnet refused at dispatch); reads no profile | `testnet` |
-| `--friendbot-url <URL>` | Endpoint override; otherwise resolves to the SDF testnet URL regardless of `--network`, so `futurenet` needs an explicit override | `https://friendbot.stellar.org` |
+| `--friendbot-url <URL>` | Endpoint override; the account is still verified through `--rpc-url` | follows `--network`: `https://friendbot.stellar.org` or `https://friendbot-futurenet.stellar.org` |
 | `--friendbot-url-unchecked` | Bypass URL allow-list (dev/test escape hatch) | `false` |
 | `--rpc-url <URL>` | RPC endpoint polled to verify that funding landed | follows `--network`: `https://soroban-testnet.stellar.org` or `https://rpc-futurenet.stellar.org` |
 | `--output` | shared | `json` |
@@ -830,7 +830,7 @@ require `--profile <NAME>`, without a default.
 | Verb | Form | Notes |
 |---|---|---|
 | `delete <NAME>` | `profile delete default` | Removes owned keys and files after typed-name confirmation. See below. |
-| `init` | `profile init --profile default --network testnet` | Writes a profile, and on protected V1 the policy draft of a spending preset after a stderr preview; see below. |
+| `init` | `profile init --profile default --network testnet` | Writes a profile, creates the audit, nonce, and attestation keys, and enrolls the signer from a hidden prompt or `--secret-env <VAR>`. On protected V1 it also writes the policy draft of a spending preset after a stderr preview; see below. |
 | `list` | `profile list` | Read-only. Returns known profile names sorted as a JSON array. Takes no profile selector. |
 | `show <NAME>` | `profile show default` | Read-only. URL fields (`rpc_url`, `secondary_rpc_url`, `oracle_provider_url`) show scheme, host, and port only. Resolved config (including effective `protections`); keyring refs appear as opaque `{service, account}`, secrets never read. Exits `1` with `validation.profile_not_found` when the profile does not exist. A mainnet file without `rpc_url` exits with `validation.mainnet_rpc_url_required`. An invalid provider attestation exits with `validation.provider_attestation_invalid`; correct the named field in the profile file. An endpoint URL that breaks the endpoint rule, an unsupported schema version, or another unreadable file exits with `validation.config_invalid`. Also reports `halted`, `halted_at`, and `halt_reason`; an unreadable halt marker shows `halted: true` and `halt_marker_error`. |
 | `migrate <NAME>` | `profile migrate default` | State-changing (atomic temp+rename). No-op if already schema version 2 or 3 (`status:"no_op"`); else `status:"migrated"` with `from_version`/`to_version`/`path`. A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged. A missing profile file: `validation.profile_not_found`. A v1 mainnet file without `rpc_url`: `validation.mainnet_rpc_url_required`, because mainnet has no default endpoint; add `rpc_url` to the v1 file and run the command again. An endpoint URL that breaks the endpoint rule, or a file that cannot be read: `validation.config_invalid`. |
@@ -893,8 +893,16 @@ Authorized Noop supplies no runtime proofs and grants no mainnet write authority
 Ownerless profiles keep their engine behavior; unreadable owner state refuses.
 
 `profile init` writes a new profile TOML with per-profile keyring references.
-The signer and nonce accounts start as `"default"` placeholders. It reports
-enrollment next steps, mints no key material, and emits no audit row.
+It then creates the audit, nonce, and attestation keys, each with its audit row,
+and keeps a key that exists. A key that exists and cannot be used refuses.
+`next_steps` names what is left.
+
+`--secret-env <VAR>` names the variable that holds the signer's `S...` secret
+key. Without the flag, a terminal asks for it without echo; an empty answer
+leaves the signer to `profile enroll-signer`. Without a terminal nothing is
+asked. The operator supplies this secret, never the agent. After an enrollment
+`data` carries `signer_address`. Without one, `mcp_signer_default.account`
+stays the placeholder `"default"`.
 
 `--profile <NAME>` resolves through `STELLAR_AGENT_PROFILE`, then `default`.
 `--network <testnet|mainnet>` defaults to `testnet`. `--protections <standard|mainnet-equivalent>` sets the protection level: on
@@ -914,10 +922,8 @@ the effective `protections` level.
 On V1, the MCP server starts once the owner key is enrolled and the
 owner-signed policy loads. The rest of the
 [V1 setup](profiles-and-keys.md#opt-in-to-v1) gates approvals and signing.
-A testnet `noop` profile supports server startup and read access immediately.
-Mint the audit key with `profile rotate-audit-key` before
-`profile enroll-signer` so enrollment writes its audit row. Then run
-`profile rotate-nonce-key` before MCP payment simulation.
+A testnet `noop` profile supports server startup, read access, and payment
+simulation immediately, and signs once its signer is enrolled.
 
 On a protected V1 profile, `init` also writes the unsigned
 `version = 2` policy body of a spending preset to `policies/<NAME>.toml`:
@@ -941,7 +947,7 @@ recipients in one empty list.
 
 Before any write, `init` writes the preview to stderr: the draft
 `spending_summary` and the funding `plan`. The policy file follows, then the
-profile. The envelope's `data` adds both. An existing policy file of equal
+profile, the keys, and the signer. The envelope's `data` adds both. An existing policy file of equal
 bytes is kept, so a rerun continues; other content refuses with
 `profile.policy_already_exists`. The protected V1 policy-review step starts with
 ``Review the generated policy file `policies/<NAME>.toml` ``.
@@ -951,16 +957,26 @@ exit `1` and `validation.usage_error`. Later refusals also exit `1`. In order,
 these are an unsafe profile name (`validation.config_invalid`), `--network
 mainnet` with `--protections standard` (`validation.config_invalid`), a missing
 mainnet endpoint (`validation.mainnet_rpc_url_required`), and an existing
-profile (`validation.profile_already_exists`). An endpoint that breaks the URL
-rule then refuses with `validation.config_invalid`. The rule requires `http`
+profile file that differs from the one this run would write, or a place of the
+file that cannot be read (`validation.profile_already_exists`). An equal file
+is kept, so the same command finishes an interrupted setup. An endpoint that
+breaks the URL rule then refuses with `validation.config_invalid`. The rule requires `http`
 or `https`, and on protected profiles `https` with no username or password. Then come
-a preset flag outside protected V1 (`validation.usage_error`), a refused preset
-input (`profile.preset_invalid`, `profile.preset_input_required`), an
+a preset flag outside protected V1 (`validation.usage_error`), the variable of
+`--secret-env` (`validation.secret_env_not_set`,
+`validation.secret_env_invalid`), a refused preset
+input (`profile.preset_invalid`, `profile.preset_input_required`), the signer
+prompt (`profile.signer_prompt_unreadable`, `profile.signer_secret_invalid`), an
 unwritable preview (`profile.spending_preview_unwritable`), and the policy
 file (`profile.policy_already_exists`, `profile.preset_write_failed`). These
 write nothing, except that a policy file is kept when the profile write fails.
 Refusals after the preview carry it at `error.details.preview`. A failed
-profile write exits `1` with an internal error.
+profile write exits `1` with an internal error. The refusals of the key writes
+and of the enrollment follow, under the codes of the rotate commands and
+`enroll-signer`. An existing nonce or attestation key that cannot be used refuses
+with a `nonce.*` or `approval.*` code. Each message says what exists and what to
+run next, unless the refusal names its own remedy or the same command would meet
+it again.
 
 `enroll-signer` reads the signer seed once from the shell environment into a
 zeroizing snapshot, derives its public address and persists that same snapshot. `enroll-owner-key`, `sign-policy`, and `bind-signer` read the owner seed from that environment. The operator supplies each seed as [Pass a secret seed](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#pass-a-secret-seed) shows, only for those commands, and unsets it afterward. `policy add-counterparty` prompts for the owner seed on the terminal without echo. It does not read the owner seed from an environment variable. Of the policy owner key, the MCP server holds only the enrolled public key. It reads no seed from its environment.
@@ -1395,7 +1411,7 @@ Missing pin uses `enroll_signer.repair_unpinned`; conflicts use
 
 After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
 
-`profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state, and exit `1` means the profile is still halted. Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`.
+`profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state. Exit code `1` means that the resume was refused, which leaves an existing marker in place, or that its output could not be written. In the second case stderr holds `writing the command output failed`, which does not say whether the marker was removed; `profile show` reports `halted`. Running `profile resume` again is safe: it removes a marker that is still there, and without one it only records another row. Resuming a profile that is not halted reports `halted: false` and `was_halted: false`, and exits `0` when the output is written.
 
 ```text
 profile "default" is halted since 2026-10-31T12:00:00Z: agent sent unexpected payments; run "stellar-agent profile resume --profile default" to lift it
@@ -1412,7 +1428,7 @@ The policy-file owner key is not rotated here: it is an ed25519 key enrolled wit
 | Subcommand | Keyring entry | Effect |
 |---|---|---|
 | `rotate-attestation-key` | approval-spine attestation HMAC (`attestation_key_id`) | Attestations minted under the old key fail verification; re-run the simulate-and-approve round trip for them. Unattested pending requests can still be approved under the new key. `key_kind:"hmac_32_bytes"`. |
-| `rotate-audit-key` | audit-log chain-root HMAC (`audit_log_hash_chain_key_id`) | Before any key write, checks the log's entry tags under the old key and refuses with that check's code (`audit.entry_tag_invalid` among them). Once entry tags are in force it appends `audit_entry_tags_rekeyed` (cause `rotation`) under the new key before its `keyring_key_written` row; an interrupted rotation is repaired at the next keyed open. Re-signs every existing per-file chain-root sidecar with the new key, so `audit verify <LOG_PATH> --profile <NAME>` stays green and the old key stops verifying. Before the key write, it fences the drained outbox. A queue that holds a row refuses with `internal.unexpected_state` (`audit.outbox_unusable`), and unusable consent evidence refuses with `audit.outbox_evidence_unusable`. A failed re-sign reports `internal.unexpected_state` (`audit.resign_incomplete`); rerun the command. Adds `key_kind:"hmac_32_bytes"` and `sidecars_resigned`. Takes the audit writer's exclusive lock, so it refuses while an MCP server holds the writer. A changed audit binding refuses with `audit.log_binding_changed` before the writer opens. A keyring refusal on the log's tip anchor or its companion entries, such as the carrier record, before the key write reports the keyring's `auth.*` code (`auth.keyring_platform_error`, `auth.keyring_interactive_session_required`) and leaves the key unchanged; this includes the write of an owed anchor. An owed anchor that cannot be written for another reason refuses with `audit.chain_key_unavailable` (`audit.tip_anchor_unavailable`). Both refusals of an owed anchor write say that the audit key was not rotated and name the command to rerun. |
+| `rotate-audit-key` | audit-log chain-root HMAC (`audit_log_hash_chain_key_id`) | Before any key write, checks the log's entry tags under the old key and refuses with that check's code (`audit.entry_tag_invalid` among them). Once entry tags are in force it appends `audit_entry_tags_rekeyed` (cause `rotation`) under the new key before its `keyring_key_written` row; an interrupted rotation is repaired at the next keyed open. Re-signs every existing per-file chain-root sidecar with the new key, so `audit verify <LOG_PATH> --profile <NAME>` stays green and the old key stops verifying. Before the key write, it fences the drained outbox. A queue that holds a row refuses with `internal.unexpected_state` (`audit.outbox_unusable`), and unusable consent evidence refuses with `audit.outbox_evidence_unusable`. A failed read back of the new key and a failed re-sign report `internal.unexpected_state` (`audit.resign_incomplete`); rerun the command. Adds `key_kind:"hmac_32_bytes"` and `sidecars_resigned`. Takes the audit writer's exclusive lock, so it refuses while an MCP server holds the writer. A changed audit binding refuses with `audit.log_binding_changed` before the writer opens. A keyring refusal on the log's tip anchor or its companion entries, such as the carrier record, before the key write reports the keyring's `auth.*` code (`auth.keyring_platform_error`, `auth.keyring_interactive_session_required`) and leaves the key unchanged; this includes the write of an owed anchor. An owed anchor that cannot be written for another reason refuses with `audit.chain_key_unavailable` (`audit.tip_anchor_unavailable`). Both refusals of an owed anchor write say that the audit key was not rotated and name the command to rerun. |
 | `rotate-nonce-key` | HMAC nonce key (`mcp_nonce_key_alias`) | Invalidates outstanding nonces. Returns only `profile` + `rotated`. |
 | `rotate-counterparty-key` | `stellar.toml` cache-integrity HMAC (`counterparty_cache_key_id`) | Invalidates cached bindings. `counterparty refresh <domain>` rewrites one binding, and `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. Adds `key_kind:"hmac_32_bytes"` and `cache_invalidated:true`. |
 | `rotate-policy-state-key` | policy-window-state HMAC (`policy_window_state_key_id`) | Re-signs the persisted window-state store under the new key, so accumulated `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. Rotation refuses if the store does not verify under the current key. Integrity failures and missing authenticated network provenance have no recovery verb; create a profile under a new name. Before rotation, file I/O failures refuse without changing state; retry after access is restored. Adds `key_kind:"hmac_32_bytes"`. |
@@ -1872,7 +1888,7 @@ Read-only. Walks the log at `<LOG_PATH>`, following rotation manifests, and veri
 |---|---|
 | `<LOG_PATH>` (positional, required) | Path to the audit log file. Default location by OS: Linux `${XDG_DATA_HOME:-$HOME/.local/share}/stellar-agent/audit/<profile>.jsonl`; macOS `~/Library/Application Support/Soneso.stellar-agent/audit/<profile>.jsonl`; Windows `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` |
 | `--profile <NAME>` | Profile whose chain-root HMAC key verifies sidecars |
-| `--output <FORMAT>` | `json` is the default and only stable format |
+| `--output <FORMAT>` | `json` (default), or `table` for one `name: value` line per field |
 
 The tip anchor is checked only when `--profile` is supplied and `<LOG_PATH>` is the log that profile configures, since the anchor names a path. Every other case reports `anchor.status` as `"not_checked"` with the reason and still verifies the chain in full. The check proves the anchored entry is still at the anchored offset, so a longer internally consistent log that does not contain it refuses rather than passing on length alone. `"verified"` means the anchored entry is intact and the file ends at or past it; entries past the anchor are authenticated only when `entry_tags_verified` is `true`.
 

@@ -190,9 +190,9 @@ pub fn acquire_keyed(
 /// - [`ValidationError::AuditChainKeyUnavailable`], code
 ///   `audit.chain_key_unavailable`, when the profile's audit chain-root HMAC
 ///   key cannot be loaded from the platform keyring, or when the key or its
-///   coordinate is refused as the owner key. A `profile init`-minted profile
-///   has no audit chain-root key until
-///   `stellar-agent profile rotate-audit-key <profile>` mints one.
+///   coordinate is refused as the owner key. `profile init` creates the key;
+///   `stellar-agent profile rotate-audit-key <profile>` creates it for a
+///   profile that has none.
 /// - [`ValidationError::AuditLogUnusable`], code `audit.chain_key_unavailable`,
 ///   when the key loaded but the log cannot be used. The message names the
 ///   condition by its `audit.*` sub-code, for example `audit.writer_locked`,

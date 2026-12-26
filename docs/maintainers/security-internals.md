@@ -1172,6 +1172,8 @@ Each profile command that writes long-lived key material to the keyring records 
 
 | Command | `key_purpose` | Public address |
 | --- | --- | --- |
+| `profile init`, per key it creates | `audit_hash_chain_hmac`, `nonce_hmac`, `attestation_hmac` | none |
+| `profile init`, with a signer | `mcp_signer_seed` | redacted derived address |
 | `profile enroll-signer` | `mcp_signer_seed` | redacted derived address |
 | `profile enroll-owner-key` | `owner_public_key` | redacted owner address |
 | `profile enroll-rpc-credential` | `rpc_credential` | none |

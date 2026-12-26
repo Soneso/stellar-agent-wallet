@@ -42,7 +42,8 @@
 //! row that records the attempt.
 //!
 //! A resume of a profile that is not halted removes nothing, so its row is
-//! written when the log is available and the command exits `0` either way.
+//! written when the log is available, and a row that cannot be written is no
+//! refusal.
 //!
 //! While an MCP server holds the profile's audit log, both rows are queued in
 //! the audit outbox, and the server appends them at its next audit write. The
@@ -68,15 +69,21 @@
 //!
 //! `profile resume` reports `halted: false`, no `halted_at` or `reason`, and
 //! `was_halted`. `--output table` prints the same fields as `key  value`
-//! lines.
+//! lines, and an error as the shared error line.
 //!
 //! # Errors
 //!
 //! Exit code `1` when the profile cannot be loaded (no marker is written and
 //! the reason is not examined), the reason is invalid, the marker cannot be
 //! written, or a resume of a halted profile cannot read the marker, record its
-//! row, or remove the marker. A resume that exits `1` leaves the marker in
-//! place.
+//! row, or remove the marker. A resume that refuses leaves an existing marker
+//! in place.
+//!
+//! Output that cannot be written also exits `1`, and stderr then holds
+//! `writing the command output failed`. The line does not say whether the
+//! command refused or took effect; `profile show` reports the state. Running
+//! `profile resume` again is safe: it removes a marker that is still there,
+//! and without one it only records another row.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -95,34 +102,26 @@ use uuid::Uuid;
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::{print_table_error, render_json, sanitize_for_table};
+use crate::common::render::{print_error, print_success, sanitize_for_table};
 
 /// Arguments for `stellar-agent profile halt`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct HaltArgs {
-    /// Profile to halt, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile to halt, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Why the profile is halted, recorded in the marker and the audit row.
-    ///
-    /// At most 128 characters, no control characters. Every refusal while
-    /// the profile is halted repeats it. Examined after the profile loads.
+    /// Why you halt it, at most 128 characters. Every refusal repeats it.
     #[arg(long)]
     reason: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -138,19 +137,13 @@ impl HaltArgs {
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResumeArgs {
-    /// Profile to resume, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile to resume, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -236,7 +229,8 @@ impl From<&HaltState> for HaltStateView {
 
 /// Runs `stellar-agent profile halt`.
 ///
-/// Returns `0` once the marker is written, `1` otherwise.
+/// Returns `0` once the marker is written and the result is printed, `1`
+/// otherwise. A result that cannot be printed leaves the halt in effect.
 ///
 /// # Panics
 ///
@@ -300,24 +294,26 @@ pub(super) fn run_halt(args: &HaltArgs) -> i32 {
     };
 
     print_success(
-        &Envelope::ok(HaltCommandData {
+        &mut std::io::stdout(),
+        HaltCommandData {
             profile: name.to_owned(),
             halted: true,
             halted_at: Some(marker.halted_at),
             reason: marker.reason,
             was_halted: None,
             audit_row,
-        }),
+        },
         format,
-    );
-    0
+        |data| Ok(render_table(data)),
+    )
 }
 
 /// Runs `stellar-agent profile resume`.
 ///
-/// Returns `0` when the profile is not halted afterwards. Returns `1` when the
-/// command refuses; a marker that existed then stays in place, so the profile
-/// stays halted.
+/// Returns `0` when the profile is not halted afterwards and the result is
+/// printed. Returns `1` when the command refuses; a marker that existed then
+/// stays in place, so the profile stays halted. Returns `1` too when the
+/// result of a completed resume cannot be printed.
 ///
 /// # Panics
 ///
@@ -367,8 +363,7 @@ pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
                 AuditRowOutcome::NotWritten
             }
         };
-        print_resumed(name, false, audit_row, format);
-        return 0;
+        return print_resumed(name, false, audit_row, format);
     }
 
     // Halted: the row is committed while the marker still stops every agent
@@ -396,8 +391,7 @@ pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
         return 1;
     }
     tracing::warn!(profile = %name, "profile resumed; agent actions are no longer refused");
-    print_resumed(name, true, audit_row, format);
-    0
+    print_resumed(name, true, audit_row, format)
 }
 
 /// The refusal for a marker that cannot be removed after the resume row is
@@ -419,20 +413,28 @@ fn marker_removal_error(name: &str, error: &HaltError) -> WalletError {
     }
 }
 
-/// Prints the success envelope of `profile resume`.
-fn print_resumed(name: &str, was_halted: bool, audit_row: AuditRowOutcome, format: OutputFormat) {
+/// Prints the result of `profile resume` and returns the exit code.
+fn print_resumed(
+    name: &str,
+    was_halted: bool,
+    audit_row: AuditRowOutcome,
+    format: OutputFormat,
+) -> i32 {
     print_success(
-        &Envelope::ok(HaltCommandData {
+        &mut std::io::stdout(),
+        HaltCommandData {
             profile: name.to_owned(),
             halted: false,
             halted_at: None,
             reason: None,
             was_halted: Some(was_halted),
             audit_row,
-        }),
+        },
         format,
-    );
+        |data| Ok(render_table(data)),
+    )
 }
+
 /// Acquires the profile's operator-row sink: the keyed writer of this
 /// process, or the outbox of the draining writer that holds the log.
 fn operator_row_sink(profile: &Profile, name: &str) -> Result<OperatorRowSink, WalletError> {
@@ -493,31 +495,6 @@ fn marker_io_error(error: &HaltError) -> WalletError {
             source_kind: IoSource::HaltMarker,
             message: other.to_string().into(),
         },
-    }
-}
-
-fn print_success(envelope: &Envelope<HaltCommandData>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            if let Some(data) = &envelope.data {
-                #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-                {
-                    println!("{}", render_table(data));
-                }
-            }
-        }
-        _ => render_json(envelope),
-    }
-}
-
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            if let Some(err) = &envelope.error {
-                print_table_error(&err.code, ": ", &sanitize_for_table(&err.message));
-            }
-        }
-        _ => render_json(envelope),
     }
 }
 

@@ -215,33 +215,35 @@ pub(crate) struct AuditArgs {
 /// Subcommands of `stellar-agent audit`.
 #[derive(Debug, Subcommand)]
 enum AuditSubcommand {
-    /// Verify the integrity of a hash-chained audit log file.
+    /// Check that nobody changed an audit log.
     ///
-    /// Walks the log at `<log-path>` and verifies that every entry's
-    /// `previous_entry_hash` matches the SHA-256 of the prior entry's
-    /// canonical body.  Follows rotation manifests (cross-file chain bridges)
-    /// automatically.
-    ///
-    /// Exits 0 on success; exits 1 on any integrity violation or I/O error.
+    /// Without `--profile` only the chain of entries is checked, which a person who rewrote the
+    /// whole file can pass. With `--profile` the wallet also checks its own signatures and, for the
+    /// profile's own log, the last recorded entry. Older files of the same log are included.
     Verify(verify::VerifyArgs),
 
-    /// Move the audit log's keyring-held tip anchor to the log's current tip.
+    /// Accept an audit log that no longer matches what the wallet remembers.
     ///
-    /// The way out of an `audit.tip_anchor_mismatch` refusal, which fires when
-    /// the active log no longer contains the anchored chain tip, and of an
-    /// `audit.log_binding_changed` refusal, which fires when the profile names
-    /// a log path or audit key other than its recorded binding. A rollback
-    /// needs `--acknowledge-rollback` and a binding change needs
-    /// `--acknowledge-binding-change`; a binding change over a disagreeing
-    /// anchor needs both. The verb cannot tell a restored backup or an edited
-    /// profile from tampering.
+    /// The wallet remembers the last entry, the path and the key of the log, and refuses to
+    /// write when they do not match. That happens after a restored backup or an edited profile,
+    /// but also after tampering, and the wallet cannot tell which. Find the cause first, and
+    /// stop the MCP server.
     ///
-    /// Exits 0 on success; exits 1 without a required acknowledgement and on
-    /// any failure.
+    /// Confirm what you accept: `--acknowledge-rollback`, `--acknowledge-binding-change`,
+    /// `--acknowledge-unauthenticated-tail`, or several of them. When one is missing, the command
+    /// says so, changes nothing and exits with code 1.
     Reanchor(reanchor::ReanchorArgs),
-    /// Acknowledge lost queued rows after removing decided inbox approvals and toolset grants.
+    /// Accept that waiting audit entries were lost.
+    ///
+    /// The wallet no longer knows what those entries approved. So this removes every decided
+    /// approval that has not expired and every permission given to a toolset; approve again what
+    /// you still need. It refuses when nothing was lost.
     AcknowledgeOutboxLoss(acknowledge_outbox_loss::AcknowledgeOutboxLossArgs),
-    /// Record the carrier identities with every wallet process stopped.
+    /// Record which lock files belong to the audit log.
+    ///
+    /// Run it when the wallet reports that these files are not recorded or were replaced. Stop
+    /// every wallet process of the profile first, the MCP server too. After an interruption,
+    /// run the command again.
     BindCarriers(bind_carriers::BindCarriersArgs),
 }
 

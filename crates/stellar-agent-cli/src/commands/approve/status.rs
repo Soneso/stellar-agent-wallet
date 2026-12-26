@@ -11,6 +11,7 @@ use stellar_agent_network::policy_state::{
     approvals::status::{ApprovalStatusSnapshot, status_read_error},
 };
 
+use crate::common::help;
 use crate::common::{
     profile_access::{load_profile_reconciled, profile_access_envelope},
     render::render_json,
@@ -20,11 +21,9 @@ use crate::common::{
 /// Arguments for `approve status`.
 #[derive(Debug, Args)]
 pub(super) struct StatusArgs {
-    /// The public approval nonce returned during preparation.
-    #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true)]
+    #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
     pub(super) approval_id: String,
-    /// The profile that owns the approval.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 }
 

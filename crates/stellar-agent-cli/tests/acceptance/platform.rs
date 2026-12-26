@@ -1083,6 +1083,16 @@ pub(crate) fn load_configured(
     Ok(profile)
 }
 
+/// The environment that gives an offline CLI child a working keyring: the
+/// encrypted file store in its own home, under a fixed test key.
+const OFFLINE_CHILD_STORE: [(&str, &str); 2] = [
+    ("STELLAR_AGENT_KEYRING_BACKEND", "headless-env"),
+    (
+        "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ),
+];
+
 pub(crate) struct OwnedEntries {
     entries: Vec<KeyringEntryRef>,
     clean: bool,
@@ -1110,6 +1120,37 @@ impl OwnedEntries {
         }
         self.entries.push(coordinate);
         Ok(())
+    }
+    /// Registers every entry the setup of `profile` writes, while none of them exists.
+    pub(crate) fn register_profile(
+        &mut self,
+        profile: &Profile,
+        name: &str,
+        signer_public: &str,
+    ) -> Result<(), Refusal> {
+        coordinates(profile, name, signer_public)
+            .into_iter()
+            .try_for_each(|coordinate| self.register(coordinate))
+    }
+    /// Registers the entries of the standard testnet profile `name` before `profile init`,
+    /// which writes keys to some of them. A profile that names another entry afterwards
+    /// fails [`Self::register_profile`] when that entry holds a value.
+    pub(crate) fn register_before_init(
+        &mut self,
+        name: &str,
+        signer_public: &str,
+    ) -> Result<(), Refusal> {
+        let signer = KeyringEntryRef::default_signer(name);
+        let nonce = KeyringEntryRef::default_nonce(name);
+        let profile = Profile::builder_testnet_named(
+            name,
+            &signer.service,
+            &signer.account,
+            &nonce.service,
+            &nonce.account,
+        )
+        .build();
+        self.register_profile(&profile, name, signer_public)
     }
     pub(crate) fn cleanup(&mut self) -> Result<(), Refusal> {
         // Explicit cleanup owns this attempt; Drop must never retry after a failure.
@@ -1387,6 +1428,52 @@ impl Drop for ChildOwner {
             let _ = stop_child(&mut self.0);
         }
     }
+}
+
+/// Runs a configuration stage of an offline attempt through the real CLI.
+///
+/// The child keeps its keys in its own encrypted store, and the offline parent
+/// reads a mock store. The audit log that `profile init` starts is therefore
+/// removed: the parent has no key for it.
+pub(crate) fn execute_offline_stage(
+    context: &ChildContext<'_>,
+    stage: &'static str,
+    args: &[String],
+    input: Option<&str>,
+) -> Result<(), Refusal> {
+    let mut command =
+        stellar_agent_test_support::cli_child::cli_command(context.binary, context.home)
+            .map_err(|_| refused(stage, "child_refused"))?;
+    command.args(args).envs(OFFLINE_CHILD_STORE);
+    execute_owned(
+        &mut command,
+        stage,
+        || false,
+        std::time::Duration::from_secs(30),
+        input,
+    )?;
+    if args.get(1).is_some_and(|verb| verb == "init") {
+        let name = args
+            .iter()
+            .skip_while(|arg| *arg != "--profile")
+            .nth(1)
+            .ok_or_else(|| refused(stage, "profile_unnamed"))?;
+        remove_child_audit_log(context.home, name)
+            .map_err(|_| refused(stage, "child_log_retained"))?;
+    }
+    Ok(())
+}
+
+/// Removes the audit log of `name` and its companion files from `home`.
+fn remove_child_audit_log(home: &Path, name: &str) -> std::io::Result<()> {
+    let log_name = format!("{name}.jsonl");
+    for entry in std::fs::read_dir(home.join("audit"))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().contains(&log_name) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Captures untrusted child output without publishing it, and always stops the child.
@@ -1712,6 +1799,7 @@ pub(crate) async fn run(
             adapter.invoke(&context, stage, &args, seed, input)
         };
         call("child_build", vec!["--version".into()], None, None)?;
+        owned.register_before_init(&name, &secrets.signer_public)?;
         call("init", inputs.init_args(&name), None, None)?;
         let fragment = inputs.oracle_fragment();
         call(
@@ -1725,9 +1813,7 @@ pub(crate) async fn run(
         let dir = loader::default_profile_dir().map_err(|_| refused("profile", "directory"))?;
         let path = dir.join(format!("{name}.toml"));
         let profile = merge_and_load(&path, &name, &inputs)?;
-        for coordinate in coordinates(&profile, &name, &secrets.signer_public) {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&profile, &name, &secrets.signer_public)?;
         let policy_path = loader::default_policy_dir()
             .map_err(|_| refused("policy", "directory"))?
             .join(format!("{name}.toml"));

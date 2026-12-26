@@ -76,6 +76,7 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::timefmt;
 use stellar_agent_loopback_http::brand::PageIdentity;
 
+use crate::common::help;
 use crate::common::private_open;
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::{escape_for_terminal, render_json};
@@ -109,19 +110,21 @@ pub(super) struct OperatorArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum OperatorSubcommand {
-    /// Enroll an operator-approval passkey credential.
+    /// Store a passkey for the remote approval page.
     ///
-    /// Validates and writes the credential to the profile's dedicated
-    /// operator-approval credential store. Does NOT authorize the credential
-    /// by itself — add its id to the profile's
-    /// `[remote_approval] allowed_credentials` list separately.
+    /// `--interactive` creates the passkey in the browser on this computer; it then works only
+    /// for the address `localhost`, for example through an SSH tunnel. For a page under a
+    /// domain, create the passkey on that page and import it here with `--credential-id`,
+    /// `--public-key`, `--rp-id` and `--label`.
+    ///
+    /// On a standard testnet profile, the passkey can approve only after you add its id to
+    /// `allowed_credentials` in the `[remote_approval]` section of the profile.
     Enroll(EnrollArgs),
-    /// Remove an enrolled operator-approval credential.
+    /// Delete a passkey of the remote approval page.
     ///
-    /// Deletes the credential's enrollment record and prints whether one was
-    /// removed; removing an absent credential succeeds with `false`. Does
-    /// not edit the profile: remove the id from
-    /// `[remote_approval] allowed_credentials` first, then the enrollment.
+    /// First remove its id from `allowed_credentials` in the `[remote_approval]` section of the
+    /// profile; this command does not do that. Deleting an unknown id succeeds and reports
+    /// `false`.
     Remove(RemoveArgs),
 }
 
@@ -129,11 +132,10 @@ enum OperatorSubcommand {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 struct RemoveArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
 
-    /// Base64url WebAuthn credential id of the enrollment to remove.
+    /// Id of the passkey, in base64url.
     #[arg(
         long = "credential-id",
         value_name = "B64URL",
@@ -158,29 +160,19 @@ struct RemoveArgs {
         .multiple(false)
 ))]
 struct EnrollArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
 
-    /// Start the interactive loopback enrollment ceremony: a one-shot local
-    /// server serves a registration page, your authenticator creates the
-    /// credential over the server's challenge, and the page shows a
-    /// confirmation code. The credential is persisted only after you type
-    /// that code here, before the timeout. Needs a terminal. Produces a
-    /// credential bound to `rp_id: "localhost"` — correct for a local or
-    /// SSH-tunnelled remote-approval listener. Mutually exclusive with the
-    /// argument-import flags below.
+    /// Create a passkey in the browser, then type the code that the page shows. Needs a
+    /// terminal.
     #[arg(long = "interactive")]
     interactive: bool,
 
-    /// Do not open the enrollment URL in a browser; only print it.
-    /// Interactive mode only — ignored (harmlessly) in argument-import mode,
-    /// which never opens a browser.
+    /// Print the address instead of opening the browser; only with `--interactive`.
     #[arg(long = "no-open")]
     no_open: bool,
 
-    /// Interactive-ceremony timeout in seconds, covering both the browser
-    /// registration and the terminal confirmation. Interactive mode only.
+    /// Seconds to finish the steps in the browser and the terminal; only with `--interactive`.
     #[arg(
         long = "timeout-seconds",
         value_name = "SECS",
@@ -188,14 +180,7 @@ struct EnrollArgs {
     )]
     timeout_seconds: u64,
 
-    /// Base64url WebAuthn credential id (16-64 raw bytes), from the
-    /// registration ceremony's `PublicKeyCredential.id`.
-    ///
-    /// Import mode: use this to enroll a credential created on the
-    /// operator's own device via the remote listener's `/enroll` page
-    /// (domain-bound, for a remote-domain listener) — for a local or
-    /// SSH-tunnelled listener, use `--interactive` instead. Requires
-    /// `--public-key`, `--rp-id`, and `--label` together.
+    /// Id of the passkey to import, in base64url, as the enrollment page shows it.
     #[arg(
         long = "credential-id",
         value_name = "B64URL",
@@ -204,9 +189,7 @@ struct EnrollArgs {
     )]
     credential_id_b64url: Option<String>,
 
-    /// Base64url-encoded 65-byte uncompressed SEC1 P-256 public key
-    /// (`0x04 || X || Y`) extracted from the registration ceremony's
-    /// attestation. Import mode only.
+    /// Public key of the passkey to import, in base64url, as the enrollment page shows it.
     #[arg(
         long = "public-key",
         value_name = "B64URL",
@@ -214,8 +197,7 @@ struct EnrollArgs {
     )]
     public_key_sec1_b64: Option<String>,
 
-    /// WebAuthn Relying Party ID this credential was registered against.
-    /// Import mode only.
+    /// Domain that the imported passkey was created for.
     #[arg(
         long = "rp-id",
         value_name = "HOSTNAME",
@@ -223,20 +205,13 @@ struct EnrollArgs {
     )]
     rp_id: Option<String>,
 
-    /// Operator-chosen human-readable label (e.g. `"laptop"`, `"phone"`).
-    ///
-    /// Import mode: required, alongside `--credential-id`. Interactive
-    /// mode: optional pre-fill for the enrollment page's label field — if
-    /// omitted, type it into the page.
+    /// Name for the passkey, for example `phone`. Required for an import.
     #[arg(long = "label", value_name = "LABEL")]
     label: Option<String>,
 
-    /// Best-effort WebAuthn signature counter to seed at enrollment, read
-    /// from the registration ceremony (the remote `/enroll` page displays
-    /// it). Import mode only; interactive mode reads it from the verified
-    /// authenticator data. Advisory only: it seeds the
-    /// clone-detection baseline and never affects authorization; see
-    /// `OperatorApprovalCredential::sign_count`.
+    // Seeds the clone-detection baseline and never affects authorization; see
+    // `OperatorApprovalCredential::sign_count`.
+    /// Use counter that the enrollment page shows; only for an import, and optional.
     #[arg(
         long = "sign-count",
         value_name = "U32",

@@ -19,23 +19,19 @@ use stellar_agent_network::NetworkContext;
 use stellar_agent_network::fetch_account;
 use stellar_agent_pool::PoolError;
 
-use super::{pool_err_to_wallet_err, print_error, print_success};
+use super::{pool_err_to_wallet_err, print_error};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::escape_for_terminal;
+use crate::common::render::{escape_for_terminal, print_success};
 use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool list`.
 #[derive(Debug, Args)]
 pub(super) struct PoolListArgs {
-    /// Profile name.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(super) output: OutputFormat,
 }
 
@@ -46,7 +42,7 @@ struct PoolChannelEntry {
     index: u32,
     /// `G...` Stellar strkey (public; no secret).
     public_key: String,
-    /// Current on-chain sequence number, or `null` if the RPC fetch failed.
+    /// Current on-chain sequence number; absent when the RPC fetch failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     sequence_number: Option<i64>,
 }
@@ -58,11 +54,12 @@ struct PoolListResult {
     pool_size: usize,
     /// Per-channel entries with live sequence numbers fetched from the network.
     channels: Vec<PoolChannelEntry>,
-    /// Interpretation note describing the stateless CLI snapshot.
+    /// Says when the sequence numbers were read.
     note: &'static str,
 }
 
-fn render_table(result: &PoolListResult) -> String {
+/// Renders a header and one line per channel, then the pool size and the note.
+fn render_table(result: &PoolListResult) -> std::io::Result<String> {
     let mut lines = Vec::new();
     if result.channels.is_empty() {
         lines.push("The pool has no channels.".to_owned());
@@ -84,7 +81,7 @@ fn render_table(result: &PoolListResult) -> String {
     }
     lines.push(format!("pool_size: {}", result.pool_size));
     lines.push(format!("note: {}", escape_for_terminal(result.note)));
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// Runs `stellar-agent pool list`.
@@ -148,9 +145,7 @@ pub(super) async fn run_to(args: &PoolListArgs, out: &mut (dyn Write + Send)) ->
     let result = PoolListResult {
         pool_size: pool_cfg.pool_size,
         channels,
-        note: "sequence numbers are live on-chain; in_flight status reflects persisted \
-               config of a stateless CLI process (live utilisation arrives with the \
-               concurrent-submission allocator)",
+        note: "sequence numbers were read from the network just now",
     };
 
     print_success(out, result, args.output, render_table)

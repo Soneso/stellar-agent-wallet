@@ -1,11 +1,9 @@
 //! `stellar-agent pool status` subcommand.
 //!
-//! Displays pool utilisation: pool_size, free, and in_flight counts.  The
-//! free / in_flight split reflects the in-memory runtime state; since the CLI
-//! is a single-process, single-invocation tool (no persistent in-memory pool
-//! across calls), free = pool_size and in_flight = 0 for all channels not
-//! currently inside an active submission.  The primary utility is verifying
-//! the pool is initialised and how many channels exist.
+//! Shows whether the pool is initialized and how many channels it has, from
+//! the persisted profile. The command holds no live allocator, so `free`
+//! equals `pool_size` and `in_flight` is `0` on every call, also while another
+//! process submits.
 //!
 //! # Output
 //!
@@ -25,23 +23,19 @@ use stellar_agent_core::envelope::OutputFormat;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::PoolInitialization;
 
-use super::{print_error, print_success};
+use super::print_error;
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::escape_for_terminal;
+use crate::common::render::{escape_for_terminal, field_lines, print_success};
 use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool status`.
 #[derive(Debug, Args)]
 pub(super) struct PoolStatusArgs {
-    /// Profile name.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(super) output: OutputFormat,
 }
 
@@ -55,26 +49,13 @@ struct PoolStatusResult {
     pending: Option<serde_json::Value>,
     /// Total pool size from the persisted `PoolConfig`.
     pool_size: usize,
-    /// Number of free channels.
-    ///
-    /// Reflects the persisted config of a stateless CLI process.
-    /// In a fresh CLI invocation (no concurrent in-flight submissions),
-    /// `free == pool_size`.  Live utilisation during concurrent submission
-    /// is reported by the concurrent-submission allocator; `free` here is not
-    /// a live counter.
+    /// Always equal to `pool_size`: the command reads the persisted config, not
+    /// a live allocator.
     free: usize,
-    /// Number of in-flight channels.
-    ///
-    /// Always `0` in a fresh CLI invocation.  This field reflects the
-    /// persisted config of a stateless CLI process; do NOT interpret
-    /// `in_flight: 0` as "safe to flood"; live utilisation is tracked
-    /// by the concurrent-submission allocator.
+    /// Always `0`, for the reason `free` gives. It does not say that no other
+    /// process has a submission in flight.
     in_flight: usize,
-    /// Interpretation note.
-    ///
-    /// `free` and `in_flight` reflect the persisted channel config of a
-    /// stateless CLI process, not a live allocator.  Live utilisation
-    /// arrives with the concurrent-submission allocator.
+    /// Tells the reader that `free` and `in_flight` are not live counts.
     note: &'static str,
 }
 
@@ -104,22 +85,18 @@ fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> O
     })
 }
 
-fn render_table(result: &PoolStatusResult) -> String {
+/// Renders the fields in the order of the JSON payload, with those of
+/// `pending` as [`field_lines`].
+fn render_table(result: &PoolStatusResult) -> std::io::Result<String> {
     let mut lines = vec![format!("initialised: {}", result.initialised)];
-    let pending = result.pending.as_ref().and_then(|value| value.as_object());
-    for (key, value) in pending.into_iter().flatten() {
-        let value = match value {
-            serde_json::Value::Null => "-".to_owned(),
-            serde_json::Value::String(text) => escape_for_terminal(text),
-            other => escape_for_terminal(&other.to_string()),
-        };
-        lines.push(format!("pending.{key}: {value}"));
+    if let Some(pending) = &result.pending {
+        lines.extend(field_lines("pending", pending));
     }
     lines.push(format!("pool_size: {}", result.pool_size));
     lines.push(format!("free: {}", result.free));
     lines.push(format!("in_flight: {}", result.in_flight));
     lines.push(format!("note: {}", escape_for_terminal(result.note)));
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// Runs `stellar-agent pool status`.
@@ -171,7 +148,7 @@ pub(super) async fn run_to(args: &PoolStatusArgs, out: &mut (dyn Write + Send)) 
         initialised: initialised && pending.is_none(),
         pending,
         pool_size,
-        free: pool_size, // no in-flight channels in a fresh CLI invocation
+        free: pool_size,
         in_flight: 0,
         note: "free/in_flight reflect the persisted config of a stateless CLI process, \
                not a live allocator; live utilisation arrives with the \

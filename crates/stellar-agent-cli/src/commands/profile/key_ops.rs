@@ -1,8 +1,8 @@
-//! Shared keyring rotation helper for profile rotate-key commands.
+//! Shared keyring helpers for the profile commands that write a key.
 //!
 //! [`rotate_hmac_like_key`] generates 32 CSPRNG bytes for HMAC-keyed
-//! operations (attestation, audit-log chain root, counterparty cache,
-//! policy-window-state).  The bytes are consumed as `HMAC-SHA256(key, …)`.
+//! operations (attestation, audit-log chain root, policy-window-state).  The
+//! bytes are consumed as `HMAC-SHA256(key, …)`.
 //! The stored value is URL-safe base64 (no padding) encoded; the path
 //! delegates to [`stellar_agent_network::keyring::rotate_keyring_secret_32`],
 //! the same primitive used by `stellar-agent-nonce::rotate_nonce_key`.
@@ -13,7 +13,7 @@
 //! keyring; the zeroization discipline is inherited from the shared network
 //! helper.
 //!
-//! # Key kind naming
+//! # Caller tag
 //!
 //! `caller_tag` is used only in `tracing::debug!` messages for operator
 //! forensics; it never appears in the keyring entry itself.
@@ -195,6 +195,16 @@ impl RotationPreludeError {
     }
 }
 
+/// Refuses `coord` when it sits in the installation-key or the owner-key
+/// namespace, where a key of the wallet would replace a key of the owner.
+pub(super) fn refuse_reserved_coordinate(
+    coord: &KeyringEntryRef,
+    key_field: &'static str,
+) -> Result<(), WalletError> {
+    owner_key::refuse_installation_key_coordinate(coord, key_field)?;
+    owner_key::refuse_owner_key_coordinate(coord, key_field)
+}
+
 /// Loads and reconciles the profile, refuses reserved installation/owner
 /// coordinates for `key_field`, and initializes the platform keyring store.
 pub(in crate::commands) fn prepare_key_rotation(
@@ -206,10 +216,7 @@ pub(in crate::commands) fn prepare_key_rotation(
 ) -> Result<Profile, RotationPreludeError> {
     let profile = reconcile_loaded_profile(load_profile(&resolved.name), resolved)
         .map_err(RotationPreludeError::ProfileAccess)?;
-    let coord = entry_ref(&profile);
-    owner_key::refuse_installation_key_coordinate(coord, key_field)
-        .map_err(RotationPreludeError::Wallet)?;
-    owner_key::refuse_owner_key_coordinate(coord, key_field)
+    refuse_reserved_coordinate(entry_ref(&profile), key_field)
         .map_err(RotationPreludeError::Wallet)?;
     init_keyring().map_err(RotationPreludeError::Wallet)?;
     Ok(profile)
@@ -251,7 +258,7 @@ pub(super) fn log_hmac_rotation_failure(e: &WalletError, caller_tag: &str) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HMAC-key path (4 rotators: attestation, audit, counterparty, policy-window-state)
+// HMAC-key path (attestation, audit, policy-window-state)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Generates a fresh 32-byte HMAC key and atomically replaces the keyring

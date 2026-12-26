@@ -14,9 +14,8 @@
 //!    the vendored multicall router from a funded fresh deployer with a random
 //!    salt and no constructor arguments.
 //! 3. Provision a V1 profile in an isolated home on the headless keyring:
-//!    `profile init`, the audit, signer, nonce, owner, and attestation keys,
-//!    and a policy allowing `wallet_multicall` on `stellar:testnet`, signed by
-//!    the owner.
+//!    `profile init`, the signer and the owner key, and a policy allowing
+//!    `wallet_multicall` on `stellar:testnet`, signed by the owner.
 //! 4. `smart-account register-multicall` records the router.
 //! 5. `smart-account multicall` submits three native-SAC `symbol` calls under
 //!    rule 0, signed by the enrolled signer, which is also the transaction's

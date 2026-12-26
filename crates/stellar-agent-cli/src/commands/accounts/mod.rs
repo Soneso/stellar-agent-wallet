@@ -31,32 +31,28 @@ pub(crate) struct AccountsArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum AccountsSubcommand {
-    /// Create a new Stellar account on-chain.
+    /// Create a Stellar account and give it its first XLM.
     ///
-    /// Supports two mutually-exclusive modes:
+    /// Choose who pays. With `--sponsor`, an account of yours pays `--starting-balance` and
+    /// signs; on standard testnet this needs `--secret-env` or `--sign-with-ledger`. With
+    /// `--fund-with-friendbot`, testnet gives free XLM, and the options for signer, fee and
+    /// waiting have no effect. Name the new account by its G address, or let the wallet make a
+    /// key with `--generate`.
     ///
-    /// **Sponsored mode** (`--sponsor` + signer + `--starting-balance`): submits
-    /// a `CreateAccount` op signed by the sponsor account. With mainnet
-    /// protections it runs under the checked authorization and refuses
-    /// `--generate`.
-    ///
-    /// **Friendbot mode** (`--fund-with-friendbot`): funds the account via the
-    /// Stellar Friendbot HTTP endpoint. Standard testnet only; refused on
-    /// mainnet and protected testnet.
+    /// A protected profile needs `--business-id`, signs with the enrolled signer unless you
+    /// choose the Ledger, and refuses `--fund-with-friendbot` and `--generate`.
     Create(Box<create::CreateArgs>),
 
-    /// Deploy a new OpenZeppelin smart-account (C-account) contract instance.
+    /// Deploy a new smart account, an account with rules and several signers.
     ///
-    /// Deploys via Soroban `CreateContractV2` using the vendored OZ
-    /// `multisig-account-example` WASM. The deployer pays the deployment fee
-    /// and signs the transaction's source-account credentials.
+    /// Works on standard testnet only. The deployer pays the fees and must hold XLM already.
+    /// Choose one first signer: `--initial-signer`, `--signer-webauthn`, `--signer-ed25519` or
+    /// `--signer-external`. The last three also need `--accept-no-delegated-fallback` and a
+    /// deployed verifier contract.
     ///
-    /// Two mutually-exclusive deployer modes:
-    /// - `--deployer-secret-env <VAR>` — deployer S-strkey from environment variable.
-    /// - `--sign-with-ledger` — Ledger hardware wallet.
-    ///
-    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
-    /// On standard testnet, `--dry-run` derives the C-strkey without network access.
+    /// With the same deployer and the same salt, the address of the new account is always the
+    /// same. `--dry-run` shows it without sending anything. The deployment enters the audit log
+    /// only when `--profile` names the profile.
     DeployC(Box<deploy_c::DeployCArgs>),
 }
 

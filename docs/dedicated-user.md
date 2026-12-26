@@ -151,6 +151,7 @@ The final `--check` diagnostic does not decide wrapper eligibility.
 Owner enrollment, signer enrollment, signer binding, and policy signing prompt
 silently on the operator terminal. Only these forms receive the prompted seed
 through `STELLAR_AGENT_PROVISION_SECRET`.
+`profile init` asks for the signer's secret key at its own silent prompt.
 Provider credentials reach native `profile enroll-rpc-credential --stdin --force`
 on stdin, once per requested role. No seed or password becomes a command argument.
 
@@ -186,12 +187,14 @@ Both orders begin with `cli-launch keychain-unlock`.
 Then use `provision` for these forms, in order:
 
 1. `profile init --network mainnet --rpc-url <https URL>`.
-2. `profile rotate-audit-key` and `profile enroll-owner-key`.
-3. `profile enroll-signer` and `profile bind-signer`.
-4. `profile rotate-nonce-key` and `profile rotate-attestation-key`.
+2. `profile enroll-owner-key`.
+3. `profile enroll-signer`, only if step 1 enrolled no signer.
+4. `profile bind-signer`.
 5. `providers`, with the complete provider fragment on stdin.
 
-Step 1 runs `profile init` with `--unlisted-budget no`. It writes the policy
+Step 1 creates the audit, nonce, and attestation keys. At a terminal it asks
+for the signer's secret key; press Enter to leave the signer to step 3.
+It runs `profile init` with `--unlisted-budget no`. It writes the policy
 body of the default spending preset, `api-day`, without an unlisted budget.
 To add one later, edit the body and install it with `provision policy-install`,
 then sign it with `provision profile sign-policy`. The

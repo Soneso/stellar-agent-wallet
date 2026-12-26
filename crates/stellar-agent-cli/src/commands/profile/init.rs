@@ -1,9 +1,10 @@
-//! `stellar-agent profile init`: create and persist a new profile TOML.
+//! `stellar-agent profile init`: create a profile, the keys only the wallet
+//! uses, and, with a secret key at hand, its signer.
 //!
 //! Docs and the MCP server's first-run guidance reference this command as the
 //! way to move past the in-memory testnet fallback (see
 //! [`stellar_agent_core::profile::loader::load_default_or_testnet_fallback`]).
-//! It mints a version-2 profile (or version-3 for a protected testnet profile
+//! It builds a version-2 profile (or version-3 for a protected testnet profile
 //! created with `--protections mainnet-equivalent`) with the
 //! per-profile-derived keyring entry references
 //! [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]
@@ -16,44 +17,51 @@
 //! (`stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`), the same
 //! derivations `load_default_or_testnet_fallback`'s in-memory fallback
 //! profile uses. Both accounts are seeded with the placeholder `"default"`:
-//! the signer's eventual G-strkey identity is not known until a seed is
-//! enrolled (see "Account-as-identity" in `enroll_signer.rs`'s module
-//! documentation for how `enroll-signer` pins it). The five
-//! security-substrate references (`audit_log_hash_chain_key_id`,
-//! `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`,
-//! `policy_window_state_key_id`) are derived from the profile name by
-//! [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]. No
-//! key material is minted and no audit row is emitted; the key-writing
-//! commands (`enroll-signer`, `enroll-owner-key`, the `rotate-*` subcommands)
-//! mint their own keys and emit their own `keyring_key_written` rows.
+//! the signer's G-strkey identity is not known until a seed is enrolled (see
+//! "Account-as-identity" in `enroll_signer.rs`'s module documentation for how
+//! an enrollment pins it). The five security-substrate references
+//! (`audit_log_hash_chain_key_id`, `policy_owner_key_id`, `attestation_key_id`,
+//! `counterparty_cache_key_id`, `policy_window_state_key_id`) are derived from
+//! the profile name by [`Profile::builder_testnet_named`] /
+//! [`Profile::builder_mainnet_named`].
 //!
-//! # Audit key is required on every engine before signing
+//! # Keys
 //!
-//! Because `init` mints the `audit_log_hash_chain_key_id` keyring COORDINATE
-//! only (no key material), every value-moving signing verb refuses with
-//! `audit.chain_key_unavailable` until `stellar-agent profile rotate-audit-key
-//! <name>` mints the key. This applies to the `noop` engine exactly as it
-//! does to `v1`, since the audit pre-flight is independent of the policy
-//! engine. On both engines, `next_steps` lists `rotate-audit-key` first,
-//! then `enroll-signer`, then `rotate-nonce-key` for MCP payment simulation.
-//! Protected V1 initialization authors an actual-chain version 2 draft.
-//! Standard testnet V1 points at a
-//! version 1 policy file; protected V1 points at reviewing its generated
-//! version 2 policy file.
-//! The audit key must exist before the first key-writing command so its
-//! `keyring_key_written` audit row is written.
+//! After the profile file is written, `init` creates the audit key, the
+//! commit-nonce key and the attestation key, in this order and on every engine.
+//! No signing verb proceeds without the audit key, MCP payment simulation needs
+//! the nonce key, and an approval needs the attestation key. The audit key
+//! comes first, so the `keyring_key_written` rows of the others have a keyed
+//! log. Every row `init` writes names `profile_init`.
+//!
+//! A key that exists stays: a new audit key would need a rekey of its log, and
+//! a new nonce or attestation key would void what the old one signed. One that
+//! exists and cannot be used refuses. `init` works on the profile it built and
+//! never loads it again, so neither a changed file nor an environment variable
+//! can send a key to another coordinate.
+//!
+//! The owner key is not created here: its secret does not belong on the
+//! machine of the agent.
+//!
+//! # Signer
+//!
+//! `--secret-env <VAR>` names the variable that holds the signer's secret key.
+//! Without the flag, and with a terminal on stdin and stderr, `init` asks for
+//! it without echo; an empty answer or the end of input leaves the enrollment
+//! to `enroll-signer`. Without a terminal nothing is asked. The secret is
+//! checked before the first write and enrolled after the keys, by the
+//! enrollment of [`super::enroll_signer`]. An enrolled key is never replaced.
 //!
 //! # Engine default
 //!
 //! `--engine` defaults to `v1`; [`PolicyEngineKind::default`] is `V1`.
-//! V1 setup requires an enrolled owner key, an attestation key, and an
-//! existing policy file signed with `sign-policy`. The CLI reference's
-//! `profile init` entry links the complete setup sequence.
-//! A testnet `--engine noop` profile supports server startup and read access
-//! immediately. MCP payment simulation requires `rotate-nonce-key`. MCP signing
-//! requires `rotate-audit-key` and `enroll-signer` on both engines. The Noop
-//! engine allows standard testnet calls and restricts a protected profile to
-//! non-destructive calls.
+//! V1 setup requires an enrolled owner key and an existing policy file signed
+//! with `sign-policy`. For a standard testnet profile the operator writes a
+//! version 1 file; for a protected profile `init` generates a version 2 file to
+//! review. The CLI reference's `profile init` entry links the complete setup
+//! sequence. A standard testnet `--engine noop` profile serves reads and
+//! payment simulation at once, and signs once its signer is enrolled. The Noop
+//! engine restricts a protected profile to non-destructive calls.
 //! `smart-account multicall` requires `v1` and refuses a Noop profile with
 //! `policy.engine_required`.
 //!
@@ -96,11 +104,11 @@
 //! Before any write, `init` writes the spending preview to stderr. It holds
 //! the summary of the body, with `authority_status = "draft"`, and the
 //! funding plan, as one JSON line or, with `--output table`, a table. The policy
-//! file follows, then the profile, then the envelope, whose `data` carries
-//! `spending_summary` and `plan`. The policy file is written without
-//! replacing a file: an existing file of equal bytes is kept, so a rerun
-//! continues, and other content refuses. Every refusal after the preview
-//! carries it at `error.details.preview`.
+//! file follows, then the profile, the keys and the signer, then the envelope,
+//! whose `data` carries `spending_summary` and `plan`. The policy file is
+//! written without replacing a file: an existing file of equal bytes is kept,
+//! so a rerun continues, and other content refuses. Every refusal after the
+//! preview carries it at `error.details.preview`.
 //!
 //! # Refusal order
 //!
@@ -110,19 +118,26 @@
 //! the rejected value. After the arguments parse, `init` refuses in this
 //! order: an unsafe profile name, a pending deletion record,
 //! `--network mainnet --protections standard`,
-//! mainnet without `--rpc-url`, an existing destination file, and an endpoint
-//! that breaks the endpoint rule. Then come a spending flag outside protected
-//! V1, a refused preset input, a generated body that does not load, an
-//! unwritable preview, the policy file, and the profile write.
+//! mainnet without `--rpc-url`, a destination that holds anything but the file
+//! this run would write, and an endpoint that breaks the endpoint rule. Then
+//! come a spending flag outside protected V1, the variable of `--secret-env`, a
+//! refused preset input, a generated body that does not load, the answer to the
+//! signer prompt, and an unwritable preview. Nothing is written before these.
+//! The policy file, the profile write, the keys and the enrollment follow.
 //!
-//! # Overwrite refusal
+//! # Second run
 //!
-//! `init` refuses when `<name>.toml` already exists, before building or
-//! writing anything, and the write itself goes through
-//! [`stellar_agent_core::profile::loader::save_new_to_dir`], whose no-clobber
-//! persist repeats the refusal atomically, so a file appearing between the
-//! check and the write is never overwritten. The existing file is never read
-//! or modified by a refused `init`.
+//! `init` keeps an existing `<name>.toml` whose bytes equal the file it would
+//! write and continues with the keys that are missing, so the same command
+//! finishes an interrupted setup. Other content refuses, and the refusal names
+//! none of it. A profile with an enrolled signer always differs, because the
+//! enrollment pins the address in the file. The write goes through
+//! [`stellar_agent_core::profile::loader::save_new_or_equal_to_dir`], which
+//! never replaces a file: one that appears between the check and the write gets
+//! the same comparison.
+//!
+//! A refusal after the profile write says what exists and what to run next,
+//! unless it names its own remedy or a rerun would meet it again.
 //!
 //! # Output (JSON envelope)
 //!
@@ -139,11 +154,8 @@
 //!     "rpc_url": "https://soroban-testnet.stellar.org",
 //!     "engine": "v1",
 //!     "next_steps": [
-//!       "Run `stellar-agent profile rotate-audit-key default` to mint the audit-log hash-chain key (required before any signing verb will proceed).",
 //!       "Run `stellar-agent profile enroll-signer --profile default --secret-env <VAR>` to register the MCP signer seed.",
-//!       "Run `stellar-agent profile rotate-nonce-key default` to mint the commit-nonce key (required before MCP payment simulation).",
 //!       "Run `stellar-agent profile enroll-owner-key --profile default --secret-env <VAR>` to enroll the policy-file owner key.",
-//!       "Run `stellar-agent profile rotate-attestation-key default` to mint the approval-attestation key.",
 //!       "Create the V1 policy file `policies/default.toml` in the wallet's state directory, with `version = 1` and `scope = \"profile:default\"` (see \"Create the V1 policy file\" in the getting-started guide).",
 //!       "Run `stellar-agent profile sign-policy --profile default --secret-env <VAR>` to sign `policies/default.toml`."
 //!     ]
@@ -152,23 +164,29 @@
 //! }
 //! ```
 //!
+//! After an enrollment `data` carries `signer_address`, and `next_steps` no
+//! longer names `enroll-signer`.
+//!
 //! # Errors
 //!
 //! Returns exit code `1`, with these refusals in this order:
 //!
 //! - `validation.config_invalid` when the profile name is not a safe path
 //!   component.
+//! - `profile.deletion_pending` when a deletion record of the name exists.
 //! - `validation.config_invalid` when `--network mainnet` is combined with
 //!   `--protections standard`.
 //! - `validation.mainnet_rpc_url_required` when `--network mainnet` is
 //!   selected without `--rpc-url`.
-//! - `validation.profile_already_exists` when a profile named
-//!   `--profile <NAME>` already exists.
+//! - `validation.profile_already_exists` when the file of `--profile <NAME>`
+//!   exists with other content or is no regular file.
 //! - `validation.config_invalid` when the resolved `rpc_url` breaks the
 //!   endpoint rule.
 //! - `validation.usage_error` when a spending flag or `--output` is given
 //!   outside protected V1 initialization. The message names the flags,
 //!   never their values.
+//! - `validation.secret_env_not_set` and `validation.secret_env_invalid` for
+//!   the variable of `--secret-env`.
 //! - `profile.preset_invalid` for an unknown preset, a malformed amount, or
 //!   an amount flag on a USDC preset. It also covers `--unlisted-budget yes`
 //!   on a preset other than api, a derived limit of zero, and an answer that
@@ -177,24 +195,36 @@
 //!   unlisted choice of an api preset that no terminal can supply.
 //! - `internal.unexpected_state` when the generated policy body does not
 //!   load.
+//! - `profile.signer_prompt_unreadable` when the terminal cannot be written or
+//!   read, and `profile.signer_secret_invalid` for an answer that is no secret
+//!   key.
 //! - `profile.spending_preview_unwritable` when the preview cannot be
 //!   written to stderr; nothing is written.
 //! - `profile.policy_already_exists` when the policy file holds other
 //!   content, and `profile.preset_write_failed` when it cannot be written;
 //!   the profile is not written.
-//! - `validation.profile_already_exists` when the profile file appears
-//!   before the no-clobber write, and an internal error when the profile
-//!   write itself fails (I/O error, unwritable directory).
+//! - `validation.profile_already_exists` when a profile file with other content
+//!   appears before the no-clobber write, and an internal error when the
+//!   profile write itself fails (I/O error, unwritable directory).
+//! - The refusals of the key writes and of the enrollment, under the codes of
+//!   `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key` and
+//!   `enroll-signer`; `nonce.*` and `approval.*` for an existing key that
+//!   cannot be used.
 
+use std::env::VarError;
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
+use stellar_agent_core::approval::attest::{ATTESTATION_KEY_FIELD, load_attestation_key};
+use stellar_agent_core::audit_log::BindingCheck;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
+use stellar_agent_core::error::{
+    AuthError, InternalError, KeyringMissingCause, ValidationError, WalletError,
+};
 use stellar_agent_core::policy::v1::presets::{
     self, Archetype, AuthorityStatus, DEFAULT_PRESET, DerivedSpending,
     PRESET_FEE_PER_OPERATION_STROOPS, PresetAsset, PresetError, PresetInput, PresetPlan,
@@ -203,27 +233,69 @@ use stellar_agent_core::policy::v1::presets::{
 use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 #[cfg(test)]
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
-use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::loader::{self, ProfileSaveError};
+use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir,
 };
 use stellar_agent_core::redact::redact_url_authority;
+use stellar_agent_network::keyring::{
+    AUDIT_KEY_FIELD, check_audit_binding, init_platform_keyring_store, write_keyring_string,
+};
+use stellar_agent_nonce::mint::NONCE_KEY_FIELD;
+use stellar_agent_nonce::{NonceError, NonceMint};
 use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
 use super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
+use super::enroll_signer::{
+    CheckedSigner, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE, IDENTITY_INCOMPLETE,
+    check_signer_secret, enroll, signer_from_secret_env, stored_signer_ref,
+};
+use super::key_ops::refuse_reserved_coordinate;
+use super::rotate_attestation_key::write_attestation_key;
+use super::rotate_audit_key::{
+    LOST_AUDIT_KEY_RUNBOOK, RotateRefusal, existing_audit_key, refusal_envelope, write_audit_key,
+};
+use super::rotate_nonce_key::write_nonce_key;
 use crate::common::network::{EndpointUrlFlag, TargetNetwork};
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
-use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
+use crate::common::tty::{
+    HiddenLine, read_hidden_line, read_line_from_terminal, stdin_and_stderr_are_terminals,
+};
 use crate::common::{render, resolve_profile_name, validate_path_component_ascii_safe};
+
+/// The name every audit row of `init` carries, also the rows of the key writes
+/// and the enrollment it shares with other commands. The warning about a refused
+/// memory lock for the signer's secret key names it too.
+const INIT_TOOL: &str = "profile_init";
+
+/// The prompt for the signer's secret key, written to stderr.
+const SIGNER_PROMPT: &str = "Secret key of the account that signs payments (S..., not shown). \
+                             Press Enter to enroll it later: ";
+
+/// What a refusal of a missing key adds when a rerun creates that key. The rerun
+/// keeps the equal profile file and the keys that exist.
+const MISSING_KEYS_REMEDY: &str =
+    "The profile is written. Run the same command again to create the missing keys.";
+
+/// The sub-code that leads the detail of a log that shows entry tags or other
+/// keyed history while the store holds no audit key. The unusable-log error has
+/// one wire code for every condition, so only its detail tells them apart.
+const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
+
+/// The enrollment refusals that name their own remedy, or that every
+/// enrollment of this signer meets again.
+const FINAL_ENROLLMENT_REFUSALS: [&str; 3] =
+    [IDENTITY_INCOMPLETE, ENTRY_EXISTS, IDENTITY_BOUND_ELSEWHERE];
 
 /// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum PresetAssetArg {
-    /// USDC of the actual network's repository-pinned issuer.
+    /// USDC of the issuer that the wallet knows for the network.
     #[value(name = "USDC")]
     Usdc,
-    /// Native XLM.
+    /// The currency of the Stellar network itself.
     #[value(name = "XLM")]
     Xlm,
 }
@@ -238,12 +310,10 @@ impl PresetAssetArg {
     }
 }
 
-/// A yes or no choice.
+/// The answer of `--unlisted-budget` and `--total-budget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum YesNo {
-    /// Yes.
     Yes,
-    /// No.
     No,
 }
 
@@ -251,81 +321,69 @@ enum YesNo {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct InitArgs {
-    /// Name of the profile to create.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
+    /// Name of the profile to create. Default: `STELLAR_AGENT_PROFILE`, then `default`.
     #[arg(long = "profile", value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Target network for the new profile.
+    /// Network of the profile: `testnet` or `mainnet`.
     #[arg(long, default_value_t = TargetNetwork::Testnet, value_name = "NETWORK")]
     network: TargetNetwork,
 
-    /// Protection level of the new profile: `standard` or `mainnet-equivalent`.
-    ///
-    /// A mainnet profile is always `mainnet-equivalent`. Testnet defaults to `standard`.
+    /// `mainnet-equivalent` makes a protected profile: it sends only with a confirmed signer, a
+    /// second RPC endpoint and protections switched on, and you approve with a passkey. `standard`
+    /// needs none of these and is for tests. Default: `standard` on testnet; mainnet is always
+    /// `mainnet-equivalent`.
     #[arg(long, value_name = "LEVEL")]
     protections: Option<ProtectionSetting>,
 
-    /// Soroban RPC endpoint for the new profile.
-    ///
-    /// Optional for testnet (defaults to the built-in testnet endpoint).
-    /// Required for `--network mainnet`, which has no default endpoint.
-    /// Protected profiles require an `https://` URL. Every chain accepts only
-    /// `http` and `https` URLs. URL credentials are refused.
+    /// RPC endpoint of the profile. Default on testnet: the public one. Mainnet needs this option,
+    /// and a protected profile needs `https`. It must not contain a user name or password.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
-    /// Policy engine for the new profile.
+    /// Name of the environment variable that holds the signer's secret key, never the key itself.
+    /// Without it, a terminal asks; without a terminal, no signer is stored.
+    #[arg(long, value_name = "VAR")]
+    secret_env: Option<String>,
+
+    /// `v1` acts only within rules that the owner signed. `noop` checks no rules, and a protected
+    /// profile cannot send with it.
     #[arg(long, default_value_t = PolicyEngineKind::V1, value_name = "ENGINE")]
     engine: PolicyEngineKind,
 
-    /// Spending preset of the generated protected policy draft.
-    ///
-    /// Defaults to `api-day`. Each `-week` preset fits an agent left
-    /// unattended for a week. Applies to protected profiles with `--engine v1`
-    /// only, as do the six flags after it.
+    /// Ready set of spending rules to start from: `api`, `compute`, `shop` or `business` for what
+    /// the agent pays, then `-day`, `-week` or `-2weeks` for how long you leave it alone. Default:
+    /// `api-day`.
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
 
-    /// Payment asset of the preset. Defaults to USDC.
+    /// Asset that the agent pays with. Default: `USDC`.
     #[arg(long, value_enum, value_name = "USDC|XLM")]
     asset: Option<PresetAssetArg>,
 
-    /// Tolerated loss over the preset's unattended days, in XLM.
-    ///
-    /// No default: XLM requires it and asks for it at a terminal. A USDC
-    /// preset fixes it and refuses the flag.
+    /// XLM that you accept to lose during the time in the preset's name. Needed with `XLM`, where
+    /// a terminal asks; refused with `USDC`, where the preset fixes it.
     #[arg(long, value_name = "AMOUNT")]
     tolerated_loss: Option<String>,
 
-    /// Typical payment, in XLM.
-    ///
-    /// No default: XLM requires it and asks for it at a terminal. A USDC
-    /// preset fixes it and refuses the flag.
+    /// XLM of a usual payment. Needed with `XLM`, where a terminal asks; refused with `USDC`, where
+    /// the preset fixes it.
     #[arg(long, value_name = "AMOUNT")]
     typical_payment: Option<String>,
 
-    /// Whether the payment tools pay unlisted recipients from one shared
-    /// budget; api presets only.
-    ///
-    /// No default: an api preset asks at a terminal and refuses without
-    /// one. Other presets default to no. A payment beyond either budget bound
-    /// requests a per-payment approval.
+    /// With `yes`, the agent may also pay addresses that your rules do not list, up to a limit per
+    /// payment and per day that all payment tools share; above it, each payment needs your
+    /// approval. Needed with an `api` preset, where a terminal asks; the others refuse `yes`.
     #[arg(long, value_enum, value_name = "yes|no")]
     unlisted_budget: Option<YesNo>,
 
-    /// Whether the payment rules carry a total budget until the next policy
-    /// signature.
-    ///
-    /// Defaults to yes. Without the flag, a terminal asks, with yes as the
-    /// default answer.
+    /// With `yes`, all payments together stay within the tolerated loss. Each signature of the rules
+    /// starts a new count. A terminal asks. Default: `yes`.
     #[arg(long, value_enum, value_name = "yes|no")]
     total_budget: Option<YesNo>,
 
-    /// Format of the spending preview on stderr: `json` or `table`.
-    ///
-    /// Defaults to `json`. The envelope on stdout stays JSON.
+    /// Format of the preview on stderr: `json` or `table`. Default: `json`. The output on stdout is
+    /// always JSON.
     #[arg(long, value_name = "FORMAT")]
     output: Option<OutputFormat>,
 }
@@ -345,9 +403,11 @@ struct InitData {
     rpc_url: String,
     /// Selected policy engine (`"v1"` or `"noop"`).
     engine: String,
-    /// Operator-facing enrollment guidance: the follow-up steps needed
-    /// before the profile can sign, in order. See
-    /// [`next_steps_for_requirements`].
+    /// The address of the signer this run enrolled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer_address: Option<String>,
+    /// Operator-facing guidance: the steps left before the profile can sign,
+    /// in order. See [`next_steps_for_requirements`].
     next_steps: Vec<String>,
     /// The bounds of the generated policy body, on protected V1 profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -385,12 +445,40 @@ pub(super) async fn run(args: &InitArgs) -> i32 {
     };
     run_with_dependencies(
         args,
-        &profile_dir,
-        &policy_dir,
-        &mut std::io::stderr(),
-        || read_line_from_terminal("profile-init-answer"),
+        Dependencies {
+            profile_dir: &profile_dir,
+            policy_dir: &policy_dir,
+            stderr: &mut std::io::stderr(),
+            read_line: || read_line_from_terminal("profile-init-answer"),
+            read_hidden: read_hidden_line,
+            read_secret: |name: &str| std::env::var(name),
+            init_keyring: init_platform_keyring_store,
+            pin_signer: |name: &str, account: &str| {
+                loader::pin_signer_account_on_disk(name, &profile_dir, account)
+            },
+        },
     )
     .await
+}
+
+/// The directories, streams, readers and stores of [`run_with_dependencies`].
+struct Dependencies<'a, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner> {
+    /// The directory of the profile file.
+    profile_dir: &'a Path,
+    /// The directory of the policy file.
+    policy_dir: &'a Path,
+    /// The stream of the prompts and the spending preview.
+    stderr: &'a mut dyn Write,
+    /// Reads the answer to a preset question.
+    read_line: ReadLine,
+    /// Writes the signer prompt and reads the answer without echo.
+    read_hidden: ReadHidden,
+    /// Reads the variable of `--secret-env`.
+    read_secret: ReadSecret,
+    /// Initializes the platform keyring store.
+    init_keyring: InitKeyring,
+    /// Pins the signer's address in the profile file.
+    pin_signer: PinSigner,
 }
 
 /// Network target validated by [`validate_init`]: mainnet always carries its
@@ -407,10 +495,8 @@ enum ValidatedInitNetwork<'a> {
 /// `validation.config_invalid` (unsafe profile name),
 /// `profile.deletion_pending` (deletion record present),
 /// `validation.config_invalid` (`--network mainnet --protections standard`),
-/// `validation.mainnet_rpc_url_required` (mainnet without `--rpc-url`), and
-/// `validation.profile_already_exists` (destination file present; the
-/// no-clobber persist repeats this refusal atomically at write time). The
-/// endpoint rule runs after these, in [`build_profile`].
+/// and `validation.mainnet_rpc_url_required` (mainnet without `--rpc-url`).
+/// [`prepare_profile`] continues with the refusals that need the built profile.
 fn validate_init<'a>(
     args: &'a InitArgs,
     profile_name: &str,
@@ -448,35 +534,68 @@ fn validate_init<'a>(
             ValidatedInitNetwork::Mainnet { rpc_url }
         }
     };
-
-    let dest = profile_dir.join(format!("{profile_name}.toml"));
-    if dest.exists() {
-        return Err(WalletError::Validation(
-            ValidationError::ProfileAlreadyExists,
-        ));
-    }
     Ok(network)
 }
 
-/// Builds the profile `init` writes and checks its endpoints against the
-/// endpoint rule the loader applies.
+/// Builds the profile `init` writes, after every refusal that needs no input
+/// from the operator.
+///
+/// # Errors
+///
+/// The refusals of [`validate_init`], then:
+///
+/// - `validation.profile_already_exists` when the destination holds anything
+///   but the file this run would write.
+/// - `validation.config_invalid` for the `rpc_url` component when the URL
+///   breaks the endpoint rule. The message names the field and the rule,
+///   never the URL.
+fn prepare_profile(
+    args: &InitArgs,
+    profile_name: &str,
+    profile_dir: &Path,
+) -> Result<Profile, WalletError> {
+    let network = validate_init(args, profile_name, profile_dir)?;
+    let profile = build_profile(args, network, profile_name);
+    loader::check_new_or_equal_in_dir(profile_name, &profile, profile_dir)
+        .map_err(|error| save_refusal(&error))?;
+    // The same rule the loader applies at load time, so `init` never persists
+    // a file the loader would then refuse.
+    profile.validate_endpoint_urls().map_err(|e| {
+        WalletError::Validation(ValidationError::ConfigInvalid {
+            component: "rpc_url",
+            reason: e.to_string(),
+        })
+    })?;
+    Ok(profile)
+}
+
+/// The refusal of a profile file that cannot be written.
+fn save_refusal(error: &ProfileSaveError) -> WalletError {
+    match error {
+        ProfileSaveError::AlreadyExists { .. } => {
+            WalletError::Validation(ValidationError::ProfileAlreadyExists)
+        }
+        ProfileSaveError::DeletionPending(error) => {
+            WalletError::Validation(error.to_validation_error())
+        }
+        error => WalletError::Internal(InternalError::UnexpectedState {
+            detail: format!("failed to write the profile: {error}"),
+        }),
+    }
+}
+
+/// Builds the profile `init` writes.
 ///
 /// Signer and nonce references come from the shared
 /// [`KeyringEntryRef::default_signer`] / [`KeyringEntryRef::default_nonce`]
 /// derivations. These are the helpers the loader's synthesized first-run
 /// fallback uses, with the placeholder `"default"` account; the named builders
 /// derive the five security-substrate references from `profile_name`.
-///
-/// # Errors
-///
-/// - `validation.config_invalid` for the `rpc_url` component when the URL
-///   breaks the endpoint rule. The message names the field and the rule,
-///   never the URL.
 fn build_profile(
     args: &InitArgs,
     network: ValidatedInitNetwork<'_>,
     profile_name: &str,
-) -> Result<Profile, WalletError> {
+) -> Profile {
     let signer = KeyringEntryRef::default_signer(profile_name);
     let nonce = KeyringEntryRef::default_nonce(profile_name);
 
@@ -514,17 +633,7 @@ fn build_profile(
         builder =
             builder.classic_max_fee_per_op_stroops(Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS));
     }
-    let profile = builder.build();
-
-    // The same rule the loader applies at load time, so `init` never persists
-    // a file the loader would then refuse.
-    profile.validate_endpoint_urls().map_err(|e| {
-        WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "rpc_url",
-            reason: e.to_string(),
-        })
-    })?;
-    Ok(profile)
+    builder.build()
 }
 
 /// The spending flags given in `args`, in help order.
@@ -816,127 +925,348 @@ fn write_policy_file(
     }
 }
 
-/// Testable core of [`run`] with the directories, the stderr writer, and
-/// the answer reader injected.
+/// Asks for the signer's secret key and checks the answer. An empty answer and
+/// the end of input leave the enrollment to `enroll-signer`.
+///
+/// # Errors
+///
+/// `profile.signer_prompt_unreadable` when the terminal cannot be written or
+/// read, `profile.signer_secret_invalid` for an answer that is no secret key,
+/// and the refusals of the wallet unlock. Nothing is written before them.
+async fn prompted_signer(
+    profile: &Profile,
+    stderr: &mut dyn Write,
+    read_hidden: impl FnOnce(&str, &mut dyn Write) -> HiddenLine,
+) -> Result<Option<CheckedSigner>, Envelope<()>> {
+    let answer = read_hidden(SIGNER_PROMPT, stderr).map_err(|error| {
+        Envelope::err_raw(
+            "profile.signer_prompt_unreadable",
+            format!(
+                "the terminal could not be used to ask for the signer's secret key: {error}. \
+                 Nothing was written."
+            ),
+        )
+    })?;
+    let Some(secret) = answer.filter(|answer| !answer.is_empty()) else {
+        return Ok(None);
+    };
+    check_signer_secret(secret, profile, INIT_TOOL)
+        .await
+        .map(Some)
+        .map_err(|error| match error {
+            WalletError::Validation(ValidationError::SecretEnvInvalid) => Envelope::err_raw(
+                "profile.signer_secret_invalid",
+                "The answer is not a secret key (S...). Nothing was written.",
+            ),
+            error => Envelope::err(&error),
+        })
+}
+
+/// `refusal` with `remedy` as the last sentence of its message.
+fn with_remedy(mut refusal: Envelope<()>, remedy: &str) -> Envelope<()> {
+    if let Some(error) = refusal.error.as_mut() {
+        error.message = format!("{}. {remedy}", error.message.trim_end_matches('.'));
+    }
+    refusal
+}
+
+/// The envelope of a refused audit key write, with the remedy that fits it.
+///
+/// - The key store refused: [`write_audit_key`] reports a store error only from
+///   before the key write, so the key is still missing and a rerun creates it.
+/// - A log that takes rows only under the key that is lost: a rerun meets the
+///   refusal again until that key is back or the log is moved aside.
+/// - Every other refusal stays as it is. It names its own remedy, or a rerun
+///   does not cure it. After `audit.resign_incomplete` the new key exists, so a
+///   rerun would keep it and succeed without the repair.
+fn audit_key_refusal(refusal: &RotateRefusal) -> Envelope<()> {
+    let envelope = refusal_envelope(refusal);
+    match refusal {
+        RotateRefusal::Wallet(WalletError::Auth(_)) => with_remedy(envelope, MISSING_KEYS_REMEDY),
+        RotateRefusal::Wallet(WalletError::Validation(ValidationError::AuditLogUnusable {
+            detail,
+            ..
+        })) if detail.starts_with(LOST_AUDIT_KEY_SUB_CODE) => with_remedy(
+            envelope,
+            &format!(
+                "The profile is written, but the existing audit log accepts rows only under its \
+                 original key. Restore that key and run the same command again, or move the log \
+                 aside: {LOST_AUDIT_KEY_RUNBOOK}."
+            ),
+        ),
+        _ => envelope,
+    }
+}
+
+/// Creates the audit, commit-nonce and attestation keys that the store does not
+/// hold yet, in this order.
+///
+/// The audit key comes first: its write must open the first audit writer of the
+/// process, and the rows of the other two keys are written under it. A key that
+/// exists stays, because a replacement would void what it signed.
+///
+/// # Errors
+///
+/// An existing key that cannot be used refuses as it is, and so does a changed
+/// audit binding: a rerun would meet both again. A failed store operation on
+/// the read of the audit key names its own remedy, which [`existing_audit_key`]
+/// adds. A refused audit key write ends as [`audit_key_refusal`] decides, and
+/// every other refusal ends with [`MISSING_KEYS_REMEDY`].
+fn create_missing_keys(
+    profile: &Profile,
+    profile_name: &str,
+    init_keyring: impl FnOnce() -> Result<(), WalletError>,
+) -> Result<(), Envelope<()>> {
+    let final_refusal = |error: WalletError| Envelope::<()>::err(&error);
+    let retry = |error: WalletError| with_remedy(Envelope::err(&error), MISSING_KEYS_REMEDY);
+
+    for (coordinate, field) in [
+        (&profile.audit_log_hash_chain_key_id, AUDIT_KEY_FIELD),
+        (&profile.mcp_nonce_key_alias, NONCE_KEY_FIELD),
+        (&profile.attestation_key_id, ATTESTATION_KEY_FIELD),
+    ] {
+        refuse_reserved_coordinate(coordinate, field).map_err(final_refusal)?;
+    }
+    init_keyring().map_err(retry)?;
+
+    check_audit_binding(profile, profile_name, BindingCheck::CheckOnly).map_err(
+        |error| match error {
+            WalletError::Validation(ValidationError::AuditLogBindingChanged { .. }) => {
+                final_refusal(error)
+            }
+            error => retry(error),
+        },
+    )?;
+    if existing_audit_key(profile, profile_name)
+        .map_err(|error| match error {
+            // Its message holds the remedy of `existing_audit_key` already.
+            WalletError::Auth(AuthError::KeyringPlatformError { .. }) => final_refusal(error),
+            WalletError::Auth(_) => retry(error),
+            error => final_refusal(error),
+        })?
+        .is_none()
+    {
+        write_audit_key(profile, profile_name, INIT_TOOL)
+            .map_err(|refusal| audit_key_refusal(&refusal))?;
+    }
+
+    let nonce_key_exists = NonceMint::from_profile(profile, profile_name)
+        .and_then(|mint| mint.has_usable_key())
+        .map_err(|error| match error {
+            NonceError::KeyringError(error) => retry(WalletError::Auth(error)),
+            error => Envelope::err_raw(error.wire_code(), error.to_string()),
+        })?;
+    if !nonce_key_exists {
+        write_nonce_key(profile, profile_name, INIT_TOOL).map_err(retry)?;
+    }
+
+    let owner = OwnerKeyContext::for_profile(profile_name, profile);
+    match load_attestation_key(&profile.attestation_key_id, &owner) {
+        Ok(_) => Ok(()),
+        Err(WalletError::Auth(AuthError::KeyringNotFound {
+            cause: KeyringMissingCause::MissingEntry,
+        })) => write_attestation_key(profile, profile_name, INIT_TOOL).map_err(retry),
+        Err(error @ WalletError::Auth(_)) => Err(retry(error)),
+        Err(error) => Err(final_refusal(error)),
+    }
+}
+
+/// Enrolls `signer` in the profile this run wrote and returns its address.
+///
+/// # Errors
+///
+/// The refusals of [`enroll`], and `internal.unexpected_state` when the file no
+/// longer holds the signer reference this run wrote: an enrollment would then
+/// go to a coordinate that `init` did not build. Every refusal outside
+/// [`FINAL_ENROLLMENT_REFUSALS`] ends with the command that enrolls the signer.
+async fn enroll_new_signer(
+    profile: &Profile,
+    profile_name: &str,
+    profile_dir: &Path,
+    signer: CheckedSigner,
+    pin_signer: impl Fn(&str, &str) -> Result<PathBuf, ProfileSaveError>,
+) -> Result<String, Envelope<()>> {
+    let enrolled = async {
+        let signer_ref = stored_signer_ref(profile_name, |name| {
+            loader::read_signer_ref_on_disk(name, profile_dir)
+        })?;
+        if signer_ref != profile.mcp_signer_default {
+            return Err(internal_refusal(
+                "The profile file changed before the signer was enrolled.".to_owned(),
+            ));
+        }
+        let target = EnrollmentTarget {
+            profile,
+            profile_name,
+            signer_ref: &signer_ref,
+            tool: INIT_TOOL,
+        };
+        enroll(&target, signer, false, pin_signer, write_keyring_string).await
+    }
+    .await;
+    enrolled
+        .map(|enrolled| enrolled.public_address)
+        .map_err(|refusal| {
+            let is_final = refusal
+                .error
+                .as_ref()
+                .is_some_and(|error| FINAL_ENROLLMENT_REFUSALS.contains(&error.code.as_str()));
+            if is_final {
+                return refusal;
+            }
+            with_remedy(
+                refusal,
+                &format!(
+                    "The profile and its keys are ready. Enroll the signer with stellar-agent \
+                     profile enroll-signer --profile {profile_name} --secret-env <VAR>."
+                ),
+            )
+        })
+}
+
+/// Testable core of [`run`] with its [`Dependencies`] injected.
 ///
 /// Production callers use [`run`], which resolves the real OS-conventional
-/// directories and reads answers from the terminal. Tests inject fresh
-/// temporary directories so unit tests never read or write the canonical
-/// data root.
-///
-/// A protected V1 profile also gets the generated policy body. Its preview
-/// reaches stderr before the policy file, the policy file before the
-/// profile, and the profile before the envelope. Every refusal after the
-/// preview carries it at `error.details.preview`.
-async fn run_with_dependencies<F, Fut>(
+/// directories, the terminal, the environment and the platform keyring. Tests
+/// inject temporary directories and a mock store, so unit tests never read or
+/// write the canonical data root or the keyring of the machine.
+async fn run_with_dependencies<ReadLine, Line, ReadHidden, ReadSecret, InitKeyring, PinSigner>(
     args: &InitArgs,
-    profile_dir: &Path,
-    policy_dir: &Path,
-    stderr: &mut dyn Write,
-    mut read_line: F,
+    dependencies: Dependencies<'_, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner>,
 ) -> i32
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = io::Result<Option<String>>>,
+    ReadLine: FnMut() -> Line,
+    Line: Future<Output = io::Result<Option<String>>>,
+    ReadHidden: FnOnce(&str, &mut dyn Write) -> HiddenLine,
+    ReadSecret: Fn(&str) -> Result<String, VarError>,
+    InitKeyring: FnOnce() -> Result<(), WalletError>,
+    PinSigner: Fn(&str, &str) -> Result<PathBuf, ProfileSaveError>,
 {
+    match initialize(args, dependencies).await {
+        Ok(data) => {
+            render::render_json(&Envelope::ok(data));
+            0
+        }
+        Err(refusal) => {
+            render::render_json(&refusal);
+            1
+        }
+    }
+}
+
+/// Sets up the profile and returns the payload or the refusal to print.
+///
+/// Every question and every check of an answer comes before the first write.
+/// The writes follow in this order: on a protected V1 profile the generated
+/// policy file, then the profile, the keys, and the signer. The preview of the
+/// policy reaches stderr before them, and every refusal after it carries it at
+/// `error.details.preview`.
+async fn initialize<ReadLine, Line, ReadHidden, ReadSecret, InitKeyring, PinSigner>(
+    args: &InitArgs,
+    dependencies: Dependencies<'_, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner>,
+) -> Result<InitData, Envelope<()>>
+where
+    ReadLine: FnMut() -> Line,
+    Line: Future<Output = io::Result<Option<String>>>,
+    ReadHidden: FnOnce(&str, &mut dyn Write) -> HiddenLine,
+    ReadSecret: Fn(&str) -> Result<String, VarError>,
+    InitKeyring: FnOnce() -> Result<(), WalletError>,
+    PinSigner: Fn(&str, &str) -> Result<PathBuf, ProfileSaveError>,
+{
+    let Dependencies {
+        profile_dir,
+        policy_dir,
+        stderr,
+        mut read_line,
+        read_hidden,
+        read_secret,
+        init_keyring,
+        pin_signer,
+    } = dependencies;
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-
-    let network = match validate_init(args, &profile_name, profile_dir) {
-        Ok(network) => network,
-        Err(err) => {
-            render::render_json(&Envelope::<()>::err(&err));
-            return 1;
-        }
-    };
-
-    // ── Build the profile and apply the endpoint rule ────────────────────────
-    let profile = match build_profile(args, network, &profile_name) {
-        Ok(profile) => profile,
-        Err(err) => {
-            render::render_json(&Envelope::<()>::err(&err));
-            return 1;
-        }
-    };
+    let profile = prepare_profile(args, &profile_name, profile_dir)
+        .map_err(|error| Envelope::<()>::err(&error))?;
 
     let requirements = profile.protection_requirements();
-    // Generate and preview before either no-clobber write.
     let protected_v1 = requirements.is_protected() && args.engine == PolicyEngineKind::V1;
     if !protected_v1 && let Some(refusal) = spending_flag_refusal(args) {
-        render::render_json(&refusal);
-        return 1;
+        return Err(refusal);
     }
+
+    let mut signer = match args.secret_env.as_deref() {
+        Some(variable) => Some(
+            signer_from_secret_env(variable, read_secret, &profile, INIT_TOOL)
+                .await
+                .map_err(|error| Envelope::<()>::err(&error))?,
+        ),
+        None => None,
+    };
     let generated = if protected_v1 {
-        match generate_policy(args, &profile_name, &profile, &mut *stderr, &mut read_line).await {
-            Ok(generated) => Some(generated),
-            Err(refusal) => {
-                render::render_json(&refusal);
-                return 1;
-            }
-        }
+        Some(generate_policy(args, &profile_name, &profile, &mut *stderr, &mut read_line).await?)
     } else {
         None
     };
-    let mut preview = SpendingPreview::new(stderr);
-    if let Some(generated) = &generated {
-        if let Err((code, message)) = preview.show(
-            Some(&generated.summary),
-            Some(&generated.plan),
-            args.output.unwrap_or(OutputFormat::Json),
-        ) {
-            render::render_json(&Envelope::<()>::err_raw(code, message));
-            return 1;
-        }
-        if let Err(refusal) = write_policy_file(policy_dir, &profile_name, &generated.body) {
-            render::render_json(&with_shown_preview(refusal, preview.shown()));
-            return 1;
-        }
+    if args.secret_env.is_none() && stdin_and_stderr_are_terminals() {
+        signer = prompted_signer(&profile, &mut *stderr, read_hidden).await?;
     }
 
-    // ── Persist (no-clobber: atomic refusal if a file appeared meanwhile) ────
-    let written_path = match loader::save_new_to_dir(&profile_name, &profile, profile_dir) {
-        Ok(p) => p,
-        Err(loader::ProfileSaveError::AlreadyExists { .. }) => {
-            let err = WalletError::Validation(ValidationError::ProfileAlreadyExists);
-            render::render_json(&with_shown_preview(
-                Envelope::<()>::err(&err),
-                preview.shown(),
-            ));
-            return 1;
+    let mut preview = SpendingPreview::new(stderr);
+    if let Some(generated) = &generated {
+        preview
+            .show(
+                Some(&generated.summary),
+                Some(&generated.plan),
+                args.output.unwrap_or(OutputFormat::Json),
+            )
+            .map_err(|(code, message)| Envelope::<()>::err_raw(code, message))?;
+    }
+
+    let (written_path, signer_address) = async {
+        if let Some(generated) = &generated {
+            write_policy_file(policy_dir, &profile_name, &generated.body)?;
         }
-        Err(loader::ProfileSaveError::DeletionPending(error)) => {
-            let refusal = Envelope::err(&WalletError::Validation(error.to_validation_error()));
-            render::render_json(&with_shown_preview(refusal, preview.shown()));
-            return 1;
-        }
-        Err(e) => {
-            let refusal = internal_refusal(format!("failed to write the profile: {e}"));
-            render::render_json(&with_shown_preview(refusal, preview.shown()));
-            return 1;
-        }
-    };
+        let path = loader::save_new_or_equal_to_dir(&profile_name, &profile, profile_dir)
+            .map_err(|error| Envelope::<()>::err(&save_refusal(&error)))?;
+        create_missing_keys(&profile, &profile_name, init_keyring)?;
+        let address = match signer {
+            Some(signer) => Some(
+                enroll_new_signer(&profile, &profile_name, profile_dir, signer, pin_signer).await?,
+            ),
+            None => None,
+        };
+        Ok((path, address))
+    }
+    .await
+    .map_err(|refusal| with_shown_preview(refusal, preview.shown()))?;
 
     tracing::info!(
         profile = %profile_name,
         chain_id = %profile.chain_id,
         engine = %profile.policy.engine,
-        "profile initialised"
+        "profile initialized"
+    );
+    let next_steps = next_steps_for_requirements(
+        &profile_name,
+        args.engine,
+        requirements,
+        signer_address.is_some(),
     );
     let (spending_summary, plan) = generated.map_or((None, None), |generated| {
         (Some(generated.summary), Some(generated.plan))
     });
-    render::render_json(&Envelope::ok(InitData {
-        profile: profile_name.clone(),
+    Ok(InitData {
         path: written_path.display().to_string(),
         chain_id: profile.chain_id.caip2_str().to_owned(),
         protections: requirements.setting().to_string(),
         rpc_url: redact_url_authority(&profile.rpc_url),
         engine: profile.policy.engine.to_string(),
-        next_steps: next_steps_for_requirements(&profile_name, args.engine, requirements),
+        profile: profile_name,
+        signer_address,
+        next_steps,
         spending_summary,
         plan,
-    }));
-    0
+    })
 }
 
 /// Names a dedicated profile when the default cannot be enabled.
@@ -944,54 +1274,45 @@ fn next_steps_for_requirements(
     profile_name: &str,
     engine: PolicyEngineKind,
     requirements: ProtectionRequirements,
+    signer_enrolled: bool,
 ) -> Vec<String> {
     let protected = requirements.is_protected();
     let mut steps = Vec::new();
     if protected && profile_name == "default" {
         steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace <NAME> below with that profile's name. The default profile cannot be enabled.".into());
-        steps.extend(next_steps("<NAME>", engine, protected));
+        // The dedicated profile has no signer yet, whatever this run enrolled.
+        steps.extend(next_steps("<NAME>", engine, protected, false));
     } else {
-        steps.extend(next_steps(profile_name, engine, protected));
+        steps.extend(next_steps(profile_name, engine, protected, signer_enrolled));
     }
     steps
 }
 
-/// The enrollment guidance `init` prints for a new profile, in the order the
-/// steps must run.
+/// The steps `init` leaves to the operator, in the order they must run.
 ///
-/// Both engines list `rotate-audit-key`, then `enroll-signer`. The audit key
-/// must exist before the first key-writing command so its audit row is written.
-/// `init` writes the keyring coordinate; rotation mints the key material.
-/// `rotate-nonce-key` follows, because MCP
-/// payment simulation requires the commit-nonce key. The V1 list then names
-/// owner enrollment, attestation key rotation, the policy file `sign-policy`
-/// reads, and policy signing, in that order. On standard testnet the operator
+/// Both engines list `enroll-signer` when this run enrolled no signer. The V1
+/// list then names owner enrollment, the policy file `sign-policy` reads, and
+/// policy signing, in that order. On standard testnet the operator
 /// creates a version 1 policy file; for protected profiles `init` generates a version 2
 /// body to review. Protected V1 guidance adds signer binding, providers,
 /// credential enrollment, signing, enablement, re-signing, check and consent.
-fn next_steps(profile_name: &str, engine: PolicyEngineKind, protected: bool) -> Vec<String> {
-    let mut steps = vec![
-        format!(
-            "Run `stellar-agent profile rotate-audit-key {profile_name}` to mint the audit-log \
-             hash-chain key (required before any signing verb will proceed)."
-        ),
-        format!(
+fn next_steps(
+    profile_name: &str,
+    engine: PolicyEngineKind,
+    protected: bool,
+    signer_enrolled: bool,
+) -> Vec<String> {
+    let mut steps = Vec::new();
+    if !signer_enrolled {
+        steps.push(format!(
             "Run `stellar-agent profile enroll-signer --profile {profile_name} --secret-env \
              <VAR>` to register the MCP signer seed."
-        ),
-        format!(
-            "Run `stellar-agent profile rotate-nonce-key {profile_name}` to mint the \
-             commit-nonce key (required before MCP payment simulation)."
-        ),
-    ];
+        ));
+    }
     if engine == PolicyEngineKind::V1 {
         steps.push(format!(
             "Run `stellar-agent profile enroll-owner-key --profile {profile_name} --secret-env \
              <VAR>` to enroll the policy-file owner key."
-        ));
-        steps.push(format!(
-            "Run `stellar-agent profile rotate-attestation-key {profile_name}` to mint the \
-             approval-attestation key."
         ));
         steps.push(if protected {
             format!(
@@ -1042,12 +1363,18 @@ mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
+        clippy::panic,
         reason = "test-only; panics acceptable in unit tests"
     )]
 
     use std::path::PathBuf;
 
     use stellar_agent_core::profile::loader::load_from_dir;
+    use stellar_agent_core::profile::schema::signer_identity_entry_ref;
+    use stellar_agent_network::keyring::read_keyring_string;
+    use stellar_agent_test_support::StellarAgentHomeGuard;
+    use stellar_agent_test_support::keyring_mock;
+    use stellar_agent_test_support::sandbox::StateSandbox;
 
     use super::*;
 
@@ -1065,43 +1392,53 @@ mod tests {
             unlisted_budget: None,
             total_budget: None,
             output: None,
+            secret_env: None,
         }
     }
 
-    /// Drives [`run_with_dependencies`] on a current-thread runtime with the
-    /// policy directory `dir/policies`, a captured stderr, no terminal, and
-    /// a reader at end of input.
+    /// An isolated wallet home and a fresh mock keyring store.
+    ///
+    /// The process pins one audit writer to each profile name, so a test that
+    /// creates two wallets gives their profiles different names.
+    struct TestWallet {
+        // Declared first: the home variable is restored before the directory
+        // it names is removed.
+        _home: StellarAgentHomeGuard,
+        _sandbox: StateSandbox,
+    }
+
+    impl TestWallet {
+        fn new() -> Self {
+            keyring_mock::install().unwrap();
+            let sandbox = StateSandbox::new().unwrap();
+            Self {
+                _home: StellarAgentHomeGuard::new(sandbox.path()),
+                _sandbox: sandbox,
+            }
+        }
+    }
+
+    /// Drives [`init_into`] on a current-thread runtime with `dir` as the
+    /// profile directory, no terminal, and a reader at end of input.
     fn run_init(args: &InitArgs, dir: &Path) -> i32 {
-        let _tty = crate::common::tty::tests::test_tty(false, false);
-        let mut stderr = Vec::new();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_with_dependencies(
+            .block_on(init_into(
                 args,
-                dir,
-                &dir.join("policies"),
-                &mut stderr,
-                || async { Ok(None) },
+                (dir, &dir.join("policies")),
+                false,
+                &mut Vec::new(),
+                queue(&[]),
             ))
+            .0
     }
 
     /// The name `run_with_dependencies` resolves for these args (always the
     /// explicit one, since `args` always sets it).
     fn resolved_name(args: &InitArgs) -> String {
         resolve_profile_name(args.profile.as_deref()).name
-    }
-
-    fn validated_network(args: &InitArgs) -> ValidatedInitNetwork<'_> {
-        match args.network {
-            TargetNetwork::Testnet => ValidatedInitNetwork::Testnet {
-                rpc_url: args.rpc_url.as_deref(),
-            },
-            TargetNetwork::Mainnet => ValidatedInitNetwork::Mainnet {
-                rpc_url: args.rpc_url.as_deref().unwrap(),
-            },
-        }
     }
 
     /// Sentinel URLs whose every component must stay out of a refusal.
@@ -1126,34 +1463,6 @@ mod tests {
         assert_no_sentinel(&serde_json::to_string(&Envelope::<()>::err(err)).unwrap());
     }
 
-    /// RAII env-var guard; `#[serial]` on every test using it prevents
-    /// concurrent env access.
-    struct EnvGuard {
-        var: String,
-    }
-    impl EnvGuard {
-        #[allow(
-            unsafe_code,
-            reason = "test-only env mutation; #[serial] prevents concurrent access"
-        )]
-        fn set(var: String, value: &std::ffi::OsStr) -> Self {
-            // SAFETY: serialized by #[serial]; no concurrent env access.
-            unsafe {
-                std::env::set_var(&var, value);
-            }
-            Self { var }
-        }
-    }
-    impl Drop for EnvGuard {
-        #[allow(unsafe_code, reason = "test-only env cleanup")]
-        fn drop(&mut self) {
-            // SAFETY: same as set(); serialized by #[serial].
-            unsafe {
-                std::env::remove_var(&self.var);
-            }
-        }
-    }
-
     /// The test-gated `STELLAR_AGENT_HOME` override reaches the audit-path
     /// resolution: with the variable set, the per-profile audit default
     /// resolves under the redirected root, so tests that follow the
@@ -1162,12 +1471,11 @@ mod tests {
     #[serial_test::serial]
     fn audit_path_resolution_honors_the_test_home_override() {
         let home = tempfile::tempdir().unwrap();
-        stellar_agent_test_support::sandbox::mark_sandbox(home.path()).unwrap();
-        let _guard = EnvGuard::set("STELLAR_AGENT_HOME".to_owned(), home.path().as_os_str());
+        let _guard = StellarAgentHomeGuard::new(home.path());
 
         let path = stellar_agent_core::profile::schema::default_audit_log_path_for("override-x");
         assert!(
-            path.starts_with(home.path()),
+            path.starts_with(home.path().canonicalize().unwrap()),
             "audit path must resolve under the overridden home; got: {path:?}"
         );
         assert_eq!(path.file_name().unwrap(), "override-x.jsonl");
@@ -1177,9 +1485,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_on_clean_dir_creates_a_loadable_v1_profile_with_derived_refs() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let code = run_init(&args("acceptance"), dir.path());
         assert_eq!(code, 0, "init must succeed on a clean directory");
@@ -1235,9 +1541,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_default_name_is_loadable_without_the_synthesised_fallback() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let code = run_init(&args("default"), dir.path());
         assert_eq!(code, 0);
@@ -1254,24 +1558,35 @@ mod tests {
         );
     }
 
+    /// A profile file that differs from the one this run would write refuses
+    /// and stays: a changed field, a longer file, a file with an enrolled
+    /// signer, and something that is no regular file.
     #[test]
     #[serial_test::serial]
-    fn init_refuses_when_file_already_exists_and_leaves_it_untouched() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    fn init_refuses_a_profile_with_other_content_and_leaves_it_untouched() {
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
-        let code = run_init(&args("dup"), dir.path());
-        assert_eq!(code, 0, "first init must succeed");
-
         let path = dir.path().join("dup.toml");
-        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(run_init(&args("dup"), dir.path()), 0);
+        let written = std::fs::read_to_string(&path).unwrap();
 
-        let code = run_init(&args("dup"), dir.path());
-        assert_eq!(code, 1, "second init on the same name must refuse");
+        loader::pin_signer_account_on_disk("dup", dir.path(), &signer(1).1).unwrap();
+        let enrolled = std::fs::read_to_string(&path).unwrap();
+        for (what, content) in [
+            ("a changed field", written.replacen("v1", "noop", 1)),
+            ("a longer file", format!("{written}\n")),
+            ("an enrolled signer", enrolled),
+        ] {
+            assert_ne!(content, written, "{what}");
+            std::fs::write(&path, &content).unwrap();
+            assert_eq!(run_init(&args("dup"), dir.path()), 1, "{what}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{what}");
+        }
 
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(before, after, "a refused init must not modify the file");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(run_init(&args("dup"), dir.path()), 1);
+        assert!(path.is_dir());
     }
 
     #[test]
@@ -1289,7 +1604,7 @@ mod tests {
         );
     }
 
-    // ── Typed refusal pins (validate_init and build_profile) ─────────────────
+    // ── Typed refusal pins (prepare_profile) ─────────────────
     // The run()-level tests above prove the exit code end to end; these pin
     // the SPECIFIC typed refusal so a guard swap cannot pass unnoticed behind
     // an unrelated exit-1 path.
@@ -1301,7 +1616,7 @@ mod tests {
         let mut a = args("pin-mainnet");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = None;
-        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
+        let err = prepare_profile(&a, &resolved_name(&a), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.mainnet_rpc_url_required");
     }
 
@@ -1310,14 +1625,12 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_mainnet_plaintext_rpc_url_yields_typed_code() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
         let mut a = args("pin-plaintext");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some("http://mainnet.example.com/rpc".to_owned());
-        let err =
-            build_profile(&a, validated_network(&a), &resolved_name(&a)).expect_err("must refuse");
+        let err = prepare_profile(&a, &resolved_name(&a), dir.path()).expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         assert!(
             err.to_string()
@@ -1331,14 +1644,12 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_mainnet_plaintext_rpc_url_omits_the_url() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
         let mut a = args("redact-plaintext");
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some(SENTINEL_HTTP.to_owned());
-        let err =
-            build_profile(&a, validated_network(&a), &resolved_name(&a)).expect_err("must refuse");
+        let err = prepare_profile(&a, &resolved_name(&a), dir.path()).expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         assert_refusal_omits_the_url(&err);
     }
@@ -1348,15 +1659,13 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_unsupported_scheme_yields_typed_code() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
         for network in [TargetNetwork::Testnet, TargetNetwork::Mainnet] {
             let mut a = args("pin-ftp");
             a.network = network;
             a.rpc_url = Some("ftp://mainnet.example.com".to_owned());
-            let err = build_profile(&a, validated_network(&a), &resolved_name(&a))
-                .expect_err("must refuse");
+            let err = prepare_profile(&a, &resolved_name(&a), dir.path()).expect_err("must refuse");
             assert_eq!(err.code(), "validation.config_invalid", "{network}");
             assert!(
                 err.to_string().contains("must be an http or https URL"),
@@ -1371,9 +1680,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_mainnet_rpc_url_with_userinfo_yields_typed_code() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
         for (network, protections) in [
             (TargetNetwork::Mainnet, None),
             (
@@ -1385,8 +1693,7 @@ mod tests {
             a.network = network;
             a.protections = protections;
             a.rpc_url = Some(SENTINEL_HTTPS.to_owned());
-            let err = build_profile(&a, validated_network(&a), &resolved_name(&a))
-                .expect_err("must refuse");
+            let err = prepare_profile(&a, &resolved_name(&a), dir.path()).expect_err("must refuse");
             assert_eq!(err.code(), "validation.config_invalid", "{network}");
             assert!(err.to_string().contains("username or password"), "{err}");
             assert!(err.to_string().contains("protected profile"), "{err}");
@@ -1399,9 +1706,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_endpoint_rule_refusals_write_no_file() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         for (network, url) in [
             (TargetNetwork::Testnet, "ftp://mainnet.example.com"),
             (TargetNetwork::Mainnet, "ftp://mainnet.example.com"),
@@ -1424,7 +1729,9 @@ mod tests {
     /// parser-accepted `http://` mainnet URL still reports
     /// `validation.profile_already_exists`, and the file is untouched.
     #[test]
+    #[serial_test::serial]
     fn init_refusal_reports_an_existing_destination_before_the_endpoint_rule() {
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pin-order.toml");
         std::fs::write(&path, "version = 2\n").unwrap();
@@ -1432,7 +1739,7 @@ mod tests {
         a.network = TargetNetwork::Mainnet;
         a.rpc_url = Some("http://mainnet.example.com/rpc".to_owned());
 
-        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
+        let err = prepare_profile(&a, &resolved_name(&a), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.profile_already_exists");
 
         assert_eq!(run_init(&a, dir.path()), 1);
@@ -1441,11 +1748,13 @@ mod tests {
 
     /// An existing destination refuses with its exact wire code.
     #[test]
+    #[serial_test::serial]
     fn refusal_existing_profile_yields_typed_code() {
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pin-exists.toml"), "version = 2\n").unwrap();
         let a = args("pin-exists");
-        let err = validate_init(&a, resolved_name(&a).as_str(), dir.path()).unwrap_err();
+        let err = prepare_profile(&a, &resolved_name(&a), dir.path()).unwrap_err();
         assert_eq!(err.code(), "validation.profile_already_exists");
     }
 
@@ -1454,15 +1763,13 @@ mod tests {
     /// `validation.config_invalid` refusal this command emits, and no refusal
     /// fires for a clean state (the gate passes through).
     #[test]
+    #[serial_test::serial]
     fn refusal_unsafe_name_yields_typed_code_and_clean_state_passes() {
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let unsafe_name = args("../escape");
-        let err = validate_init(
-            &unsafe_name,
-            resolved_name(&unsafe_name).as_str(),
-            dir.path(),
-        )
-        .expect_err("must refuse");
+        let err = prepare_profile(&unsafe_name, &resolved_name(&unsafe_name), dir.path())
+            .expect_err("must refuse");
         assert_eq!(err.code(), "validation.config_invalid");
         let message = err.to_string();
         assert!(
@@ -1479,7 +1786,7 @@ mod tests {
         );
         let clean = args("clean-name");
         assert!(
-            validate_init(&clean, resolved_name(&clean).as_str(), dir.path()).is_ok(),
+            prepare_profile(&clean, &resolved_name(&clean), dir.path()).is_ok(),
             "a clean state must pass the refusal gate"
         );
     }
@@ -1487,9 +1794,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_mainnet_with_rpc_url_writes_the_supplied_url() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("mainnet-ok");
         a.network = TargetNetwork::Mainnet;
@@ -1509,9 +1814,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn profile_init_mainnet_writes_fee_cap() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("mainnet-cap");
         a.network = TargetNetwork::Mainnet;
@@ -1541,9 +1844,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_engine_flag_default_writes_v1() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let code = run_init(&args("engine-default"), dir.path());
         assert_eq!(code, 0);
@@ -1555,9 +1856,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_engine_noop_writes_noop() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("engine-noop");
         a.engine = PolicyEngineKind::Noop;
@@ -1582,9 +1881,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_testnet_default_rpc_url_when_omitted() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let code = run_init(&args("testnet-default-rpc"), dir.path());
         assert_eq!(code, 0);
@@ -1599,9 +1896,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_testnet_explicit_rpc_url_overrides_default() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("testnet-explicit-rpc");
         a.rpc_url = Some("https://custom-testnet-rpc.example.com".to_owned());
@@ -1617,9 +1912,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_testnet_plaintext_rpc_url_is_accepted() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("testnet-plaintext-rpc");
         a.rpc_url = Some("http://127.0.0.1:8000".to_owned());
@@ -1634,9 +1927,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn init_malformed_rpc_url_is_refused_before_write() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = args("malformed-rpc");
         a.rpc_url = Some("not a url".to_owned());
@@ -1658,58 +1949,48 @@ mod tests {
         }
     }
 
-    /// A `noop` profile lists the audit key, the signer, and the commit-nonce
-    /// key, in that order, and nothing of the V1 setup.
+    /// A `noop` profile lists the signer that is left to enroll, and nothing of
+    /// the V1 setup.
     #[test]
-    fn next_steps_for_noop_list_audit_signer_and_nonce_keys() {
-        let steps = next_steps("alpha", PolicyEngineKind::Noop, false);
-        assert_steps_in_order(
-            &steps,
-            &[
-                "profile rotate-audit-key alpha`",
-                "profile enroll-signer --profile alpha ",
-                "profile rotate-nonce-key alpha`",
-            ],
+    fn next_steps_for_noop_list_only_the_skipped_signer() {
+        let steps = next_steps("alpha", PolicyEngineKind::Noop, false, false);
+        assert_steps_in_order(&steps, &["profile enroll-signer --profile alpha "]);
+        assert_eq!(
+            next_steps("alpha", PolicyEngineKind::Noop, false, true),
+            Vec::<String>::new()
         );
     }
 
-    /// A V1 profile adds owner enrollment, the attestation key, the policy
-    /// file, and policy signing, with the policy file right before
-    /// `sign-policy`.
+    /// A V1 profile adds owner enrollment, the policy file, and policy signing,
+    /// with the policy file right before `sign-policy`.
     #[test]
     fn next_steps_for_v1_create_the_policy_file_before_signing_it() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, false);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, false, false);
         assert_steps_in_order(
             &steps,
             &[
-                "profile rotate-audit-key alpha`",
                 "profile enroll-signer --profile alpha ",
-                "profile rotate-nonce-key alpha`",
                 "profile enroll-owner-key --profile alpha ",
-                "profile rotate-attestation-key alpha`",
                 "`policies/alpha.toml` in the wallet's state directory",
                 "profile sign-policy --profile alpha ",
             ],
         );
         assert!(
-            steps[5].contains("`scope = \"profile:alpha\"`"),
+            steps[2].contains("`scope = \"profile:alpha\"`"),
             "{}",
-            steps[5]
+            steps[2]
         );
     }
 
     /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
     #[test]
     fn next_steps_for_protected_v1_set_the_oracle_before_signing_the_policy() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, true);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false);
         assert_steps_in_order(
             &steps,
             &[
-                "rotate-audit-key",
                 "enroll-signer",
-                "rotate-nonce-key",
                 "enroll-owner-key",
-                "rotate-attestation-key",
                 "version = 2",
                 "bind-signer",
                 "oracle_provider_url",
@@ -1720,10 +2001,10 @@ mod tests {
                 "approve serve",
             ],
         );
-        assert!(steps[7].contains("`[providers.oracle]`"));
-        assert!(steps[7].contains("`[providers.primary]`"));
-        assert!(steps[7].contains("different host"));
-        assert!(steps[7].contains("profile.protected_oracle_required"));
+        assert!(steps[4].contains("`[providers.oracle]`"));
+        assert!(steps[4].contains("`[providers.primary]`"));
+        assert!(steps[4].contains("different host"));
+        assert!(steps[4].contains("profile.protected_oracle_required"));
     }
 
     #[tokio::test]
@@ -1744,8 +2025,8 @@ mod tests {
             CREDENTIAL_MARKER, assert_no_marker, assert_no_marker_in_text,
         };
         let home = tempfile::tempdir().unwrap();
-        stellar_agent_test_support::sandbox::mark_sandbox(home.path()).unwrap();
-        let _guard = EnvGuard::set("STELLAR_AGENT_HOME".to_owned(), home.path().as_os_str());
+        let _guard = StellarAgentHomeGuard::new(home.path());
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let mut input = args(CREDENTIAL_MARKER);
         input.network = TargetNetwork::Mainnet;
         render::take_rendered_for_test();
@@ -1760,7 +2041,7 @@ mod tests {
             "the mainnet profile requires an explicit RPC endpoint; set rpc_url in the profile file, or pass --rpc-url to profile init"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
-        let error = validate_init(&input, CREDENTIAL_MARKER, &home.path().join("profiles"))
+        let error = prepare_profile(&input, CREDENTIAL_MARKER, &home.path().join("profiles"))
             .expect_err("the command's typed refusal is available");
         assert_no_marker(&error, CREDENTIAL_MARKER);
         input.network = TargetNetwork::Testnet;
@@ -1775,10 +2056,10 @@ mod tests {
         );
         assert_eq!(
             output[0]["error"]["message"],
-            "the profile destination already exists; choose a different --profile name or remove the existing entry"
+            "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
-        let error = validate_init(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
+        let error = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
         assert_no_marker(&error, CREDENTIAL_MARKER);
         std::fs::remove_dir(&occupied).unwrap();
         std::fs::remove_dir(&profiles_dir).unwrap();
@@ -1786,7 +2067,7 @@ mod tests {
         assert_eq!(run(&input).await, 1);
         let output = render::take_rendered_for_test();
         assert_eq!(output[0]["error"]["code"], "internal.unexpected_state");
-        let profile = build_profile(&input, validated_network(&input), CREDENTIAL_MARKER).unwrap();
+        let profile = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap();
         let error =
             loader::save_new_to_dir(CREDENTIAL_MARKER, &profile, &home.path().join("profiles"))
                 .unwrap_err();
@@ -1805,14 +2086,17 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_init_presets_and_outputs_use_actual_chain() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let _wallet = TestWallet::new();
+        let mut case = 0;
         for network in [TargetNetwork::Mainnet, TargetNetwork::Testnet] {
             for preset in presets::PRESETS {
                 for asset in [PresetAssetArg::Usdc, PresetAssetArg::Xlm] {
                     for table_output in [false, true] {
+                        keyring_mock::install().unwrap();
+                        case += 1;
+                        let name = format!("matrix-{case}");
                         let dir = tempfile::tempdir().unwrap();
-                        let mut a = mainnet("matrix");
+                        let mut a = mainnet(&name);
                         a.network = network;
                         a.protections = Some(ProtectionSetting::MainnetEquivalent);
                         a.preset = Some(preset.name.to_owned());
@@ -1834,10 +2118,9 @@ mod tests {
                             preset.name, out.envelope
                         );
                         assert!(out.stderr.contains("before_write"));
-                        let raw =
-                            std::fs::read_to_string(policy_path(dir.path(), "matrix")).unwrap();
+                        let raw = std::fs::read_to_string(policy_path(dir.path(), &name)).unwrap();
                         let profile =
-                            load_from_dir("matrix", &dir.path().join("profiles"), None).unwrap();
+                            load_from_dir(&name, &dir.path().join("profiles"), None).unwrap();
                         assert_eq!(profile.chain_id, network.caip2());
                         assert_eq!(
                             profile.classic_max_fee_per_op_stroops,
@@ -1856,10 +2139,7 @@ mod tests {
                             );
                             assert!(!body.to_string().contains("stellar:mainnet"));
                         } else if matches!(asset, PresetAssetArg::Usdc) {
-                            assert_eq!(
-                                raw,
-                                usdc_body("matrix", preset.name, unlisted, !table_output)
-                            );
+                            assert_eq!(raw, usdc_body(&name, preset.name, unlisted, !table_output));
                         }
                     }
                 }
@@ -1883,8 +2163,7 @@ mod tests {
                 Ok(())
             }
         }
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let _wallet = TestWallet::new();
         for network in [TargetNetwork::Mainnet, TargetNetwork::Testnet] {
             let mut a = mainnet("failure");
             a.network = network;
@@ -2023,7 +2302,7 @@ mod tests {
     /// captured stream.
     async fn init_into<F, Fut>(
         a: &InitArgs,
-        (profiles, policies): (&Path, &Path),
+        directories: (&Path, &Path),
         terminal: bool,
         stderr: &mut dyn Write,
         reader: F,
@@ -2032,9 +2311,74 @@ mod tests {
         F: FnMut() -> Fut,
         Fut: Future<Output = io::Result<Option<String>>>,
     {
+        init_with(a, directories, terminal, stderr, reader, Seams::default()).await
+    }
+
+    /// The signer prompt, the environment, the keyring initializer and the pin
+    /// of one init run.
+    struct Seams<'a> {
+        read_hidden: HiddenReader<'a>,
+        read_secret: SecretReader<'a>,
+        init_keyring: Box<dyn FnOnce() -> Result<(), WalletError> + 'a>,
+        /// Replaces the pin in the profile file of the run.
+        pin_signer: Option<Box<dyn Fn() -> ProfileSaveError + 'a>>,
+    }
+
+    type HiddenReader<'a> = Box<dyn FnOnce(&str, &mut dyn Write) -> HiddenLine + 'a>;
+
+    type SecretReader<'a> = Box<dyn Fn(&str) -> Result<String, VarError> + 'a>;
+
+    impl Default for Seams<'_> {
+        /// A signer prompt at end of input that writes nothing, no variable, a
+        /// ready store and the real pin.
+        fn default() -> Self {
+            Self {
+                read_hidden: Box::new(|_, _| Ok(None)),
+                read_secret: Box::new(|_| Err(VarError::NotPresent)),
+                init_keyring: Box::new(|| Ok(())),
+                pin_signer: None,
+            }
+        }
+    }
+
+    /// [`init_into`] with `seams`.
+    async fn init_with<F, Fut>(
+        a: &InitArgs,
+        (profiles, policies): (&Path, &Path),
+        terminal: bool,
+        stderr: &mut dyn Write,
+        read_line: F,
+        seams: Seams<'_>,
+    ) -> (i32, serde_json::Value)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = io::Result<Option<String>>>,
+    {
         let _tty = crate::common::tty::tests::test_tty(terminal, terminal);
+        let Seams {
+            read_hidden,
+            read_secret,
+            init_keyring,
+            pin_signer,
+        } = seams;
         render::take_rendered_for_test();
-        let code = run_with_dependencies(a, profiles, policies, stderr, reader).await;
+        let code = run_with_dependencies(
+            a,
+            Dependencies {
+                profile_dir: profiles,
+                policy_dir: policies,
+                stderr,
+                read_line,
+                read_hidden,
+                read_secret,
+                init_keyring,
+                pin_signer: |name: &str, account: &str| match &pin_signer {
+                    Some(refusal) => Err(refusal()),
+                    None => loader::pin_signer_account_on_disk(name, profiles, account),
+                },
+            },
+        )
+        .await;
         let mut rendered = render::take_rendered_for_test();
         assert_eq!(rendered.len(), 1, "{rendered:?}");
         (code, rendered.remove(0))
@@ -2097,9 +2441,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn omitted_preset_flag_uses_api_day() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = mainnet("preset-default");
         a.unlisted_budget = Some(YesNo::No);
@@ -2137,9 +2479,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn api_question_requires_explicit_choice() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let required = "the unlisted_budget input is required; pass --unlisted-budget, or run \
                         at a terminal to answer its prompt";
         let dir = tempfile::tempdir().unwrap();
@@ -2188,9 +2528,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn api_question_states_shared_budget() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let a = mainnet("api-shared");
         let out = init_at(&a, dir.path(), true, queue(&[" YES\r\n", "\r\n"])).await;
@@ -2248,9 +2586,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn total_budget_prompt_defaults_to_yes() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let question = "Limit total spending to 2 USDC for this policy? Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation. [Y/n]: ";
         let v2_note = "Every signing of a version 2 body gives it a new sequence, a new digest, \
                        and a new total_budget allocation.";
@@ -2318,9 +2654,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn xlm_inputs_from_flags_and_prompts() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let xlm = |name: &str, loss: Option<&str>, typical: Option<&str>| {
             let mut a = mainnet(name);
@@ -2418,9 +2752,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn preset_flag_combinations_refuse() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut compute = mainnet("combo-compute");
         compute.preset = Some("compute-week".to_owned());
@@ -2469,9 +2801,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn spending_flags_outside_protected_v1_refuse() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut testnet = args("flags-testnet");
         testnet.preset = Some("MARKER-VALUE".to_owned());
@@ -2544,9 +2874,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_init_envelope_carries_summary_and_plan() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = mainnet("envelope");
         a.unlisted_budget = Some(YesNo::Yes);
@@ -2591,10 +2919,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn init_preview_summarizes_the_signed_body() {
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = mainnet("signed");
         a.unlisted_budget = Some(YesNo::Yes);
@@ -2669,9 +2994,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn preview_precedes_every_write() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let a = mainnet("observed");
         let mut observer = Observer {
@@ -2716,9 +3039,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn preview_output_failure_prevents_write() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         for (n, writer) in [render::FailingWriter::Write, render::FailingWriter::Flush]
             .into_iter()
             .enumerate()
@@ -2752,9 +3073,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn policy_written_before_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("profiles"), "a regular file").unwrap();
         let mut a = mainnet("ordered");
@@ -2819,9 +3138,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rerun_with_identical_policy_continues() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let policies = dir.path().join("policies");
         let mut a = mainnet("rerun");
@@ -2849,9 +3166,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rerun_with_other_policy_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let path = policy_path(dir.path(), "other");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2903,10 +3218,9 @@ mod tests {
                 ProtectionRequirements::derive(chain, Some(ProtectionSetting::MainnetEquivalent))
                     .unwrap();
             for engine in [PolicyEngineKind::V1, PolicyEngineKind::Noop] {
-                let steps = next_steps_for_requirements("default", engine, requirements);
+                let steps = next_steps_for_requirements("default", engine, requirements, true);
                 let text = steps.join("\n");
                 assert!(text.contains("default profile cannot be enabled"));
-                assert!(text.contains("rotate-audit-key <NAME>"));
                 assert!(text.contains("enroll-signer --profile <NAME>"));
                 assert!(!text.contains("--profile default"));
                 assert_eq!(
@@ -2921,17 +3235,17 @@ mod tests {
     /// A mainnet V1 profile reviews the generated version 2 body.
     #[test]
     fn next_steps_for_protected_v1_require_policy_body_version_2() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, true);
-        assert_eq!(steps.len(), 13, "{steps:#?}");
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false);
+        assert_eq!(steps.len(), 10, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
             "`version = 2`",
             "Set up mainnet writes",
         ] {
-            assert!(steps[5].contains(marker), "{marker}: {}", steps[5]);
+            assert!(steps[2].contains(marker), "{marker}: {}", steps[2]);
         }
-        let testnet = next_steps("alpha", PolicyEngineKind::V1, false);
-        assert!(testnet[5].contains("`version = 1`"), "{}", testnet[5]);
+        let testnet = next_steps("alpha", PolicyEngineKind::V1, false, false);
+        assert!(testnet[2].contains("`version = 1`"), "{}", testnet[2]);
     }
 
     /// On both mainnet and testnet, `profile init` names the policy file to
@@ -2940,9 +3254,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn profile_init_sign_step_names_policy_file_path() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
 
         let mainnet_dir = tempfile::tempdir().unwrap();
         let mut protected_args = mainnet("alpha");
@@ -2962,7 +3274,7 @@ mod tests {
             "mainnet next_steps must not say 'the V1 policy file': {mainnet_steps:#?}"
         );
         assert_eq!(
-            mainnet_steps[9],
+            mainnet_steps[6],
             "Run `stellar-agent profile sign-policy --profile alpha --secret-env <VAR>` to sign \
              `policies/alpha.toml`."
         );
@@ -2977,7 +3289,7 @@ mod tests {
             .map(|step| step.as_str().unwrap())
             .collect();
         assert_eq!(
-            testnet_steps[6],
+            testnet_steps[3],
             "Run `stellar-agent profile sign-policy --profile beta --secret-env <VAR>` to sign \
              `policies/beta.toml`."
         );
@@ -3066,14 +3378,12 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protections_flag_refusal_builder_version_and_next_steps() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
 
         let mut mainnet_std = mainnet("main-std");
         mainnet_std.protections = Some(ProtectionSetting::Standard);
-        let err = validate_init(&mainnet_std, "main-std", dir.path()).unwrap_err();
+        let err = prepare_profile(&mainnet_std, "main-std", dir.path()).unwrap_err();
         assert!(matches!(
             err,
             WalletError::Validation(ValidationError::ConfigInvalid {
@@ -3084,16 +3394,14 @@ mod tests {
 
         let mut mainnet_prot = mainnet("main-prot");
         mainnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
-        let built_mainnet =
-            build_profile(&mainnet_prot, validated_network(&mainnet_prot), "main-prot").unwrap();
+        let built_mainnet = prepare_profile(&mainnet_prot, "main-prot", dir.path()).unwrap();
         assert_eq!(built_mainnet.stored_protections(), None);
         assert_eq!(built_mainnet.version, 2);
         assert!(built_mainnet.protection_requirements().is_protected());
 
         let mut testnet_prot = args("test-prot");
         testnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
-        let built_testnet =
-            build_profile(&testnet_prot, validated_network(&testnet_prot), "test-prot").unwrap();
+        let built_testnet = prepare_profile(&testnet_prot, "test-prot", dir.path()).unwrap();
         assert_eq!(
             built_testnet.stored_protections(),
             Some(ProtectionSetting::MainnetEquivalent)
@@ -3105,17 +3413,22 @@ mod tests {
             "test-prot",
             PolicyEngineKind::Noop,
             built_testnet.protection_requirements(),
+            false,
         );
-        assert_eq!(steps, next_steps("test-prot", PolicyEngineKind::Noop, true));
+        assert_eq!(
+            steps,
+            next_steps("test-prot", PolicyEngineKind::Noop, true, false)
+        );
 
         let mainnet_steps = next_steps_for_requirements(
             "main-prot",
             PolicyEngineKind::Noop,
             built_mainnet.protection_requirements(),
+            false,
         );
         assert_eq!(
             mainnet_steps,
-            next_steps("main-prot", PolicyEngineKind::Noop, true)
+            next_steps("main-prot", PolicyEngineKind::Noop, true, false)
         );
     }
 
@@ -3124,20 +3437,782 @@ mod tests {
         let standard =
             ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
                 .unwrap();
-        let standard_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, standard);
+        let standard_steps =
+            next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false);
         assert!(
-            standard_steps[5].contains("`version = 1`"),
+            standard_steps[2].contains("`version = 1`"),
             "{}",
-            standard_steps[5]
+            standard_steps[2]
         );
 
         let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
-        let mainnet_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet);
+        let mainnet_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet, false);
         assert_eq!(
-            mainnet_steps[5],
+            mainnet_steps[2],
             "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
              with `version = 2` and `scope = \"profile:p\"` (see \"Set up mainnet writes\" in the \
              getting-started guide)."
         );
+    }
+
+    // ── Keys and signer ──────────────────────────────────────────────────────
+
+    /// The secret key and the address of a fixed test signer.
+    fn signer(seed: u8) -> (String, String) {
+        (
+            keyring_mock::sstrkey_for_seed([seed; 32]),
+            keyring_mock::gstrkey_for_seed([seed; 32]),
+        )
+    }
+
+    /// The value the store holds at `coordinate`.
+    fn stored(coordinate: &KeyringEntryRef) -> Option<String> {
+        read_keyring_string(coordinate).unwrap()
+    }
+
+    /// The coordinates of the audit, nonce and attestation key of a profile
+    /// named `name`, in creation order.
+    fn key_coordinates(name: &str) -> [KeyringEntryRef; 3] {
+        [
+            KeyringEntryRef::default_audit_key(name),
+            KeyringEntryRef::default_nonce(name),
+            KeyringEntryRef::default_attestation_key(name),
+        ]
+    }
+
+    /// The rows of the audit log of the profile named `name`.
+    fn audit_rows(name: &str) -> Vec<serde_json::Value> {
+        let log = stellar_agent_core::profile::schema::default_audit_log_path_for(name);
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Asserts that the log of the profile named `name` verifies in full under
+    /// its stored audit key.
+    fn assert_log_verifies(name: &str) {
+        let [audit, ..] = key_coordinates(name);
+        let key = stellar_agent_network::keyring::load_hmac_key_32(&audit).unwrap();
+        let log = stellar_agent_core::profile::schema::default_audit_log_path_for(name);
+        let verified = stellar_agent_core::audit_log::verify_log(&log, Some(&key)).unwrap();
+        assert!(verified.hmac_verified, "{verified:?}");
+    }
+
+    /// A terminal whose owner types `answer` at the signer prompt.
+    fn typed(answer: &str) -> HiddenReader<'static> {
+        let answer = answer.to_owned();
+        Box::new(move |prompt, out| {
+            crate::common::tty::read_hidden_line_with(prompt, out, || Ok(answer))
+        })
+    }
+
+    /// [`init_at`] at a terminal that ends every preset question, with `seams`.
+    async fn init_at_terminal(a: &InitArgs, dir: &Path, seams: Seams<'_>) -> Outcome {
+        let mut stderr = Vec::new();
+        let (code, envelope) = init_with(
+            a,
+            (&dir.join("profiles"), &dir.join("policies")),
+            true,
+            &mut stderr,
+            queue(&[""]),
+            seams,
+        )
+        .await;
+        Outcome {
+            code,
+            stderr: String::from_utf8(stderr).unwrap(),
+            envelope,
+        }
+    }
+
+    /// A new profile of either engine has its three keys, one audit row for
+    /// each under the name of `init`, a log that verifies, and no key command
+    /// left to run.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_new_profile_gets_its_keys_and_their_audit_rows() {
+        let _wallet = TestWallet::new();
+        for (name, engine) in [
+            ("keys-noop", PolicyEngineKind::Noop),
+            ("keys-v1", PolicyEngineKind::V1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = args(name);
+            a.engine = engine;
+            let out = init_at(&a, dir.path(), false, queue(&[])).await;
+            assert_eq!(out.code, 0, "{}", out.envelope);
+            for coordinate in key_coordinates(name) {
+                assert!(stored(&coordinate).is_some(), "{coordinate:?}");
+            }
+            let written: Vec<_> = audit_rows(name)
+                .iter()
+                .filter(|row| row["kind"] == "keyring_key_written")
+                .map(|row| (row["tool"].clone(), row["key_purpose"].clone()))
+                .collect();
+            assert_eq!(
+                written,
+                ["audit_hash_chain_hmac", "nonce_hmac", "attestation_hmac"]
+                    .map(|purpose| (INIT_TOOL.into(), purpose.into())),
+                "{engine}"
+            );
+            assert_log_verifies(name);
+            let steps = out.envelope["data"]["next_steps"].to_string();
+            assert!(!steps.contains("rotate-"), "{steps}");
+        }
+    }
+
+    /// Keys that exist keep their bytes, also when the same command runs again,
+    /// and the log keeps verifying.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn existing_keys_keep_their_bytes() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let [audit, nonce, attestation] = key_coordinates("kept");
+        for coordinate in [&nonce, &attestation] {
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &coordinate.service,
+                &coordinate.account,
+            )
+            .unwrap();
+        }
+        let before = [stored(&nonce), stored(&attestation)];
+        let out = init_at(&args("kept"), dir.path(), false, queue(&[])).await;
+        assert_eq!(out.code, 0, "{}", out.envelope);
+        assert_eq!([stored(&nonce), stored(&attestation)], before);
+
+        let first_audit_key = stored(&audit);
+        let rows = audit_rows("kept");
+        let out = init_at(&args("kept"), dir.path(), false, queue(&[])).await;
+        assert_eq!(out.code, 0, "{}", out.envelope);
+        assert_eq!(stored(&audit), first_audit_key);
+        assert_eq!([stored(&nonce), stored(&attestation)], before);
+        assert_eq!(audit_rows("kept"), rows);
+        assert_log_verifies("kept");
+    }
+
+    /// The answer at the terminal, or the variable of `--secret-env`, enrolls
+    /// the signer; its seed reaches no output and no log. An empty answer and
+    /// the end of input skip the enrollment, and without a terminal nothing is
+    /// asked.
+    #[test]
+    #[serial_test::serial]
+    fn a_secret_key_enrolls_the_signer_and_an_empty_answer_skips_it() {
+        let _wallet = TestWallet::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (secret, address) = signer(2);
+        for from_variable in [false, true] {
+            let name = if from_variable {
+                "signer-env"
+            } else {
+                "signer-typed"
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = args(name);
+            let mut seams = Seams {
+                read_hidden: typed(&secret),
+                ..Seams::default()
+            };
+            if from_variable {
+                a.secret_env = Some("SIGNER_VAR".to_owned());
+                seams.read_hidden = Box::new(|_, _| panic!("the variable answers the question"));
+                seams.read_secret = Box::new(|variable| {
+                    assert_eq!(variable, "SIGNER_VAR");
+                    Ok(secret.clone())
+                });
+            }
+            let mut outcome = None;
+            let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+                outcome = Some(runtime.block_on(init_at_terminal(&a, dir.path(), seams)));
+            });
+            let out = outcome.unwrap();
+            assert_eq!(out.code, 0, "{}", out.envelope);
+            assert_eq!(
+                out.stderr == SIGNER_PROMPT,
+                !from_variable,
+                "{}",
+                out.stderr
+            );
+            assert_eq!(out.envelope["data"]["signer_address"], address);
+            let steps = out.envelope["data"]["next_steps"].to_string();
+            assert!(!steps.contains("enroll-signer"), "{steps}");
+
+            let pinned = load_from_dir(name, &dir.path().join("profiles"), None)
+                .unwrap()
+                .mcp_signer_default;
+            assert_eq!(pinned.account, address);
+            assert_eq!(stored(&pinned).as_deref(), Some(secret.as_str()));
+            let record = stored(&signer_identity_entry_ref(&pinned)).unwrap();
+            assert!(record.contains(&address), "{record}");
+            let named: Vec<_> = audit_rows(name)
+                .iter()
+                .filter(|row| row["tool"] == INIT_TOOL)
+                .map(|row| row["kind"].clone())
+                .collect();
+            assert_eq!(
+                named[3..],
+                ["keyring_key_written", "signer_identity_enrolled"],
+                "{named:?}"
+            );
+            assert_log_verifies(name);
+            for text in [&out.stderr, &out.envelope.to_string(), &logs] {
+                assert!(!text.contains(&secret), "the seed leaked");
+            }
+        }
+
+        for (name, answer) in [("skip-enter", Some("")), ("skip-end", None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let seams = Seams {
+                read_hidden: answer.map_or_else(|| Seams::default().read_hidden, typed),
+                ..Seams::default()
+            };
+            let out = runtime.block_on(init_at_terminal(&args(name), dir.path(), seams));
+            assert_eq!(out.code, 0, "{}", out.envelope);
+            assert!(out.envelope["data"].get("signer_address").is_none());
+            let first = out.envelope["data"]["next_steps"][0].as_str().unwrap();
+            assert!(first.contains("enroll-signer"), "{first}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (code, envelope) = runtime.block_on(init_with(
+            &args("no-terminal"),
+            (&dir.path().join("profiles"), &dir.path().join("policies")),
+            false,
+            &mut Vec::new(),
+            queue(&[]),
+            Seams {
+                read_hidden: Box::new(|_, _| panic!("no question without a terminal")),
+                ..Seams::default()
+            },
+        ));
+        assert_eq!(code, 0, "{envelope}");
+    }
+
+    /// The warning about a refused memory lock names the command that runs.
+    #[test]
+    #[serial_test::serial]
+    fn the_memory_lock_warning_names_init() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile =
+            prepare_profile(&args("lock-warning"), "lock-warning", dir.path()).unwrap();
+        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        stellar_agent_core::wallet::mlock::force_lock_failure_for_test(true);
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            let checked = runtime.block_on(prompted_signer(
+                &profile,
+                &mut Vec::new(),
+                typed(&signer(7).0),
+            ));
+            assert!(matches!(checked, Ok(Some(_))));
+        });
+        assert!(
+            logs.contains("wallet.mlock_failed") && logs.contains(&format!("profile={INIT_TOOL}")),
+            "{logs}"
+        );
+    }
+
+    /// A secret that is no key, a variable that is not set and a terminal that
+    /// cannot be read refuse before the first write. The variable is checked
+    /// before the first preset question.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_secret_leaves_no_file_and_no_key() {
+        let _wallet = TestWallet::new();
+        let mutations = keyring_mock::record_mutations().unwrap();
+        let mut a = mainnet("refused-secret");
+        a.unlisted_budget = Some(YesNo::No);
+        let padded = format!("{} ", signer(3).0);
+        for answer in ["not a key", "   ", padded.as_str()] {
+            let dir = tempfile::tempdir().unwrap();
+            let seams = Seams {
+                read_hidden: typed(answer),
+                ..Seams::default()
+            };
+            let out = init_at_terminal(&a, dir.path(), seams).await;
+            assert_eq!(
+                (out.code, out.error_code(), out.message()),
+                (
+                    1,
+                    "profile.signer_secret_invalid",
+                    "The answer is not a secret key (S...). Nothing was written."
+                ),
+                "{answer:?}"
+            );
+            assert_nothing_written(dir.path(), "refused-secret");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seams = Seams {
+            read_hidden: Box::new(|_, _| Err(io::Error::other("terminal gone"))),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&a, dir.path(), seams).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "profile.signer_prompt_unreadable")
+        );
+        assert!(out.message().contains("terminal gone"), "{}", out.message());
+        assert_nothing_written(dir.path(), "refused-secret");
+
+        a.secret_env = Some("SIGNER_VAR".to_owned());
+        for (value, code) in [
+            (Err(VarError::NotPresent), "validation.secret_env_not_set"),
+            (Ok("not a key".to_owned()), "validation.secret_env_invalid"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let seams = Seams {
+                read_secret: Box::new(move |_| value.clone()),
+                ..Seams::default()
+            };
+            let out = init_at_terminal(&a, dir.path(), seams).await;
+            assert_eq!((out.code, out.error_code()), (1, code));
+            assert_eq!(out.stderr, "", "the variable precedes the questions");
+            assert_nothing_written(dir.path(), "refused-secret");
+        }
+        assert!(mutations.mutations().is_empty());
+    }
+
+    /// A key that exists and cannot be used refuses under its own code, names
+    /// no rerun, and stays.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unusable_existing_key_refuses_and_stays() {
+        let _wallet = TestWallet::new();
+        // Base64 of five bytes, where a key has 32.
+        const SHORT_KEY: &str = "c2hvcnQ";
+        for (index, name, code) in [
+            (0, "bad-audit", "internal.unexpected_state"),
+            (1, "bad-nonce", "nonce.key_too_short"),
+            (2, "bad-attestation", "approval.key_length_error"),
+        ] {
+            let coordinate = &key_coordinates(name)[index];
+            write_keyring_string(coordinate, SHORT_KEY).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+            assert_eq!((out.code, out.error_code()), (1, code), "{}", out.envelope);
+            assert!(
+                !out.message().contains(MISSING_KEYS_REMEDY),
+                "{}",
+                out.message()
+            );
+            assert_eq!(stored(coordinate).as_deref(), Some(SHORT_KEY));
+        }
+    }
+
+    /// An audit key whose log binding changed refuses, names no rerun, and no
+    /// other key is created.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_changed_audit_binding_refuses_beside_an_existing_key() {
+        let _wallet = TestWallet::new();
+        let name = "bound-elsewhere";
+        let dir = tempfile::tempdir().unwrap();
+        let mut elsewhere =
+            prepare_profile(&args(name), name, &dir.path().join("profiles")).unwrap();
+        elsewhere.audit_log_path = dir.path().join("elsewhere.jsonl");
+        let [audit, nonce, attestation] = key_coordinates(name);
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&audit.service, &audit.account)
+            .unwrap();
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(name)
+            .store(&stellar_agent_core::audit_log::AuditBinding::for_profile(
+                &elsewhere,
+            ))
+            .unwrap();
+        let audit_key = stored(&audit);
+
+        let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "audit.log_binding_changed"),
+            "{}",
+            out.envelope
+        );
+        assert!(
+            !out.message().contains(MISSING_KEYS_REMEDY),
+            "{}",
+            out.message()
+        );
+        assert_eq!(stored(&audit), audit_key);
+        assert_eq!([stored(&nonce), stored(&attestation)], [None, None]);
+    }
+
+    /// A log that takes rows only under a lost key names that key and the
+    /// runbook, and no key is created. With the key back, the same command
+    /// finishes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lost_audit_key_names_its_restore_and_the_runbook() {
+        let _wallet = TestWallet::new();
+        let name = "lost-audit";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = prepare_profile(&args(name), name, &dir.path().join("profiles")).unwrap();
+        // The second write opens the log under the first key, which puts entry
+        // tags in force.
+        for _ in 0..2 {
+            assert!(write_audit_key(&profile, name, INIT_TOOL).is_ok());
+        }
+        let coordinates = key_coordinates(name);
+        let audit_key = stored(&coordinates[0]).unwrap();
+        keyring_core::Entry::new(&coordinates[0].service, &coordinates[0].account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+
+        let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "audit.chain_key_unavailable"),
+            "{}",
+            out.envelope
+        );
+        assert!(
+            out.message().ends_with(
+                ". The profile is written, but the existing audit log accepts rows only under \
+                 its original key. Restore that key and run the same command again, or move the \
+                 log aside: see docs/maintainers/audit-log-recovery.md section 10."
+            ),
+            "{}",
+            out.message()
+        );
+        assert!(profile_path(dir.path(), name).exists());
+        assert_eq!(coordinates.each_ref().map(stored), [None, None, None]);
+
+        write_keyring_string(&coordinates[0], &audit_key).unwrap();
+        let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+        assert_eq!(out.code, 0, "{}", out.envelope);
+        assert_eq!(stored(&coordinates[0]), Some(audit_key));
+        assert_log_verifies(name);
+    }
+
+    /// A refusal after the audit key is written names no rerun: the rerun would
+    /// keep the key and succeed without the repair of the log.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refusal_after_the_audit_key_write_names_no_rerun() {
+        let _wallet = TestWallet::new();
+        for (name, reload_fails, step) in [
+            ("resign-incomplete", false, "chain-root re-sign"),
+            ("reload-refused", true, "reading the new key back"),
+        ] {
+            let [audit, nonce, attestation] = key_coordinates(name);
+            let log = stellar_agent_core::profile::schema::default_audit_log_path_for(name);
+            let hooked = audit.clone();
+            let fired = std::sync::atomic::AtomicBool::new(false);
+            // The log exists once the writer is open, so the next read of the
+            // key is the reload that follows its write.
+            let hook = move || {
+                if !log.exists() || fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if reload_fails {
+                    keyring_mock::inject_error(
+                        &hooked.service,
+                        &hooked.account,
+                        keyring_core::Error::PlatformFailure("reload refused".into()),
+                    )
+                    .unwrap();
+                } else {
+                    // A directory in its place refuses the new sidecar.
+                    std::fs::create_dir(stellar_agent_core::audit_log::writer::sidecar_path(
+                        &log,
+                        ".root_hmac",
+                    ))
+                    .unwrap();
+                }
+            };
+            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                &audit.service,
+                &audit.account,
+                std::sync::Arc::new(hook),
+            )])
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+            assert_eq!(
+                (out.code, out.error_code()),
+                (1, "internal.unexpected_state"),
+                "{}",
+                out.envelope
+            );
+            assert!(
+                out.message().contains(&format!(
+                    "audit.resign_incomplete: audit key rotated but {step} failed ("
+                )) && out
+                    .message()
+                    .ends_with("; re-run rotate-audit-key to converge"),
+                "{}",
+                out.message()
+            );
+            assert!(stored(&audit).is_some(), "the key is written");
+            assert_eq!([stored(&nonce), stored(&attestation)], [None, None]);
+        }
+    }
+
+    /// A store that refuses before the audit key is written keeps its code and
+    /// names the rerun: at the first read of all, at the read of the key, and at
+    /// the write of the key while every later read fails too.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_store_refusal_before_the_audit_key_write_names_the_rerun() {
+        use keyring_core::Error;
+
+        let _wallet = TestWallet::new();
+        let locked = || Error::NoStorageAccess(Box::new(io::Error::other("locked")));
+        for (name, at_binding, refusal, code) in [
+            (
+                "store-locked",
+                true,
+                locked(),
+                "auth.keyring_platform_error",
+            ),
+            (
+                "store-absent",
+                false,
+                Error::NoDefaultStore,
+                "auth.keyring_not_found",
+            ),
+            (
+                "store-session",
+                false,
+                Error::NoStorageAccess(Box::new(io::Error::other(
+                    keyring_mock::WINDOWS_NO_LOGON_SESSION_TEXT,
+                ))),
+                "auth.keyring_interactive_session_required",
+            ),
+        ] {
+            // The binding record is the first entry that `init` reads.
+            let coordinate = if at_binding {
+                KeyringEntryRef::default_audit_binding(name)
+            } else {
+                KeyringEntryRef::default_audit_key(name)
+            };
+            keyring_mock::inject_error(&coordinate.service, &coordinate.account, refusal).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+            assert_store_refusal_names_the_rerun(&out, code);
+            assert_eq!(
+                key_coordinates(name).each_ref().map(stored),
+                [None, None, None]
+            );
+        }
+
+        let name = "store-lost";
+        let audit = KeyringEntryRef::default_audit_key(name);
+        let binding = KeyringEntryRef::default_audit_binding(name);
+        let log = stellar_agent_core::profile::schema::default_audit_log_path_for(name);
+        let refused = audit.clone();
+        // The log exists once the writer is open. From then on the next operation
+        // on the key fails: its write, armed by the read of the binding record
+        // that precedes it, and each read.
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            if log.exists() {
+                keyring_mock::inject_error(&refused.service, &refused.account, locked()).unwrap();
+            }
+        });
+        keyring_mock::install_with_read_hooks(
+            [&audit, &binding]
+                .map(|entry| {
+                    keyring_mock::ReadHook::new(&entry.service, &entry.account, hook.clone())
+                })
+                .to_vec(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+        assert_store_refusal_names_the_rerun(&out, "auth.keyring_platform_error");
+        assert!(out.message().contains(" write "), "{}", out.message());
+    }
+
+    /// Asserts that `out` refused under `code` and ends with the rerun hint.
+    fn assert_store_refusal_names_the_rerun(out: &Outcome, code: &str) {
+        assert_eq!((out.code, out.error_code()), (1, code), "{}", out.envelope);
+        assert!(
+            out.message().ends_with(&format!(". {MISSING_KEYS_REMEDY}")),
+            "{}",
+            out.message()
+        );
+    }
+
+    /// A store that refuses the first or the second key keeps its code and names
+    /// the rerun. The same command then finishes, and a key that exists keeps
+    /// its bytes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_rerun_finishes_after_the_store_refused_a_key() {
+        let _wallet = TestWallet::new();
+        for (refused, name) in [(0, "resumed-audit"), (1, "resumed-nonce")] {
+            let coordinates = key_coordinates(name);
+            let failing = keyring_mock::install_with_write_failure_switch(
+                &coordinates[refused].service,
+                &coordinates[refused].account,
+            )
+            .unwrap();
+            failing.store(true, std::sync::atomic::Ordering::SeqCst);
+            let dir = tempfile::tempdir().unwrap();
+            let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+            assert_store_refusal_names_the_rerun(&out, "auth.keyring_platform_error");
+            assert!(profile_path(dir.path(), name).exists());
+            let after_refusal = coordinates.each_ref().map(stored);
+            for (index, key) in after_refusal.iter().enumerate() {
+                assert_eq!(key.is_some(), index < refused, "{name} {index}");
+            }
+
+            failing.store(false, std::sync::atomic::Ordering::SeqCst);
+            let out = init_at(&args(name), dir.path(), false, queue(&[])).await;
+            assert_eq!(out.code, 0, "{}", out.envelope);
+            let finished = coordinates.each_ref().map(stored);
+            assert!(finished.iter().all(Option::is_some));
+            assert_eq!(finished[..refused], after_refusal[..refused]);
+        }
+    }
+
+    /// A profile file that appears between the check and the write is kept when
+    /// it equals the one this run writes, and refused when it differs.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_profile_that_appears_meanwhile_gets_the_same_comparison() {
+        let _wallet = TestWallet::new();
+        for (name, equal) in [("race-equal", true), ("race-other", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let profiles = dir.path().join("profiles");
+            let mut appearing = prepare_profile(&args(name), name, &profiles).unwrap();
+            if !equal {
+                appearing.rpc_url = "https://other.example.com".to_owned();
+            }
+            let seams = Seams {
+                read_hidden: Box::new(|_, _| {
+                    loader::save_new_to_dir(name, &appearing, &profiles).unwrap();
+                    Ok(None)
+                }),
+                ..Seams::default()
+            };
+            let out = init_at_terminal(&args(name), dir.path(), seams).await;
+            assert_eq!(out.code, i32::from(!equal), "{}", out.envelope);
+            if !equal {
+                assert_eq!(out.error_code(), "validation.profile_already_exists");
+            }
+            assert_eq!(
+                load_from_dir(name, &profiles, None).unwrap().rpc_url,
+                appearing.rpc_url
+            );
+        }
+    }
+
+    /// On a protected profile the signer prompt follows the preset questions
+    /// and precedes the preview. A failed enrollment carries that preview and
+    /// names the command that is left.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_enrollment_carries_the_preview_and_its_remedy() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = mainnet("late-refusal");
+        a.unlisted_budget = Some(YesNo::No);
+        let seams = Seams {
+            read_hidden: typed(&signer(4).0),
+            pin_signer: Some(Box::new(|| {
+                ProfileSaveError::Io(io::Error::other("disk full"))
+            })),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&a, dir.path(), seams).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "internal.unexpected_state")
+        );
+        assert!(
+            out.message()
+                .contains("disk full. The profile and its keys are ready.")
+                && out.message().ends_with(
+                    " Enroll the signer with stellar-agent profile enroll-signer --profile \
+                     late-refusal --secret-env <VAR>."
+                ),
+            "{}",
+            out.message()
+        );
+        let position = |text: &str| out.stderr.find(text).unwrap();
+        assert!(position("Limit total spending") < position(SIGNER_PROMPT));
+        assert!(position(SIGNER_PROMPT) < position("before_write"));
+        assert_eq!(
+            out.envelope["error"]["details"]["preview"]["phase"],
+            "before_write"
+        );
+        for coordinate in key_coordinates("late-refusal") {
+            assert!(stored(&coordinate).is_some(), "{coordinate:?}");
+        }
+    }
+
+    /// `init` never replaces the key of an enrolled signer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enrolled_signer_is_never_replaced() {
+        let _wallet = TestWallet::new();
+        let (secret, address) = signer(5);
+        let coordinate = KeyringEntryRef::new(
+            KeyringEntryRef::default_signer("second wallet").service,
+            address.clone(),
+        );
+        write_keyring_string(&coordinate, "the enrolled seed").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let seams = Seams {
+            read_hidden: typed(&secret),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&args("second wallet"), dir.path(), seams).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "enroll_signer.entry_exists")
+        );
+        assert_eq!(
+            out.message(),
+            format!(
+                "an entry is already enrolled at keyring service 'stellar-agent-signer-second \
+                 wallet' account '{address}'. To replace the stored key, run `stellar-agent \
+                 profile enroll-signer --profile 'second wallet' --secret-env <VAR> --force`."
+            )
+        );
+        assert_eq!(stored(&coordinate).as_deref(), Some("the enrolled seed"));
+    }
+
+    /// A signer reference that changed after the write refuses the enrollment,
+    /// so no seed goes to a coordinate this run did not build.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_changed_signer_reference_refuses_the_enrollment() {
+        let _wallet = TestWallet::new();
+        let (secret, address) = signer(6);
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        let seams = Seams {
+            read_hidden: typed(&secret),
+            // Runs between the profile write and the enrollment.
+            init_keyring: Box::new(|| {
+                loader::pin_signer_account_on_disk("moved", &profiles, &address).unwrap();
+                Ok(())
+            }),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&args("moved"), dir.path(), seams).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "internal.unexpected_state")
+        );
+        assert!(
+            out.message()
+                .contains("The profile file changed before the signer was enrolled."),
+            "{}",
+            out.message()
+        );
+        let service = KeyringEntryRef::default_signer("moved").service;
+        assert_eq!(stored(&KeyringEntryRef::new(service, address)), None);
     }
 }

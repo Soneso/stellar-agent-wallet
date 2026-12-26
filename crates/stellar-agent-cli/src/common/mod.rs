@@ -2,6 +2,7 @@
 //!
 //! # Modules
 //!
+//! - [`help`]: the help texts of the options that several subcommands share.
 //! - [`network`]: `TargetNetwork` enum unifying the network selector across
 //!   write subcommands.  Carries passphrase constants and implements
 //!   `FromStr` / `Display` for clap.
@@ -47,6 +48,7 @@ mod checked_classic;
 #[cfg(test)]
 pub(crate) mod classic_rows;
 pub(crate) mod consent;
+pub(crate) mod help;
 #[cfg(test)]
 pub(crate) mod identity_fixture;
 #[cfg(test)]

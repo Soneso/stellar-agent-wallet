@@ -25,26 +25,20 @@ use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_toolsets_runtime::{resolve_toolset_and_check, resolve_toolsets_root};
 
+use crate::common::help;
 use crate::common::render::render_json;
 
 /// Arguments for `toolsets run`.
 #[derive(Debug, Args)]
 pub(super) struct ToolsetRunArgs {
-    /// Package name of the installed toolset to invoke.
-    ///
-    /// Example: `balance-reporter`
-    #[arg(value_name = "TOOLSET-NAME")]
+    #[arg(value_name = "TOOLSET-NAME", help = help::TOOLSET_NAME)]
     name: String,
 
-    /// Action to invoke — must be an exact registry tool name that the toolset's
-    /// declared capabilities grant.
-    ///
-    /// Example: `stellar_balances`
+    /// Action to check, for example `stellar_balances`.
     #[arg(value_name = "ACTION")]
     action: String,
 
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
     toolsets_dir: Option<std::path::PathBuf>,
 }
 

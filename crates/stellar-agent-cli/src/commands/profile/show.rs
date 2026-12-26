@@ -44,6 +44,7 @@ use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::RedactedProfile;
 
 use super::profile_target;
+use crate::common::help;
 use crate::common::render;
 
 /// Arguments for `stellar-agent profile show`.
@@ -51,19 +52,10 @@ use crate::common::render;
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ShowArgs {
-    /// Profile name to display, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile name to display, flag form; an alternative to the positional
-    /// `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 }
 

@@ -678,8 +678,8 @@ A writer that holds the audit key also stores an `entry_tag` on every entry: an 
 
 ### Fail-closed on an unminted audit key
 
-`profile init` writes the audit keyring coordinate. Run
-`stellar-agent profile rotate-audit-key <name>` to mint the key material.
+`profile init` creates the audit key. For a profile without one,
+`stellar-agent profile rotate-audit-key <name>` creates it.
 MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
 CLI value-moving signing verbs require it for persisted profiles.
 An unavailable key or writer refuses

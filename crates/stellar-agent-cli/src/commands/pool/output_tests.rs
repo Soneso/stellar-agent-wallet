@@ -18,9 +18,7 @@ use super::{list, status};
 use crate::common::render::single_json_document;
 
 const NAME: &str = "pool-output";
-const LIST_NOTE: &str = "sequence numbers are live on-chain; in_flight status reflects persisted \
-    config of a stateless CLI process (live utilisation arrives with the \
-    concurrent-submission allocator)";
+const LIST_NOTE: &str = "sequence numbers were read from the network just now";
 const STATUS_NOTE: &str = "free/in_flight reflect the persisted config of a stateless CLI process, \
     not a live allocator; live utilisation arrives with the \
     concurrent-submission allocator";

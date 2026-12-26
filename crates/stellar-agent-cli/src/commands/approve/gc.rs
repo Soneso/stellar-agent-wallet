@@ -42,17 +42,17 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use crate::common::help;
 use crate::common::{render, resolve_profile_name};
 
 /// Arguments for `stellar-agent approve gc`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct GcArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Also collect consumed payloads with durable evidence before their TTL elapses.
+    /// Also delete approvals that were used, when their use is on record.
     #[arg(long = "include-consumed")]
     pub include_consumed: bool,
 }

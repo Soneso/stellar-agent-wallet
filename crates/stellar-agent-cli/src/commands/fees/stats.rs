@@ -8,6 +8,7 @@ use stellar_agent_network::{
     FeeReadCompositionError, FeeStatsView, ReadEndpoint, read_fee_statistics, validate_rpc_url,
 };
 
+use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::{exit_code_after_output, render_json, write_table_error};
@@ -16,16 +17,15 @@ use crate::render::table::render_fee_stats_table;
 /// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
 pub(super) struct FeesStatsArgs {
-    /// Profile name whose RPC URL should be used.
+    /// Profile whose endpoint is asked. `STELLAR_AGENT_PROFILE` is not read.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Stellar RPC endpoint override.
+    /// RPC endpoint to ask. With `--profile` it replaces the profile's; standard testnet only.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -47,6 +47,9 @@ pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
+/// Resolves the endpoint to read: that of the named profile under the shared
+/// endpoint rules, else `--rpc-url` or the testnet default without a
+/// credential.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
     if let Some(name) = &args.profile {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(name))
@@ -113,15 +116,7 @@ fn print_error(err: &WalletError, format: OutputFormat) -> i32 {
 }
 
 fn print_error_table_to(out: &mut dyn std::io::Write, code: &str, message: &str) -> i32 {
-    exit_code_after_output(print_error_table(out, code, message), 1)
-}
-
-fn print_error_table(
-    out: &mut dyn std::io::Write,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    write_table_error(out, code, message, " - ")
+    exit_code_after_output(write_table_error(out, code, message), 1)
 }
 
 #[cfg(test)]
@@ -493,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            "Error: test.code - raw[31mmessage\n"
+            "Error: test.code — raw[31mmessage\n"
         );
     }
 
@@ -553,7 +548,7 @@ mod tests {
         }
 
         assert_eq!(
-            print_error_table(&mut WriteFail, code, message)
+            write_table_error(&mut WriteFail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
@@ -562,7 +557,7 @@ mod tests {
 
         let mut flush_fail = FlushFail { written: 0 };
         assert_eq!(
-            print_error_table(&mut flush_fail, code, message)
+            write_table_error(&mut flush_fail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe

@@ -114,6 +114,7 @@ use stellar_agent_network::keyring::{
     KeyringAuditBindingStore, KeyringTipAnchorStore, init_platform_keyring_store,
 };
 
+use crate::common::help;
 use crate::common::render;
 
 use super::super::profile::audit_emit::load_audit_hmac_key;
@@ -121,35 +122,19 @@ use super::super::profile::audit_emit::load_audit_hmac_key;
 /// Arguments for the `audit reanchor` subcommand.
 #[derive(Debug, Args)]
 pub struct ReanchorArgs {
-    /// Profile whose audit log should be re-anchored.
-    ///
-    /// The anchor is held per log PATH; this names the profile whose configured
-    /// `audit_log_path` and audit keyring coordinate identify it.
-    #[arg(long, value_name = "NAME", required = true)]
+    #[arg(long, value_name = "NAME", required = true, help = help::PROFILE_REQUIRED)]
     pub profile: String,
 
-    /// Accept the log's current tip as authoritative.
-    ///
-    /// Required when the stored anchor disagrees with the log, and whenever the
-    /// audit binding is equal or absent. Without it the verb reports the anchor
-    /// it would replace and the one it would write, changes nothing, and exits
-    /// 1.
+    /// Accept the last entry of the log as it is now. Needed unless only the path or the key
+    /// changed.
     #[arg(long)]
     pub acknowledge_rollback: bool,
 
-    /// Accept a profile whose audit log path or audit key differs from the
-    /// audit binding recorded in the keyring.
-    ///
-    /// Required when the binding changed or cannot be parsed, and ignored
-    /// otherwise. Without it the verb changes nothing and exits 1.
+    /// Accept that the profile names another log path or key than before.
     #[arg(long)]
     pub acknowledge_binding_change: bool,
 
-    /// Keep the entries past the last authenticated entry and quarantine them.
-    ///
-    /// Required when the log's entry tags are in force and its active file
-    /// ends in entries without a valid entry tag, and ignored otherwise.
-    /// Without it the verb changes nothing and exits 1.
+    /// Keep the last entries although the wallet did not sign them, and mark them as unverified.
     #[arg(long)]
     pub acknowledge_unauthenticated_tail: bool,
 }

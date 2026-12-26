@@ -1,6 +1,7 @@
-//! A fresh V1 profile run through the order `profile init` prints records its
-//! audit binding and owner key in their stored forms, and
-//! `audit verify --profile` then passes.
+//! Fresh profiles through the built program: a V1 profile run through the
+//! steps `profile init` prints records its audit binding and owner key in their
+//! stored forms and passes `audit verify --profile`, and one `profile init`
+//! completes a `noop` profile.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,11 +20,50 @@ use stellar_agent_core::profile::schema::{KeyringEntryRef, signer_identity_entry
 use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
 use stellar_agent_network::keyring::KeyringAuditBindingStore;
 
-use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
+use crate::v1_ceremony::{IsolatedHome, Keypair, SIGNER_SECRET_ENV, policy_document, policy_rule};
 
 const PROFILE: &str = "ceremony";
 const SIGNER_SEED: [u8; 32] = [0x11; 32];
 const OWNER_SEED: [u8; 32] = [0x22; 32];
+
+/// One command sets up a `noop` profile with its signer: its log verifies, the
+/// profile loads with the pinned address, and a key can still be rotated.
+#[test]
+fn one_init_completes_a_noop_profile() {
+    let home = IsolatedHome::new();
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let init = home.run_ok(
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "single",
+            "--engine",
+            "noop",
+            "--secret-env",
+            SIGNER_SECRET_ENV,
+        ],
+        &[(SIGNER_SECRET_ENV, signer.secret())],
+    );
+    assert_eq!(init["data"]["signer_address"], signer.public(), "{init}");
+    assert_eq!(init["data"]["next_steps"], serde_json::json!([]), "{init}");
+
+    let log_path = home
+        .load_profile("single")
+        .audit_log_path
+        .display()
+        .to_string();
+    let verify = ["audit", "verify", "--profile", "single", &log_path];
+    home.run_ok(&verify, &[]);
+    let shown = home.run_ok(&["profile", "show", "--profile", "single"], &[]);
+    assert_eq!(
+        shown["data"]["mcp_signer_default"]["account"],
+        signer.public(),
+        "{shown}"
+    );
+    home.rotate_nonce_key("single");
+    home.run_ok(&verify, &[]);
+}
 
 #[test]
 #[serial_test::serial]
@@ -38,11 +78,8 @@ fn a_fresh_v1_profile_through_inits_order_passes_audit_verify() {
         .map(|step| step.as_str().unwrap().to_owned())
         .collect();
     let order = [
-        "rotate-audit-key",
         "enroll-signer",
-        "rotate-nonce-key",
         "enroll-owner-key",
-        "rotate-attestation-key",
         "`policies/ceremony.toml`",
         "sign-policy",
     ];

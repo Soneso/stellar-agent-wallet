@@ -157,7 +157,7 @@ fn init_authors_a_protected_testnet_profile() {
         init.envelope["data"]["next_steps"][0]
             .as_str()
             .unwrap()
-            .contains("rotate-audit-key"),
+            .contains("enroll-signer"),
         "{}",
         init.envelope
     );

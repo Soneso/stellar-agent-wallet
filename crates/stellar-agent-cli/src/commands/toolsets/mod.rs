@@ -49,36 +49,24 @@ pub(crate) struct ToolsetsArgs {
 /// Toolsets subcommands.
 #[derive(Debug, Subcommand)]
 enum ToolsetsSubcommand {
-    /// Install a toolset from a signed `.tar.gz` package.
+    /// Install a toolset from a signed package.
     ///
-    /// The package path, version, shasum, signature, and publisher key must all
-    /// be provided.  The publisher key must be present in the configured
-    /// trust set.
+    /// A toolset gives the agent named actions, limited to what the package declares. The wallet
+    /// checks the hash and the signature of the package, and the publisher must be in your trust
+    /// file. A toolset that can sign also needs an audit attestation from an auditor you trust,
+    /// or `--override-attestation`.
     Install(install::ToolsetInstallArgs),
 
-    /// List all installed toolsets and their declared actions (JSON output).
-    ///
-    /// Enumerates installed toolset pin records and their capability-derived
-    /// action lists.  This is the canonical scriptable enumeration (not
-    /// parsed from `--help` text).  Uninstall removes a toolset from the list
-    /// without recompiling the binary.
+    /// List the installed toolsets and their actions.
     List(list::ToolsetListArgs),
 
-    /// Check a toolset action against the capability enforcement gates.
+    /// Check whether a toolset may use an action.
     ///
-    /// Resolves the action to a trusted registry tool via the capability→tool
-    /// matrix, verifies the toolset's declared capabilities, and applies the
-    /// `allowed_tools` intersective narrowing. The routed tool is not
-    /// executed; the result names it under `data.routed_to`.
-    ///
-    /// The enforcement check is ADDITIVE: operator policy + chain gates of the
-    /// routed tool also apply.
+    /// Despite its name, this runs nothing: `routed_to` in the answer names the tool that the
+    /// agent would call. That tool still applies your rules.
     Run(run::ToolsetRunArgs),
 
-    /// Uninstall a previously-installed toolset.
-    ///
-    /// Removes the toolset directory and pin record.  Refuses if the toolset is
-    /// not installed.
+    /// Remove an installed toolset.
     Uninstall(uninstall::ToolsetUninstallArgs),
 }
 

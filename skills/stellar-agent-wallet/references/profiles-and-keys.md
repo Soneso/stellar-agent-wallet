@@ -32,13 +32,9 @@ in both builds.
 `enable-mainnet` is the visible alias of `enable-protections`.
 
 ```bash
-stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no
-stellar-agent profile rotate-audit-key guarded
-stellar-agent profile enroll-signer --profile guarded --secret-env AGENT_SEED
+stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no --secret-env AGENT_SEED
 stellar-agent profile enroll-owner-key --profile guarded --secret-env OWNER_SEED
 stellar-agent profile bind-signer --profile guarded --owner-secret-env OWNER_SEED
-stellar-agent profile rotate-attestation-key guarded
-stellar-agent profile rotate-nonce-key guarded
 stellar-agent approve credential enroll --profile guarded --open-by-operator
 ```
 
@@ -150,12 +146,13 @@ body, add recipients to its payment rules with
 `profile policy add-counterparty --profile <name> --recipient <ADDRESS>`,
 and sign it with `profile sign-policy`. See [cli-reference.md](cli-reference.md) for flags.
 
-`init` writes the `audit_log_hash_chain_key_id` coordinate only.
-Run `stellar-agent profile rotate-audit-key <name>` before
-`stellar-agent profile enroll-signer` so the first enrollment writes its audit row.
-Then run `stellar-agent profile rotate-nonce-key <name>` before MCP payment simulation.
+`init` creates the audit, nonce, and attestation keys and keeps each one that
+exists. At a terminal it asks for the signer's secret key without echo; an empty
+answer leaves the signer to `profile enroll-signer`. `--secret-env <VAR>` names
+a variable that holds it instead. An agent never supplies this secret: the
+operator does.
 Every value-moving signing command requires the audit key on either engine,
-refusing `audit.chain_key_unavailable` until it exists. See
+refusing `audit.chain_key_unavailable` without it. See
 [Approvals and audit](approvals-and-audit.md#fail-closed-on-an-unminted-audit-key).
 
 After name reconciliation, the CLI and the MCP server compare keyring entries with sibling
@@ -846,8 +843,13 @@ first and removes the marker only after the row is written to the log or
 queued in the audit outbox. A row queued in the outbox is reported as
 `queued`, and a dropped tail of queued rows that carry no reference, such as
 halt and resume, is not detected before delivery. A `profile_resumed` row records that the
-command ran; the marker file decides the state. Exit code `1` means the profile
-is still halted. Two failures leave a `profile_resumed` row on a profile that
+command ran; the marker file decides the state. Exit code `1` means that the
+resume was refused, which leaves an existing marker in place, or that its
+output could not be written. In the second case stderr holds `writing the
+command output failed`, which does not say whether the marker was removed;
+`profile show` reports `halted`. Running `profile resume` again is safe: it
+removes a marker that is still there, and without one it only records another
+row. Two failures leave a `profile_resumed` row on a profile that
 stays halted: a marker that cannot be removed after the row, and an append that
 reports an error after its row landed. Run `profile resume` again once the
 cause is fixed.
@@ -1026,8 +1028,7 @@ enrollment; excludes `--secret-env` and `--force`).
 Enrollment derives the public address and stores the seed from one zeroizing
 environment snapshot. Local expected-address and raw-pin refusals precede keyring
 initialization. Repair classifies its single stored identity snapshot before
-reading any seed. A profile fresh from
-`profile init` (and a v1-migrated profile that still carries it) holds the placeholder `"default"` in
+reading any seed. A profile without an enrolled signer holds the placeholder `"default"` in
 `mcp_signer_default.account`; enrollment replaces it with the derived address
 before it writes the keyring entry. That write changes only `account` and
 writes the whole profile file again, with keys sorted within each table and
@@ -1042,18 +1043,22 @@ the seed does not derive to that exact address, printing the address to set
 
 Complete these steps for a persistent profile, using its name in place of `<name>`:
 
-1. `stellar-agent profile rotate-audit-key <name>`: mint the audit key before
-   the first key-writing command so its audit row is written.
-2. [Enroll the MCP signer](#enroll-the-mcp-signer): register the signer seed.
-3. `stellar-agent profile rotate-nonce-key <name>`: mint the nonce key before
-   MCP payment simulation. Without it, simulation fails with `nonce.mint_failed`.
-4. `profile enroll-owner-key`, then `profile rotate-attestation-key <name>`:
-   enroll the policy owner and mint the approval key.
-5. [Create the V1 policy file](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/profiles.md#create-the-v1-policy-file), then run `profile sign-policy`. A missing file refuses with `sign_policy.policy_file_unreadable`.
+1. [Enroll the MCP signer](#enroll-the-mcp-signer) if `profile init` did not.
+2. `profile enroll-owner-key`: enroll the policy owner.
+3. [Create the V1 policy file](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/profiles.md#create-the-v1-policy-file), then run `profile sign-policy`. A missing file refuses with `sign_policy.policy_file_unreadable`.
 
-An `init`-minted profile already carries `engine = "v1"`. This setup supplies
-its policy and key prerequisites. A profile migrated from schema v1 stays on
-`noop`; after completing these steps, set the engine in the profile TOML:
+A profile from `profile init` already carries `engine = "v1"` and holds the
+audit, nonce, and attestation keys. A profile migrated from schema v1 stays on
+`noop` and can lack these keys. Create each missing key before the steps above,
+in this order:
+
+1. `stellar-agent profile rotate-audit-key <name>`, first so that the audit log
+   records the other keys.
+2. `stellar-agent profile rotate-nonce-key <name>`. Without this key, payment
+   simulation fails with `nonce.mint_failed`.
+3. `stellar-agent profile rotate-attestation-key <name>`, which approvals need.
+
+After the steps above, set the engine in its profile TOML:
 
 ```toml
 [policy]
@@ -1383,7 +1388,7 @@ mcp_disabled = false
 
 [mcp_signer_default]
 service = "stellar-agent-signer-my-profile"
-# Placeholder from `profile init`; `profile enroll-signer` writes the signer's G-strkey here.
+# Placeholder until an enrollment writes the signer's G-strkey here.
 account = "default"
 
 [mcp_nonce_key_alias]

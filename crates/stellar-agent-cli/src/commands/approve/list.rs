@@ -49,7 +49,8 @@
 //! # Exit codes
 //!
 //! - `0` on success (zero or more pending entries, including an empty list).
-//! - `1` when the store cannot be opened (I/O error, locked, no approval dir).
+//! - `1` when the store cannot be opened (I/O error, locked, no approval dir)
+//!   or the output cannot be written.
 
 use clap::Args;
 use serde::Serialize;
@@ -60,21 +61,20 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
-use crate::common::render::{escape_for_terminal, print_table_error, render_json};
+use crate::common::help;
+use crate::common::render::{escape_for_terminal, print_success, print_table_error, render_json};
 
 /// Arguments for `stellar-agent approve list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ListArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 
-    /// Include already-expired entries in `pending` and `resolved` instead of omitting them.
+    /// Also list expired approvals.
     #[arg(long = "include-expired")]
     include_expired: bool,
 }
@@ -110,17 +110,17 @@ fn is_tombstone(view: &PendingApprovalView) -> bool {
 
 /// Runs `stellar-agent approve list`.
 ///
-/// Returns `0` on success, `1` if the store cannot be opened.
+/// Returns `0` on success, `1` if the store cannot be opened or the output
+/// cannot be written.
 ///
 /// # Panics
 ///
 /// Never panics.
 pub(super) async fn run(args: ListArgs) -> i32 {
-    // An invalid profile name is reported as JSON in every output format.
     let profile_name = match store_profile_name(args.profile.as_deref()) {
         Ok(name) => name,
         Err(err) => {
-            render_json(&Envelope::<()>::err(&err));
+            print_error(&err, args.output);
             return 1;
         }
     };
@@ -154,14 +154,17 @@ pub(super) async fn run(args: ListArgs) -> i32 {
         resolved,
         expired_count,
     };
-    print_success(data, args.output, now_ms, args.include_expired);
-    0
+    print_success(&mut std::io::stdout(), data, args.output, |data| {
+        Ok(render_table(data, now_ms, args.include_expired))
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Renders the pending rows, the resolved section, and the note about hidden
+/// expired entries.
 fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
     let mut lines = Vec::new();
     if data.pending.is_empty() {
@@ -191,31 +194,10 @@ fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
     lines.join("\n")
 }
 
-fn print_success(data: ListData, format: OutputFormat, now_ms: u64, include_expired: bool) {
-    match format {
-        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-        OutputFormat::Table => {
-            let table = render_table(&data, now_ms, include_expired);
-            #[cfg(test)]
-            RENDERED_TABLES.with(|tables| tables.borrow_mut().push(table.clone()));
-            println!("{table}");
-        }
-        // Every format other than table, including any later one, renders JSON.
-        _ => render_json(&Envelope::ok(data)),
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tables rendered by `print_success` on the calling thread, oldest first.
-    static RENDERED_TABLES: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
-            print_table_error(err.code(), " — ", &escape_for_terminal(&err.message()));
+            print_table_error(err.code(), &escape_for_terminal(&err.message()));
         }
         _ => render_json(&Envelope::<()>::err(err)),
     }
@@ -429,6 +411,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::common::render::take_rendered_raw_for_test;
 
     fn uid() -> String {
         process_uid_for_attestation().expect("UID available on test host")
@@ -522,16 +505,18 @@ mod tests {
         assert_eq!(rendered.len(), 1);
         assert_eq!(rendered[0]["error"]["code"], "approval.clock_error");
 
-        // An invalid profile name is reported as JSON even in table format.
         let args = ListArgs {
             profile: Some("../escape".to_owned()),
             output: OutputFormat::Table,
             include_expired: false,
         };
         assert_eq!(run(args).await, 1);
-        let rendered = crate::common::render::take_rendered_for_test();
+        let rendered = take_rendered_raw_for_test();
         assert_eq!(rendered.len(), 1);
-        assert_eq!(rendered[0]["error"]["code"], "validation.config_invalid");
+        assert!(
+            rendered[0].starts_with("Error: validation.config_invalid — "),
+            "{rendered:?}"
+        );
     }
 
     #[tokio::test]
@@ -727,7 +712,7 @@ mod tests {
                 ),
             ),
         ] {
-            RENDERED_TABLES.with(|tables| tables.borrow_mut().clear());
+            take_rendered_raw_for_test();
             let code = run(ListArgs {
                 profile: Some(profile.to_owned()),
                 output: OutputFormat::Table,
@@ -735,8 +720,11 @@ mod tests {
             })
             .await;
             assert_eq!(code, 0, "include_expired={include_expired}");
-            let tables = RENDERED_TABLES.with(|tables| std::mem::take(&mut *tables.borrow_mut()));
-            assert_eq!(tables, vec![expected], "include_expired={include_expired}");
+            assert_eq!(
+                take_rendered_raw_for_test(),
+                [expected],
+                "include_expired={include_expired}"
+            );
         }
     }
 

@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use stellar_agent_core::error::{AuthError, ValidationError, WalletError};
+use stellar_agent_core::error::{AuthError, KeyringMissingCause, ValidationError, WalletError};
 use stellar_agent_core::profile::owner_key::{self, OwnerKeyContext};
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 use stellar_agent_network::keyring::{KeyringOperation, classify_keyring_operation_error};
@@ -359,13 +359,12 @@ fn process_boot_nonce() -> &'static [u8; BOOT_NONCE_LEN] {
 /// Per-profile HMAC-SHA256 nonce minter and verifier.
 ///
 /// Holds no key bytes.  The HMAC key is lazy-loaded from the platform keyring
-/// on every [`mint`] or [`verify`] call and zeroised immediately after.
+/// on every call that needs it and zeroised immediately after.
 ///
 /// # Key residency
 ///
-/// The nonce key exists only within a single `load_key` call's stack frame,
-/// a `Zeroizing<[u8; 32]>` that is dropped before the function returns.  The
-/// `NonceMint` itself is safe to hold in an `Arc` across async tasks.
+/// The nonce key exists only for one operation, as a `Zeroizing<[u8; 32]>` that
+/// is dropped before the public method returns.  The `NonceMint` itself is safe to hold in an `Arc` across async tasks.
 ///
 /// # Fail-closed-on-restart
 ///
@@ -376,10 +375,8 @@ fn process_boot_nonce() -> &'static [u8; BOOT_NONCE_LEN] {
 /// Callers SHOULD map such failures to `nonce.expired`.
 ///
 /// All `NonceMint` instances within the same process share the same
-/// `boot_nonce`.  Callers MUST hold a single `Arc<NonceMint>` per profile
-/// across mint and verify calls; constructing separate `NonceMint` instances
-/// in the same process is valid (they share `boot_nonce`) but wastes the
-/// keyring load on every call.
+/// `boot_nonce`, so a nonce from one instance verifies at another instance of
+/// the same profile.
 ///
 /// # Self-custodial key residency
 ///
@@ -853,6 +850,29 @@ impl NonceMint {
         expiry_unix_ms: u64,
     ) -> Result<(), NonceError> {
         replay_window.record(nonce.inner, expiry_unix_ms)
+    }
+
+    /// Whether the profile's nonce key exists and can be used.
+    ///
+    /// `false` means that the keyring holds no entry at the coordinate. Every
+    /// other failure to load the key is an error, so a caller never takes a
+    /// damaged key or an unreachable keyring for a missing key.
+    ///
+    /// # Errors
+    ///
+    /// - [`NonceError::KeyringError`] if the keyring cannot be read.
+    /// - [`NonceError::SerialiseFailed`], [`NonceError::KeyTooShort`],
+    ///   [`NonceError::KeyTooLong`] or
+    ///   [`NonceError::KeyMatchesOwnerPublicKey`] if the entry is no usable
+    ///   nonce key.
+    pub fn has_usable_key(&self) -> Result<bool, NonceError> {
+        match self.load_key() {
+            Ok(_) => Ok(true),
+            Err(NonceError::KeyringError(AuthError::KeyringNotFound {
+                cause: KeyringMissingCause::MissingEntry,
+            })) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Loads the 32-byte HMAC key from the platform keyring.

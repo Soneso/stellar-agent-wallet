@@ -1,28 +1,37 @@
 //! Audit verification exposes the verifier code in the binary envelope.
 
+#![allow(clippy::panic, reason = "test assertions")]
+
+use std::path::Path;
+use std::process::Command;
+
 use stellar_agent_core::audit_log::{
     entry::{AuditEntry, NewToolInvocation},
     schema::PolicyDecision,
     writer::AuditWriter,
 };
 
-#[test]
-fn tampered_log_exits_1_with_chain_broken_code() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = stellar_agent_test_support::sandbox::StateSandbox::new()?;
-    let path = dir.path().join("audit.jsonl");
-    {
-        let mut writer = AuditWriter::open(path.clone(), None)?;
-        for i in 0..3 {
-            writer.write_entry(AuditEntry::new_tool_invocation(NewToolInvocation::new(
-                "stellar_pay_commit",
-                "stellar:testnet",
-                vec!["destination".to_owned()],
-                PolicyDecision::Allow,
-                format!("verify-{i}"),
-            )))?;
-        }
+use super::output_failure_exit_code::{assert_output_failure, assert_table_refusal};
+
+/// Writes three chained entries to a new log at `path`.
+fn write_log(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut writer = AuditWriter::open(path.to_path_buf(), None)?;
+    for i in 0..3 {
+        writer.write_entry(AuditEntry::new_tool_invocation(NewToolInvocation::new(
+            "stellar_pay_commit",
+            "stellar:testnet",
+            vec!["destination".to_owned()],
+            PolicyDecision::Allow,
+            format!("verify-{i}"),
+        )))?;
     }
-    let content = std::fs::read_to_string(&path)?;
+    Ok(())
+}
+
+/// Breaks the chain of the log at `path` by renaming the tool of its second
+/// entry.
+fn tamper(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let content = std::fs::read_to_string(path)?;
     let mut rows: Vec<serde_json::Value> = content
         .lines()
         .map(serde_json::from_str)
@@ -32,22 +41,102 @@ fn tampered_log_exits_1_with_chain_broken_code() -> Result<(), Box<dyn std::erro
         .iter()
         .map(serde_json::to_string)
         .collect::<Result<Vec<_>, _>>()?;
-    std::fs::write(&path, tampered.join("\n") + "\n")?;
-    let output = stellar_agent_test_support::cli_child::cli_command(
+    std::fs::write(path, tampered.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// `audit verify <path> --output <format>` with `home` as the wallet home.
+fn verify(home: &Path, path: &Path, format: &str) -> Result<Command, Box<dyn std::error::Error>> {
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
-        dir.path(),
-    )?
-    .args(["audit", "verify"])
-    .arg(&path)
-    .env("STELLAR_AGENT_HOME", dir.path())
-    .env_remove("STELLAR_AGENT_PROFILE")
-    .output()?;
+        home,
+    )?;
+    command
+        .args(["audit", "verify"])
+        .arg(path)
+        .args(["--output", format])
+        .env("STELLAR_AGENT_HOME", home)
+        .env_remove("STELLAR_AGENT_PROFILE");
+    Ok(command)
+}
+
+#[test]
+fn tampered_log_exits_1_with_chain_broken_code() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+    let path = dir.path().join("audit.jsonl");
+    write_log(&path)?;
+    tamper(&path)?;
+    let output = verify(dir.path(), &path, "json")?.output()?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         envelope["error"]["code"], "audit.chain_broken",
         "{envelope}"
     );
+    Ok(())
+}
+
+/// `--output table` prints one line per field of the result, and the refusal
+/// of a path without a parent and that of a broken chain as the error line.
+#[test]
+fn audit_verify_table_prints_fields_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+    let path = dir.path().join("audit.jsonl");
+    write_log(&path)?;
+
+    let result = verify(dir.path(), &path, "table")?.output()?;
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout)?,
+        format!(
+            "anchor.reason: no --profile supplied; the tip anchor is held per profile\n\
+             anchor.status: not_checked\n\
+             audit_writer_degraded: false\n\
+             entries_verified: 3\n\
+             entry_tags_boundary: -\n\
+             entry_tags_verified: false\n\
+             files_walked: 1\n\
+             hmac_verified: false\n\
+             outbox_pending: 0\n\
+             per_file.0.entries_verified: 3\n\
+             per_file.0.hmac_verified: -\n\
+             per_file.0.path: {}\n\
+             warnings: -\n",
+            path.display().to_string().replace('\\', "\\\\")
+        )
+    );
+
+    tamper(&path)?;
+    let mut refusals = vec![(path.as_path(), "audit.chain_broken")];
+    if cfg!(unix) {
+        refusals.push((Path::new("/"), "internal.invariant_violated"));
+    }
+    for (path, code) in refusals {
+        assert_table_refusal(
+            |format| verify(dir.path(), path, format).unwrap_or_else(|e| panic!("{e}")),
+            code,
+        );
+    }
+    Ok(())
+}
+
+/// The JSON of a log whose name holds a format character carries its escape,
+/// and a result that cannot be written exits 1 in both formats.
+#[test]
+fn audit_verify_escapes_its_json_and_exits_1_without_stdout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+    let path = dir.path().join("audit\u{202e}.jsonl");
+    write_log(&path)?;
+    let output = verify(dir.path(), &path, "json")?.output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains(r"audit\u202e.jsonl"), "{stdout}");
+    assert!(!stdout.contains('\u{202e}'), "{stdout}");
+
+    for format in ["json", "table"] {
+        assert_output_failure(&mut verify(dir.path(), &path, format)?);
+    }
     Ok(())
 }
 

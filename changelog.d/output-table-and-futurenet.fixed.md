@@ -1,0 +1,6 @@
+- Print the result of `audit verify`, `tx status` and `tx receipt clear` as one `name: value` line per field with `--output table`. These commands and `approve revoke` print a refusal as the table error line. `audit verify` also escapes format characters in its JSON. `approve list --output table` prints an invalid profile name as that line too.
+- Fund a futurenet account with `friendbot --network futurenet` without `--friendbot-url`. The default Friendbot address follows `--network`.
+- Print the table error line as `Error: <code> — <message>` in `fees stats`, `profile halt` and `profile resume`, as in the other commands. `friendbot` removes control characters from it, and shows those of the Friendbot URL in its result as escapes.
+- Exit with code 1 and name the failure on stderr when stdout cannot take the output of `audit verify`, `friendbot`, `approve list`, `approve revoke`, `profile halt` or `profile resume`.
+- Name the `stellar-agent tx status` command with the full transaction hash in the refusals of `tx receipt clear`, and with the profile if the option or `STELLAR_AGENT_PROFILE` named one. The shortened hash they named was refused.
+- Say in the `note` of `pool list` only that the sequence numbers were read from the network, without an in-flight status the output does not have.

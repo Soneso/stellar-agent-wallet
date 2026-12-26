@@ -64,7 +64,7 @@ use super::mpp_first_run_vs_unavailable_state as mpp;
 const HEADLESS_KEY: [u8; 32] = [0x6b; 32];
 
 /// The profile every fixture writes and every run names.
-const PROFILE: &str = "halt-cli";
+pub(super) const PROFILE: &str = "halt-cli";
 
 /// A smart account, contract, verifier or timelock address.
 const CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
@@ -292,14 +292,14 @@ impl Run {
 
 /// A temporary data root with one saved testnet profile whose endpoints are
 /// a connection counter.
-struct Fixture {
-    home: stellar_agent_test_support::sandbox::StateSandbox,
+pub(super) struct Fixture {
+    pub(super) home: stellar_agent_test_support::sandbox::StateSandbox,
     counter: ConnectionCounter,
     profile: Profile,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let counter = ConnectionCounter::start().unwrap();
         let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
@@ -336,7 +336,7 @@ impl Fixture {
         self.counter.https_uri().replacen("https://", "http://", 1)
     }
 
-    fn marker(&self) -> PathBuf {
+    pub(super) fn marker(&self) -> PathBuf {
         self.home
             .path()
             .join("profiles")
@@ -427,7 +427,7 @@ impl Fixture {
 
 /// The binary in `home` with `args`, under the headless backend and with
 /// every overlay that selects another profile, endpoint or secret removed.
-fn command_in(home: &Path, args: &[&str]) -> Command {
+pub(super) fn command_in(home: &Path, args: &[&str]) -> Command {
     let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home,

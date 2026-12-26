@@ -91,7 +91,15 @@ require distinct checked evidence. Sequence release alone grants no retry or bud
 
 ### Output format
 
-`--output <FORMAT>` accepts `json` (the default) or `table`. The `table` form is offered on some commands and deferred on others; where deferred, `json` is emitted regardless. A few commands do not accept `--output` at all (noted on their pages).
+`--output <FORMAT>` accepts `json` (the default) or `table`. Some commands print JSON for both values, and some do not accept `--output`; their pages say so.
+
+With `table`, a refusal prints as one line, `Error: <code> — <message>`. These refusals stay JSON in both formats:
+
+- every refusal of `pool init`, `profile init` and the `smart-account` commands other than `execute`;
+- a `smart-account execute` submission whose outcome is unknown;
+- a usage error of the option parser.
+
+`audit verify`, `tx status` and `tx receipt clear` print a result as one `name: value` line per field of `data`. A dot joins nested names, list elements count from 0 as in `per_file.0.path`, and null or an empty list prints as `-`. Control characters in a value print as visible escapes.
 
 ### Signer source
 
@@ -303,9 +311,9 @@ Every signature must pass, and each signature set must have at least one: on a f
 
 `pay`, `claim`, sponsored `accounts create`, `trustline`, `trade`, `vault`, and
 `pool init` require the active profile's audit chain-root key before accessing signing keys
-or submitting transactions. A profile from `profile init` has the audit-log
-keyring coordinate but no key material. `profile rotate-audit-key <name>` mints
-the key. Until it runs, these verbs refuse with `audit.chain_key_unavailable`.
+or submitting transactions. `profile init` creates the key. On a profile without
+one, these verbs refuse with `audit.chain_key_unavailable` until
+`profile rotate-audit-key <name>` creates it.
 Build-only and simulate stages never reach this pre-flight because they neither
 sign nor submit.
 

@@ -66,17 +66,13 @@ The protected workflow rejects `--generate` with `accounts.create.generate_refus
 ### Local bootstrap
 
 ```bash
-stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no
-stellar-agent profile rotate-audit-key guarded
-stellar-agent profile enroll-signer --profile guarded --secret-env AGENT_SEED
+stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no --secret-env AGENT_SEED
 stellar-agent profile enroll-owner-key --profile guarded --secret-env OWNER_SEED
 stellar-agent profile bind-signer --profile guarded --owner-secret-env OWNER_SEED
-stellar-agent profile rotate-attestation-key guarded
-stellar-agent profile rotate-nonce-key guarded
 ```
 
 Supply environment-variable names, never seed values, on the command line.
-The audit key precedes key-writing ceremonies. Configure the persisted primary
+Init creates the audit, nonce, and attestation keys and enrolls the signer. Configure the persisted primary
 and oracle endpoints and their provider records before enabling protections.
 Use independent operators and different hosts for primary and oracle.
 Enablement checks local configuration; it makes no health request.
@@ -116,9 +112,11 @@ State reports nonce presence only. Neither inspection mode grants runtime author
 
 ### Signed-origin bootstrap
 
-Follow the same init, audit, signer, owner and key setup with a separate nondefault
-profile such as `guarded-remote`. Before enrollment, add `approval_origin` and
-`approval_cert_spki_sha256` together to its unsigned protection table.
+Run the first three commands of the [local bootstrap](#local-bootstrap) for a
+separate nondefault profile such as `guarded-remote`: `profile init`, then the
+owner key and the signer binding. Before the credential enrollment below, add
+`approval_origin` and `approval_cert_spki_sha256` together to its unsigned
+protection table.
 Configure enabled `[remote_approval]` with matching `rp_id`, a validated backend
 bind address, and explicit certificate and private-key paths. Provision trusted TLS
 separately; the signed listener never generates a fallback certificate.
@@ -1118,6 +1116,8 @@ on error.
 ### Enroll the MCP signer
 
 The signer seed is imported, not minted: it is the operator's own account key.
+`profile init` enrolls it at its prompt or with `--secret-env`. Enroll it here
+for a profile without a signer.
 Import the `S...` secret from a named environment variable, set as shown in
 [Pass a secret seed](getting-started.md#pass-a-secret-seed). Run this line on
 its own, paste the seed when prompted, and press Enter:
@@ -1142,8 +1142,7 @@ established owner's seed to add the owner's signature; on mainnet run it before
 profiles; standard testnet warns until enrollment writes a profile binding.
 Binding is an operator ceremony in both builds and grants no runtime write
 authority. What happens to `[mcp_signer_default] account` depends on its current
-value: a profile fresh from `profile init` (and a v1-migrated profile that
-still carries it) holds the
+value: a profile without an enrolled signer holds the
 placeholder `"default"`, which enrollment overwrites in place with the derived
 address; a profile whose `account` already pins a G-strkey (from a prior
 enrollment, or set by hand) is left untouched, and enrollment refuses if the
@@ -1160,19 +1159,23 @@ for flags and the envelope shape.
 
 Complete these steps for a persistent profile, using its name in place of `<name>`:
 
-1. `stellar-agent profile rotate-audit-key <name>`: mint the audit key before
-   the first key-writing command so its audit row is written.
-2. [Enroll the MCP signer](#enroll-the-mcp-signer): register the signer seed.
-3. `stellar-agent profile rotate-nonce-key <name>`: mint the nonce key before
-   MCP payment simulation. Without it, simulation fails with `nonce.mint_failed`.
-4. `profile enroll-owner-key`, then `profile rotate-attestation-key`: enroll
-   the policy owner and mint the approval key.
-5. [Create the V1 policy file](#create-the-v1-policy-file), then run
+1. [Enroll the MCP signer](#enroll-the-mcp-signer) if `profile init` did not.
+2. `profile enroll-owner-key`: enroll the policy owner.
+3. [Create the V1 policy file](#create-the-v1-policy-file), then run
    `profile sign-policy`.
 
-An `init`-minted profile already carries `engine = "v1"`. This setup supplies
-its policy and key prerequisites. A profile migrated from schema v1 stays
-on `noop`; after completing these steps, set the engine in the profile TOML:
+A profile from `profile init` already carries `engine = "v1"` and holds the
+audit, nonce, and attestation keys. A profile migrated from schema v1 stays on
+`noop` and can lack these keys. Create each missing key before the steps above,
+in this order:
+
+1. `stellar-agent profile rotate-audit-key <name>`, first so that the audit log
+   records the other keys.
+2. `stellar-agent profile rotate-nonce-key <name>`. Without this key, payment
+   simulation fails with `nonce.mint_failed`.
+3. `stellar-agent profile rotate-attestation-key <name>`, which approvals need.
+
+After the steps above, set the engine in its profile TOML:
 
 ```toml
 [policy]
@@ -1667,7 +1670,7 @@ mcp_disabled = false
 
 [mcp_signer_default]
 service = "stellar-agent-signer-my-profile"
-# Placeholder from `profile init`; `profile enroll-signer` writes the signer's G-strkey here.
+# Placeholder until an enrollment writes the signer's G-strkey here.
 account = "default"
 
 [mcp_nonce_key_alias]

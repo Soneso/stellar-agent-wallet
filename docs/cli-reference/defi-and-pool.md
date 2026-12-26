@@ -147,7 +147,7 @@ legs or spending-cap entries. A receipt and a pending audit row record the
 transaction before transmission. Confirmation records the receipt and writes
 the `channel_pool_initialised` event.
 
-The funder signer comes from the keyring. The profile's audit chain key must be minted with `profile rotate-audit-key`; the command acquires the audit writer before generating the pool seed or submitting the transaction. It persists the seed in the keyring and a public `[pool_initialization]` checkpoint in the profile before any send. The profile stores channel identities and submission hashes, never seed bytes. Persistence patches only the pool keys (`pool_master_key_id`, `[pool_initialization]`, `[pool_config]`); other stored values are preserved and environment overrides remain transient.
+The funder signer comes from the keyring. The profile must have its audit chain key, which `profile init` creates; the command acquires the audit writer before generating the pool seed or submitting the transaction. It persists the seed in the keyring and a public `[pool_initialization]` checkpoint in the profile before any send. The profile stores channel identities and submission hashes, never seed bytes. Persistence patches only the pool keys (`pool_master_key_id`, `[pool_initialization]`, `[pool_config]`); other stored values are preserved and environment overrides remain transient.
 
 `pool init --resume` loads the saved seed and verifies that it derives the recorded channels. When all channel accounts exist, it completes config and audit persistence without another send. An attempt the durable send barrier proves unsent is retired, with one `submission.not_transmitted` row when its `pool init` pending row is still open, and retried with the same keys and a distinct attempt memo. An endpoint failure report, an unknown outcome, or a partial account observation remains pending and leaves the checkpoint unchanged. `pool status` names the transaction hash and completion command. A repeated resume of a completed pool returns its channel summary and the `note` of the success result.
 
@@ -205,7 +205,7 @@ no cap. The result has no `cross_check` field.
 
 List every pool channel with its BIP-44 index, public G-strkey, and live on-chain sequence number (fetched per channel). Read-only. Requires an initialized pool; otherwise it refuses with `error.code` `internal.unexpected_state` and the message `pool.not_initialised:`. A channel whose sequence fetch fails omits the `sequence_number` field for that channel (no value emitted) rather than failing the whole command.
 
-The output includes a note; see the `in_flight` caveat under `pool status` below.
+The output includes a note that the sequence numbers were read from the network.
 
 With `--output table`, the command prints a header and one line per channel, then the pool size and the note. A sequence number that could not be read prints as `-`.
 

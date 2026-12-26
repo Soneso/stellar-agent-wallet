@@ -1,16 +1,14 @@
 //! Shared CLI output helpers.
 //!
-//! Single canonical implementation of the shared CLI output helpers;
-//! `pay.rs` and `accounts/create.rs` delegate here.
-//!
 //! # Invariants
 //!
-//! - `render_json_to` is the sole call site for `Envelope<T>::to_json_compact`.
-//!   `render_json` and every `print_success` / `print_error` fallback arm
-//!   delegate to it, so every envelope it writes carries no raw character
-//!   [`escape_json_format_characters`] escapes.
-//! - `sanitize_for_table` is the sole call site for stripping terminal-escape
-//!   sequences from user-facing table output.
+//! - [`render_json_to`] is the only production caller of
+//!   [`Envelope::to_json_compact`] in this crate, so every envelope a command
+//!   writes carries no raw character [`escape_json_format_characters`] escapes.
+//! - Untrusted text reaches a table through [`sanitize_for_table`], which
+//!   removes characters, or [`escape_for_terminal`], which shows them.
+//! - Every `--output table` error line has the form
+//!   `Error: {code}{TABLE_ERROR_SEPARATOR}{message}`.
 //! - A command that computes a typed preview before its later stages reports
 //!   one envelope: the preview rides in the success data or, through
 //!   [`with_preview_detail`], in the failure's `error.details.preview`.
@@ -22,10 +20,13 @@ use std::io::Write;
 
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 
-/// Renders an `Envelope<T>` as compact JSON to stdout.
+/// Separates the code from the message in a `--output table` error line.
 ///
-/// Used as the fallback for all non-table output formats so the JSON rendering
-/// logic has a single implementation.
+/// Messages hold `: ` and ` - ` themselves, so neither marks where the message
+/// starts.
+pub(crate) const TABLE_ERROR_SEPARATOR: &str = " — ";
+
+/// Renders an `Envelope<T>` as compact JSON to stdout.
 ///
 /// Rendering is the last step of every command that calls this function. An
 /// envelope that cannot be serialized, written, or flushed ends the process
@@ -35,13 +36,6 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 ///
 /// Never panics.
 pub(crate) fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
-    #[cfg(test)]
-    {
-        run_before_render();
-        if let Ok(json) = envelope.to_json_compact() {
-            RENDERED.with(|rendered| rendered.borrow_mut().push(json));
-        }
-    }
     if let Err(e) = render_json_to(&mut std::io::stdout().lock(), envelope) {
         exit_on_output_failure(&e);
     }
@@ -51,7 +45,7 @@ pub(crate) fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
 thread_local! {
     #[cfg(feature = "mainnet-write")]
     static BEFORE_RENDER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    /// Every envelope [`render_json`] printed on this thread, oldest first.
+    /// Every text [`write_line`] delivered on this thread, oldest first.
     static RENDERED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -72,8 +66,9 @@ fn run_before_render() {
     });
 }
 
-/// Commands with injected writers reach the same interruption point
-/// on their first write as commands that call `render_json`.
+/// A writer that reaches the interruption point of
+/// [`before_render_for_test`] on its first write, for output that does not go
+/// through [`render_json_to`].
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ResponseCapture(pub(crate) Vec<u8>);
@@ -90,7 +85,7 @@ impl Write for ResponseCapture {
     }
 }
 
-/// Drains and returns the envelopes [`render_json`] printed on the calling
+/// Drains and returns the envelopes [`render_json_to`] wrote on the calling
 /// thread, parsed, oldest first.
 ///
 /// A command test on a current-thread runtime reads the envelope a command
@@ -103,6 +98,8 @@ pub(crate) fn take_rendered_for_test() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Drains and returns every text the calling thread delivered, tables and
+/// error lines included, as written and without the final line break.
 #[cfg(test)]
 pub(crate) fn take_rendered_raw_for_test() -> Vec<String> {
     RENDERED.with(|rendered| rendered.borrow_mut().drain(..).collect())
@@ -138,11 +135,21 @@ pub(crate) fn render_json_to<T: serde::Serialize>(
     out: &mut dyn Write,
     envelope: &Envelope<T>,
 ) -> std::io::Result<()> {
+    #[cfg(test)]
+    run_before_render();
     let json = envelope
         .to_json_compact()
         .map_err(|e| std::io::Error::other(format!("JSON serialization failed: {e}")))?;
-    writeln!(out, "{}", escape_json_format_characters(&json))?;
-    out.flush()
+    write_line(out, &escape_json_format_characters(&json))
+}
+
+/// Writes `text` and a line break to `out`, then flushes it.
+fn write_line(out: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    #[cfg(test)]
+    RENDERED.with(|rendered| rendered.borrow_mut().push(text.to_owned()));
+    Ok(())
 }
 
 /// Rewrites every character of `json` that
@@ -214,6 +221,72 @@ fn report_output_failure_to(diagnostics: &mut dyn Write, error: &std::io::Error)
     );
 }
 
+/// Writes `data` to `out` in the selected format and returns `0`, or `1` when
+/// the output fails.
+///
+/// `render_table` renders `data` for `--output table`; its failure is an
+/// output failure. Every other format writes the success envelope.
+#[must_use]
+pub(crate) fn print_success<T: serde::Serialize>(
+    out: &mut dyn Write,
+    data: T,
+    format: OutputFormat,
+    render_table: impl FnOnce(&T) -> std::io::Result<String>,
+) -> i32 {
+    match format {
+        OutputFormat::Table => exit_code_after_output(
+            render_table(&data).and_then(|table| write_line(out, &table)),
+            0,
+        ),
+        // `OutputFormat` is `#[non_exhaustive]`; other variants fall back to JSON.
+        _ => write_envelope(out, &Envelope::ok(data), 0),
+    }
+}
+
+/// Renders the fields of `data` as the [`field_lines`] of its JSON value, for
+/// [`print_success`].
+///
+/// # Errors
+///
+/// Returns the serialization failure, such as that of a path that is not
+/// UTF-8, as the cause of an I/O error.
+pub(crate) fn render_field_lines<T: serde::Serialize>(data: &T) -> std::io::Result<String> {
+    Ok(field_lines("", &serde_json::to_value(data)?).join("\n"))
+}
+
+/// Renders `value` as one `name: value` line per field, in the order of its
+/// JSON maps.
+///
+/// `prefix` names `value` itself; an empty prefix leaves the names of its
+/// fields bare. A dot joins the names of nested objects, and the elements of a
+/// list are numbered from 0, as in `per_file.0.path`. Null, an empty list and
+/// an empty object print `-`. Names and texts pass [`escape_for_terminal`];
+/// the caller supplies a `prefix` that needs no escaping.
+pub(crate) fn field_lines(prefix: &str, value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let nested = |name: &str, value: &Value| {
+        if prefix.is_empty() {
+            field_lines(name, value)
+        } else {
+            field_lines(&format!("{prefix}.{name}"), value)
+        }
+    };
+    match value {
+        Value::Object(fields) if !fields.is_empty() => fields
+            .iter()
+            .flat_map(|(name, value)| nested(&escape_for_terminal(name), value))
+            .collect(),
+        Value::Array(elements) if !elements.is_empty() => elements
+            .iter()
+            .enumerate()
+            .flat_map(|(index, value)| nested(&index.to_string(), value))
+            .collect(),
+        Value::Null | Value::Object(_) | Value::Array(_) => vec![format!("{prefix}: -")],
+        Value::String(text) => vec![format!("{prefix}: {}", escape_for_terminal(text))],
+        Value::Bool(_) | Value::Number(_) => vec![format!("{prefix}: {value}")],
+    }
+}
+
 /// A success payload with the command's typed preview beside its fields.
 ///
 /// Serializes as the fields of `result` followed by `preview`; an absent
@@ -268,8 +341,8 @@ pub(crate) fn sanitize_for_table(s: &str) -> String {
         .collect()
 }
 
-/// Writes the `--output table` error line `Error: {code}{separator}{message}`
-/// with `message` passed through [`sanitize_for_table`], then flushes `out`.
+/// Writes the `--output table` error line with `message` passed through
+/// [`sanitize_for_table`], then flushes `out`.
 ///
 /// # Errors
 ///
@@ -278,49 +351,52 @@ pub(crate) fn write_table_error(
     out: &mut dyn Write,
     code: &str,
     message: &str,
-    separator: &str,
 ) -> std::io::Result<()> {
-    write_table_error_line(out, code, separator, &sanitize_for_table(message))
+    write_table_error_line(out, code, &sanitize_for_table(message))
 }
 
-/// Writes `Error: {code}{separator}{message}` with `message` as given, then
+/// Writes the `--output table` error line with `message` as given, then
 /// flushes `out`.
-fn write_table_error_line(
+///
+/// # Errors
+///
+/// Returns the I/O error when the line cannot be written or flushed.
+pub(crate) fn write_table_error_line(
     out: &mut dyn Write,
     code: &str,
-    separator: &str,
     message: &str,
 ) -> std::io::Result<()> {
-    writeln!(out, "Error: {code}{separator}{message}").and_then(|()| out.flush())
+    write_line(
+        out,
+        &format!("Error: {code}{TABLE_ERROR_SEPARATOR}{message}"),
+    )
 }
 
-/// Prints the `--output table` error line `Error: {code}{separator}{message}`
-/// to stdout and flushes it.
+/// Prints the `--output table` error line to stdout and flushes it.
 ///
 /// `message` is printed as given, so the caller applies its own treatment
-/// first: [`sanitize_for_table`], [`escape_for_terminal`], or none. When the
-/// line cannot be written or flushed, [`exit_on_output_failure`] reports the
+/// first: [`sanitize_for_table`] or [`escape_for_terminal`]. When the line
+/// cannot be written or flushed, [`exit_on_output_failure`] reports the
 /// failure on stderr and ends the process with exit code `1`.
-pub(crate) fn print_table_error(code: &str, separator: &str, message: &str) {
-    let result = write_table_error_line(&mut std::io::stdout().lock(), code, separator, message);
-    if let Err(e) = result {
+pub(crate) fn print_table_error(code: &str, message: &str) {
+    if let Err(e) = write_table_error_line(&mut std::io::stdout().lock(), code, message) {
         exit_on_output_failure(&e);
     }
 }
 
-/// Prints a failure envelope: the [`write_table_error`] line with the ` — `
-/// separator for `--output table`, the JSON envelope for every other format.
-/// A table envelope without an error prints nothing.
+/// Prints a failure envelope: the [`write_table_error`] line for
+/// `--output table`, the JSON envelope for every other format. A table
+/// envelope without an error prints nothing.
 ///
-/// When the table line cannot be written or flushed, the process exits with
-/// code `1` through [`exit_on_output_failure`].
+/// When the output cannot be written or flushed, the process exits with code
+/// `1` through [`exit_on_output_failure`].
 pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
             let Some(err) = &envelope.error else {
                 return;
             };
-            print_table_error(&err.code, " — ", &sanitize_for_table(&err.message));
+            print_table_error(&err.code, &sanitize_for_table(&err.message));
         }
         _ => render_json(envelope),
     }
@@ -499,16 +575,24 @@ mod tests {
     }
 
     /// A write failure and a flush failure each surface as an error, and a
-    /// success envelope that cannot be written exits `1`.
+    /// success envelope that cannot be written exits `1`. The test capture
+    /// holds only what was delivered: nothing after a failure, and a delivered
+    /// envelope once.
     #[test]
     fn an_output_failure_is_an_error_and_exits_one() {
-        let envelope = Envelope::ok(serde_json::json!({ "a": 1 }));
+        let envelope = Envelope::ok_with_request_id(serde_json::json!({ "a": 1 }), "id".to_owned());
+        take_rendered_raw_for_test();
         for mut writer in [FailingWriter::Write, FailingWriter::Flush] {
             let error = render_json_to(&mut writer, &envelope).expect_err("output must fail");
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{writer:?}");
             assert_eq!(write_envelope(&mut writer, &envelope, 0), 1, "{writer:?}");
+            assert!(take_rendered_raw_for_test().is_empty(), "{writer:?}");
         }
         assert_eq!(write_envelope(&mut Vec::new(), &envelope, 0), 0);
+        assert_eq!(
+            take_rendered_raw_for_test(),
+            [r#"{"ok":true,"data":{"a":1},"request_id":"id"}"#]
+        );
     }
 
     /// An error envelope that cannot be written or flushed exits `1` and
@@ -546,6 +630,63 @@ mod tests {
         assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
         assert_eq!(exit_code_after_output(Ok(()), 7), 7);
         assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
+    }
+
+    #[test]
+    fn field_lines_name_every_field_and_escape_names_and_texts() {
+        let value = serde_json::json!({
+            "anchor": { "reason": null, "status": "ok" },
+            "empty_list": [],
+            "empty_object": {},
+            "files": [{ "path": "a" }, { "path": "b" }],
+            "flag": true,
+            "number": 7,
+            "z\u{1b}[1m": "x\u{1b}[2J",
+        });
+        assert_eq!(
+            field_lines("", &value),
+            [
+                "anchor.reason: -",
+                "anchor.status: ok",
+                "empty_list: -",
+                "empty_object: -",
+                "files.0.path: a",
+                "files.1.path: b",
+                "flag: true",
+                "number: 7",
+                "z\\u{1b}[1m: x\\u{1b}[2J",
+            ]
+        );
+        assert_eq!(
+            field_lines("pending", &serde_json::json!({ "tx_hash": null })),
+            ["pending.tx_hash: -"]
+        );
+    }
+
+    /// A field that cannot be serialized fails the table: nothing is printed,
+    /// the cause reaches stderr, and the exit code is `1`.
+    #[test]
+    fn a_table_that_cannot_be_serialized_exits_one_with_its_cause() {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("the path is not UTF-8"))
+            }
+        }
+        let mut out = Vec::new();
+        let diagnostics = DiagnosticsCapture::start();
+        let code = print_success(
+            &mut out,
+            Unserializable,
+            OutputFormat::Table,
+            render_field_lines,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            diagnostics.text(),
+            "stellar-agent: writing the command output failed: the path is not UTF-8\n"
+        );
     }
 
     /// The helper the single-envelope tests rely on refuses a second

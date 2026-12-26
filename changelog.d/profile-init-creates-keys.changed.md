@@ -1,0 +1,3 @@
+- `profile init` creates the audit key, the nonce key, and the attestation key of a new profile. Running `profile rotate-audit-key`, `profile rotate-nonce-key`, and `profile rotate-attestation-key` during setup is no longer necessary. A key that exists stays.
+- `profile init` enrolls the signer, so a separate `profile enroll-signer` is no longer necessary. At a terminal it asks for the secret key without showing it, and Enter skips the step. `--secret-env <VAR>` reads the key from an environment variable. The output names the account in `signer_address`.
+- `profile init` run a second time with the same options keeps the profile file and creates the keys that are missing. It still refuses a profile file with other content.

@@ -707,7 +707,7 @@ It does not affect any other authorization minted before it, which keeps its lif
 The state commits before the `approval.revoked` row with event kind `approval_revoked`.
 Rows contain the durable record's kind, nonce prefix and origin; signed-origin rows add a credential pseudonym.
 Results contain no consent payload. Unknown nonces return `approval.not_found` and exit 1.
-Success exits 0. The optional `--output table` prints escaped fields on separate lines.
+Success exits 0. The optional `--output table` prints escaped fields on separate lines and a refusal as `Error: <code> — <message>`.
 Append failure states: "The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row."
 Retrying returns the revoked view without another facade call or audit append.
 
@@ -1150,8 +1150,7 @@ establish why the log or the profile changed before accepting it.
 
 ### Fail-closed on an unminted audit key
 
-`profile init` mints the audit chain-root key's keyring coordinate only, no key
-material. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+`profile init` creates the audit chain-root key. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
 CLI value-moving signing verbs require it for persisted profiles.
 If the key was never minted (run
 `stellar-agent profile rotate-audit-key <name>`), the verb refuses
@@ -1203,7 +1202,7 @@ written: a changed or unparseable binding exits `1` with
 |---|---|---|
 | `<LOG_PATH>` (positional) | yes | Path to the audit log file. |
 | `--profile <NAME>` | no | Profile whose chain-root HMAC key verifies the sidecars. |
-| `--output <FORMAT>` | no | Output format; `json` is the default and only stable format. |
+| `--output <FORMAT>` | no | `json` (default), or `table` for one `name: value` line per field. |
 
 Default log path by OS:
 

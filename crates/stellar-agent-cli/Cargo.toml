@@ -110,8 +110,7 @@ url = { workspace = true }
 # Atomic temp-file + fsync + rename when writing the signed policy file
 # (profile/sign_policy.rs); also used by profile/{show,migrate}.rs tests.
 tempfile = { workspace = true }
-# Hidden terminal input of an RPC provider credential
-# (profile/enroll_rpc_credential.rs).
+# Hidden terminal input of seeds and RPC credentials (common/tty.rs).
 rpassword = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

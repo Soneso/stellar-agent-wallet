@@ -14,13 +14,13 @@ use stellar_agent_toolsets_runtime::{
     ToolsetListEntry, list_pinned_toolsets, resolve_toolsets_root,
 };
 
+use crate::common::help;
 use crate::common::render::render_json;
 
 /// Arguments for `toolsets list`.
 #[derive(Debug, Args)]
 pub(super) struct ToolsetListArgs {
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
     toolsets_dir: Option<std::path::PathBuf>,
 }
 

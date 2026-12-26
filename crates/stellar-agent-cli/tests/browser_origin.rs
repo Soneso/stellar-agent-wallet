@@ -698,16 +698,7 @@ impl Adapter for OfflineWorkerAdapter {
             if matches!(stage, "local_init" | "init") {
                 self.profiles.borrow_mut().push(args[3].clone());
             }
-            let mut command =
-                stellar_agent_test_support::cli_child::cli_command(binary(), context.home).unwrap();
-            command.args(args);
-            platform::execute_owned(
-                &mut command,
-                stage,
-                || false,
-                std::time::Duration::from_secs(30),
-                input,
-            )?;
+            platform::execute_offline_stage(context, stage, args, input)?;
             return Ok(serde_json::Value::Null);
         }
         if stage == "initial_sign" && self.profiles.borrow().len() == 2 {

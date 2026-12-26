@@ -206,6 +206,8 @@ fn profile_init_refuses_credentialed_rpc_before_creating_file() {
     ])
     .env("STELLAR_AGENT_HOME", home.path())
     .env_remove("STELLAR_AGENT_PROFILE")
+    .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+    .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
     .output()
     .expect("binary runs");
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");

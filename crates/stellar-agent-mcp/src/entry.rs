@@ -719,13 +719,11 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     // MCP server's fallback profile is not origin-aware the way the CLI's
     // zero-config `pay`/`claim`/`accounts create` synthesis is, so this
     // refusal is unconditional here. The user must run
-    // `stellar-agent profile init` to create a real profile, then
-    // `stellar-agent profile rotate-audit-key` and
-    // `stellar-agent profile enroll-signer` to register the audit key and a
-    // signing key.  Note that `profile init` writes `engine = "v1"` by
-    // default, and a v1 profile
+    // `stellar-agent profile init` to create a real profile with its audit
+    // key and, when they give a secret key, its signer.  Note that `profile
+    // init` writes `engine = "v1"` by default, and a v1 profile
     // makes THIS server refuse to start until the V1 ceremony completes
-    // (owner key, attestation key, audit key, signed policy); an operator who
+    // (owner key, signed policy); an operator who
     // wants the server up immediately initialises with `--engine noop`.  This
     // is the intended behaviour: the fallback profile enables
     // `stellar_balances` and `stellar_create_account` (simulate step, which
@@ -968,9 +966,9 @@ fn build_failure_next_step(
         E::OwnerKeyAbsent { .. } => Some(format!(
             "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
              --profile {profile_name}`, then sign the policy file with \
-             `stellar-agent profile sign-policy --profile {profile_name}`. A profile \
-             that does not need V1 governance can be re-created with \
-             `stellar-agent profile init --profile <name> --engine noop`"
+             `stellar-agent profile sign-policy --profile {profile_name}`; to run \
+             without rules, create a profile under another name with \
+             `stellar-agent profile init --profile <new-name> --engine noop`"
         )),
         // Fires when the keyring store itself was never initialised, which is
         // the headless-host case: startup only warns about a missing backend,
@@ -1018,6 +1016,27 @@ mod tests {
             profile: "alice".to_owned(),
             source,
         }
+    }
+
+    /// A missing owner key points at the enrollment and the signature. The way
+    /// to run without rules names another profile, because `profile init`
+    /// refuses an existing one.
+    #[test]
+    fn missing_owner_key_hint_names_another_profile_to_run_without_rules() {
+        let err = BuildRegistryError::OwnerKeyAbsent {
+            profile: "alice".to_owned(),
+            detail: "no entry".to_owned(),
+        };
+        assert_eq!(
+            build_failure_next_step(&err, "alice").as_deref(),
+            Some(
+                "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
+                 --profile alice`, then sign the policy file with `stellar-agent profile \
+                 sign-policy --profile alice`; to run without rules, create a profile under \
+                 another name with `stellar-agent profile init --profile <new-name> --engine \
+                 noop`"
+            )
+        );
     }
 
     /// An owner-signature failure, with or without rule indexes, points at

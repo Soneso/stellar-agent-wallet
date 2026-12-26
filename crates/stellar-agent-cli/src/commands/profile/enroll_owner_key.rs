@@ -59,6 +59,7 @@ use stellar_agent_core::profile::schema::{
 use stellar_agent_network::keyring::{KeyringOperation, init_platform_keyring_store};
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -72,31 +73,16 @@ use super::key_ops::{check_expected_address, probe_keyring_entry};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct EnrollOwnerKeyArgs {
-    /// Profile whose owner public key should be enrolled.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
 
-    /// Name of the environment variable that holds the owner `S...` strkey.
-    ///
-    /// The flag takes the variable NAME, never the secret itself.
-    #[arg(long, value_name = "VAR")]
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     pub(crate) secret_env: String,
 
-    /// Expected owner public address (G-strkey).
-    ///
-    /// When set, enrollment refuses unless the seed derives to this address —
-    /// a guard against enrolling the wrong owner key.
-    #[arg(long, value_name = "G_STRKEY")]
+    #[arg(long, value_name = "G_STRKEY", help = help::EXPECTED_ADDRESS)]
     pub(crate) expected_address: Option<String>,
 
-    /// Replace an already-enrolled owner key.
-    ///
-    /// Without this flag, enrollment refuses when the owner coordinate already
-    /// holds a value.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = help::REPLACE_KEY)]
     pub(crate) force: bool,
 }
 

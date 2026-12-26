@@ -6,6 +6,7 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_mpp::{MppAuthorizationStore, MppStateReset};
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
+use crate::common::help;
 use crate::common::{
     profile_access::{load_profile_reconciled, profile_access_envelope},
     render,
@@ -15,21 +16,14 @@ use crate::common::{
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResetMppStateArgs {
-    /// Profile name; supply either NAME or --profile NAME.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
-    /// Profile name; an alternative to the positional NAME.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
-    /// Operator reason recorded in the audit row.
-    #[arg(long, value_name = "REASON")]
+    #[arg(long, value_name = "REASON", help = help::AUDIT_REASON)]
     reason: String,
-    /// Acknowledges closing unclaimed charges and discarding unauthenticated history.
-    #[arg(
-        long,
-        required = true,
-        help = "Keep the records of the MPP snapshot on disk when it authenticates and close charges not yet committed. A state file rolled back before the reset loses the records written after that snapshot; the result reports a carry the generation counter proves stale. When no snapshot authenticates, every replay marker is discarded, and a charge settled before the reset loses its settled status."
-    )]
+    /// Confirm that unfinished authorizations are closed and that records can be lost.
+    #[arg(long, required = true)]
     acknowledge: bool,
 }
 
