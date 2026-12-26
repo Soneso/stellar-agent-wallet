@@ -107,7 +107,7 @@ use stellar_agent_core::{
     },
     profile::{
         loader,
-        name::{ProfileNameSource, shell_word},
+        name::{ProfileNameSource, shell_word, sign_policy_command},
         schema::{
             KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir, default_profile_dir,
             protections_enablement_entry_ref,
@@ -809,10 +809,7 @@ fn next_steps(
             shell_word(name)
         ));
     }
-    next.push(format!(
-        "stellar-agent profile sign-policy --profile {} --secret-env OWNER_SEED",
-        shell_word(name)
-    ));
+    next.push(sign_policy_command(name));
     if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
@@ -2127,7 +2124,7 @@ mod tests {
         assert!(detail.contains("(unbound)"), "{detail}");
         assert!(
             detail.contains(
-                "stellar-agent profile bind-signer --profile operator --owner-secret-env <VAR>"
+                "stellar-agent profile bind-signer --profile operator --owner-secret-env OWNER_SEED"
             ),
             "{detail}"
         );
@@ -2997,7 +2994,7 @@ mod tests {
                 Some(
                     "policy.policy_file_parse_failed: policy file parse failed: policy file has \
                      no `[signature]` table; sign it with `stellar-agent profile sign-policy \
-                     --profile operator`"
+                     --profile operator --secret-env OWNER_SEED`"
                         .to_owned()
                 )
             )

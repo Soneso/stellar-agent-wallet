@@ -335,8 +335,9 @@ impl WalletServer {
                     "{warning} Run `{hint}` to record the \
                      clawback opt-in for asset {code} (issuer {issuer}; opt-in expires at \
                      {opt_in_expires} unix ms), then re-invoke stellar_trustline. Review pending \
-                     approvals with `stellar-agent approve list`.",
+                     approvals with `stellar-agent approve list --profile {word}`.",
                     hint = stellar_agent_core::approval::approve_hint(&opt_in_nonce, &profile_name),
+                    word = stellar_agent_core::profile::name::shell_word(&profile_name),
                     code = resolved.code,
                     issuer = redact_strkey_first5_last5(&resolved.issuer),
                 );
@@ -1387,7 +1388,7 @@ pub(crate) mod tests {
             .await;
 
         let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
-            "clawback-override",
+            stellar_agent_test_support::command_text::NAME_TO_QUOTE,
             "svc",
             "acct",
             "n-svc",
@@ -1429,6 +1430,14 @@ pub(crate) mod tests {
             "opt-in pending entry must not bypass approval_dir_override into default_approval_dir"
         );
         let opt_in = repeated_opt_in_request(&server, &first, &second);
+        let refused = value(&first);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(
+                r"Review pending approvals with `stellar-agent approve list --profile 'it'\''s mine'`."
+            ),
+            "{message}"
+        );
         let mut store = PendingApprovalStore::open(override_store_path).unwrap();
         assert_eq!(store.len(), 1);
         let mut audit =

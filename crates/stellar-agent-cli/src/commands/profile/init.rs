@@ -156,10 +156,10 @@
 //!     "rpc_url": "https://soroban-testnet.stellar.org",
 //!     "engine": "v1",
 //!     "next_steps": [
-//!       "Run `stellar-agent profile enroll-signer --profile default --secret-env <VAR>` to register the MCP signer seed.",
-//!       "Run `stellar-agent profile enroll-owner-key --profile default --secret-env <VAR>` to enroll the policy-file owner key.",
+//!       "Run `stellar-agent profile enroll-signer --profile default --secret-env SIGNER_SEED` to register the MCP signer seed.",
+//!       "Run `stellar-agent profile enroll-owner-key --profile default --secret-env OWNER_SEED` to enroll the policy-file owner key.",
 //!       "Create the V1 policy file `policies/default.toml` in the wallet's state directory, with `version = 1` and `scope = \"profile:default\"` (see \"Create the V1 policy file\" in the getting-started guide).",
-//!       "Run `stellar-agent profile sign-policy --profile default --secret-env <VAR>` to sign `policies/default.toml`."
+//!       "Run `stellar-agent profile sign-policy --profile default --secret-env OWNER_SEED` to sign `policies/default.toml`."
 //!     ]
 //!   },
 //!   "request_id": "..."
@@ -249,7 +249,9 @@ use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 #[cfg(test)]
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader::{self, ProfileSaveError};
-use stellar_agent_core::profile::name::shell_word;
+use stellar_agent_core::profile::name::{
+    bind_signer_command, enroll_owner_key_command, shell_word, sign_policy_command,
+};
 use stellar_agent_core::profile::owner_key::{OwnerKeyContext, refuse_reserved_key_coordinate};
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
 use stellar_agent_core::profile::schema::{
@@ -265,8 +267,9 @@ use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
 use super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
 use super::enroll_signer::{
-    CheckedSigner, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE, IDENTITY_INCOMPLETE,
-    check_signer_secret, enroll, signer_from_secret_env, stored_signer_ref,
+    CheckedSigner, ENROLL_OPTIONS, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE,
+    IDENTITY_INCOMPLETE, check_signer_secret, enroll, enroll_signer_command,
+    signer_from_secret_env, stored_signer_ref,
 };
 use super::rotate_attestation_key::write_attestation_key;
 use super::rotate_audit_key::{
@@ -1139,9 +1142,8 @@ async fn enroll_new_signer(
             with_remedy(
                 refusal,
                 &format!(
-                    "The profile and its keys are ready. Enroll the signer with stellar-agent \
-                     profile enroll-signer --profile {} --secret-env <VAR>.",
-                    shell_word(profile_name)
+                    "The profile and its keys are ready. Enroll the signer with {}.",
+                    enroll_signer_command(profile_name, ENROLL_OPTIONS)
                 ),
             )
         })
@@ -1336,14 +1338,14 @@ fn next_steps(
     let mut steps = Vec::new();
     if !signer_enrolled {
         steps.push(format!(
-            "Run `stellar-agent profile enroll-signer --profile {word} --secret-env \
-             <VAR>` to register the MCP signer seed."
+            "Run {} to register the MCP signer seed.",
+            enroll_signer_command(profile_name, ENROLL_OPTIONS)
         ));
     }
     if engine == PolicyEngineKind::V1 {
         steps.push(format!(
-            "Run `stellar-agent profile enroll-owner-key --profile {word} --secret-env \
-             <VAR>` to enroll the policy-file owner key."
+            "Run `{}` to enroll the policy-file owner key.",
+            enroll_owner_key_command(profile_name)
         ));
         steps.push(if protected {
             format!(
@@ -1360,21 +1362,21 @@ fn next_steps(
         });
         if protected {
             steps.push(format!(
-                "Run `stellar-agent profile bind-signer --profile {word} --owner-secret-env <VAR>` to bind the signer to its owner."
+                "Run `{}` to bind the signer to its owner.",
+                bind_signer_command(profile_name)
             ));
-            steps.push(
+            steps.push(format!(
                 "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
                  the profile file. Choose an independently administered endpoint on a different \
-                 host; `stellar-agent profile enable-protections` refuses a \
+                 host; `stellar-agent profile enable-protections --profile {word}` refuses a \
                  protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`."
-                    .to_owned(),
-            );
-            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {word}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
+            ));
+            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {word}` (add --origin-from ORIGIN_FILE for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
         }
         steps.push(format!(
-            "Run `stellar-agent profile sign-policy --profile {word} --secret-env \
-             <VAR>` to sign `policies/{profile_name}.toml`."
+            "Run `{}` to sign `policies/{profile_name}.toml`.",
+            sign_policy_command(profile_name)
         ));
         if protected {
             steps.push(format!("Run `stellar-agent profile enable-protections --profile {word}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
@@ -2037,6 +2039,8 @@ pub(super) mod tests {
         assert!(steps[4].contains("`[providers.primary]`"));
         assert!(steps[4].contains("different host"));
         assert!(steps[4].contains("profile.protected_oracle_required"));
+        assert!(steps[4].contains("`stellar-agent profile enable-protections --profile alpha`"));
+        assert!(steps[5].contains("(add --origin-from ORIGIN_FILE for a signed origin)"));
     }
 
     #[tokio::test]
@@ -2088,7 +2092,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             output[0]["error"]["message"],
-            "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
+            "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
         let error = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
@@ -3474,7 +3478,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             mainnet_steps[6],
-            "Run `stellar-agent profile sign-policy --profile alpha --secret-env <VAR>` to sign \
+            "Run `stellar-agent profile sign-policy --profile alpha --secret-env OWNER_SEED` to sign \
              `policies/alpha.toml`."
         );
 
@@ -3489,7 +3493,7 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             testnet_steps[3],
-            "Run `stellar-agent profile sign-policy --profile beta --secret-env <VAR>` to sign \
+            "Run `stellar-agent profile sign-policy --profile beta --secret-env OWNER_SEED` to sign \
              `policies/beta.toml`."
         );
     }
@@ -4355,8 +4359,8 @@ pub(super) mod tests {
             out.message()
                 .contains("no storage space. The profile and its keys are ready.")
                 && out.message().ends_with(
-                    " Enroll the signer with stellar-agent profile enroll-signer --profile \
-                     late-refusal --secret-env <VAR>."
+                    " Enroll the signer with `stellar-agent profile enroll-signer --profile \
+                     late-refusal --secret-env SIGNER_SEED`."
                 ),
             "{}",
             out.message()
@@ -4399,7 +4403,7 @@ pub(super) mod tests {
             format!(
                 "an entry is already enrolled at keyring service 'stellar-agent-signer-second \
                  wallet' account '{address}'. To replace the stored key, run `stellar-agent \
-                 profile enroll-signer --profile 'second wallet' --secret-env <VAR> --force`."
+                 profile enroll-signer --profile 'second wallet' --secret-env SIGNER_SEED --force`."
             )
         );
         assert_eq!(stored(&coordinate).as_deref(), Some("the enrolled seed"));

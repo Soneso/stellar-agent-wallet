@@ -49,8 +49,8 @@ use crate::transport;
 use stellar_agent_core::observability;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
-    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name, shell_word,
-    validate_path_component_ascii_safe,
+    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, enroll_owner_key_command,
+    resolve_profile_name, sign_policy_command, validate_path_component_ascii_safe,
 };
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
@@ -772,7 +772,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
                     .code(),
                 profile_source = resolved_profile.source.as_str(),
                 "stellar-agent-mcp: the profile named by {origin} has no profile file; create \
-                 it with `stellar-agent profile init --profile <name>`. A named profile is \
+                 it with `stellar-agent profile init --profile NAME`. A named profile is \
                  never replaced by the synthesised first-run testnet profile: that would serve \
                  testnet under the requested name and downgrade its policy engine"
             );
@@ -989,14 +989,13 @@ fn build_failure_next_step(
 ) -> Option<String> {
     use stellar_agent_core::policy::BuildRegistryError as E;
     use stellar_agent_core::policy::PolicyError;
-    let word = shell_word(profile_name);
     match err {
         E::OwnerKeyAbsent { .. } => Some(format!(
-            "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-             --profile {word}`, then sign the policy file with \
-             `stellar-agent profile sign-policy --profile {word}`; to run \
+            "enrol the policy owner key with `{}`, then sign the policy file with `{}`; to run \
              without rules, create a profile under another name with \
-             `stellar-agent profile init --profile <new-name> --engine noop`"
+             `stellar-agent profile init --profile NEW_NAME --engine noop`",
+            enroll_owner_key_command(profile_name),
+            sign_policy_command(profile_name)
         )),
         // Fires when the keyring store itself was never initialised, which is
         // the headless-host case: startup only warns about a missing backend,
@@ -1009,26 +1008,28 @@ fn build_failure_next_step(
                 .to_owned(),
         ),
         E::OwnerKeyOlderForm { profile } => Some(format!(
-            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {} --force`",
-            shell_word(profile)
+            "re-enrol the owner public key with `{} --force`",
+            enroll_owner_key_command(profile)
         )),
         E::OwnerKeyDecodeFailed { .. } => Some(format!(
             "the stored owner key is not a usable ed25519 public key; re-enrol it with \
-             `stellar-agent profile enroll-owner-key --profile {word} --force`"
+             `{} --force`",
+            enroll_owner_key_command(profile_name)
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::PolicyFileLoadFailed { .. },
             ..
         } => Some(format!(
             "the V1 policy file could not be read; create it if it is missing, then sign it with \
-             `stellar-agent profile sign-policy --profile {word}`"
+             `{}`",
+            sign_policy_command(profile_name)
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::OwnerSignatureInvalid { .. },
             ..
         } => Some(format!(
-            "review the V1 policy file and re-sign it with `stellar-agent profile \
-             sign-policy --profile {word}`"
+            "review the V1 policy file and re-sign it with `{}`",
+            sign_policy_command(profile_name)
         )),
         _ => None,
     }
@@ -1084,9 +1085,9 @@ mod tests {
             build_failure_next_step(&err, "alice").as_deref(),
             Some(
                 "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-                 --profile alice`, then sign the policy file with `stellar-agent profile \
-                 sign-policy --profile alice`; to run without rules, create a profile under \
-                 another name with `stellar-agent profile init --profile <new-name> --engine \
+                 --profile alice --secret-env OWNER_SEED`, then sign the policy file with \
+                 `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`; to run without rules, create a profile under \
+                 another name with `stellar-agent profile init --profile NEW_NAME --engine \
                  noop`"
             )
         );
@@ -1105,7 +1106,7 @@ mod tests {
                 build_failure_next_step(&err, "alice").as_deref(),
                 Some(
                     "review the V1 policy file and re-sign it with `stellar-agent profile \
-                     sign-policy --profile alice`"
+                     sign-policy --profile alice --secret-env OWNER_SEED`"
                 )
             );
         }
@@ -1134,13 +1135,13 @@ mod tests {
             build_failure_next_step(&err, "alice").as_deref(),
             Some(
                 "the V1 policy file could not be read; create it if it is missing, \
-                 then sign it with `stellar-agent profile sign-policy --profile alice`"
+                 then sign it with `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`"
             )
         );
     }
 
     /// Every hint that prints a command writes the profile name as one shell
-    /// argument.
+    /// argument, and an unusable owner key is replaced with `--force`.
     #[test]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
     fn printed_commands_quote_the_profile_name() {
@@ -1154,11 +1155,6 @@ mod tests {
                 profile: profile(),
                 detail: detail(),
             },
-            BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
-            BuildRegistryError::OwnerKeyDecodeFailed {
-                profile: profile(),
-                detail: detail(),
-            },
             policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
             policy_load_failure(PolicyError::OwnerSignatureInvalid {
                 profile: profile(),
@@ -1166,6 +1162,27 @@ mod tests {
             }),
         ] {
             assert_commands_quote_the_name(&build_failure_next_step(&err, NAME_TO_QUOTE).unwrap());
+        }
+        for (err, hint) in [
+            (
+                BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
+                "re-enrol the owner public key with `stellar-agent profile enroll-owner-key \
+                 --profile 'it'\\''s mine' --secret-env OWNER_SEED --force`",
+            ),
+            (
+                BuildRegistryError::OwnerKeyDecodeFailed {
+                    profile: profile(),
+                    detail: detail(),
+                },
+                "the stored owner key is not a usable ed25519 public key; re-enrol it with \
+                 `stellar-agent profile enroll-owner-key --profile 'it'\\''s mine' \
+                 --secret-env OWNER_SEED --force`",
+            ),
+        ] {
+            assert_eq!(
+                build_failure_next_step(&err, NAME_TO_QUOTE).as_deref(),
+                Some(hint)
+            );
         }
     }
 

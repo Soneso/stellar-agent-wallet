@@ -328,14 +328,15 @@ On the approving device, after verifying the certificate fingerprint above:
 1. Open `https://<rp_id>:<port>/enroll`.
 2. Click "Create passkey" and complete your platform's passkey prompt.
 3. The page displays the new credential's id, public key, and a best-effort
-   seeded sign count, plus a ready-to-run command:
+   seeded sign count, plus a ready-to-run command that names the profile of
+   the listener:
 
    ```bash
-   stellar-agent approve operator enroll \
+   stellar-agent approve operator enroll --profile <NAME> \
      --credential-id <B64URL> \
      --public-key <B64URL> \
      --rp-id wallet.example.internal \
-     --label "my-laptop" \
+     --label "my-device" \
      --sign-count <N>
    ```
 

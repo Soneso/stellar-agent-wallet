@@ -355,7 +355,7 @@ fn named_but_missing_profile_refuses_instead_of_falling_back() {
         "the refusal must not repeat the requested name: {stderr}"
     );
     assert!(
-        stderr.contains("profile init --profile <name>"),
+        stderr.contains("profile init --profile NAME"),
         "the refusal must name the command that creates it: {stderr}"
     );
 }
@@ -563,7 +563,7 @@ fn noop_profile_copied_from_another_profile_refuses_to_serve_under_the_new_name(
         "the refusal must not repeat the stored service: {stderr}"
     );
     assert!(
-        stderr.contains("profile init --profile <name>"),
+        stderr.contains("profile init --profile NAME"),
         "the refusal must name the recovery command: {stderr}"
     );
 }

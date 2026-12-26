@@ -37,7 +37,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::caip2::Caip2;
-use stellar_agent_core::profile::name::ResolvedProfileName;
+use stellar_agent_core::profile::name::{ResolvedProfileName, shell_word, sign_policy_command};
 use stellar_agent_core::protected::oracle::require_protected_oracle;
 use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_network::checked::audit_readiness::audit_readiness;
@@ -70,6 +70,7 @@ use crate::commands::approve::approval_store_dir;
 use crate::commands::policy_engine::{ProtectedEvaluation, ProtectedPolicy};
 use crate::commands::submission_record::{
     RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_checked_recorder,
+    status_command,
 };
 use crate::commands::value_audit::drain_consent_rows_before_signing;
 use crate::common::network::mainnet_write_refusal;
@@ -197,7 +198,10 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
         "network.protected_write_refused",
         format!(
             "{verb} on a protected profile requires the v1 policy engine; the profile's engine is {kind:?}; \
-             set policy.engine to v1, then run profile sign-policy and profile enable-protections (alias enable-mainnet)"
+             set policy.engine to v1, then run `{}` and \
+             `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet)",
+            sign_policy_command(context.profile_name()),
+            shell_word(context.profile_name())
         ),
     ))
 }
@@ -208,6 +212,9 @@ pub(crate) struct ProtectedWriteRequest<'a, C: CheckedChain> {
     pub(crate) context: &'a CheckedWriteContext<C>,
     /// The directory holding the stored profile files.
     pub(crate) profiles_dir: &'a Path,
+    /// The profile of `context` with the input that named it, for the command
+    /// that follows the transaction.
+    pub(crate) resolved: &'a ResolvedProfileName,
     /// The verb's name in messages.
     pub(crate) verb: &'static str,
     /// The policy tool of the consumer.
@@ -446,6 +453,7 @@ where
     let ProtectedWriteRequest {
         context,
         profiles_dir,
+        resolved,
         verb,
         tool,
         consumer,
@@ -750,7 +758,7 @@ where
         let envelope = policy_denial_envelope(&failure.error, verb).unwrap_or(failure.envelope);
         render_protected_refusal(envelope, stage)
     })?;
-    emit_observation_guidance(&result.tx_hash);
+    emit_observation_guidance(resolved, &result.tx_hash);
     Ok(ProtectedSubmitted {
         signed_xdr,
         result,
@@ -762,9 +770,10 @@ where
 ///
 /// The transaction is sent, so a stderr that cannot be written changes neither
 /// the result nor the exit code.
-fn emit_observation_guidance(tx_hash: &str) {
+fn emit_observation_guidance(resolved: &ResolvedProfileName, tx_hash: &str) {
     let line = format!(
-        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with `{}`.",
+        status_command(resolved, tx_hash)
     );
     record_observation_guidance(&line);
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -1020,7 +1029,39 @@ mod tests {
         }
         let probe = std::io::stderr().write_all(b"x").unwrap_err();
         assert_eq!(probe.kind(), std::io::ErrorKind::BrokenPipe);
-        emit_observation_guidance("ab");
+        emit_observation_guidance(&ResolvedProfileName::from_flag("operator"), "ab");
+    }
+
+    /// The guidance names a profile that the option or the variable named, and
+    /// none without one.
+    #[test]
+    fn guidance_names_an_explicit_profile() {
+        use stellar_agent_core::profile::name::ProfileNameSource;
+        for (name, source, named) in [
+            ("treasury", ProfileNameSource::Flag, " --profile treasury"),
+            (
+                stellar_agent_test_support::command_text::NAME_TO_QUOTE,
+                ProfileNameSource::Env,
+                r" --profile 'it'\''s mine'",
+            ),
+            ("default", ProfileNameSource::Default, ""),
+        ] {
+            let resolved = ResolvedProfileName {
+                name: name.to_owned(),
+                source,
+            };
+            emit_observation_guidance(&resolved, "ab");
+            let guidance =
+                OBSERVATION_GUIDANCE.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()));
+            assert_eq!(
+                guidance,
+                [format!(
+                    "Primary endpoint reported SUCCESS for ab. The protected receipt remains \
+                     unresolved until checked recovery. Inspect it with `stellar-agent tx status \
+                     ab{named}`."
+                )]
+            );
+        }
     }
 
     /// Summary validation precedes authority selection under either decision.
@@ -1113,6 +1154,7 @@ mod tests {
             let result = authorize_and_submit(ProtectedWriteRequest {
                 context: &context,
                 profiles_dir: &profiles,
+                resolved: &ResolvedProfileName::from_flag(name),
                 verb: "trustline",
                 tool: "stellar_trustline",
                 consumer: ClassicCliConsumer::Trustline,
@@ -1230,6 +1272,7 @@ mod tests {
         let result = authorize_and_submit(ProtectedWriteRequest {
             context: &context,
             profiles_dir: &profiles,
+            resolved: &ResolvedProfileName::from_flag(fixture.name),
             verb: "pay",
             tool: "stellar_pay",
             consumer: ClassicCliConsumer::Pay,
@@ -1788,7 +1831,12 @@ mod tests {
         let refused = refused.error.unwrap();
         assert_eq!(refused.code, "network.protected_write_refused");
         assert!(
-            refused.message.contains("profile enable-protections"),
+            refused.message.ends_with(&format!(
+                "then run `stellar-agent profile sign-policy --profile {name} --secret-env \
+                 OWNER_SEED` and `stellar-agent profile enable-protections --profile {name}` \
+                 (alias enable-mainnet)",
+                name = selected.name
+            )),
             "{}",
             refused.message
         );

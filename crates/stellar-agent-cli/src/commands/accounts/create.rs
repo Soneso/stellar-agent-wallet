@@ -162,7 +162,7 @@ use stellar_agent_network::{
 use zeroize::Zeroizing;
 
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
-use crate::commands::submission_record::RECONCILE_VERB;
+use crate::commands::submission_record::status_command;
 use crate::common::business_entry::{entry_business_id, print_replay};
 use crate::common::help;
 use crate::common::network::{
@@ -496,7 +496,7 @@ where
     // clap's `mode_group` names exactly one of `--sponsor` and
     // `--fund-with-friendbot`, so a run without a sponsor is a Friendbot run.
     match args.sponsor.as_deref() {
-        None => run_friendbot(&context, args, &profile, &resolved.name).await,
+        None => run_friendbot(&context, args, &profile, &resolved).await,
         Some(sponsor) => {
             run_admitted(
                 args,
@@ -602,9 +602,9 @@ async fn run_friendbot(
     context: &NetworkContext,
     args: &CreateArgs,
     profile: &Profile,
-    name: &str,
+    resolved: &ResolvedProfileName,
 ) -> i32 {
-    if let Err(e) = refuse_unsupported_write(name, profile.protection_requirements()) {
+    if let Err(e) = refuse_unsupported_write(&resolved.name, profile.protection_requirements()) {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -618,14 +618,20 @@ async fn run_friendbot(
         return run_friendbot_with(
             context,
             args,
+            resolved,
             stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback,
         )
         .await;
     }
-    run_friendbot_with(context, args, fund_with_friendbot).await
+    run_friendbot_with(context, args, resolved, fund_with_friendbot).await
 }
 
-async fn run_friendbot_with<F>(context: &NetworkContext, args: &CreateArgs, fund: F) -> i32
+async fn run_friendbot_with<F>(
+    context: &NetworkContext,
+    args: &CreateArgs,
+    resolved: &ResolvedProfileName,
+    fund: F,
+) -> i32
 where
     F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, FriendbotError>,
 {
@@ -665,7 +671,7 @@ where
         }) => {
             let envelope = Envelope::<()>::err(&error);
             if request_sent {
-                print_unsettled_failure(envelope, &new_account, args.output)
+                print_unsettled_failure(envelope, &new_account, resolved, args.output)
             } else {
                 print_error(&envelope, args.output);
                 1
@@ -813,7 +819,7 @@ pub(crate) async fn run_admitted(
             );
             let envelope = payment_error(error, "accounts create");
             if sent {
-                print_unsettled_failure(envelope, &made.take(), args.output)
+                print_unsettled_failure(envelope, &made.take(), resolved, args.output)
             } else {
                 print_error(&envelope, args.output);
                 1
@@ -870,6 +876,7 @@ fn render_table(result: &CreateAccountResult) -> std::io::Result<String> {
 fn print_unsettled_failure(
     mut envelope: Envelope<()>,
     account: &NewAccount,
+    resolved: &ResolvedProfileName,
     output: OutputFormat,
 ) -> i32 {
     let (Some(secret), Some(error)) = (&account.secret, envelope.error.as_mut()) else {
@@ -878,7 +885,7 @@ fn print_unsettled_failure(
     };
     let details = details_object(error.details.take());
     let next = match details.get("tx_hash").and_then(serde_json::Value::as_str) {
-        Some(hash) => format!("run `{RECONCILE_VERB} {hash}`"),
+        Some(hash) => format!("run `{}`", status_command(resolved, hash)),
         None => "check the transaction or the account".to_owned(),
     };
     push_sentence(
@@ -2444,7 +2451,9 @@ pub(crate) mod tests {
     fn a_sponsored_failure_keeps_the_key_from_the_send_on() {
         use serde_json::json;
         use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
-        use stellar_agent_test_support::signed_envelope::send_transaction_hash_hex;
+        use stellar_agent_test_support::signed_envelope::{
+            send_transaction_hash_hex, transaction_hash_hex,
+        };
 
         /// The request of the submission after the one of the build, which
         /// asks the same method first.
@@ -2492,10 +2501,31 @@ pub(crate) mod tests {
                 false,
             ),
         ];
-        for (method, first, answer, code, sent) in answers {
+        // Only the timeout names the hash, so it also runs with the profile from
+        // the option and from the variable, which the named command repeats.
+        let timeout = answers[0].clone();
+        let named_runs = [
+            (Some("treasury"), None, " --profile treasury"),
+            (
+                None,
+                Some(stellar_agent_test_support::command_text::NAME_TO_QUOTE),
+                r" --profile 'it'\''s mine'",
+            ),
+        ]
+        .map(|selection| (timeout.clone(), selection));
+        for ((method, first, answer, code, sent), (flag, variable, named)) in answers
+            .map(|answer| (answer, (None, None, "")))
+            .into_iter()
+            .chain(named_runs)
+        {
             let _zero_config = crate::test_rpc::zero_config();
+            let _variable = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                stellar_agent_core::profile::PROFILE_ENV_VAR,
+                variable.map(std::ffi::OsStr::new),
+            );
             let sponsor = crate::test_rpc::EnvSigner::new(seed, "CREATE_KEPT_KEY_SK");
             let mut args = minimal_sponsored_args();
+            args.profile = flag.map(str::to_owned);
             args.new_account = None;
             args.generate = true;
             args.sponsor = Some(sponsor.g.clone());
@@ -2518,9 +2548,16 @@ pub(crate) mod tests {
                     .serve()
                     .await;
                 args.rpc_url = Some(server.uri());
-                let code =
-                    run_with_dependencies(&args, crate::test_rpc::absent_profile_file, || Ok(()))
-                        .await;
+                let stored = flag.or(variable).map(|name| {
+                    let profile = crate::common::profile_access::cli_first_run_profile(name);
+                    crate::test_rpc::mint_audit_key(&profile);
+                    profile
+                });
+                let load = |name: &str| match &stored {
+                    Some(profile) => Ok(profile.clone()),
+                    None => crate::test_rpc::absent_profile_file(name),
+                };
+                let code = run_with_dependencies(&args, load, || Ok(())).await;
                 requested = crate::test_rpc::methods(&server).await;
                 envelopes = crate::test_rpc::sent_envelopes(&server).await;
                 code
@@ -2528,10 +2565,12 @@ pub(crate) mod tests {
             assert_eq!(value["error"]["code"], code, "{method}: {value}");
             assert_eq!(!envelopes.is_empty(), sent, "{method}: {requested:?}");
             let details = &value["error"]["details"];
-            let hash = details["tx_hash"].as_str();
+            let hash = (code == "submission.tx_timeout")
+                .then(|| transaction_hash_hex(&envelopes[0], TESTNET_PASSPHRASE));
+            assert_eq!(details["tx_hash"].as_str(), hash.as_deref(), "{method}");
             let next = hash.map_or_else(
                 || "check the transaction or the account".to_owned(),
-                |hash| format!("run `stellar-agent tx status {hash}`"),
+                |hash| format!("run `stellar-agent tx status {hash}{named}`"),
             );
             assert_failure_keeps_the_key(method, &value, sent.then_some(next.as_str()));
             if sent {
@@ -2603,7 +2642,13 @@ pub(crate) mod tests {
                 ])
                 .unwrap();
                 let context = NetworkContext::new(Caip2::Testnet, NO_URL.to_owned());
-                run_friendbot_with(&context, &args, fund_with_friendbot_unchecked_development).await
+                run_friendbot_with(
+                    &context,
+                    &args,
+                    &resolve_profile_name(None),
+                    fund_with_friendbot_unchecked_development,
+                )
+                .await
             });
             assert_failure_keeps_the_key(
                 case,
@@ -2618,16 +2663,21 @@ pub(crate) mod tests {
             let args =
                 try_parse_create(&["create", "--generate", "--fund-with-friendbot"]).unwrap();
             let context = NetworkContext::new(Caip2::Testnet, NO_URL.to_owned());
-            run_friendbot_with(&context, &args, async |_, _, _, _| {
-                tracing::debug!("the request timed out");
-                Err(FriendbotError {
-                    error: WalletError::Network(NetworkError::RpcUnreachable {
-                        url: DEFAULT_FRIENDBOT_URL.to_owned(),
-                        reason: "the request timed out".to_owned(),
-                    }),
-                    request_sent: true,
-                })
-            })
+            run_friendbot_with(
+                &context,
+                &args,
+                &resolve_profile_name(None),
+                async |_, _, _, _| {
+                    tracing::debug!("the request timed out");
+                    Err(FriendbotError {
+                        error: WalletError::Network(NetworkError::RpcUnreachable {
+                            url: DEFAULT_FRIENDBOT_URL.to_owned(),
+                            reason: "the request timed out".to_owned(),
+                        }),
+                        request_sent: true,
+                    })
+                },
+            )
             .await
         });
         assert_failure_keeps_the_key(
@@ -4447,15 +4497,20 @@ pub(crate) mod tests {
         .expect("FriendbotResult fixture");
 
         crate::common::render::take_rendered_for_test();
-        let exit = run_friendbot_with(&context, &args, async |url, account, passphrase, rpc| {
-            recorded.lock().unwrap().push((
-                url.to_owned(),
-                account.to_owned(),
-                passphrase.to_owned(),
-                rpc.to_owned(),
-            ));
-            Ok(fixture)
-        })
+        let exit = run_friendbot_with(
+            &context,
+            &args,
+            &resolve_profile_name(None),
+            async |url, account, passphrase, rpc| {
+                recorded.lock().unwrap().push((
+                    url.to_owned(),
+                    account.to_owned(),
+                    passphrase.to_owned(),
+                    rpc.to_owned(),
+                ));
+                Ok(fixture)
+            },
+        )
         .await;
         assert_eq!(exit, 0);
         let rendered = crate::common::render::take_rendered_for_test();
@@ -4481,15 +4536,20 @@ pub(crate) mod tests {
         );
 
         crate::common::render::take_rendered_for_test();
-        let err_exit = run_friendbot_with(&context, &args, async |_, _, _, _| {
-            Err(FriendbotError {
-                error: WalletError::Network(NetworkError::RpcUnreachable {
-                    url: "the friendbot endpoint".to_owned(),
-                    reason: "the friendbot URL must use HTTPS".to_owned(),
-                }),
-                request_sent: false,
-            })
-        })
+        let err_exit = run_friendbot_with(
+            &context,
+            &args,
+            &resolve_profile_name(None),
+            async |_, _, _, _| {
+                Err(FriendbotError {
+                    error: WalletError::Network(NetworkError::RpcUnreachable {
+                        url: "the friendbot endpoint".to_owned(),
+                        reason: "the friendbot URL must use HTTPS".to_owned(),
+                    }),
+                    request_sent: false,
+                })
+            },
+        )
         .await;
         assert_eq!(err_exit, 1);
         let err_rendered = crate::common::render::take_rendered_for_test();
@@ -4518,7 +4578,16 @@ pub(crate) mod tests {
                 crate::test_rpc::bounds::profile(protected, SOURCE_G, "https://rpc.example");
             crate::common::render::take_rendered_for_test();
             let context = NetworkContext::from_profile(&profile);
-            assert_eq!(run_friendbot(&context, &args, &profile, "faucet").await, 1);
+            assert_eq!(
+                run_friendbot(
+                    &context,
+                    &args,
+                    &profile,
+                    &ResolvedProfileName::from_flag("faucet")
+                )
+                .await,
+                1
+            );
             assert_eq!(crate::test_rpc::last_rendered()["error"]["code"], code);
         }
     }

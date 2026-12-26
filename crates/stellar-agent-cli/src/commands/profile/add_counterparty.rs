@@ -57,10 +57,10 @@ use stellar_agent_core::policy::v1::signature::digest;
 use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::shell_word;
+use stellar_agent_core::profile::name::{enroll_owner_key_command, sign_policy_command};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{
-    KeyringEntryRef, Profile, default_policy_dir, default_policy_window_state_path_for,
+    Profile, default_policy_dir, default_policy_window_state_path_for,
 };
 use stellar_agent_core::wallet::MlockRequired;
 use toml_edit::DocumentMut;
@@ -355,15 +355,17 @@ fn sequence_failure(
 }
 
 /// The refusal of a pin whose owner differs from the enrolled owner.
-fn rotation_failure(state: &PinState, enrolled: &[u8; 32]) -> Option<Failure> {
+fn rotation_failure(state: &PinState, enrolled: &[u8; 32], profile_name: &str) -> Option<Failure> {
     match state {
         PinState::Present(pin) if pin.owner() != *enrolled => Some((
             "profile.policy_owner_rotation_pending",
-            "the installation's policy pin names another owner than the enrolled owner key. \
-             The rotation statement signs the body digest, and only the previous owner can \
-             sign a new one. Complete the rotation with `stellar-agent profile sign-policy \
-             --previous-owner-secret-env <VAR>`. The policy file is unchanged."
-                .to_owned(),
+            format!(
+                "the installation's policy pin names another owner than the enrolled owner key. \
+                 The rotation statement signs the body digest, and only the previous owner can \
+                 sign a new one. Complete the rotation with `{} --previous-owner-secret-env \
+                 PREVIOUS_OWNER_SEED`. The policy file is unchanged.",
+                sign_policy_command(profile_name)
+            ),
         )),
         _ => None,
     }
@@ -505,10 +507,12 @@ where
         if !is_terminal() {
             return refuse(
                 PROMPT_REQUIRED,
-                "a signed policy change needs the owner seed from a terminal prompt, and stdin \
-                 or stderr is not a terminal. Run the command in a terminal, or sign the edited \
-                 body with `stellar-agent profile sign-policy --secret-env <VAR>`. The policy \
-                 file is unchanged.",
+                format!(
+                    "a signed policy change needs the owner seed from a terminal prompt, and \
+                     stdin or stderr is not a terminal. Run the command in a terminal, or sign \
+                     the edited body with `{}`. The policy file is unchanged.",
+                    sign_policy_command(&start.profile_name)
+                ),
                 None,
             );
         }
@@ -565,7 +569,7 @@ where
         let (body, derived, signature, body_digest) = match signed {
             Ok(signed) => signed,
             Err(error) => {
-                let (code, message) = sign_failure(error, &enrolled);
+                let (code, message) = sign_failure(error, &enrolled, &start.profile_name);
                 return refuse(code, message, shown);
             }
         };
@@ -637,10 +641,9 @@ where
         start: &Start,
     ) -> Result<SignedStep, Envelope<()>> {
         (self.init_keyring)().map_err(|e| Envelope::<()>::err(&e))?;
-        let coordinate = KeyringEntryRef::default_owner_key(&start.profile_name);
-        let enrolled = read_owner_pubkey(&coordinate).map_err(|error| {
+        let enrolled = read_owner_pubkey(&start.profile_name).map_err(|error| {
             let code = match &error {
-                OwnerReadError::OlderForm => "sign_policy.owner_key_older_form",
+                OwnerReadError::OlderForm(_) => "sign_policy.owner_key_older_form",
                 OwnerReadError::Unavailable(_) => "sign_policy.owner_key_unavailable",
             };
             Envelope::<()>::err_raw(code, error.message())
@@ -654,9 +657,9 @@ where
                         "the signature of policy file {} does not verify against the enrolled \
                          owner key ({e}). The body changed since the owner signed it, or another \
                          owner signed it, and re-signing would adopt that change unseen. Review \
-                         the body, then sign it with `stellar-agent profile sign-policy`. \
-                         The policy file is unchanged.",
-                        start.policy_path.display()
+                         the body, then sign it with `{}`. The policy file is unchanged.",
+                        start.policy_path.display(),
+                        sign_policy_command(&start.profile_name)
                     ),
                 )
             },
@@ -679,7 +682,7 @@ where
         };
         let state = read_pin_checked(&start.profile_name, &start.profile, &start.window_path)
             .map_err(raw_refusal)?;
-        if let Some(failure) = rotation_failure(&state, &enrolled) {
+        if let Some(failure) = rotation_failure(&state, &enrolled, &start.profile_name) {
             return Err(raw_refusal(failure));
         }
         if start
@@ -693,9 +696,9 @@ where
                 format!(
                     "policy file {} is a version 1 body, which carries no sequence, so an older \
                      version 1 signature could be restored after this change. Raise the body to \
-                     version 2, then sign it with `stellar-agent profile sign-policy`. The \
-                     policy file is unchanged.",
-                    start.policy_path.display()
+                     version 2, then sign it with `{}`. The policy file is unchanged.",
+                    start.policy_path.display(),
+                    sign_policy_command(&start.profile_name)
                 ),
             ));
         }
@@ -797,7 +800,7 @@ where
             denied_tools: edited.denied_tools,
             spending_summary: summary,
             destination_note: start.form.muxed_contract.then_some(W_NOTE),
-            next_steps: Some(vec![next_step(&start.profile_name)]),
+            next_steps: Some(vec![sign_policy_command(&start.profile_name)]),
             owner_address: None,
             previous_sequence: None,
             sequence: None,
@@ -944,8 +947,11 @@ impl Recheck<'_> {
                 path,
                 &e,
                 pin_advanced,
-                "Once the file can be written, run `stellar-agent profile sign-policy`, which \
-                 signs the installed body at the next sequence, then this command again.",
+                &format!(
+                    "Once the file can be written, run `{}`, which signs the installed body at \
+                     the next sequence, then this command again.",
+                    sign_policy_command(&start.profile_name)
+                ),
             ))
         })?;
         drop(lock);
@@ -993,14 +999,6 @@ fn finish(stderr: &mut dyn Write, data: &AddCounterpartyData) -> i32 {
     0
 }
 
-/// The command that signs a draft.
-fn next_step(profile: &str) -> String {
-    format!(
-        "stellar-agent profile sign-policy --profile {} --secret-env <VAR>",
-        shell_word(profile)
-    )
-}
-
 /// The result of a recipient every target list already covers.
 fn listed_data(
     args: &AddCounterpartyArgs,
@@ -1025,7 +1023,7 @@ fn listed_data(
         denied_tools: listed.denied_tools,
         spending_summary: summary,
         destination_note: start.form.muxed_contract.then_some(W_NOTE),
-        next_steps: draft.then(|| vec![next_step(&start.profile_name)]),
+        next_steps: draft.then(|| vec![sign_policy_command(&start.profile_name)]),
         owner_address: None,
         previous_sequence: None,
         sequence: None,
@@ -1073,7 +1071,7 @@ fn verified_rendering(
 }
 
 /// The code and message of a failed signing ceremony.
-fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
+fn sign_failure(error: PromptSignError, enrolled: &[u8; 32], profile_name: &str) -> Failure {
     match error {
         PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),
         PromptSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
@@ -1087,10 +1085,11 @@ fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
                 format!(
                     "the entered seed derives to owner key {derived_address} (fingerprint {}), \
                      but the profile's enrolled owner key has fingerprint {}. Enter the enrolled \
-                     owner's seed, or enroll the owner public key again with `stellar-agent \
-                     profile enroll-owner-key --force`. The policy file is unchanged.",
+                     owner's seed, or enroll the owner public key again with `{} --force`. \
+                     The policy file is unchanged.",
                     owner_key_fingerprint(&derived),
-                    owner_key_fingerprint(enrolled)
+                    owner_key_fingerprint(enrolled),
+                    enroll_owner_key_command(profile_name)
                 ),
             )
         }
@@ -1115,7 +1114,8 @@ mod tests {
     use stellar_agent_core::policy::state_lock::WindowStoreLock;
     use stellar_agent_core::policy::v1::signature::sign;
     use stellar_agent_core::policy::v1::verified::read_pin_without_creating;
-    use stellar_agent_core::profile::schema::policy_pin_entry_ref;
+    use stellar_agent_core::profile::schema::{KeyringEntryRef, policy_pin_entry_ref};
+    use stellar_agent_test_support::command_text::NAME_TO_QUOTE as NAME;
     use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
     use super::super::policy_authoring::{missing_pin_lock_detail, pin_read_failure};
@@ -1126,7 +1126,9 @@ mod tests {
     use super::*;
     use stellar_agent_core::policy::v1::presets::summarize;
 
-    const NAME: &str = "add-counterparty";
+    /// The command that signs the policy of [`NAME`].
+    const SIGN_COMMAND: &str =
+        r"stellar-agent profile sign-policy --profile 'it'\''s mine' --secret-env OWNER_SEED";
     const OWNER: [u8; 32] = [0x61; 32];
     const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
 
@@ -1620,8 +1622,9 @@ mod tests {
             "{message}"
         );
         assert!(
-            message
-                .contains("Review the body, then sign it with `stellar-agent profile sign-policy`"),
+            message.contains(&format!(
+                "Review the body, then sign it with `{SIGN_COMMAND}`. The policy file"
+            )),
             "{message}"
         );
         assert_eq!(fixture.contents(), raw);
@@ -2202,11 +2205,7 @@ mod tests {
         seams.before_sign = Box::new(|| panic!("a draft is not signed"));
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.succeeded();
-        let coordinate = KeyringEntryRef::default_owner_key(NAME);
-        assert!(
-            read_owner_pubkey(&coordinate).is_err(),
-            "no owner is enrolled"
-        );
+        assert!(read_owner_pubkey(NAME).is_err(), "no owner is enrolled");
     }
 
     #[tokio::test]
@@ -2317,10 +2316,6 @@ mod tests {
         assert!(written.contains("sep10_session_active"));
     }
 
-    fn next_step_text() -> String {
-        format!("stellar-agent profile sign-policy --profile {NAME} --secret-env <VAR>")
-    }
-
     #[tokio::test]
     #[serial]
     async fn draft_names_sign_policy_next_in_envelope() {
@@ -2329,7 +2324,7 @@ mod tests {
         outcome.succeeded();
         assert_eq!(
             outcome.data()["next_steps"],
-            serde_json::json!([next_step_text()])
+            serde_json::json!([SIGN_COMMAND])
         );
     }
 
@@ -2342,7 +2337,7 @@ mod tests {
         assert!(
             outcome
                 .stderr
-                .ends_with(&format!("\nNext: {}\n", next_step_text())),
+                .ends_with(&format!("\nNext: {}\n", SIGN_COMMAND)),
             "{}",
             outcome.stderr
         );
@@ -2362,9 +2357,9 @@ mod tests {
         );
         assert_eq!(
             outcome.data()["next_steps"],
-            serde_json::json!([next_step_text()])
+            serde_json::json!([SIGN_COMMAND])
         );
-        assert_eq!(outcome.stderr, format!("Next: {}\n", next_step_text()));
+        assert_eq!(outcome.stderr, format!("Next: {}\n", SIGN_COMMAND));
         assert_eq!(fixture.contents(), raw);
     }
 
@@ -2477,9 +2472,10 @@ mod tests {
         let outcome = drive(&args(&account(7)), Seams::new(&fixture).seed_panics()).await;
         outcome.refused("profile.policy_owner_rotation_pending");
         assert!(
-            outcome
-                .message()
-                .contains("stellar-agent profile sign-policy --previous-owner-secret-env"),
+            outcome.message().contains(&format!(
+                "Complete the rotation with `{SIGN_COMMAND} --previous-owner-secret-env \
+                     PREVIOUS_OWNER_SEED`."
+            )),
             "{}",
             outcome.message()
         );
@@ -2493,6 +2489,13 @@ mod tests {
         let before = fixture.contents();
         let outcome = drive(&args(&account(7)), Seams::new(&fixture).seed_panics()).await;
         outcome.refused("profile.policy_version_required");
+        assert!(
+            outcome.message().contains(&format!(
+                "version 2, then sign it with `{SIGN_COMMAND}`. The policy file"
+            )),
+            "{}",
+            outcome.message()
+        );
         assert_eq!(fixture.contents(), before);
     }
 
@@ -2990,6 +2993,13 @@ mod tests {
         seams.terminal = false;
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused(PROMPT_REQUIRED);
+        assert!(
+            outcome.message().contains(&format!(
+                "sign the edited body with `{SIGN_COMMAND}`. The policy file"
+            )),
+            "{}",
+            outcome.message()
+        );
         assert_eq!(outcome.stderr, "");
         assert_eq!(fixture.contents(), before);
     }
@@ -3087,7 +3097,14 @@ mod tests {
             message.contains(&owner_key_fingerprint(&owner_public())),
             "{message}"
         );
-        assert!(!message.contains("--secret-env"), "{message}");
+        // The only `--secret-env` is the one of the command that enrolls the key again.
+        assert!(
+            message.ends_with(
+                r"again with `stellar-agent profile enroll-owner-key --profile 'it'\''s mine' --secret-env OWNER_SEED --force`. The policy file is unchanged."
+            ),
+            "{message}"
+        );
+        assert_eq!(message.matches("--secret-env").count(), 1, "{message}");
         assert!(!message.contains(&seed_material([0x62; 32]).0), "{message}");
     }
 
@@ -3256,11 +3273,11 @@ mod tests {
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused("sign_policy.policy_file_write_failed");
         assert!(
-            outcome.message().contains(
+            outcome.message().contains(&format!(
                 "every load refuses the earlier file until the policy is signed again. Once the \
-                 file can be written, run `stellar-agent profile sign-policy`, which signs the \
-                 installed body at the next sequence, then this command again."
-            ),
+                 file can be written, run `{SIGN_COMMAND}`, which signs the installed body at \
+                 the next sequence, then this command again."
+            )),
             "{}",
             outcome.message()
         );
@@ -3369,13 +3386,5 @@ mod tests {
             .succeeded();
         assert!(!fixture.profile.audit_log_path.exists());
         assert!(!fixture.dir.path().join("audit").exists());
-    }
-
-    #[test]
-    fn the_signing_command_quotes_the_profile_name() {
-        use stellar_agent_test_support::command_text::{
-            NAME_TO_QUOTE, assert_commands_quote_the_name,
-        };
-        assert_commands_quote_the_name(&next_step(NAME_TO_QUOTE));
     }
 }

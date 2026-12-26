@@ -123,7 +123,7 @@ use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::observability::{RedactedStrkey, redact_path_in_message};
-use stellar_agent_core::profile::name::shell_word;
+use stellar_agent_core::profile::name::{bind_signer_command, shell_word};
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_identity_entry_ref};
 use stellar_agent_core::profile::signer_identity::{
     SignerIdentityRecord, SignerIdentityRecordError,
@@ -162,22 +162,25 @@ pub(super) const ENTRY_EXISTS: &str = "enroll_signer.entry_exists";
 /// The wire code of an enrollment that ends without an identity record.
 pub(super) const IDENTITY_INCOMPLETE: &str = "profile.enroll_signer_identity_incomplete";
 
-/// The options that enroll a key where none is stored.
-const ENROLL_OPTIONS: &str = "--secret-env <VAR>";
+/// The options that enroll a key where none is stored. `SIGNER_SEED` stands for
+/// the environment variable with the signer's secret key.
+pub(super) const ENROLL_OPTIONS: &str = "--secret-env SIGNER_SEED";
 
 /// The options that write the identity record of the stored key.
 const REPAIR_OPTIONS: &str = "--repair-identity";
 
-/// The options that replace the stored key.
-const REPLACE_OPTIONS: &str = "--secret-env <VAR> --force";
-
-/// The `enroll-signer` command for `profile_name`, in backticks, as the refusals
+/// The `enroll-signer` command for `profile_name`, in backticks, as the messages
 /// print it. The name is quoted for a POSIX shell.
-fn enroll_signer_command(profile_name: &str, options: &str) -> String {
+pub(super) fn enroll_signer_command(profile_name: &str, options: &str) -> String {
     format!(
         "`stellar-agent profile enroll-signer --profile {} {options}`",
         shell_word(profile_name)
     )
+}
+
+/// The [`enroll_signer_command`] that replaces the stored key.
+fn replace_signer_command(profile_name: &str) -> String {
+    enroll_signer_command(profile_name, &format!("{ENROLL_OPTIONS} --force"))
 }
 
 /// The profile field a refused signer coordinate names.
@@ -726,7 +729,7 @@ where
                  To replace the stored key, run {}.",
                 entry_ref.service,
                 entry_ref.account,
-                enroll_signer_command(profile_name, REPLACE_OPTIONS),
+                replace_signer_command(profile_name),
             ),
         ));
     }
@@ -845,10 +848,7 @@ where
         account_populated,
         identity_keyring_account: identity_ref.account,
         next_steps: if profile.protection_requirements().is_protected() {
-            vec![format!(
-                "stellar-agent profile bind-signer --profile {} --owner-secret-env <VAR>",
-                shell_word(profile_name)
-            )]
+            vec![bind_signer_command(profile_name)]
         } else {
             Vec::new()
         },
@@ -964,14 +964,13 @@ where
     {
         let remedy = if profile.protection_requirements().is_protected() {
             format!(
-                "a version 1 record needs `stellar-agent profile bind-signer --profile \
-                 {} --owner-secret-env <VAR>`",
-                shell_word(profile_name)
+                "a version 1 record needs `{}`",
+                bind_signer_command(profile_name)
             )
         } else {
             format!(
                 "a version 1 record needs a new enrollment: {}",
-                enroll_signer_command(profile_name, REPLACE_OPTIONS)
+                replace_signer_command(profile_name)
             )
         };
         return Err(Envelope::<()>::err_raw(
@@ -1784,7 +1783,7 @@ mod tests {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let (seed, address) = seed_material([0x66; 32]);
-        let expected_bind = "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>";
+        let expected_bind = "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_SEED";
 
         for posture in [0u8, 1u8, 2u8] {
             let protected = posture != 0;
@@ -1877,7 +1876,7 @@ mod tests {
                 msg,
                 format!(
                     "the enrolled signer identity of profile `ops` cannot be used ({reason}); \
-                     run `stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>`"
+                     run `stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_SEED`"
                 )
             );
             assert!(!msg.contains("unavailable"), "{msg}");
@@ -2187,7 +2186,7 @@ mod tests {
                  '{derived_g}'. After an interrupted enrollment, run `stellar-agent profile \
                  enroll-signer --profile enroll-signer-test --repair-identity` to write what is \
                  missing for the stored key. To replace the stored key, run `stellar-agent \
-                 profile enroll-signer --profile enroll-signer-test --secret-env <VAR> --force`."
+                 profile enroll-signer --profile enroll-signer-test --secret-env SIGNER_SEED --force`."
             )
         );
 
@@ -2656,7 +2655,7 @@ mod tests {
         assert_eq!(
             json["data"]["next_steps"],
             serde_json::json!([
-                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>"
+                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_SEED"
             ])
         );
         let stored = read_keyring_string(&signer_identity_entry_ref(&profile.mcp_signer_default))
@@ -2730,11 +2729,11 @@ mod tests {
         for (profile, remedy) in [
             (
                 profile_with_signer_account(&address),
-                "stellar-agent profile enroll-signer --profile enroll-signer-test --secret-env <VAR> --force",
+                "stellar-agent profile enroll-signer --profile enroll-signer-test --secret-env SIGNER_SEED --force",
             ),
             (
                 mainnet_profile_with_signer_account(&address),
-                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>",
+                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_SEED",
             ),
         ] {
             keyring_mock::install().unwrap();
@@ -2981,7 +2980,7 @@ mod tests {
                     "profile 'second wallet' pins no signer address at \
                      `mcp_signer_default.account`, so there is no enrollment to repair. Enroll \
                      the signer with `stellar-agent profile enroll-signer --profile 'second \
-                     wallet' --secret-env <VAR>`."
+                     wallet' --secret-env SIGNER_SEED`."
                 );
             }
             assert_eq!(stored_identity(), None);

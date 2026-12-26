@@ -722,7 +722,7 @@ the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
 one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
 criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
 keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+`stellar-agent counterparty refresh <domain> --profile <name>` per domain.
 
 `--profile` resolves `--profile` → `STELLAR_AGENT_PROFILE` → `default` for this group.
 

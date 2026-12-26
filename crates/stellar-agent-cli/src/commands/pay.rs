@@ -965,6 +965,7 @@ where
                 let submitted = authorize_and_submit(ProtectedWriteRequest {
                     context: &context,
                     profiles_dir: &profiles_dir,
+                    resolved,
                     verb,
                     tool,
                     consumer,
@@ -7899,7 +7900,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     guidance,
                     vec![format!(
-                        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+                        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with `stellar-agent tx status {tx_hash} --profile {label}`."
                     )],
                     "{label}: CLI must emit primary-observation guidance naming tx status"
                 );
@@ -9150,9 +9151,11 @@ pub(crate) mod tests {
                 assert_eq!(
                     run.message(),
                     "pay on mainnet requires a signed policy with a [protections] or [mainnet] \
-                     table; run profile enable-mainnet (a first enablement needs a signed \
-                     version 2 policy, an existing one needs --rotate), complete the [mainnet] \
-                     table that it adds, then run profile sign-policy",
+                     table; run `stellar-agent profile enable-mainnet --profile \
+                     mainnet-pay-no-table` (a first enablement needs a signed version 2 policy, \
+                     an existing one needs --rotate), complete the [mainnet] table that it adds, \
+                     then run `stellar-agent profile sign-policy --profile mainnet-pay-no-table \
+                     --secret-env OWNER_SEED`",
                     "enabled: {enabled}"
                 );
             }

@@ -456,7 +456,7 @@ the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
 one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
 criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
 keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+`stellar-agent counterparty refresh <domain> --profile <name>` per domain.
 
 At the MCP boundary, account, strkey, and contract-id fields inside a deny
 reason are redacted to first-five-last-five before crossing the wire. The tool
@@ -760,7 +760,7 @@ the `approval_nonce` from the simulate/build response, wait for the operator to
 approve, then repeat the call with that nonce. Three surfaces exist for the operator side of that handshake:
 
 - CLI, one at a time: `stellar-agent approve --id <NONCE> --profile <name>` (see the command reference), or
-  `stellar-agent approve list` to enumerate every pending entry first
+  `stellar-agent approve list --profile <name>` to enumerate every pending entry first
   (read-only; `--include-expired` also shows expired ones).
 - Loopback web inbox: `stellar-agent approve serve` binds a local HTTP
   server and opens a browser to the pending-approval queue, so the operator

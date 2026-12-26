@@ -561,7 +561,7 @@ A send answered that way reports `submission.tx_timeout` with the transaction ha
 The confirmation poll asks again until the submit timeout and then reports that code.
 A signed request may already have reached the endpoint.
 Report it to the operator, who reruns
-`stellar-agent profile enroll-rpc-credential --role <role> --force` and checks the
+`stellar-agent profile enroll-rpc-credential --profile <name> --role <role> --force` and checks the
 placement against the provider's documentation.
 
 For the x402 payment tools, initial primary identity and operational readiness
@@ -1038,7 +1038,7 @@ envelope, not a `keyring.*` code. At the auth layer a missing seed maps to
 `auth.keyring_not_found`. In every case the operator must enroll the secret for
 the active profile. A missing RPC credential entry reports `auth.keyring_not_found`,
 and the message names no keyring coordinate. The operator stores the credential
-with `stellar-agent profile enroll-rpc-credential`.
+with `stellar-agent profile enroll-rpc-credential --profile <name> --role <role>`.
 
 Keyring failures on the attestation key during a commit do not surface as a
 keyring code: they are folded into the uniform `policy.approval_required` so the
@@ -1267,7 +1267,7 @@ The MPP calls that read the ledger, `stellar_sep47_discover` and
 `auth.keyring_not_found` means that its keyring entry is missing, and
 `network.rpc_credential_refused` that its value cannot be used or that the
 endpoint answered HTTP 401 or 403.
-Ask the operator to store it with `stellar-agent profile enroll-rpc-credential`.
+Ask the operator to store it with `stellar-agent profile enroll-rpc-credential --profile <name> --role <role>`.
 
 A commit that cannot read the latest ledger returns `mpp.simulation_failed`, or
 `network.rpc_credential_refused` for HTTP 401 or 403,

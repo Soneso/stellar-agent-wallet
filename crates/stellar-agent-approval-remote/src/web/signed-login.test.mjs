@@ -92,3 +92,47 @@ for (const file of ['signed', 'testnet']) {
     }
   });
 }
+
+// The DER encoding of a P-256 public key, which ends with the uncompressed point.
+const SPKI_BYTES = 91;
+// The base64url length of that point: 65 bytes without padding.
+const POINT_BASE64URL_CHARS = 87;
+
+test('the enrollment command names the profile of the listener', async () => {
+  // The island of `GET /enroll` for a profile called `it's "a" <b>`, as
+  // `enroll_page_is_reachable_pre_auth` in routes.rs asserts it.
+  const island = String.raw`{"profile_word":"'it'\\''s \"a\" \u003cb\u003e'","rp_id":"approve.example.invalid"}`;
+  let click;
+  const outputs = [];
+  const element = () => ({ setAttribute() {}, appendChild(child) { outputs.push(child); } });
+  const context = {
+    Uint8Array, btoa,
+    crypto: { getRandomValues(bytes) { return bytes; } },
+    document: {
+      documentElement: element(),
+      createElement: element,
+      getElementById(id) {
+        if (id === 'enroll-data') return { textContent: island };
+        if (id === 'enroll-btn') return { addEventListener(_, callback) { click = callback; } };
+        return element();
+      },
+    },
+    navigator: { credentials: { async create() {
+      return { rawId: new Uint8Array([1]), response: { getPublicKey() { return new Uint8Array(SPKI_BYTES); } } };
+    } } },
+  };
+  vm.runInNewContext(readFileSync(new URL('./enroll.js', import.meta.url), 'utf8'), context);
+  click();
+  await new Promise(resolve => setImmediate(resolve));
+  const command = outputs.find(output => output.id === 'enroll-command-output');
+  assert.equal(command.value, [
+    `stellar-agent approve operator enroll --profile 'it'\\''s "a" <b>' \\`,
+    '  --credential-id AQ \\',
+    `  --public-key ${'A'.repeat(POINT_BASE64URL_CHARS)} \\`,
+    '  --rp-id approve.example.invalid \\',
+    '  --label "my-device" \\',
+    '  --sign-count 0',
+  ].join('\n'));
+  assert.equal(command.value.split('\n').length, command.rows);
+  assert.equal(command.wrap, 'off');
+});

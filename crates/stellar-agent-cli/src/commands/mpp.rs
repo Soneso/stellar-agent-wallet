@@ -8,7 +8,7 @@ use std::{
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::profile::ResolvedProfileName;
+use stellar_agent_core::profile::{ResolvedProfileName, name::shell_word};
 use stellar_agent_core::{
     approval::user_id::process_uid_for_attestation,
     audit_log::{
@@ -690,7 +690,10 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
             &error,
             &args.authorization_id,
             StoredChange::Receipt {
-                reconcile: "stellar-agent mpp settlement reconcile",
+                reconcile: &format!(
+                    "`{}` with the transaction hash in `--reference-stdin` or `--reference-file`",
+                    authorization_command(RECONCILE, &args.authorization_id, &profile_name)
+                ),
             },
         ));
         return 1;
@@ -702,6 +705,14 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         "ledger_settlement": "unknown",
     })));
     0
+}
+
+/// `command`, one of the names above, for a stored authorization of `profile_name`.
+fn authorization_command(command: &str, authorization_id: &str, profile_name: &str) -> String {
+    format!(
+        "stellar-agent {command} --authorization-id {authorization_id} --profile {}",
+        shell_word(profile_name)
+    )
 }
 
 async fn reconcile(args: MppReconcileArgs) -> i32 {
@@ -754,7 +765,10 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
             &error,
             &args.authorization_id,
             StoredChange::LedgerOutcome {
-                status: "stellar-agent mpp authorization status",
+                status: &format!(
+                    "`{}`",
+                    authorization_command(STATUS, &args.authorization_id, &profile_name)
+                ),
             },
         ));
         return 1;
@@ -2595,11 +2609,16 @@ pub(in crate::commands) mod tests {
             receipt_stdin: false,
             receipt_file: Some(receipt_file),
         };
-        let next_step = ". The receipt is stored; its audit row is not confirmed. When the audit \
-                         log works again, repeat this call with the same receipt to write the \
-                         row. Then call stellar-agent mpp settlement reconcile.";
+        let next_step = format!(
+            ". The receipt is stored; its audit row is not confirmed. When the audit log works \
+             again, repeat this call with the same receipt to write the row. Then call \
+             `stellar-agent mpp settlement reconcile --authorization-id {} --profile \
+             cli-receipt-row` with the transaction hash in `--reference-stdin` or \
+             `--reference-file`.",
+            record.authorization_id()
+        );
         let refused =
-            refused_then_repeated(&case.profile, &state, &record, next_step, async || {
+            refused_then_repeated(&case.profile, &state, &record, &next_step, async || {
                 record_receipt(&args)
             })
             .await;
@@ -2701,11 +2720,15 @@ pub(in crate::commands) mod tests {
         const NAME: &str = "cli-settlement-row";
         let (case, state, record) = authorized_charge(NAME, [0x6d; 32], 8).await;
         let hash = serve_settlement(&case).await;
-        let next_step = ". The outcome is stored; its audit row is not confirmed. Read it with \
-                         stellar-agent mpp authorization status. When the audit log works again, \
-                         repeat this call to write the row.";
+        let next_step = format!(
+            ". The outcome is stored; its audit row is not confirmed. Read it with \
+             `stellar-agent mpp authorization status --authorization-id {} --profile \
+             cli-settlement-row`. When the audit log works again, repeat this call to write the \
+             row.",
+            record.authorization_id()
+        );
         let refused =
-            refused_then_repeated(&case.profile, &state, &record, next_step, async || {
+            refused_then_repeated(&case.profile, &state, &record, &next_step, async || {
                 reconcile_by_file(&case, NAME, &record, &hash).await
             })
             .await;

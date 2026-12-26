@@ -1449,7 +1449,7 @@ pub enum PolicyError {
     /// policy and re-sign it with `stellar-agent profile sign-policy`.
     #[error(
         "owner signature invalid for profile {profile}{}",
-        signed_optional_keys_remedy(.rules_with_signed_optional_keys)
+        signed_optional_keys_remedy(.profile, .rules_with_signed_optional_keys)
     )]
     OwnerSignatureInvalid {
         /// The profile name whose owner key was used for verification.
@@ -1513,7 +1513,7 @@ pub enum PolicyError {
 ///
 /// Presence of the keys does not tell a stale signature from a tampered body,
 /// so the remedy asks for review before re-signing and never names a cause.
-fn signed_optional_keys_remedy(rules: &[usize]) -> String {
+fn signed_optional_keys_remedy(profile: &str, rules: &[usize]) -> String {
     let Some((last, rest)) = rules.split_last() else {
         return String::new();
     };
@@ -1527,8 +1527,8 @@ fn signed_optional_keys_remedy(rules: &[usize]) -> String {
     };
     format!(
         "; {subject} `reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-         signature covers; review the policy and re-sign it with \
-         `stellar-agent profile sign-policy`"
+         signature covers; review the policy and re-sign it with `{}`",
+        crate::profile::name::sign_policy_command(profile)
     )
 }
 
@@ -2395,26 +2395,32 @@ mod tests {
     fn owner_signature_invalid_message_lists_the_rule_indexes() {
         let message = |rules: Vec<usize>| {
             PolicyError::OwnerSignatureInvalid {
-                profile: "alice".to_owned(),
+                profile: stellar_agent_test_support::command_text::NAME_TO_QUOTE.to_owned(),
                 rules_with_signed_optional_keys: rules,
             }
             .to_string()
         };
         let remedy = "`reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
                       signature covers; review the policy and re-sign it with \
-                      `stellar-agent profile sign-policy`";
-        assert_eq!(message(vec![]), "owner signature invalid for profile alice");
+                      `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
+                      --secret-env OWNER_SEED`";
+        assert_eq!(
+            message(vec![]),
+            "owner signature invalid for profile it's mine"
+        );
         assert_eq!(
             message(vec![3]),
-            format!("owner signature invalid for profile alice; rule 3 carries {remedy}")
+            format!("owner signature invalid for profile it's mine; rule 3 carries {remedy}")
         );
         assert_eq!(
             message(vec![0, 2]),
-            format!("owner signature invalid for profile alice; rules 0 and 2 carry {remedy}")
+            format!("owner signature invalid for profile it's mine; rules 0 and 2 carry {remedy}")
         );
         assert_eq!(
             message(vec![1, 4, 7]),
-            format!("owner signature invalid for profile alice; rules 1, 4, and 7 carry {remedy}")
+            format!(
+                "owner signature invalid for profile it's mine; rules 1, 4, and 7 carry {remedy}"
+            )
         );
     }
 

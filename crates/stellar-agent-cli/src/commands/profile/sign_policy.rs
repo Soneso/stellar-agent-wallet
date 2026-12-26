@@ -128,6 +128,7 @@ use stellar_agent_core::policy::v1::{
     refuse_unmeetable_criteria, validate_policy_keys, validate_unsigned_policy,
 };
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::name::enroll_owner_key_command;
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, default_policy_dir};
 use stellar_agent_core::wallet::MlockRequired;
@@ -250,12 +251,11 @@ where
     }
 
     // ── Read the enrolled owner PUBLIC key (the engine's verification key) ────
-    let owner_coord = KeyringEntryRef::default_owner_key(&profile_name);
-    let enrolled_pubkey = match read_owner_pubkey(&owner_coord) {
+    let enrolled_pubkey = match read_owner_pubkey(&profile_name) {
         Ok(pk) => pk,
         Err(error) => {
             let code = match &error {
-                OwnerReadError::OlderForm => "sign_policy.owner_key_older_form",
+                OwnerReadError::OlderForm(_) => "sign_policy.owner_key_older_form",
                 OwnerReadError::Unavailable(_) => "sign_policy.owner_key_unavailable",
             };
             render::render_json(&Envelope::<()>::err_raw(code, error.message()));
@@ -376,8 +376,9 @@ where
                      but the profile's enrolled owner key has fingerprint {enrolled_fingerprint}; \
                      a policy signed with this seed would be rejected by the engine. Supply the \
                      enrolled owner's seed, or enroll the owner public key again with \
-                     `stellar-agent profile enroll-owner-key --force`. No file was written.",
-                    args.secret_env
+                     `{} --force`. No file was written.",
+                    args.secret_env,
+                    enroll_owner_key_command(&profile_name)
                 ),
             ));
             return 1;
@@ -786,35 +787,34 @@ pub(super) fn prepare_policy(
 /// A value-free failure to read the enrolled owner.
 #[derive(Debug)]
 pub(super) enum OwnerReadError {
-    OlderForm,
+    OlderForm(String),
     Unavailable(String),
 }
 
 impl OwnerReadError {
     pub(super) fn message(self) -> String {
         match self {
-            Self::OlderForm => "the owner key entry is in the older base64 form; \
-                enroll the owner public key again with \
-                `stellar-agent profile enroll-owner-key --force`"
-                .to_owned(),
-            Self::Unavailable(message) => message,
+            Self::OlderForm(message) | Self::Unavailable(message) => message,
         }
     }
 }
 
-/// Reads the enrolled owner public key (32 bytes) from the keyring coordinate.
+/// Reads the enrolled owner public key (32 bytes) of `profile_name` from the keyring.
 ///
 /// Accepts only the stored G-strkey; the older form requires enrollment again.
-pub(super) fn read_owner_pubkey(coord: &KeyringEntryRef) -> Result<[u8; 32], OwnerReadError> {
-    read_enrolled_owner_pubkey(coord).map_err(|error| match error {
+pub(super) fn read_owner_pubkey(profile_name: &str) -> Result<[u8; 32], OwnerReadError> {
+    let coord = KeyringEntryRef::default_owner_key(profile_name);
+    read_enrolled_owner_pubkey(&coord).map_err(|error| match error {
         OwnerKeyReadError::Construct(classified) => OwnerReadError::Unavailable(format!(
             "owner keyring entry '{}:{}' could not be opened ({classified})",
             coord.service, coord.account
         )),
         OwnerKeyReadError::NotEnrolled => OwnerReadError::Unavailable(format!(
             "no owner key is enrolled at keyring service '{}' account '{}'; run \
-             `stellar-agent profile enroll-owner-key` first",
-            coord.service, coord.account
+             `{}` first",
+            coord.service,
+            coord.account,
+            enroll_owner_key_command(profile_name)
         )),
         OwnerKeyReadError::Read(classified) => OwnerReadError::Unavailable(format!(
             "the owner key at keyring service '{}' account '{}' could not be read ({}): {}",
@@ -823,13 +823,16 @@ pub(super) fn read_owner_pubkey(coord: &KeyringEntryRef) -> Result<[u8; 32], Own
             classified.code(),
             classified.message()
         )),
-        OwnerKeyReadError::OlderForm => OwnerReadError::OlderForm,
-        OwnerKeyReadError::InvalidFormat => OwnerReadError::Unavailable(
+        OwnerKeyReadError::OlderForm => OwnerReadError::OlderForm(format!(
+            "the owner key entry is in the older base64 form; \
+             enroll the owner public key again with `{} --force`",
+            enroll_owner_key_command(profile_name)
+        )),
+        OwnerKeyReadError::InvalidFormat => OwnerReadError::Unavailable(format!(
             "the enrolled owner key is neither a G-strkey nor the older form; \
-             enroll the owner public key again with \
-             `stellar-agent profile enroll-owner-key --force`"
-                .to_owned(),
-        ),
+             enroll the owner public key again with `{} --force`",
+            enroll_owner_key_command(profile_name)
+        )),
     })
 }
 
@@ -2424,10 +2427,15 @@ pub(super) mod tests {
     #[serial]
     fn read_owner_pubkey_reports_not_enrolled_on_absence() {
         keyring_mock::install().expect("mock store");
-        let coord = KeyringEntryRef::default_owner_key("sign-policy-owner-absent-test");
-        let err = read_owner_pubkey(&coord).unwrap_err().message();
+        let err = read_owner_pubkey("sign-policy-owner-absent-test")
+            .unwrap_err()
+            .message();
         assert!(
-            err.contains("no owner key is enrolled"),
+            err.contains("no owner key is enrolled")
+                && err.ends_with(
+                    "run `stellar-agent profile enroll-owner-key --profile \
+                     sign-policy-owner-absent-test --secret-env OWNER_SEED` first"
+                ),
             "absence must keep the not-enrolled message, got: {err}"
         );
     }
@@ -2439,9 +2447,10 @@ pub(super) mod tests {
     #[serial]
     fn read_owner_pubkey_surfaces_interactive_session_required() {
         keyring_mock::install().expect("mock store");
-        let coord = KeyringEntryRef::default_owner_key("sign-policy-owner-no-logon-test");
+        let name = "sign-policy-owner-no-logon-test";
+        let coord = KeyringEntryRef::default_owner_key(name);
         keyring_mock::inject_no_logon_session(&coord.service, &coord.account).unwrap();
-        let err = read_owner_pubkey(&coord).unwrap_err().message();
+        let err = read_owner_pubkey(name).unwrap_err().message();
         assert!(
             err.contains("auth.keyring_interactive_session_required"),
             "a non-interactive session must surface the classified code, got: {err}"
@@ -2650,6 +2659,10 @@ pub(super) mod tests {
         assert!(!after.contains("[signature]"));
     }
 
+    /// The command that replaces the owner key of [`PROFILE_NAME`].
+    const ENROLL_AGAIN: &str = "stellar-agent profile enroll-owner-key --profile \
+                                sign-policy-test --secret-env OWNER_SEED --force";
+
     async fn owner_refusal(stored: &str, previous: bool) -> serde_json::Value {
         keyring_mock::install().unwrap();
         let coord = KeyringEntryRef::default_owner_key(PROFILE_NAME);
@@ -2689,12 +2702,24 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn an_older_form_owner_entry_refuses_sign_policy() {
+    async fn an_unusable_owner_entry_refuses_sign_policy() {
         use base64::Engine as _;
         let bytes = [0x44; 32];
         let older = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let output = owner_refusal(&older, false).await;
         assert_eq!(output["error"]["code"], "sign_policy.owner_key_older_form");
+        let malformed = owner_refusal("no key", false).await;
+        assert_eq!(
+            malformed["error"]["code"],
+            "sign_policy.owner_key_unavailable"
+        );
+        for refusal in [&output, &malformed] {
+            let message = refusal["error"]["message"].as_str().unwrap();
+            assert!(
+                message.ends_with(&format!("again with `{ENROLL_AGAIN}`")),
+                "{message}"
+            );
+        }
         let rendered = output.to_string();
         for value in [
             older,
@@ -2715,6 +2740,10 @@ pub(super) mod tests {
         let rendered = output.to_string();
         let (_, derived, address) = seed_material([0x55; 32]);
         assert!(rendered.contains(&owner_key_fingerprint(&bytes)));
+        assert!(
+            rendered.contains(&format!("again with `{ENROLL_AGAIN}`. No file")),
+            "{rendered}"
+        );
         assert!(rendered.contains(&owner_key_fingerprint(&derived)));
         assert!(rendered.contains(&address));
         assert!(!rendered.contains(&stored));
@@ -3659,8 +3688,7 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(verified.sequence(), 2);
         assert_eq!(verified.owner(), new_public);
-        let coord = KeyringEntryRef::default_owner_key(PROFILE_NAME);
-        assert_eq!(read_owner_pubkey(&coord).unwrap(), previous_public);
+        assert_eq!(read_owner_pubkey(PROFILE_NAME).unwrap(), previous_public);
 
         // A previous seed that is not the pinned owner's leaves the file intact.
         let (other_secret, _, _) = seed_material([40; 32]);

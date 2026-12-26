@@ -837,7 +837,7 @@ five minutes ahead of the host clock. Policy evaluation uses the cache entries t
 
 Schedule `counterparty warm-up` more often than hourly for policies relying
 on `HOME_DOMAIN` allowlist entries. For domains used only by
-`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain>`
+`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain> --profile <name>`
 for each domain more often than hourly.
 
 ### `stellar-agent counterparty rotate-hmac-key [flags]`

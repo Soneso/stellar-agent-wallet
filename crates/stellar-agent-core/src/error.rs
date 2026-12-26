@@ -81,7 +81,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::profile::name::shell_word;
+use crate::profile::name::{bind_signer_command, shell_word};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Top-level error enum
@@ -1640,7 +1640,7 @@ pub enum ValidationError {
     ///
     /// `"validation.profile_already_exists"`.
     #[error(
-        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
+        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
     )]
     ProfileAlreadyExists,
 
@@ -1667,13 +1667,13 @@ pub enum ValidationError {
     ///
     /// Wire code: `profile.signer_already_pinned`.
     #[error(
-        "the profile already names another signer; see its address with `stellar-agent profile show <NAME>`"
+        "the profile already names another signer; see its address with `stellar-agent profile show NAME`"
     )]
     ProfileSignerAlreadyPinned,
 
     /// The network flag must assert the loaded profile's chain.
     #[error(
-        "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile <name>`."
+        "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile NAME`."
     )]
     NetworkFlagMismatch {
         /// The supplied network flag.
@@ -3186,6 +3186,12 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
 pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
      credential the profile configures for this endpoint";
 
+/// The command that stores an RPC credential anew. The errors that print it
+/// know no profile, so `NAME` and `ROLE` stand for the values. `--force`
+/// replaces a stored credential and changes nothing when none is stored.
+const ENROLL_RPC_CREDENTIAL_COMMAND: &str =
+    "stellar-agent profile enroll-rpc-credential --profile NAME --role ROLE --force";
+
 /// The transaction of an envelope that carries no signatures, for
 /// [`NetworkError::EnvelopeUnsigned`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -3554,7 +3560,8 @@ pub enum NetworkError {
     #[error(
         "the RPC credential in keyring entry '{entry}' {reason}; store the provider's key, \
          at most 1024 bytes, without control characters and not `.` or `..` in a path, with \
-         `stellar-agent profile enroll-rpc-credential`"
+         `{command}`",
+        command = ENROLL_RPC_CREDENTIAL_COMMAND
     )]
     RpcCredentialInvalid {
         /// The keyring entry as `service/account`.
@@ -3570,8 +3577,8 @@ pub enum NetworkError {
     /// No field holds any part of the value or the URL.
     #[error(
         "the RPC credential {reason}, so it cannot be sent; correct the stored value with \
-         `stellar-agent profile enroll-rpc-credential`, or the placement or the endpoint \
-         URL in the profile file"
+         `{command}`, or the placement or the endpoint URL in the profile file",
+        command = ENROLL_RPC_CREDENTIAL_COMMAND
     )]
     RpcCredentialUnusable {
         /// The defect that prevents sending the credential.
@@ -4107,8 +4114,8 @@ fn format_enrolled_identity_unusable(
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
             "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-             run `stellar-agent profile bind-signer --profile {} --owner-secret-env <VAR>`",
-            shell_word(profile)
+             run `{}`",
+            bind_signer_command(profile)
         ),
         _ => {
             format!("the enrolled signer identity of profile `{profile}` cannot be used ({reason})")
@@ -6167,7 +6174,7 @@ mod tests {
                     "the RPC credential in keyring entry 'stellar-agent-rpc-p/oracle' {text}; \
                      store the provider's key, at most 1024 bytes, without control characters \
                      and not `.` or `..` in a path, with `stellar-agent profile \
-                     enroll-rpc-credential`"
+                     enroll-rpc-credential --profile NAME --role ROLE --force`"
                 )
             );
         }
@@ -6186,7 +6193,8 @@ mod tests {
                 NetworkError::RpcCredentialUnusable { reason }.to_string(),
                 format!(
                     "the RPC credential {text}, so it cannot be sent; correct the stored value \
-                     with `stellar-agent profile enroll-rpc-credential`, or the placement or \
+                     with `stellar-agent profile enroll-rpc-credential --profile NAME --role \
+                     ROLE --force`, or the placement or \
                      the endpoint URL in the profile file"
                 )
             );
@@ -6377,7 +6385,7 @@ mod tests {
             assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
-                    "stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>"
+                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_SEED"
                 ),
                 "{msg}"
             );

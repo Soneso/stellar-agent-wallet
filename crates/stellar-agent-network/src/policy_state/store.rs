@@ -5486,7 +5486,7 @@ pub const POLICY_STATE_KEY_FIELD: &str = "policy_window_state_key_id";
 /// The way out of a malformed key while no state exists that it could verify.
 /// `PersistedWindowStore::reset` replaces such a key; every other call keeps it.
 const MALFORMED_KEY_REMEDY: &str = "Restore the key from a backup, or run `stellar-agent \
-     profile reset-window-state <NAME> --reason <REASON>` to create a new one";
+     profile reset-window-state NAME --reason REASON` to create a new one";
 
 /// Adds the kept key and [`MALFORMED_KEY_REMEDY`] to the error of a malformed
 /// key.
@@ -15356,7 +15356,12 @@ mod tests {
                 store.rotate_key(&profile).unwrap_err().to_string(),
             ] {
                 assert!(text.contains("policy_window_state_key_id"), "{text}");
-                assert!(text.contains("profile reset-window-state"), "{text}");
+                assert!(
+                    text.contains(
+                        "`stellar-agent profile reset-window-state NAME --reason REASON`"
+                    ),
+                    "{text}"
+                );
             }
             assert_eq!(get_raw(place).as_deref(), Some(malformed));
             assert!(!store.exists());

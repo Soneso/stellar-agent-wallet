@@ -293,7 +293,7 @@ async fn adoption_preserves_history_once_and_enforces_rollback() {
         fx.open()
             .expect_err("deletion")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     assert_eq!(fx.rows("mpp_state_adopted").len(), 1);
 }
@@ -311,7 +311,7 @@ async fn a_protected_snapshot_without_its_anchor_is_not_adopted() {
         fx.open()
             .expect_err("anchor removed")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     assert_eq!(fx.generation(), None);
     assert!(fx.rows("mpp_state_adopted").is_empty());
@@ -515,7 +515,7 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
         fx.open()
             .expect_err("counter gap")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(2));

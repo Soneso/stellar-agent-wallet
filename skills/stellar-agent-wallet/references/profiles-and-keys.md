@@ -610,7 +610,7 @@ The loader checks a record that names a credential:
 - The role's URL carries no username or password and uses `https`. Standard testnet permits HTTP on loopback hosts (`localhost`, `127.0.0.0/8`, or `[::1]`).
 
 Look up the header or parameter name in your provider's documentation.
-Store the key with `stellar-agent profile enroll-rpc-credential`; see [the CLI reference](cli-reference.md).
+Store the key with `stellar-agent profile enroll-rpc-credential --profile <name> --role <role>`; see [the CLI reference](cli-reference.md).
 The stored value is at most 1024 bytes and holds no control character.
 
 A client reads the key from the keyring when it is built for the role's URL from the profile.

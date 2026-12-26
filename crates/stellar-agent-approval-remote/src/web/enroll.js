@@ -8,6 +8,7 @@
 // port, and that host is the rp_id) and displays the resulting credential
 // id, SEC1-uncompressed public key, and a best-effort seeded sign count for
 // manual entry into the loopback-only `approve operator enroll` CLI command.
+// The island also holds the profile name, already quoted as one shell word.
 // This page persists nothing: no route of the remote-approval server accepts
 // a new credential.
 
@@ -103,7 +104,7 @@
     container.appendChild(wrap);
   }
 
-  function renderResult(container, rpId, credentialIdB64url, pubkeyB64url, signCount) {
+  function renderResult(container, rpId, profileWord, credentialIdB64url, pubkeyB64url, signCount) {
     container.textContent = "";
 
     labeledOutput(container, "Credential id:", credentialIdB64url, "cred-id-output");
@@ -117,10 +118,12 @@
     var cmd = document.createElement("textarea");
     cmd.className = "output";
     cmd.readOnly = true;
+    // One row for each line of the command: a long line scrolls and does not wrap.
     cmd.rows = 6;
+    cmd.wrap = "off";
     cmd.id = "enroll-command-output";
     cmd.value =
-      "stellar-agent approve operator enroll \\\n" +
+      "stellar-agent approve operator enroll --profile " + profileWord + " \\\n" +
       "  --credential-id " + credentialIdB64url + " \\\n" +
       "  --public-key " + pubkeyB64url + " \\\n" +
       "  --rp-id " + rpId + " \\\n" +
@@ -151,7 +154,14 @@
         var pubkey = b64urlFromBytes(sec1FromSpki(credential.response.getPublicKey()));
         var signCount = extractSignCount(credential.response);
         setStatus("Passkey created. Copy the values below.", "ok");
-        renderResult(document.getElementById("result"), island.rp_id, credentialId, pubkey, signCount);
+        renderResult(
+          document.getElementById("result"),
+          island.rp_id,
+          island.profile_word,
+          credentialId,
+          pubkey,
+          signCount
+        );
       })
       .catch(function () {
         setStatus("Passkey creation failed. Try again.", "error");

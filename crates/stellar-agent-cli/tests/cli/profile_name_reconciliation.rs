@@ -178,7 +178,7 @@ fn assert_mismatch_refusal(run: &Run, verb: &str) {
         "`{verb}`: the refusal must repeat neither profile name; message={message}"
     );
     assert!(
-        message.contains("profile init --profile <name>"),
+        message.contains("profile init --profile NAME"),
         "`{verb}`: the refusal must name the recovery command; message={message}"
     );
 }
@@ -854,10 +854,7 @@ fn the_cli_and_the_mcp_server_agree_on_the_same_mismatched_file() {
         "each surface must describe its own per-profile state layout"
     );
     for message in [&cli_message, &mcp_message] {
-        assert!(
-            message.contains("profile init --profile <name>"),
-            "{message}"
-        );
+        assert!(message.contains("profile init --profile NAME"), "{message}");
         assert!(
             message.contains("policy_owner_key_id.service names a different profile"),
             "{message}"

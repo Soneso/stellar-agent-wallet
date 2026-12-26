@@ -953,12 +953,15 @@ pub(crate) fn witness_profile(
     .oracle_provider_url(oracle.map(|url| url::Url::parse(url).unwrap()))
     .audit_log_path(audit_dir.join("audit.jsonl"))
     .build();
-    stellar_agent_network::keyring::rotate_keyring_secret_32(
-        &profile.audit_log_hash_chain_key_id.service,
-        &profile.audit_log_hash_chain_key_id.account,
-    )
-    .unwrap();
+    mint_audit_key(&profile);
     profile
+}
+
+/// Mints the audit chain-root key of `profile`, which a profile that a file
+/// stores has, in the mock keyring [`zero_config`] installed.
+pub(crate) fn mint_audit_key(profile: &Profile) {
+    let key = &profile.audit_log_hash_chain_key_id;
+    stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
 }
 
 /// The audit rows of `kind` in `profile`'s audit log.

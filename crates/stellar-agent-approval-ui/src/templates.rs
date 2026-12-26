@@ -36,6 +36,8 @@
 //! to format timestamps and the remaining approval duration. If its script
 //! never runs, the raw timestamps stay on the page.
 
+use std::borrow::Cow;
+
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
@@ -45,6 +47,7 @@ use stellar_agent_core::approval::{
     try_decode_spending_limit_params,
 };
 use stellar_agent_core::observability::redact::escape_untrusted_text;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity};
 
 // The single escaping definition every served page uses; re-exported so this
@@ -771,16 +774,12 @@ fn status_notice_html(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     surface: DetailSurface<'_>,
-) -> &'static str {
+) -> Cow<'static, str> {
     let rejectable = surface.takes_decisions();
     let signed_origin = matches!(surface, DetailSurface::SignedOrigin);
-    if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
+    let notice = if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
         if view.attested && context.requirements().is_protected() {
-            if signed_origin {
-                INCONSISTENT_REVOCABLE_SIGNED_ORIGIN_NOTICE
-            } else {
-                INCONSISTENT_REVOCABLE_NOTICE
-            }
+            return revocable_notice_html(view, context, signed_origin).into();
         } else if view.attested {
             INCONSISTENT_RECORDED_NOTICE
         } else if rejectable {
@@ -804,7 +803,8 @@ fn status_notice_html(
         r#"<div class="notice warn">This request has expired. Restart the command for a new request.</div>"#
     } else {
         ""
-    }
+    };
+    notice.into()
 }
 
 /// Renders creation time and the approval deadline for both listeners.
@@ -883,18 +883,6 @@ macro_rules! recorded_consent {
     };
 }
 
-/// Expands to [`INCONSISTENT_RECORDED_NOTICE`] followed by the command that
-/// ends the consent, and `$end` closes that sentence.
-macro_rules! revocable_notice {
-    ($end:literal) => {
-        inconsistent_notice!(
-            recorded_consent!(),
-            " To end it now, run <code>stellar-agent approve revoke</code>",
-            $end
-        )
-    };
-}
-
 /// The sentence for an [`ApprovalSummaryView::Inconsistent`] entry, whatever
 /// its kind. A surface without a reject action adds what the person can do.
 pub const INCONSISTENT_MESSAGE: &str = inconsistent_message!();
@@ -915,13 +903,36 @@ const INCONSISTENT_CLOSED_NOTICE: &str = inconsistent_notice!(" Prepare the requ
 /// transaction and not every shown term, so it can still use the consent.
 pub const INCONSISTENT_RECORDED_NOTICE: &str = inconsistent_notice!(recorded_consent!());
 
-/// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, whose commit
-/// reads the durable record and not this entry.
-const INCONSISTENT_REVOCABLE_NOTICE: &str = revocable_notice!(".");
-
-/// [`INCONSISTENT_REVOCABLE_NOTICE`] at a signed origin, whose reader has no
-/// `stellar-agent` command at hand.
-const INCONSISTENT_REVOCABLE_SIGNED_ORIGIN_NOTICE: &str = revocable_notice!(" on the wallet host.");
+/// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, followed by the
+/// command that ends the consent. A commit there reads the durable record and
+/// not this entry. A reader at a signed origin has no `stellar-agent` command
+/// at hand, so the notice says where to run it.
+///
+/// The finished command passes [`html_escape`]. [`escape_value`] would double
+/// the backslash that quotes an apostrophe of the profile name.
+fn revocable_notice_html(
+    view: &PendingApprovalView,
+    context: &stellar_agent_core::approval::ApprovalContext,
+    signed_origin: bool,
+) -> String {
+    let command = format!(
+        "stellar-agent approve revoke --id {} --profile {}",
+        view.approval_nonce,
+        shell_word(&context.profile_name)
+    );
+    format!(
+        inconsistent_notice!(
+            recorded_consent!(),
+            " To end it now, run <code>{command}</code>{end}"
+        ),
+        command = html_escape(&command),
+        end = if signed_origin {
+            " on the wallet host."
+        } else {
+            "."
+        }
+    )
+}
 
 /// Commit compares the displayed simulated fee with the prepared charge.
 pub const SIMULATED_FEE_NOTE: &str = "checked at commit";
@@ -4309,8 +4320,9 @@ mod tests {
             original_kind_name: "PaymentSimulated".to_owned(),
             reason: "test".to_owned(),
         };
+        // A name that the shell and the page both have to quote.
         let protected = stellar_agent_core::approval::ApprovalContext::from_profile(
-            "render-test",
+            r#"it's "a" <b>"#,
             &stellar_agent_core::profile::schema::Profile::builder_mainnet(
                 "https://rpc.example",
                 "svc",
@@ -4321,6 +4333,11 @@ mod tests {
             .build(),
         );
         assert!(protected.requirements().is_protected());
+        let command = format!(
+            "<code>stellar-agent approve revoke --id {} --profile \
+             &#x27;it&#x27;\\&#x27;&#x27;s &quot;a&quot; &lt;b&gt;&#x27;</code>",
+            view.approval_nonce
+        );
         let page = |decisions| DetailSurface::Loopback {
             activity_csrf_hex: "",
             decisions,
@@ -4332,6 +4349,7 @@ mod tests {
             (true, &test_context(), page(true), false, false),
             (true, &protected, page(true), false, true),
             (true, &protected, page(false), false, true),
+            (true, &protected, DetailSurface::Remote, false, true),
             (false, &protected, DetailSurface::SignedOrigin, false, false),
             (true, &protected, DetailSurface::SignedOrigin, false, true),
         ] {
@@ -4341,9 +4359,10 @@ mod tests {
             assert!(notice.contains(INCONSISTENT_MESSAGE), "{case}");
             assert_eq!(notice.contains("Reject it."), reject, "{case}");
             assert_eq!(notice.contains("approve revoke"), revoke, "{case}");
+            assert_eq!(notice.contains(&command), revoke, "{case}");
             assert_eq!(notice.contains("already recorded"), attested, "{case}");
             assert_eq!(
-                notice.contains("approve revoke</code> on the wallet host.</div>"),
+                notice.ends_with("</code> on the wallet host.</div>"),
                 revoke && matches!(surface, DetailSurface::SignedOrigin),
                 "{case}"
             );
