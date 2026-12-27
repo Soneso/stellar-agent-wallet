@@ -2513,6 +2513,15 @@ impl WalletServer {
                     }
                     let id = commit.business_id.as_ref();
                     crate::tools::business_entry::echo_business_id(&mut view, id);
+                    if guard.is_some() {
+                        view["next_step"] =
+                            stellar_agent_network::submission_flow::sent_transaction_guidance(
+                                &result.tx_hash,
+                                &envelope,
+                                super::submission_record::RECONCILE_TOOL,
+                            )
+                            .into();
+                    }
                     let text = stellar_agent_core::envelope::Envelope::ok(view)
                         .to_json_pretty()
                         .unwrap_or_else(|_| String::from("{}"));

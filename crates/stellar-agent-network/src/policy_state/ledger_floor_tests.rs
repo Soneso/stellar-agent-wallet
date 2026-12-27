@@ -1320,14 +1320,10 @@ fn marker_establishment_matrix() {
         let refusal = if floor > established + ESTABLISHMENT_ALLOWANCE_MS {
             DenyReason::AccountUnread
         } else {
-            assert_eq!(
-                DenyReason::AccountCoveragePending.retry_hint(),
-                format!(
-                    "; the operation can be repeated after {} seconds",
-                    ESTABLISHMENT_ALLOWANCE_MS / 1_000
-                )
-            );
-            DenyReason::AccountCoveragePending
+            // A gap of 1 ms rounds up to one second, and two ledgers are added.
+            DenyReason::AccountCoveragePending {
+                retry_after_seconds: 11,
+            }
         };
         assert!(
             matches!(
@@ -1341,6 +1337,24 @@ fn marker_establishment_matrix() {
             0,
             "{case}: an observation at the establishment floor counts"
         );
+        // The last gap is that of a marker set at the close time.
+        for (gap_ms, seconds) in [
+            (1_000, 11),
+            (1_001, 12),
+            (ESTABLISHMENT_ALLOWANCE_MS, 310),
+        ] {
+            let Err(WindowStoreError::PolicyDenied { reason }) =
+                floor_sum(&l, Some(seen_at_close(floor - gap_ms)))
+            else {
+                panic!("{case}: a gap of {gap_ms} ms refuses");
+            };
+            let expected = if refusal == DenyReason::AccountUnread {
+                String::new()
+            } else {
+                format!("; repeat the operation after about {seconds} seconds")
+            };
+            assert_eq!(reason.retry_hint(), expected, "{case}: {gap_ms}");
+        }
         l.clock.set(later + 60_000);
         write(&l).unwrap();
         let again = l.wire();

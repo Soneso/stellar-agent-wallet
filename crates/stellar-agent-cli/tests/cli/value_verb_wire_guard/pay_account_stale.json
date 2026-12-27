@@ -1,1 +1,1 @@
-{"ok":false,"error":{"code":"account.stale","message":"pay operation denied by operator policy"},"request_id":"REQUEST_ID"}
+{"ok":false,"error":{"code":"account.stale","message":"pay operation denied by operator policy: the reading of the account balance is 121 seconds old, which is too old"},"request_id":"REQUEST_ID"}

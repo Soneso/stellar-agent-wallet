@@ -4534,7 +4534,9 @@ fn new_denials_serialize_exact_json() {
         ),
         (DenyReason::AccountUnread, r#""AccountUnread""#.to_owned()),
         (
-            DenyReason::AccountCoveragePending,
+            DenyReason::AccountCoveragePending {
+                retry_after_seconds: 310,
+            },
             r#""AccountUnread""#.to_owned(),
         ),
         (

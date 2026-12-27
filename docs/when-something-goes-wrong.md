@@ -33,7 +33,7 @@ You see: your agent reports an error code and a message:
 | `network.witness_unavailable` | The second provider did not answer or is not set up, or the rules have no entry for this asset. The message then names the entry: add it under [`cross_check_thresholds`](settings.md#protections-in-the-rules-file), and sign. |
 | `approval.presence_policy_busy` | The wallet was busy with another command. If the payment still waits for you, approve it again. If not, let the agent try again. |
 | `simulation.divergence` | The two providers say different things. Wait and try again. If it stays, replace one of them. |
-| `account.unread` | The wallet does not know the balance of the account yet. Try again after five minutes. |
+| `account.unread` | The wallet does not know the balance of the account yet. Try again after the time in the message, or after five minutes if it names none. |
 | `account.floor_refused` | Too little XLM would stay in the account. Send some. |
 | `network.protected_keyring_backend_unsupported` | A mainnet profile needs the keyring of the system. See [The keyring is locked](#the-keyring-is-locked-or-missing). |
 

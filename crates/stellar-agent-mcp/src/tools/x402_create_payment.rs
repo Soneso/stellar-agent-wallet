@@ -5659,10 +5659,10 @@ mod tests {
             .unwrap();
         let body = wire(&result);
         assert_eq!(body["error"]["code"], "account.floor_refused", "{body}");
-        let message = body["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains(&format!("\"balance_after_stroops\":\"{}\"", BALANCE - 10)),
-            "{message}"
+        assert_eq!(
+            body["error"]["message"],
+            "policy denied this operation: after reservations, this operation, and the fee, \
+             9999.999999 XLM would be available, below the floor of 9999.9999995 XLM"
         );
         assert!(
             !f.server

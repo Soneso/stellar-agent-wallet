@@ -10070,7 +10070,10 @@ mod tests {
     async fn public_floor_admits_only_covered_history() {
         use stellar_agent_test_support::window_file::body_without_coverage;
         for (min, earlier_build) in [(FIXTURE_BALANCE_STROOPS, true), (1, true), (1, false)] {
-            let f = floor_fixture(min);
+            let mut f = floor_fixture(min);
+            // Whole seconds, like the close time, so the shown wait is fixed.
+            f.now -= f.now % 1_000;
+            f.clock.set(f.now);
             // The approval's durable record is written first: its commit
             // marks native coverage, which the earlier build's image below
             // does not carry.
@@ -10106,7 +10109,11 @@ mod tests {
                 assert_eq!(
                     result.unwrap_err(),
                     CheckedAuthorizationError::PolicyDenied(Box::new(
-                        DenyReason::AccountCoveragePending
+                        // The read marks the window one second after the instant that the
+                        // close time is 300 seconds past.
+                        DenyReason::AccountCoveragePending {
+                            retry_after_seconds: 11,
+                        }
                     )),
                     "an uncovered window proves no complete native exposure ({min})"
                 );

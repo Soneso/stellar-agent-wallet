@@ -218,11 +218,12 @@ pub fn now_unix_ms() -> Result<u64, WalletLifecycleError> {
         })
 }
 
-/// Scoped wall-clock overrides for current-thread tests.
+/// Clock overrides for tests: a scoped wall clock for the current thread, and a
+/// variable for a child process.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_clock {
-    use super::Clock;
-    use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+    use super::{Clock, WalletLifecycleError};
+    use std::{cell::RefCell, ffi::OsStr, marker::PhantomData, rc::Rc, sync::Arc};
 
     thread_local! {
         static CLOCK: RefCell<Option<Arc<dyn Clock>>> = const { RefCell::new(None) };
@@ -230,6 +231,31 @@ pub mod test_clock {
 
     pub(super) fn current() -> Option<Arc<dyn Clock>> {
         CLOCK.with_borrow(Clone::clone)
+    }
+
+    /// The Unix milliseconds in `value`, which the caller read from the
+    /// environment variable `name`. The variable fixes the clock of a child
+    /// process. `None` when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletLifecycleError::ClockError`] for any other text. The
+    /// error names the variable and leaves its value out.
+    pub fn variable_ms(
+        name: &str,
+        value: Option<&OsStr>,
+    ) -> Result<Option<u64>, WalletLifecycleError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        value
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .map(Some)
+            .ok_or_else(|| WalletLifecycleError::ClockError {
+                detail: format!("{name} must hold Unix milliseconds as a u64"),
+                source: None,
+            })
     }
 
     /// Restores the calling thread's previous clock on drop.
@@ -382,6 +408,30 @@ mod tests {
     fn now_unix_ms_returns_positive_current_time() {
         let now = now_unix_ms().unwrap();
         assert!(now > 1_700_000_000_000, "now looks implausible: {now}");
+    }
+
+    #[test]
+    fn a_clock_variable_is_absent_or_holds_unix_milliseconds() {
+        let read = |value: Option<&std::ffi::OsStr>| test_clock::variable_ms("CLOCK", value);
+        assert_eq!(read(None).unwrap(), None);
+        assert_eq!(read(Some("5".as_ref())).unwrap(), Some(5));
+        for value in [
+            "".into(),
+            "soon".into(),
+            "18446744073709551616".into(),
+            stellar_agent_test_support::env_guard::non_unicode_value(),
+        ] {
+            let error = read(Some(&value)).unwrap_err();
+            assert!(
+                matches!(error, WalletLifecycleError::ClockError { .. }),
+                "{value:?}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "wallet clock error: CLOCK must hold Unix milliseconds as a u64",
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

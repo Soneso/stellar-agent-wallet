@@ -851,26 +851,55 @@ enum RetryTimeUnavailable {
     Overflow,
 }
 
-fn initial_recovery(signed_xdr: &str) -> serde_json::Value {
-    let bound = crate::operation_entry::envelope_max_time(signed_xdr)
+/// When a status check can first find that a transaction expired, in Unix
+/// milliseconds. It comes from the time limit of the envelope.
+fn retry_time_ms(envelope_xdr: &str) -> Result<u64, RetryTimeUnavailable> {
+    let bound = crate::operation_entry::envelope_max_time(envelope_xdr)
         .ok()
-        .filter(|m| *m > 0 && *m != u64::MAX);
-    let retry = bound.and_then(crate::policy_state::recovery_expiry);
+        .filter(|m| *m > 0 && *m != u64::MAX)
+        .ok_or(RetryTimeUnavailable::MissingBound)?;
+    crate::policy_state::recovery_expiry(bound).ok_or(RetryTimeUnavailable::Overflow)
+}
+
+fn initial_recovery(signed_xdr: &str) -> serde_json::Value {
     let mut result = serde_json::json!({
         "result": "NeedsEvidence",
         "reason": "RecoveryRequired",
         "next_action": "TargetedStatus",
     });
-    if let Some(retry) = retry {
-        result["earliest_retry_ms"] = retry.into();
-    } else {
-        result["retry_time_unavailable"] = serde_json::json!(if bound.is_some() {
-            RetryTimeUnavailable::Overflow
-        } else {
-            RetryTimeUnavailable::MissingBound
-        });
+    match retry_time_ms(signed_xdr) {
+        Ok(retry) => result["earliest_retry_ms"] = retry.into(),
+        Err(unavailable) => {
+            result["retry_time_unavailable"] = serde_json::json!(unavailable);
+        }
     }
     result
+}
+
+/// Tells the caller of a fresh protected submission what to do after the first
+/// provider reported success for `tx_hash`.
+///
+/// `envelope_xdr` is the envelope that was submitted, signed or not. Its time
+/// limit gives the wait. `check_with` names the command or tool that shows the
+/// status.
+///
+/// The transaction is sent, so nothing here fails: without a usable time limit
+/// or clock the text says `later` instead of the seconds. Once the status check
+/// can find an expired transaction, it says `now`.
+#[must_use]
+pub fn sent_transaction_guidance(tx_hash: &str, envelope_xdr: &str, check_with: &str) -> String {
+    let when = match (retry_time_ms(envelope_xdr), crate::clock::now_ms()) {
+        (Ok(retry_ms), Ok(now_ms)) if now_ms >= retry_ms => "now".to_owned(),
+        (Ok(retry_ms), Ok(now_ms)) => {
+            format!("in about {} seconds", (retry_ms - now_ms).div_ceil(1_000))
+        }
+        _ => "later".to_owned(),
+    };
+    format!(
+        "The first provider reports success for transaction {tx_hash}. Do not send it again. The \
+         second provider has not confirmed it yet, so its status can be UNKNOWN. Check it {when} \
+         with {check_with}."
+    )
 }
 
 /// Renders a wallet error with its [`submission_details`], when it has any.
@@ -2564,6 +2593,49 @@ mod tests {
                 assert!(details["recovery"].get("earliest_retry_ms").is_none());
             }
         }
+    }
+
+    /// The wait comes from the time limit of the envelope and is rounded up. It
+    /// ends at the retry time, which is later than that limit. A limit without a
+    /// retry time and a failed clock give no number.
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn sent_transaction_guidance_names_the_wait() {
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        const LIMIT_SECS: u64 = 1_000;
+        // The retry time is 1,006 seconds: the limit and the recovery margin.
+        let guidance = |limit| {
+            let signed = SignedTestEnvelope::builder([1; 32])
+                .time_bounds(0, limit)
+                .build();
+            sent_transaction_guidance("ab", signed.envelope_xdr(), "the check")
+        };
+        let expected = |when: &str| {
+            format!(
+                "The first provider reports success for transaction ab. Do not send it again. The \
+                 second provider has not confirmed it yet, so its status can be UNKNOWN. Check it \
+                 {when} with the check."
+            )
+        };
+        let clock = crate::clock::set_now_ms_for_test(880_000);
+        for (now_ms, limit, when) in [
+            (880_000, LIMIT_SECS, "in about 126 seconds"),
+            (879_999, LIMIT_SECS, "in about 127 seconds"),
+            (880_001, LIMIT_SECS, "in about 126 seconds"),
+            (1_003_000, LIMIT_SECS, "in about 3 seconds"),
+            (1_006_000, LIMIT_SECS, "now"),
+            (2_000_000, LIMIT_SECS, "now"),
+            (880_000, 0, "later"),
+            (880_000, u64::MAX, "later"),
+            (880_000, u64::MAX - 1, "later"),
+        ] {
+            clock.set(now_ms);
+            assert_eq!(guidance(limit), expected(when), "{now_ms} {limit}");
+        }
+        drop(clock);
+        let _failed = crate::clock::set_clock_error_for_test();
+        assert_eq!(guidance(LIMIT_SECS), expected("later"));
     }
 
     #[test]

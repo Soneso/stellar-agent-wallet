@@ -7680,6 +7680,8 @@ pub(crate) mod tests {
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
             use stellar_agent_network::policy_state::PersistedWindowStore;
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = crate::test_rpc::PinnedClock::new(now_ms);
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             for (label, verdict, omit_ledger) in [
@@ -7737,7 +7739,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     guidance,
                     vec![format!(
-                        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with `stellar-agent tx status {tx_hash} --profile {label}`."
+                        "The first provider reports success for transaction {tx_hash}. Do not send it again. The second provider has not confirmed it yet, so its status can be UNKNOWN. Check it in about 126 seconds with `stellar-agent tx status {tx_hash} --profile {label}`."
                     )],
                     "{label}: CLI must emit primary-observation guidance naming tx status"
                 );
@@ -9285,7 +9287,7 @@ pub(crate) mod tests {
                 envelope["request_id"] = json!("guard");
                 let expected = match case {
                     "cap" => {
-                        r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy"},"request_id":"guard"}"#
+                        r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy: 1 XLM is above the limit of 0.0000001 XLM per transaction"},"request_id":"guard"}"#
                     }
                     "clock" => {
                         r#"{"ok":false,"error":{"code":"wallet.clock_error","message":"system clock error: wallet clock error: policy clock unavailable (test injection)"},"request_id":"guard"}"#
@@ -11307,8 +11309,12 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_unread_denial_renders_the_pay_policy_envelope_on_mainnet() {
+            // The marker and the close time are one instant.
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = crate::test_rpc::PinnedClock::new(now_ms);
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             let fixture = Spec::new("mainnet-pay-floor-unread-wire")
@@ -11332,7 +11338,7 @@ pub(crate) mod tests {
             assert_eq!(code, 1, "{raw}");
             assert_eq!(
                 crate::test_rpc::normalize_request_id(&raw),
-                r#"{"ok":false,"error":{"code":"account.unread","message":"pay operation denied by operator policy; the operation can be repeated after 300 seconds"},"request_id":"REQUEST_ID"}"#
+                r#"{"ok":false,"error":{"code":"account.unread","message":"pay operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds"},"request_id":"REQUEST_ID"}"#
             );
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),

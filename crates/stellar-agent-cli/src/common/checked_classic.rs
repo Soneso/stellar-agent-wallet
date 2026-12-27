@@ -850,9 +850,21 @@ async fn checked_case(
         assert_eq!(data[field], value);
     }
     if mcp {
+        let fields = data.as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = fields.keys().map(String::as_str).collect();
         assert_eq!(
-            data.as_object().unwrap().len(),
-            4 + usize::from(row.answer.is_some())
+            keys,
+            [
+                "business_id",
+                "ledger",
+                "cross_check",
+                "tx_hash",
+                "next_step"
+            ]
+            .into_iter()
+            .chain(row.answer.map(|(field, _)| field))
+            .collect(),
+            "{name}"
         );
     }
     assert_eq!(data["business_id"], id);
@@ -920,6 +932,14 @@ async fn checked_case(
     let poll = requests.last().unwrap();
     assert_eq!(poll["params"]["hash"], hash);
     assert_eq!(data["tx_hash"], hash);
+    if mcp {
+        let next_step = data["next_step"].as_str().unwrap();
+        assert!(next_step.contains(&hash), "{name} {next_step}");
+        assert!(
+            next_step.contains("stellar_transaction_status"),
+            "{name} {next_step}"
+        );
+    }
     assert_eq!(attempt["outcome"], "sent_outcome_unknown");
     let exp = &attempt["exposure"]["identity"]["classic"];
     assert_eq!(exp["tx_hash"], hash);

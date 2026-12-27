@@ -3520,7 +3520,7 @@ decision = "allow"
         );
         assert_eq!(
             render(denied),
-            r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy"},"request_id":"guard"}"#
+            r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy: 0.0001 XLM is above the limit of 0.00001 XLM per transaction"},"request_id":"guard"}"#
         );
         let failed = evaluate_protected_policy(
             &verified,
@@ -3594,8 +3594,10 @@ decision = "allow"
         let args = serde_json::json!({});
         for (reason, end) in [
             (
-                DenyReason::AccountCoveragePending,
-                "; the operation can be repeated after 300 seconds",
+                DenyReason::AccountCoveragePending {
+                    retry_after_seconds: 310,
+                },
+                ": the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds",
             ),
             (
                 DenyReason::EvaluationError {
@@ -4097,6 +4099,10 @@ decision = "allow"
         ] {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            // The marker and the close time are one instant.
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = (case == "missing-coverage")
+                .then(|| stellar_agent_network::clock::set_now_ms_for_test(now_ms));
             let f = Fixture::new(case).await;
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
                 std::time::Duration::from_millis(if case == "deadline" { 100 } else { 5000 }),
@@ -4135,10 +4141,9 @@ decision = "allow"
                         assert_eq!(
                             rendered.message,
                             if write_admitted {
-                                "floor-test operation denied by operator policy; \
-                                 the operation can be repeated after 300 seconds"
+                                "floor-test operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds"
                             } else {
-                                "floor-test operation denied by operator policy"
+                                "floor-test operation denied by operator policy: the wallet has no usable reading of the account balance"
                             },
                             "{tool_name}"
                         );

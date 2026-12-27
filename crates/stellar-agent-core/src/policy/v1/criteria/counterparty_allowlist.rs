@@ -1127,7 +1127,7 @@ fn parse_asset_issuer(asset_str: &str, ctx: &EvalContext<'_>) -> Result<String, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::policy) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1149,17 +1149,17 @@ mod tests {
     fn key_c() -> String {
         format!("{}", Contract([3; 32]))
     }
-    fn key_m(id: u64) -> String {
+    pub(in crate::policy) fn key_m(account: u8, id: u64) -> String {
         format!(
             "{}",
             MuxedAccount {
-                ed25519: [1; 32],
+                ed25519: [account; 32],
                 id
             }
         )
     }
 
-    fn key_w(contract: u8, id: u64) -> String {
+    pub(in crate::policy) fn key_w(contract: u8, id: u64) -> String {
         format!(
             "{}",
             stellar_strkey::MuxedContract {
@@ -1202,11 +1202,11 @@ mod tests {
         let args =
             crate::envelope_decode::decode_authoritative_args(&envelope, "stellar_pay_commit")
                 .unwrap();
-        assert_eq!(args["destination"], key_m(7));
+        assert_eq!(args["destination"], key_m(1, 7));
         for (entry, class) in [
             (key_g(), RecipientClass::Listed),
-            (key_m(7), RecipientClass::Listed),
-            (key_m(8), RecipientClass::Unlisted),
+            (key_m(1, 7), RecipientClass::Listed),
+            (key_m(1, 8), RecipientClass::Unlisted),
         ] {
             let criterion =
                 criterion_of(&[CounterpartyKind::GAccount], &[entry], UnlistedMode::Deny);
@@ -1482,8 +1482,11 @@ mod tests {
             UnlistedMode::Deny,
         );
         for id in [0, 7, u64::MAX] {
-            for value in [pay_value(Some(&key_m(id)), "native"), ValueClass::ReadOnly] {
-                in_ctx(value, json!({"destination": key_m(id)}), |ctx| {
+            for value in [
+                pay_value(Some(&key_m(1, id)), "native"),
+                ValueClass::ReadOnly,
+            ] {
+                in_ctx(value, json!({"destination": key_m(1, id)}), |ctx| {
                     assert_eq!(
                         criterion.evaluate_decision(ctx).unwrap(),
                         Decision::Allow,
@@ -1507,14 +1510,14 @@ mod tests {
         ] {
             let criterion = criterion_of(
                 &[CounterpartyKind::GAccount],
-                &[key_m(entry)],
+                &[key_m(1, entry)],
                 UnlistedMode::Deny,
             );
             let mut cases = vec![
-                (key_m(entry), RecipientClass::Listed),
+                (key_m(1, entry), RecipientClass::Listed),
                 (key_g(), RecipientClass::Unlisted),
             ];
-            cases.extend(others.map(|id| (key_m(id), RecipientClass::Unlisted)));
+            cases.extend(others.map(|id| (key_m(1, id), RecipientClass::Unlisted)));
             for (d, class) in cases {
                 in_ctx(pay_value(Some(&d), "native"), json!({}), |ctx| {
                     assert_eq!(criterion.recipient_class(ctx).unwrap(), Some(class), "{d}");
@@ -1700,7 +1703,7 @@ mod tests {
                     vec![C, G],
                 ] {
                     let criterion = criterion_of(&kinds, &list, mode.clone());
-                    let legs = [key_g(), key_c(), key_m(7)]
+                    let legs = [key_g(), key_c(), key_m(1, 7)]
                         .iter()
                         .map(|d| {
                             let ValueClass::Value(effects) = pay_value(Some(d), "native") else {

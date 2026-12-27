@@ -2059,15 +2059,17 @@ pub(crate) mod tests {
                     reason: DenyReason::ExplicitRuleDeny,
                 }),
                 "policy.deny.explicit_rule_deny",
-                "pay operation denied by operator policy",
+                "pay operation denied by operator policy: a rule forbids this operation",
             ),
             (
                 CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied {
                     rule_index: Some(2),
-                    reason: DenyReason::AccountCoveragePending,
+                    reason: DenyReason::AccountCoveragePending {
+                        retry_after_seconds: 310,
+                    },
                 }),
                 "account.unread",
-                "pay operation denied by operator policy; the operation can be repeated after 300 seconds",
+                "pay operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds",
             ),
             (
                 CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(PolicyError::Internal {

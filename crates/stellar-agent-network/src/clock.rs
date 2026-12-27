@@ -11,13 +11,23 @@
 //! `keyring`, `clock`, default.
 
 use stellar_agent_core::error::{WalletError, WalletStateError};
+use stellar_agent_core::wallet::WalletLifecycleError;
+
+/// The variable that fixes [`now_ms`] in a child process, in Unix milliseconds.
+#[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
+#[doc(hidden)]
+pub const AUTHORIZATION_NOW_ENV: &str = "STELLAR_AGENT_TEST_AUTHORIZATION_NOW_MS";
 
 /// The current Unix time in milliseconds.
+///
+/// A build with `test-hooks` or `test-helpers` first consults the test overrides
+/// of this module, then the variable `AUTHORIZATION_NOW_ENV`.
 ///
 /// # Errors
 ///
 /// `wallet.clock_error` when the system clock is before the Unix epoch or
-/// its milliseconds do not fit a `u64`.
+/// its milliseconds do not fit a `u64`, and when that variable holds anything
+/// else than Unix milliseconds.
 pub fn now_ms() -> Result<u64, WalletError> {
     #[cfg(test)]
     test_reads::record();
@@ -30,11 +40,19 @@ pub fn now_ms() -> Result<u64, WalletError> {
             })),
         };
     }
-    stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-        WalletError::WalletState(WalletStateError::ClockError {
-            detail: error.to_string(),
-        })
-    })
+    let clock_error = |error: WalletLifecycleError| {
+        WalletError::WalletState(WalletStateError::clock_error(&error))
+    };
+    #[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
+    if let Some(now) = stellar_agent_core::timefmt::test_clock::variable_ms(
+        AUTHORIZATION_NOW_ENV,
+        std::env::var_os(AUTHORIZATION_NOW_ENV).as_deref(),
+    )
+    .map_err(clock_error)?
+    {
+        return Ok(now);
+    }
+    stellar_agent_core::timefmt::now_unix_ms().map_err(clock_error)
 }
 
 #[cfg(test)]

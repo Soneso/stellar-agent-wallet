@@ -4365,7 +4365,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     // The floor wait repeats only `account.unread`, within one limit over the
     // reads and the pauses. `None` is a read that never ends.
     let limit = consent::FLOOR_TIMEOUT;
-    let unread = || Err(DenyReason::AccountCoveragePending);
+    let unread = || {
+        Err(DenyReason::AccountCoveragePending {
+            retry_after_seconds: 310,
+        })
+    };
     let denied = || Err(DenyReason::ExplicitRuleDeny);
     for (reads, expected, elapsed) in [
         (vec![Some(unread()), Some(Ok(()))], Ok(()), 5),

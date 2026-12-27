@@ -18,12 +18,14 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use serial_test::serial;
+use stellar_agent_core::policy::v1::criteria::state_store::POLICY_NOW_ENV;
 use stellar_agent_core::profile::halt;
 use stellar_agent_core::profile::receipt::default_receipts_dir;
 use stellar_agent_core::profile::schema::{
     default_approval_dir, default_policy_window_state_path_for,
 };
 use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+use stellar_agent_network::clock::AUTHORIZATION_NOW_ENV;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_test_support::window_file::body_without_coverage;
 use stellar_agent_test_support::xdr_fixtures::{
@@ -37,7 +39,7 @@ use stellar_xdr::{
 };
 
 use super::output_failure_exit_code::assert_output_failure;
-use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger};
+use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger, now_unix};
 use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
 const SIGNER_SEED: [u8; 32] = [0x14; 32];
@@ -52,9 +54,9 @@ const COUNT_SIGNS_ENV: &str = "STELLAR_AGENT_TEST_COUNT_SIGNS";
 // Past the unexported 300 s native-coverage establishment allowance so an observation now is covered.
 const NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS: u64 = 310_000;
 
-// Past MAX_OBSERVATION_AGE_MS with margin for child-process startup so evaluation sees a stale read.
-const STALE_OBSERVATION_AGE_LEAD_MS: u64 =
-    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 80_000;
+// 1 ms past MAX_OBSERVATION_AGE_MS so the staleness threshold rejects the observation.
+const STALE_OBSERVATION_AGE_MS: u64 =
+    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 1;
 
 /// The payment destination, funded on the mock ledger.
 const DESTINATION: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
@@ -345,12 +347,13 @@ fn with_home_store<T>(home: &IsolatedHome, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn cover_native_history(home: &IsolatedHome) {
+/// Marks the native coverage of the profile long enough before `now_ms`, the
+/// instant of the child and of the ledger.
+fn cover_native_history(home: &IsolatedHome, now_ms: u64) {
     with_home_store(home, || {
         let profile = home.load_profile(PROFILE);
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(
-            now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
+            now_ms - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
         );
         PersistedWindowStore::for_profile(PROFILE)
             .record_and_persist(&profile, &[])
@@ -413,22 +416,36 @@ fn assert_refusal_wrote_nothing(
 fn with_retry_hint(text: &str, marked: bool) -> String {
     if marked {
         text.replace(
-            "operator policy",
-            "operator policy; the operation can be repeated after 300 seconds",
+            "of the account balance",
+            "of the account balance; repeat the operation after about 310 seconds",
         )
     } else {
         text.to_owned()
     }
 }
 
+/// How far the fixed authorization clock of the unread case is behind the host.
+/// A child that ignores the variable then names another wait. The lag is well
+/// below the age at which a balance reading becomes stale.
+const AUTHORIZATION_CLOCK_LAG_SECS: u64 = 20;
+
 async fn check_refusal(refusal: PayRefusal) {
+    let marked = matches!(refusal, PayRefusal::AccountUnread);
+    // The authorization clock of the child and the close time of the ledger are
+    // one instant.
+    let close_secs = if marked {
+        now_unix() - AUTHORIZATION_CLOCK_LAG_SECS
+    } else {
+        now_unix()
+    };
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
     let ledger = ClassicLedger::new(
         &[signer.public(), DESTINATION, issuer.public()],
         &[claimable_entry(signer.public())],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let document = v2_policy_document(
@@ -448,7 +465,7 @@ async fn check_refusal(refusal: PayRefusal) {
         &document,
     );
     if refusal.covers_native_history() {
-        cover_native_history(&home);
+        cover_native_history(&home, close_secs * 1_000);
     }
     let (window_path, window_before) = with_home_store(&home, || {
         let path = default_policy_window_state_path_for(PROFILE);
@@ -458,17 +475,19 @@ async fn check_refusal(refusal: PayRefusal) {
     let mut args = Verb::Pay.args(signer.public(), issuer.public());
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stale_now = (stellar_agent_core::timefmt::now_unix_ms().unwrap()
-        + STALE_OBSERVATION_AGE_LEAD_MS)
-        .to_string();
-    let mut envs = vec![(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")];
+    let now_ms = (close_secs * 1_000).to_string();
+    let stale_now = (close_secs * 1_000 + STALE_OBSERVATION_AGE_MS).to_string();
+    let mut envs = vec![
+        (SIGNER_ENV, signer.secret()),
+        (COUNT_SIGNS_ENV, "1"),
+        (AUTHORIZATION_NOW_ENV, now_ms.as_str()),
+    ];
     if refusal.stale_observation() {
-        envs.push(("STELLAR_AGENT_TEST_POLICY_NOW_MS", stale_now.as_str()));
+        envs.push((POLICY_NOW_ENV, stale_now.as_str()));
     }
     let run = home.run(&argv, &envs);
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
-    let marked = matches!(refusal, PayRefusal::AccountUnread);
     assert_eq!(
         actual,
         with_retry_hint(refusal.expected(), marked),
@@ -721,13 +740,16 @@ fn stage_claim_envelope(rpc_uri: &str, signer: &Keypair, owner: &Keypair, signed
 }
 
 async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
+    // The clock of the child and the close time of the ledger are one instant.
+    let close_secs = now_unix();
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
     let ledger = ClassicLedger::new(
         &[signer.public(), DESTINATION, issuer.public()],
         &[claimable_entry(signer.public())],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let criteria = match kind {
@@ -753,7 +775,7 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
         &document,
     );
     if matches!(kind, FloorKind::FloorRefused) {
-        cover_native_history(&home);
+        cover_native_history(&home, close_secs * 1_000);
     }
     let (window_path, window_before) = with_home_store(&home, || {
         let path = default_policy_window_state_path_for(PROFILE);
@@ -850,7 +872,11 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let run = home.run(
         &argv,
-        &[(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")],
+        &[
+            (SIGNER_ENV, signer.secret()),
+            (COUNT_SIGNS_ENV, "1"),
+            (AUTHORIZATION_NOW_ENV, &(close_secs * 1_000).to_string()),
+        ],
     );
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
@@ -989,6 +1015,8 @@ async fn claim_build_only_account_floor_refused_wire_text() {
 #[serial_test::serial(clock)]
 #[serial]
 async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
+    // The clock of the child and the close time of the ledger are one instant.
+    let close_secs = now_unix();
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
@@ -1005,7 +1033,8 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
                 trustline_entry_xdr(signer.public(), "USD", issuer.public(), 0),
             ),
         ],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let document = v2_policy_document(
@@ -1024,7 +1053,7 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
         &owner,
         &document,
     );
-    cover_native_history(&home);
+    cover_native_history(&home, close_secs * 1_000);
     let asset = format!("USD:{}", issuer.public());
     let run = home.run(
         &[
@@ -1038,7 +1067,10 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
             "--profile",
             PROFILE,
         ],
-        &[(COUNT_SIGNS_ENV, "1")],
+        &[
+            (COUNT_SIGNS_ENV, "1"),
+            (AUTHORIZATION_NOW_ENV, &(close_secs * 1_000).to_string()),
+        ],
     );
     assert_eq!(run.code, 0, "{} stderr={}", run.stdout, run.stderr);
     assert_eq!(home.sign_requests(), 1);
