@@ -613,8 +613,9 @@ mod tests {
         );
     }
 
-    /// The report names the anchor in force and the one the repair would
-    /// write, and needs neither the writer lock nor the audit key.
+    /// The report names the anchor in force and the one of the log as it is
+    /// now, and says that the repair ends at another one. It needs neither the
+    /// writer lock nor the audit key.
     #[test]
     #[serial]
     fn the_report_names_both_anchors_beside_a_held_writer() {
@@ -643,6 +644,13 @@ mod tests {
                 .contains(&format!("re-anchored from {current} to {proposed} ")),
             "{refused}"
         );
+        assert!(
+            refused.to_string().ends_with(
+                "why the log changed. The proposal describes the log as it is now; the repair \
+                 adds its own entries, may append queued ones, and reports the resulting anchor"
+            ),
+            "{refused}"
+        );
     }
 
     /// The report names a last row that is not complete and the way out of it.
@@ -664,7 +672,12 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        assert!(!report().contains("not complete"), "{}", report());
+        let complete_log = report();
+        assert!(!complete_log.contains("not complete"), "{complete_log}");
+        assert!(
+            complete_log.contains("cannot be undone: re-run with --acknowledge-rollback"),
+            "{complete_log}"
+        );
 
         let mut log = std::fs::read(&profile.audit_log_path).expect("read log");
         let complete = log.len();
@@ -674,7 +687,7 @@ mod tests {
         assert!(
             unfinished.contains(&format!(
                 ":{complete} (entries:bytes); the last row, which starts at byte {complete}, is \
-                 not complete"
+                 not complete, and --acknowledge-rollback refuses such a log: stop the processes"
             )),
             "{unfinished}"
         );
@@ -688,7 +701,8 @@ mod tests {
             assert!(unfinished.contains(step), "{step}: {unfinished}");
         }
         assert!(
-            !unfinished.contains("re-run with --acknowledge-rollback"),
+            !unfinished.contains("re-run with --acknowledge-rollback")
+                && !unfinished.contains("The proposal describes"),
             "{unfinished}"
         );
 

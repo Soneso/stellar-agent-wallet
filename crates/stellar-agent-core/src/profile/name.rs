@@ -55,6 +55,11 @@ pub fn enroll_owner_key_command(profile_name: &str) -> String {
     )
 }
 
+/// The command that explains how to change the owner. A message quotes it
+/// instead of `enroll-owner-key --force`, which an established wallet refuses
+/// until the previous owner has confirmed the new one.
+pub const ENROLL_OWNER_KEY_HELP_COMMAND: &str = "stellar-agent profile enroll-owner-key --help";
+
 /// The command that binds the signer of `profile_name` to its owner.
 ///
 /// `OWNER_SEED` stands as in [`sign_policy_command`].

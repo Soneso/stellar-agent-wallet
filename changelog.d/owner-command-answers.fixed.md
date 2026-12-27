@@ -1,0 +1,7 @@
+- After a change of the payment key, `profile enroll-signer` reports the earlier address as `previous_key_kept` when it finds a key for it in the keyring. Before the confirmation, `profile delete` says that it does not find such a key.
+- The errors `policy.sequence_rollback`, `policy.sequence_fork`, `policy.pin_absent`, `policy.owner_rotation_required`, and `policy.owner_rotation_invalid` say what happened and what to do. On a protected profile, `profile enable-protections --check` names the lost record of `policy.pin_absent` and the steps.
+- Before `profile policy add-counterparty` asks for the owner seed, it shows in plain lines which recipient the owner adds, to which rules, and whether the total budget starts again. If these lines cannot be written, the command refuses with `profile.spending_preview_unwritable`.
+- `profile enable-protections --check` sets `code` in every row that fails with a policy error, also for `verified_policy` and `pin`.
+- When the seed is not the one of the enrolled owner, `profile sign-policy` and `profile policy add-counterparty` ask for the right seed. They no longer offer to enroll the owner key again, and name the help text on a change of the owner instead.
+- Before `audit reanchor` repairs a log, it says that the repair adds its own entries.
+- When the wallet cannot connect to the system keyring on Linux, the error asks you to check that a keyring service runs in this session.

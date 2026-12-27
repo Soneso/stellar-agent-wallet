@@ -453,7 +453,13 @@ fn install_platform_store(
             }
             _ => "credential store operation failed",
         };
-        platform_store_init_failure(&format!("{label}: {cause}"))
+        // A Linux session can lack a keyring service, and then a second run fails again.
+        let hint = if cfg!(target_os = "linux") {
+            ". Check that a keyring service runs in this session"
+        } else {
+            ""
+        };
+        platform_store_init_failure(&format!("{label}: {cause}{hint}"))
     })?;
     keyring_core::set_default_store(store);
     Ok(())
@@ -2240,6 +2246,11 @@ mod tests {
         } else {
             "keyring operation failed: unsupported-platform credential store initialization failed"
         };
+        let hint = if cfg!(target_os = "linux") {
+            ". Check that a keyring service runs in this session"
+        } else {
+            ""
+        };
         for (error, cause) in [
             (
                 keyring_core::Error::BadStoreFormat("secret-sentinel".to_owned()),
@@ -2267,7 +2278,7 @@ mod tests {
         ] {
             let error = install_platform_store(Err(error)).unwrap_err();
             assert_eq!(error.code(), "auth.keyring_platform_error");
-            assert_eq!(error.message(), format!("{expected}: {cause}"));
+            assert_eq!(error.message(), format!("{expected}: {cause}{hint}"));
             assert!(!format!("{error:?}").contains("secret-sentinel"));
         }
         #[cfg(not(feature = "live-platform-keyring"))]

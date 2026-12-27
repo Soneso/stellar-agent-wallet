@@ -324,6 +324,22 @@ fn check_reports_usage_only_for_trusted_current_state() {
             Some("policy.pin_absent".to_owned())
         )
     );
+    assert_eq!(
+        check_of(&output, "total_budget_usage"),
+        see_pin_row("not_evaluated")
+    );
+
+    let nonce = fixture.nonce_ref();
+    keyring_core::Entry::new(&nonce.service, &nonce.account)
+        .unwrap()
+        .delete_credential()
+        .unwrap();
+    let output = checked("first use");
+    assert_eq!(check_of(&output, "verified_policy").0, "passed", "{output}");
+    assert_eq!(
+        check_of(&output, "total_budget_usage"),
+        see_pin_row("not_evaluated")
+    );
 }
 
 /// Runs `--check` on `fixture` with committed rows while another writer

@@ -2020,12 +2020,14 @@ fn explicit_fee_above_cap_text(argument: &str, cap: u32, bound: FeeBound) -> Str
 /// path of the log, so `LOG_PATH` stands for it, as in `audit verify --help`.
 fn reanchor_next_step(profile: &str, unfinished_row: Option<u64>) -> String {
     match unfinished_row {
-        None => "this accepts the current log as authoritative and cannot be undone — \
-                 re-run with --acknowledge-rollback once you have established why the log changed"
+        None => "this accepts the current log as authoritative and cannot be undone: \
+                 re-run with --acknowledge-rollback once you have established why the log changed. \
+                 The proposal describes the log as it is now; the repair adds its own entries, may \
+                 append queued ones, and reports the resulting anchor"
             .to_owned(),
         Some(offset) => format!(
             "the last row, which starts at byte {offset}, is not complete, and \
-             --acknowledge-rollback refuses such a log — stop the processes that use this log and \
+             --acknowledge-rollback refuses such a log: stop the processes that use this log and \
              run this command again, because a running one can still be writing the row. If the \
              row is still reported, keep a copy of the file outside its folder, cut the file at \
              the byte that run names, then run `stellar-agent audit verify --profile {} LOG_PATH`, \

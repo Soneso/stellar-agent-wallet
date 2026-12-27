@@ -80,6 +80,30 @@ pub(crate) fn with_shown_preview(refusal: Envelope<()>, shown: Option<&Value>) -
     }
 }
 
+fn unwritable(error: &dyn std::fmt::Display) -> (&'static str, String) {
+    (
+        SPENDING_PREVIEW_UNWRITABLE,
+        format!(
+            "the spending preview could not be written to stderr: {error}; nothing was written"
+        ),
+    )
+}
+
+/// Writes text of the preview and flushes it, so that the operator sees it
+/// before the next step.
+///
+/// # Errors
+///
+/// [`SPENDING_PREVIEW_UNWRITABLE`] with the I/O error.
+pub(crate) fn write_preview_text(
+    out: &mut dyn Write,
+    text: &str,
+) -> Result<(), (&'static str, String)> {
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| unwritable(&e))
+}
+
 pub(crate) struct SpendingPreview<'a> {
     out: &'a mut dyn Write,
     shown: Option<Value>,
@@ -122,15 +146,6 @@ impl<'a> SpendingPreview<'a> {
         extra: &[(&'static str, Value)],
         format: OutputFormat,
     ) -> Result<Value, (&'static str, String)> {
-        let unwritable = |error: &dyn std::fmt::Display| {
-            (
-                SPENDING_PREVIEW_UNWRITABLE,
-                format!(
-                    "the spending preview could not be written to stderr: {error}; nothing was \
-                     written"
-                ),
-            )
-        };
         let mut value = Map::new();
         value.insert("phase".to_owned(), Value::from("before_write"));
         value.insert(
@@ -154,10 +169,7 @@ impl<'a> SpendingPreview<'a> {
                 format!("{}\n", render::escape_json_format_characters(&json))
             }
         };
-        self.out
-            .write_all(text.as_bytes())
-            .and_then(|()| self.out.flush())
-            .map_err(|e| unwritable(&e))?;
+        write_preview_text(self.out, &text)?;
         self.shown = Some(value.clone());
         Ok(value)
     }

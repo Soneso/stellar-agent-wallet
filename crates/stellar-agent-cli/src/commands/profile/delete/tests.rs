@@ -493,6 +493,7 @@ async fn protection_flags_and_preview_follow_stored_identity_without_readiness()
         assert!(display.contains("Cannot locate: anonymous temporary files"));
         assert!(display.contains("Stop every MCP server"));
         assert!(!display.contains("signer seed") && !display.contains("does not hold"));
+        assert!(!display.contains("replaced earlier"), "{display}");
         let data = envelope.data.unwrap();
         assert_eq!(data.removed.contains(&signer), seeded);
         assert!(data.not_found.is_empty());
@@ -1004,6 +1005,7 @@ async fn sharing_retains_provider_cross_fields_defaults_installation_audit_and_c
     assert!(envelope.ok, "{}", serde_json::to_string(&envelope).unwrap());
     assert!(preview.contains(&format!("Keep: {signer} (used by a_b)")));
     assert!(!preview.contains("signer seed") && !preview.contains("does not hold"));
+    assert!(preview.contains(REPLACED_KEY_LINE), "{preview}");
     for key in [
         &fixture.profile.mcp_signer_default,
         &provider,
@@ -3066,6 +3068,10 @@ async fn absent_headless_directory_has_no_entries_to_delete() {
     assert!(!storage.exists());
 }
 
+/// The line about a key that the deletion does not find.
+const REPLACED_KEY_LINE: &str = "\nA payment key that you replaced earlier with enroll-signer stays \
+     in the keyring under its own address. This command does not find it.\n";
+
 #[tokio::test]
 #[serial_test::serial]
 async fn signer_in_another_store_is_not_found_and_stays() {
@@ -3101,6 +3107,7 @@ async fn signer_in_another_store_is_not_found_and_stays() {
     );
     assert!(preview.contains(&file.display().to_string()), "{preview}");
     assert!(!preview.contains("signer seed"), "{preview}");
+    assert!(preview.contains(REPLACED_KEY_LINE), "{preview}");
 
     #[cfg(unix)]
     for link in [file.as_path(), file.parent().unwrap()] {
@@ -3135,6 +3142,7 @@ async fn signer_in_another_store_is_not_found_and_stays() {
         );
         assert_eq!(preview.contains("signer seed"), held, "{preview}");
         assert_eq!(preview.contains("does not hold"), !held, "{preview}");
+        assert!(preview.contains(REPLACED_KEY_LINE), "{preview}");
         assert_eq!(
             preview.contains("cancel and unset STELLAR_AGENT_KEYRING_BACKEND"),
             !held,

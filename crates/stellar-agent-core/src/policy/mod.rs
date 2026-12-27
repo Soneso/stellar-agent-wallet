@@ -11,7 +11,10 @@
 //! [`McpToolRegistration`], not from the protocol-level tool type of the MCP
 //! library.
 
-use crate::{approval::ApprovalError, profile::schema::Profile};
+use crate::{
+    approval::ApprovalError,
+    profile::{name::ENROLL_OWNER_KEY_HELP_COMMAND, schema::Profile},
+};
 
 /// Startup advisories for verified policy tool coverage.
 pub mod advisory;
@@ -910,23 +913,50 @@ pub enum PolicyError {
         expected: &'static str,
     },
     /// The policy predates the installation's pin.
-    #[error("policy.sequence_rollback")]
+    #[error(
+        "policy.sequence_rollback: this rules file is older than the last one that this wallet \
+         accepted, or it is a version 1 file without a sequence number. Put the newest signed file \
+         back. If it is lost, check every limit and recipient in this file, then sign it as \
+         version 2"
+    )]
     SequenceRollback,
     /// Equal sequences name different bodies or owners.
-    #[error("policy.sequence_fork")]
+    #[error(
+        "policy.sequence_fork: this rules file has the same sequence number as the last one that \
+         this wallet accepted, but other content or another owner. Put the accepted file back, or \
+         check this one and sign it again"
+    )]
     SequenceFork,
     /// An enabled installation has no policy pin, or a compare-only load
     /// finds a pin entry in the keyring without its policy-state lock file.
     /// That pin exists: a [`v1::verified::PinMode::Advance`] load in an
     /// existing window-state directory recreates the lock file and compares
     /// the pin.
-    #[error("policy.pin_absent")]
+    ///
+    /// The remedy depends on which record is missing, so the text names the
+    /// command that finds out. It refuses a profile without protections, so the
+    /// text names it for a protected one only. That command itself, and a caller
+    /// that knows the state, give their own text.
+    #[error(
+        "policy.pin_absent: the wallet has no usable record of the rules file that it accepted \
+         last, although this profile has used signed rules before. The record or its lock file was \
+         lost. For a protected profile, \"stellar-agent profile enable-protections --profile \
+         NAME --check\" says which one and what to do"
+    )]
     PinAbsent,
     /// A new owner has no statement from the pinned owner.
-    #[error("policy.owner_rotation_required")]
+    #[error(
+        "policy.owner_rotation_required: another owner key signed this rules file, and it holds no \
+         confirmation by the previous owner. \"{ENROLL_OWNER_KEY_HELP_COMMAND}\" describes how to \
+         change the owner"
+    )]
     OwnerRotationRequired,
     /// The rotation statement does not authorize this owner and body.
-    #[error("policy.owner_rotation_invalid")]
+    #[error(
+        "policy.owner_rotation_invalid: the confirmation by the previous owner does not verify for \
+         this rules file and this owner key. \"{ENROLL_OWNER_KEY_HELP_COMMAND}\" describes how to \
+         change the owner"
+    )]
     OwnerRotationInvalid,
     /// The window-state lock remained held through the retry window.
     #[error("policy.state_lock_busy")]
@@ -1819,6 +1849,48 @@ mod tests {
              with `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
              --secret-env OWNER_SEED`"
         );
+    }
+
+    /// The five errors that compare a rules file with the accepted one say what
+    /// happened after their code, and what to do where that is known.
+    #[test]
+    fn accepted_file_errors_say_what_happened_and_what_to_do() {
+        for (error, text) in [
+            (
+                PolicyError::SequenceRollback,
+                "policy.sequence_rollback: this rules file is older than the last one that this \
+                 wallet accepted, or it is a version 1 file without a sequence number. Put the \
+                 newest signed file back. If it is lost, check every limit and recipient in this \
+                 file, then sign it as version 2",
+            ),
+            (
+                PolicyError::SequenceFork,
+                "policy.sequence_fork: this rules file has the same sequence number as the last \
+                 one that this wallet accepted, but other content or another owner. Put the \
+                 accepted file back, or check this one and sign it again",
+            ),
+            (
+                PolicyError::PinAbsent,
+                "policy.pin_absent: the wallet has no usable record of the rules file that it \
+                 accepted last, although this profile has used signed rules before. The record or \
+                 its lock file was lost. For a protected profile, \"stellar-agent profile \
+                 enable-protections --profile NAME --check\" says which one and what to do",
+            ),
+            (
+                PolicyError::OwnerRotationRequired,
+                "policy.owner_rotation_required: another owner key signed this rules file, and it \
+                 holds no confirmation by the previous owner. \"stellar-agent profile \
+                 enroll-owner-key --help\" describes how to change the owner",
+            ),
+            (
+                PolicyError::OwnerRotationInvalid,
+                "policy.owner_rotation_invalid: the confirmation by the previous owner does not \
+                 verify for this rules file and this owner key. \"stellar-agent profile \
+                 enroll-owner-key --help\" describes how to change the owner",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     fn representative_policy_errors(detail: &str, profile: &str) -> Vec<PolicyError> {

@@ -131,7 +131,7 @@ stellar-agent profile resume main
 ```
 
 The old key stays in the keyring of your system, so send no more money to the old
-address.
+address. Delete its entry in the keyring app when you no longer need the key.
 
 **Owner key.** You need the old and the new one:
 
@@ -182,7 +182,8 @@ If the wallet says that a profile has an old format, run
 
 ## You want to remove the wallet
 
-This deletes the payment key, so check your backup or move the money first.
+This deletes the payment key, so check your backup or move the money first. A
+payment key that you replaced earlier stays in the keyring of your system.
 
 1. Remove the wallet from the settings of the agent program. Close this program, and
    stop `approve serve` with Ctrl-C, or the next step can refuse with
