@@ -992,24 +992,19 @@ pub enum PolicyError {
         detail: String,
     },
 
-    /// The owner signature on the policy file is invalid.
+    /// The owner signature on the policy file does not verify.
     ///
-    /// The message names the rules that carry `reason`, `ttl_secs`, or
-    /// `allow_opaque_signing`, because the signature covers these keys.
+    /// Verification cannot tell a changed file from a signature by another key,
+    /// so the message names both causes.
     #[error(
-        "owner signature invalid for profile {profile}{}",
-        signed_optional_keys_remedy(.profile, .rules_with_signed_optional_keys)
+        "the policy file of profile {profile} does not match its owner signature: it changed \
+         after it was signed, or the signature is not from the enrolled owner key; the owner \
+         reads the file, corrects what does not belong there, and signs it again with `{}`",
+        crate::profile::name::sign_policy_command(.profile)
     )]
     OwnerSignatureInvalid {
         /// The profile name whose owner key was used for verification.
         profile: String,
-        /// Zero-based indexes, ascending, of the rules that carry `reason`,
-        /// `ttl_secs` or `allow_opaque_signing`.
-        ///
-        /// Empty when no rule carries one of them, when the `sig` value is not
-        /// 64 bytes of hex (the digest is then never checked), and when
-        /// [`crate::policy::v1::signature::verify`] is called directly.
-        rules_with_signed_optional_keys: Vec<usize>,
     },
 
     /// The keyring does not contain an owner key for the given profile.
@@ -1051,30 +1046,6 @@ pub enum PolicyError {
         /// Diagnostic without secrets.
         detail: String,
     },
-}
-
-/// Renders the remedy that [`PolicyError::OwnerSignatureInvalid`] appends
-/// when `rules` is not empty, and nothing when it is.
-///
-/// Presence of the keys does not tell a stale signature from a tampered body,
-/// so the remedy asks for review before re-signing and never names a cause.
-fn signed_optional_keys_remedy(profile: &str, rules: &[usize]) -> String {
-    let Some((last, rest)) = rules.split_last() else {
-        return String::new();
-    };
-    let subject = match rest {
-        [] => format!("rule {last} carries"),
-        [first] => format!("rules {first} and {last} carry"),
-        _ => {
-            let leading: Vec<String> = rest.iter().map(ToString::to_string).collect();
-            format!("rules {}, and {last} carry", leading.join(", "))
-        }
-    };
-    format!(
-        "; {subject} `reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-         signature covers; the owner reviews the policy and signs it again with `{}`",
-        crate::profile::name::sign_policy_command(profile)
-    )
 }
 
 impl From<pin::PinError> for PolicyError {
@@ -1834,38 +1805,19 @@ mod tests {
         assert_send_sync::<NoopPolicyEngine>();
     }
 
-    /// The remedy names one rule in the singular, two with "and", and three or
-    /// more as a serial list; no rules leaves the plain message.
+    /// The message names both causes, and its command quotes the profile name.
     #[test]
-    fn owner_signature_invalid_message_lists_the_rule_indexes() {
-        let message = |rules: Vec<usize>| {
-            PolicyError::OwnerSignatureInvalid {
-                profile: stellar_agent_test_support::command_text::NAME_TO_QUOTE.to_owned(),
-                rules_with_signed_optional_keys: rules,
-            }
-            .to_string()
+    fn owner_signature_invalid_message_names_both_causes_and_the_signing_command() {
+        let error = PolicyError::OwnerSignatureInvalid {
+            profile: stellar_agent_test_support::command_text::NAME_TO_QUOTE.to_owned(),
         };
-        let remedy = "`reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-                      signature covers; the owner reviews the policy and signs it again with \
-                      `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
-                      --secret-env OWNER_SEED`";
         assert_eq!(
-            message(vec![]),
-            "owner signature invalid for profile it's mine"
-        );
-        assert_eq!(
-            message(vec![3]),
-            format!("owner signature invalid for profile it's mine; rule 3 carries {remedy}")
-        );
-        assert_eq!(
-            message(vec![0, 2]),
-            format!("owner signature invalid for profile it's mine; rules 0 and 2 carry {remedy}")
-        );
-        assert_eq!(
-            message(vec![1, 4, 7]),
-            format!(
-                "owner signature invalid for profile it's mine; rules 1, 4, and 7 carry {remedy}"
-            )
+            error.to_string(),
+            "the policy file of profile it's mine does not match its owner signature: it \
+             changed after it was signed, or the signature is not from the enrolled owner key; \
+             the owner reads the file, corrects what does not belong there, and signs it again \
+             with `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
+             --secret-env OWNER_SEED`"
         );
     }
 
@@ -1937,7 +1889,6 @@ mod tests {
             },
             PolicyError::OwnerSignatureInvalid {
                 profile: profile.to_owned(),
-                rules_with_signed_optional_keys: Vec::new(),
             },
             PolicyError::MissingOwnerKey {
                 profile: profile.to_owned(),

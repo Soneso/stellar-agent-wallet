@@ -159,6 +159,9 @@ hmac_verified: true
 entry_tags_verified: true
 ```
 
+In a log that was started anew, `entry_tags_verified` stays `false` until the wallet
+writes the next entry.
+
 Also read the `warnings`. Somebody who can change the log and the keyring together
 can still hide something. If the command reports an error, see
 [The log does not verify](when-something-goes-wrong.md#the-log-does-not-verify).

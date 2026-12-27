@@ -287,7 +287,6 @@ mod tests {
             },
             PolicyError::OwnerSignatureInvalid {
                 profile: "alpha".to_owned(),
-                rules_with_signed_optional_keys: Vec::new(),
             },
             PolicyError::PolicyFileLoadFailed {
                 detail: "not found".to_owned(),

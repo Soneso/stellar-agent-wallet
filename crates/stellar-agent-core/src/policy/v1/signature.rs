@@ -24,8 +24,7 @@ pub fn digest(canonical_bytes: &[u8]) -> [u8; 32] {
 
 /// Verifies the owner's ed25519 signature over `digest`.
 ///
-/// `profile` only names the profile in the error. The error lists no rules; the
-/// loader adds them.
+/// `profile` only names the profile in the error.
 ///
 /// # Errors
 ///
@@ -40,7 +39,6 @@ pub fn verify(
     let key =
         VerifyingKey::from_bytes(owner_pubkey).map_err(|_| PolicyError::OwnerSignatureInvalid {
             profile: profile.to_owned(),
-            rules_with_signed_optional_keys: Vec::new(),
         })?;
 
     let sig = Signature::from_bytes(signature);
@@ -50,7 +48,6 @@ pub fn verify(
     key.verify_strict(digest, &sig)
         .map_err(|_| PolicyError::OwnerSignatureInvalid {
             profile: profile.to_owned(),
-            rules_with_signed_optional_keys: Vec::new(),
         })
 }
 

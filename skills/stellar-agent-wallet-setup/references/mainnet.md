@@ -97,9 +97,7 @@ unset OWNER_KEY
 ```
 
 Both answer with `ok: true`. The code `profile.bind_signer_owner_is_signer` means that
-the owner used the payment key here. In PowerShell 7, the first line is
-`$env:OWNER_KEY = Read-Host -MaskInput 'OWNER_KEY'`, and the last is
-`Remove-Item Env:OWNER_KEY`.
+the owner used the payment key here.
 
 ## 5. Allow recipients (owner)
 

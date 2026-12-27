@@ -16,6 +16,8 @@ The owner decides, and you carry out. Leave the rules and the approvals alone:
 - Never ask for, read, or pass on a secret key. If one appears in the chat, tell
   the owner that it is no longer secret. The one exception is a practice profile on
   testnet that you set up with `stellar-agent-wallet-setup`: its keys are test keys.
+- Never search the keyring of the system, for example with `secret-tool search`: the
+  output can show the keys.
 - Never lift a stop with `stellar-agent profile resume`, and never change a profile
   or a rule. If the owner wants a change, use the skill `stellar-agent-wallet-setup`.
 
@@ -64,7 +66,9 @@ This holds for `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and
    `expires_at_unix_ms` unchanged, and after an approval its `approval_nonce`.
 4. **Check.** Call `stellar_transaction_status` with the `tx_hash` from the commit.
    Say that the payment is done only when `chain_status` is `SUCCESS`, and give the
-   owner the hash.
+   owner the hash. On a protected profile, `UNKNOWN` is normal for up to about two
+   minutes: the wallet settles a payment only when its time limit has passed. Ask again
+   after the `earliest_retry_ms` of the payment in `recovery`.
 
 If the nonce expires before the commit, prepare again with the same fields and the
 same `business_id`. An approval still counts while `envelope_xdr` stays the same. If
@@ -148,8 +152,8 @@ profile, the `business_id` alone works too.
 - `SUCCESS`: paid.
 - `FAILED`: it cost only the fee. Ask the owner before you start again.
 - `NOT_FOUND` or `UNKNOWN`: open, unless `recovery` says `NeverApplicable`. Follow
-  `next_action` and ask again later. If it stays open, give the owner the hash and the
-  `business_id`.
+  `next_action`, and ask again after `earliest_retry_ms`, or later when it is missing. If
+  it stays open, give the owner the hash and the `business_id`.
 - `operation.unknown`: the wallet has no record under this name. That does not prove
   that nothing was paid.
 
@@ -187,7 +191,9 @@ explorer before anything else is paid.
   [deposits-and-withdrawals.md](references/deposits-and-withdrawals.md)
 - The owner wants to swap tokens or use a vault:
   [trading.md](references/trading.md)
-- You have a terminal, but no `stellar_*` tools:
+- The `stellar_*` tools are gone, the wallet does not start, or it cannot reach its keys:
+  the skill `stellar-agent-wallet-setup`, which finds the cause and repairs it
+- You have a terminal and never had these tools:
   [command-line.md](references/command-line.md)
 
 Send the owner to
