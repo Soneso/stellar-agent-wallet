@@ -93,7 +93,7 @@ const POLICY_APPROVAL_REQUIRED_CODE: &str = "policy.approval_required";
 /// Using `assert_eq!` against this constant (rather than `assert!(contains(...))`)
 /// pins the exact wire body and catches any drift in the message text.
 const POLICY_APPROVAL_REQUIRED_MSG: &str = "This action needs a recorded, valid and unexpired approval; \
-     the owner runs `stellar-agent approve --id <nonce> --profile acct`, then repeat the call with approval_nonce";
+     the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile acct`, then repeat the call with approval_nonce";
 
 fn capture_subscriber(writer: CaptureWriter) -> impl tracing::Subscriber + Send + Sync {
     tracing_subscriber::fmt()

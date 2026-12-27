@@ -47,7 +47,7 @@ No preset lets the agent create accounts.
 
 ## Read the preview
 
-These lines matter, here for `api-day` with an unlisted budget:
+`profile init --output table` shows these lines, here for `api-day` with an unlisted budget:
 
 ```text
 limits[USDC:...].approval_above: none
@@ -63,6 +63,8 @@ Recommended balance R: 2 XLM
 In this order: when the wallet asks you, the limit per payment, per day, and in
 total, the two limits for unlisted addresses, and the loss you accept. The last
 line is the XLM that the account needs for fees and its minimum balance.
+
+When rules differ between tools, the table lists each tool. `--output json` shows everything.
 
 ## Allow a recipient
 

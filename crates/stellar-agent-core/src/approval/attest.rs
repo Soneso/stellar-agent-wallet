@@ -178,7 +178,7 @@ pub fn load_and_validate_entry(
         // This path tells the operator that the entry is missing. The MCP commit
         // path answers `policy.approval_required` for missing and expired alike.
         WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "no pending approval with that nonce".to_owned(),
+            detail: "no pending approval with that approval ID".to_owned(),
         })
     })?;
 

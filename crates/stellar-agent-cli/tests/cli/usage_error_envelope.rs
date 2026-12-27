@@ -89,19 +89,26 @@ fn balances_without_account_is_a_usage_error() {
 
 #[test]
 fn help_and_version_print_their_text_and_exit_zero() {
-    for (flag, expected) in [
-        ("--help", "Usage: stellar-agent"),
-        ("--version", "stellar-agent "),
+    for (args, expected) in [
+        (&["--help"][..], "Usage: stellar-agent"),
+        (&["--version"], "stellar-agent "),
+        (&["approve", "--help"], "--id <APPROVAL_ID>"),
+        (&["approve", "revoke", "--help"], "--id <APPROVAL_ID>"),
+        (&["approve", "status", "--help"], "<APPROVAL_ID>"),
+        (
+            &["mpp", "charge", "authorize", "--help"],
+            "--approval-id <APPROVAL_ID>",
+        ),
     ] {
-        let output = run(&[flag]);
+        let output = run(args);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.code(), Some(0), "{flag}: {stdout}");
-        assert!(stdout.contains(expected), "{flag}: {stdout}");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}");
+        assert!(stdout.contains(expected), "{args:?}: {stdout}");
         assert!(
             serde_json::from_str::<Value>(stdout.trim()).is_err(),
-            "{flag} prints text, not an envelope: {stdout}"
+            "{args:?} prints text, not an envelope: {stdout}"
         );
-        assert!(output.stderr.is_empty(), "{flag}");
+        assert!(output.stderr.is_empty(), "{args:?}");
     }
 }
 

@@ -42,6 +42,7 @@ pub mod error;
 pub(crate) mod extract;
 pub(crate) mod hash;
 pub(crate) mod lock;
+pub mod pack;
 pub(crate) mod pin;
 /// Publisher signatures and their trust set.
 pub mod signature;
@@ -57,9 +58,9 @@ pub use lock::{
 };
 pub use pin::{PinKey, ToolsetPinRecord, read_pin};
 #[cfg(any(test, feature = "test-helpers"))]
-pub use pin::{write_pin_for_test, write_toolset_for_test};
+pub use pin::{manifest_for_test, write_pin_for_test, write_toolset_for_test};
 pub use signature::{DOMAIN_TAG, load_trust_set};
-pub use stellar_agent_toolsets::CapabilitySet;
+pub use stellar_agent_toolsets::{CapabilitySet, ToolsetFormatError};
 
 /// What the attestation gate of a successful install did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,9 @@ pub const MAX_ATTESTATION_BYTES: usize = 16 * 1024;
 
 /// Maximum length of a version string in bytes.
 const MAX_VERSION_LEN: usize = 64;
+
+/// A complete SemVer within the length limit for both version diagnostics.
+const VERSION_EXAMPLE: &str = "1.2.3";
 
 /// Maximum length of a package name in bytes.
 ///
@@ -367,9 +371,7 @@ pub fn install_toolset(
 
     // The gate runs after the name is confirmed and before anything moves into
     // place.
-    let is_key_touching = toolset.capabilities.iter().any(|c| c.is_key_touching());
-
-    let gate_outcome = if is_key_touching {
+    let gate_outcome = if requires_attestation(&toolset.capabilities) {
         if options.override_attestation {
             let shasum_redacted = stellar_agent_core::hex::redact_hex_first8_last8(signed_shasum);
             warn!(
@@ -698,17 +700,21 @@ pub fn validate_package_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn requires_attestation(capabilities: &CapabilitySet) -> bool {
+    capabilities.iter().any(|c| c.is_key_touching())
+}
+
 fn parse_version_str(version: &str) -> Result<Version, ToolsetInstallError> {
     if version.is_empty() || version.len() > MAX_VERSION_LEN {
         return Err(ToolsetInstallError::InvalidVersion {
             detail: format!(
-                "version must be 1..={MAX_VERSION_LEN} characters, got {}",
+                "version must be 1..={MAX_VERSION_LEN} characters, got {}. Use a version such as {VERSION_EXAMPLE}",
                 version.len()
             ),
         });
     }
     Version::parse(version).map_err(|_| ToolsetInstallError::InvalidVersion {
-        detail: "version must be SemVer, such as 1.2.3".to_owned(),
+        detail: format!("version must be SemVer, such as {VERSION_EXAMPLE}"),
     })
 }
 
@@ -785,9 +791,6 @@ mod tests {
     use std::path::PathBuf;
 
     use ed25519_dalek::{Signer, SigningKey};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use sha2::{Digest, Sha256};
     use stellar_strkey::ed25519::PublicKey as StrPublicKey;
     use tempfile::TempDir;
 
@@ -992,31 +995,11 @@ mod tests {
 
     // ── Shared test-fixture helpers ───────────────────────────────────────────
 
-    /// Builds a minimal `.tar.gz` with `<name>/TOOLSET.md` containing `content`.
+    use crate::pack::{CheckedPackage, SignedPackage};
+
+    /// Bypass the name check only for mismatched manifest tests.
     fn make_toolset_tar_gz(name: &str, content: &str) -> Vec<u8> {
-        let mut ar = tar::Builder::new(Vec::new());
-
-        let mut dir_header = tar::Header::new_gnu();
-        dir_header.set_entry_type(tar::EntryType::Directory);
-        dir_header.set_path(format!("{name}/")).unwrap();
-        dir_header.set_size(0);
-        dir_header.set_mode(0o755);
-        dir_header.set_cksum();
-        ar.append(&dir_header, &[][..]).unwrap();
-
-        let bytes = content.as_bytes();
-        let mut fh = tar::Header::new_gnu();
-        fh.set_entry_type(tar::EntryType::Regular);
-        fh.set_path(format!("{name}/TOOLSET.md")).unwrap();
-        fh.set_size(bytes.len() as u64);
-        fh.set_mode(0o644);
-        fh.set_cksum();
-        ar.append(&fh, bytes).unwrap();
-
-        let tar_bytes = ar.into_inner().unwrap();
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&tar_bytes).unwrap();
-        gz.finish().unwrap()
+        pack::archive_manifest(name, content.as_bytes()).unwrap()
     }
 
     /// Signs `data` with `publisher_sk` and returns `([u8;64] sig, lowercase shasum)`.
@@ -1026,9 +1009,7 @@ mod tests {
         data: &[u8],
         publisher_sk: &SigningKey,
     ) -> ([u8; 64], String) {
-        let mut h = Sha256::new();
-        h.update(data);
-        let shasum = hex::encode(h.finalize());
+        let shasum = sha256_hex_of(data);
         let preimage = signature::build_preimage(name, version, &shasum);
         let sig: [u8; 64] = publisher_sk.sign(&preimage).to_bytes();
         (sig, shasum)
@@ -1112,16 +1093,8 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let toolset_content = toolset_md_no_caps("my-toolset");
-        let package_bytes = make_toolset_tar_gz("my-toolset", &toolset_content);
-        use rand_core::OsRng;
-        let sk = SigningKey::from_bytes(&{
-            let mut bytes = [0u8; 32];
-            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-            bytes
-        });
-        let pk = sk.verifying_key().to_bytes();
-        let (sig, shasum) = sign_package("my-toolset", "1.0.0", &package_bytes, &sk);
+        let (package_bytes, sig, pk, shasum) =
+            build_signed_package("my-toolset", "1.0.0", &toolset_md_no_caps("my-toolset"));
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());
 
@@ -1168,16 +1141,8 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let toolset_content = toolset_md_no_caps("my-toolset");
-        let package_bytes = make_toolset_tar_gz("my-toolset", &toolset_content);
-        use rand_core::OsRng;
-        let sk = SigningKey::from_bytes(&{
-            let mut bytes = [0u8; 32];
-            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-            bytes
-        });
-        let pk = sk.verifying_key().to_bytes();
-        let (sig, shasum) = sign_package("my-toolset", "1.0.0", &package_bytes, &sk);
+        let (package_bytes, sig, pk, shasum) =
+            build_signed_package("my-toolset", "1.0.0", &toolset_md_no_caps("my-toolset"));
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());
 
@@ -1234,17 +1199,23 @@ mod tests {
         name: &str,
         version: &str,
         content: &str,
-    ) -> (Vec<u8>, [u8; 64], [u8; 32], String, SigningKey) {
+    ) -> (Vec<u8>, [u8; 64], [u8; 32], String) {
         use rand_core::OsRng;
         let sk = SigningKey::from_bytes(&{
             let mut bytes = [0u8; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
             bytes
         });
-        let pk = sk.verifying_key().to_bytes();
-        let package_bytes = make_toolset_tar_gz(name, content);
-        let (sig, shasum) = sign_package(name, version, &package_bytes, &sk);
-        (package_bytes, sig, pk, shasum, sk)
+        let signed = CheckedPackage::new(name, version, content.as_bytes())
+            .unwrap()
+            .sign(&sk)
+            .unwrap();
+        (
+            signed.archive,
+            signed.signature,
+            signed.publisher,
+            signed.shasum,
+        )
     }
 
     #[test]
@@ -1256,7 +1227,7 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
 
         let content = toolset_md_with_sign_payment("my-toolset");
-        let (package_bytes, sig, pk, shasum, _sk) =
+        let (package_bytes, sig, pk, shasum) =
             build_signed_package("my-toolset", "1.0.0", &content);
         let trust_path = write_publisher_trust(dir.path(), pk);
         // Auditor trust file: any non-empty content (gate fires before reaching it).
@@ -1308,7 +1279,7 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
 
         let content = toolset_md_with_sign_payment("my-toolset");
-        let (package_bytes, sig, pk, shasum, _sk) =
+        let (package_bytes, sig, pk, shasum) =
             build_signed_package("my-toolset", "1.0.0", &content);
         let trust_path = write_publisher_trust(dir.path(), pk);
 
@@ -1386,8 +1357,15 @@ mod tests {
 
         // Build and sign the package with shared_sk (publisher = shared_pk).
         let content = toolset_md_with_sign_payment("my-toolset");
-        let pkg = make_toolset_tar_gz("my-toolset", &content);
-        let (sig, shasum) = sign_package("my-toolset", "1.0.0", &pkg, &shared_sk);
+        let SignedPackage {
+            archive: pkg,
+            signature: sig,
+            shasum,
+            ..
+        } = CheckedPackage::new("my-toolset", "1.0.0", content.as_bytes())
+            .unwrap()
+            .sign(&shared_sk)
+            .unwrap();
 
         // Both trust sets hold both keys: shared_pk and another publisher's.
         let other_sk = SigningKey::from_bytes(&[23; 32]);
@@ -1534,17 +1512,11 @@ mod tests {
         // The trust file contains the publisher key, so Step 3 passes.
         // The wrong shasum (all 'a's) does not match the real package hash → HashMismatch.
         let dir = TempDir::new().unwrap();
-        let pkg = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let (pkg, _, pk, _) =
+            build_signed_package("my-toolset", "1.0.0", &toolset_md_no_caps("my-toolset"));
         let pkg_path = dir.path().join("my-toolset-1.0.0.tar.gz");
         std::fs::write(&pkg_path, &pkg).unwrap();
 
-        use rand_core::OsRng;
-        let sk = SigningKey::from_bytes(&{
-            let mut bytes = [0u8; 32];
-            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-            bytes
-        });
-        let pk = sk.verifying_key().to_bytes();
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());
         let toolsets_root = dir.path().join("toolsets");
@@ -1628,29 +1600,40 @@ mod tests {
     /// Installs `package` 1.0.0 (no capabilities) into `toolsets_root` with
     /// trust files written under `dir`.
     fn install_plain(dir: &Path, toolsets_root: &Path, package: &str, options: &InstallOptions) {
-        let bytes = make_toolset_tar_gz(package, &toolset_md_no_caps(package));
-        install_archive(dir, toolsets_root, package, "1.0.0", &bytes, options).unwrap();
+        install_manifest(
+            dir,
+            toolsets_root,
+            package,
+            "1.0.0",
+            &toolset_md_no_caps(package),
+            options,
+        )
+        .unwrap();
     }
 
-    /// Signs `archive` as `package` `version` and installs it into
-    /// `toolsets_root` with trust files written under `dir`.
-    fn install_archive(
+    fn install_manifest(
         dir: &Path,
         toolsets_root: &Path,
         package: &str,
         version: &str,
-        archive: &[u8],
+        manifest: &str,
         options: &InstallOptions,
     ) -> Result<AttestationOutcome, ToolsetInstallError> {
-        let sk = SigningKey::from_bytes(&[29; 32]);
-        let pk = sk.verifying_key().to_bytes();
-        let (sig, shasum) = sign_package(package, version, archive, &sk);
+        let SignedPackage {
+            archive,
+            signature: sig,
+            publisher: pk,
+            shasum,
+        } = CheckedPackage::new(package, version, manifest.as_bytes())
+            .unwrap()
+            .sign(&SigningKey::from_bytes(&[29; 32]))
+            .unwrap();
         let trust_path = write_publisher_trust(dir, pk);
         let auditor_trust_path = write_empty_auditor_trust(dir);
         install_locked(
             package,
             version,
-            archive,
+            &archive,
             &shasum,
             &sig,
             &pk,
@@ -1716,7 +1699,8 @@ mod tests {
     #[test]
     fn a_change_of_the_staged_manifest_does_not_reach_the_parsed_bytes() {
         let root = TempDir::new().unwrap();
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let (archive, ..) =
+            build_signed_package("my-toolset", "1.0.0", &toolset_md_no_caps("my-toolset"));
         let (staging, toolset_md) =
             extract::extract_to_new_staging(&archive, "my-toolset", root.path()).unwrap();
         let staged = staging.path().join("my-toolset").join("TOOLSET.md");
@@ -1733,35 +1717,54 @@ mod tests {
     #[test]
     fn a_refused_forced_install_keeps_the_installed_version() {
         let installed = Installed::new();
-        let sound = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
-        let key_touching =
-            make_toolset_tar_gz("my-toolset", &toolset_md_with_sign_payment("my-toolset"));
-        let wrong_manifest =
-            make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("other-toolset"));
-        let install = |root: &Path, archive: &[u8]| {
-            install_archive(
+        let sound = toolset_md_no_caps("my-toolset");
+        let install = |root: &Path, manifest: &str| {
+            install_manifest(
                 installed.dir.path(),
                 root,
                 "my-toolset",
                 "2.0.0",
+                manifest,
+                &forced(),
+            )
+            .unwrap_err()
+        };
+        let install_invalid = |archive: &[u8]| {
+            let sk = SigningKey::from_bytes(&[29; 32]);
+            let pk = sk.verifying_key().to_bytes();
+            let (sig, shasum) = sign_package("my-toolset", "2.0.0", archive, &sk);
+            install_locked(
+                "my-toolset",
+                "2.0.0",
                 archive,
+                &shasum,
+                &sig,
+                &pk,
+                &installed.root,
+                &write_publisher_trust(installed.dir.path(), pk),
+                None,
+                &write_empty_auditor_trust(installed.dir.path()),
                 &forced(),
             )
             .unwrap_err()
         };
 
-        let err = install(&installed.root, &key_touching);
+        let err = install(&installed.root, &toolset_md_with_sign_payment("my-toolset"));
         assert!(
             matches!(err, ToolsetInstallError::AttestationRequired { .. }),
             "{err:?}"
         );
         installed.assert_unchanged("missing attestation");
 
-        let err = install(&installed.root, &sound[..sound.len() / 2]);
+        let (archive, ..) = build_signed_package("my-toolset", "2.0.0", &sound);
+        let err = install_invalid(&archive[..archive.len() / 2]);
         assert!(matches!(err, ToolsetInstallError::Io { .. }), "{err:?}");
         installed.assert_unchanged("damaged archive");
 
-        let err = install(&installed.root, &wrong_manifest);
+        let err = install_invalid(&make_toolset_tar_gz(
+            "my-toolset",
+            &toolset_md_no_caps("other-toolset"),
+        ));
         assert!(
             matches!(err, ToolsetInstallError::ToolsetFormat(_)),
             "{err:?}"
@@ -1821,14 +1824,14 @@ mod tests {
             SyncStep, arm_sync_failure, record_syncs, take_syncs,
         };
         let installed = Installed::new();
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let manifest = toolset_md_no_caps("my-toolset");
         let install = |version: &str| {
-            install_archive(
+            install_manifest(
                 installed.dir.path(),
                 &installed.root,
                 "my-toolset",
                 version,
-                &archive,
+                &manifest,
                 &forced(),
             )
         };
@@ -1855,14 +1858,14 @@ mod tests {
     fn a_version_that_differs_only_in_build_metadata_is_no_downgrade() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("toolsets");
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let manifest = toolset_md_no_caps("my-toolset");
         for version in ["1.0.0+b", "1.0.0+a"] {
-            install_archive(
+            install_manifest(
                 dir.path(),
                 &root,
                 "my-toolset",
                 version,
-                &archive,
+                &manifest,
                 &forced(),
             )
             .unwrap();
@@ -1883,9 +1886,9 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("notes.txt"), "mine").unwrap();
         let before = snapshot(&foreign);
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let manifest = toolset_md_no_caps("my-toolset");
         let install = |options: &InstallOptions| {
-            install_archive(dir.path(), &root, "my-toolset", "1.0.0", &archive, options)
+            install_manifest(dir.path(), &root, "my-toolset", "1.0.0", &manifest, options)
         };
 
         let err = install(&InstallOptions::default()).unwrap_err();
@@ -1913,12 +1916,18 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("toolsets");
         std::fs::create_dir_all(&root).unwrap();
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let manifest = toolset_md_no_caps("my-toolset");
         let assert_refused = |case: &str| {
             for options in [InstallOptions::default(), forced()] {
-                let err =
-                    install_archive(dir.path(), &root, "my-toolset", "1.0.0", &archive, &options)
-                        .unwrap_err();
+                let err = install_manifest(
+                    dir.path(),
+                    &root,
+                    "my-toolset",
+                    "1.0.0",
+                    &manifest,
+                    &options,
+                )
+                .unwrap_err();
                 assert!(
                     matches!(err, ToolsetInstallError::ToolsetPathOccupied { .. }),
                     "{case}: {err:?}"
@@ -1963,13 +1972,12 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("toolsets");
-        let archive = make_toolset_tar_gz("my-toolset", &manifest);
-        install_archive(
+        install_manifest(
             dir.path(),
             &root,
             "my-toolset",
             "1.0.0",
-            &archive,
+            &manifest,
             &InstallOptions::default(),
         )
         .unwrap();
@@ -2036,7 +2044,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toolsets_root = dir.path().join("toolsets");
         let content = toolset_md_with_sign_payment("my-toolset");
-        let (bytes, sig, pk, shasum, _sk) = build_signed_package("my-toolset", "1.0.0", &content);
+        let (bytes, sig, pk, shasum) = build_signed_package("my-toolset", "1.0.0", &content);
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());
         install_locked(
@@ -2081,7 +2089,7 @@ mod tests {
         // A record of the earlier format, with no version and no tag, and a
         // file that is no record.
         const EARLIER_FORMAT: &str = r#"{"package":"my-toolset","version":"9.0.0","shasum":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher":"GABC","installed_at":"2026-06-01T00:00:00Z","capabilities":["sign-payment"],"allowed_tools":[]}"#;
-        let archive = make_toolset_tar_gz("my-toolset", &toolset_md_no_caps("my-toolset"));
+        let manifest = toolset_md_no_caps("my-toolset");
         for (record, own_error) in [
             (
                 EARLIER_FORMAT,
@@ -2101,12 +2109,12 @@ mod tests {
             let before_root = snapshot(&toolsets_root);
             let before_pkg = snapshot(&pkg_dir);
             let install = |options: &InstallOptions| {
-                install_archive(
+                install_manifest(
                     dir.path(),
                     &toolsets_root,
                     "my-toolset",
                     "1.0.0",
-                    &archive,
+                    &manifest,
                     options,
                 )
             };
@@ -2257,7 +2265,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toolsets_root = dir.path().join("toolsets");
         let other_lock = lock_toolsets(&dir.path().join("other")).unwrap();
-        let (bytes, sig, pk, shasum, _sk) =
+        let (bytes, sig, pk, shasum) =
             build_signed_package("my-toolset", "1.0.0", &toolset_md_no_caps("my-toolset"));
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());
@@ -2454,10 +2462,11 @@ mod tests {
     fn every_install_mints_a_fresh_install_id() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("toolsets");
-        let package = make_toolset_tar_gz("fresh-toolset", &toolset_md_no_caps("fresh-toolset"));
-        let sk = SigningKey::from_bytes(&[17; 32]);
-        let pk = sk.verifying_key().to_bytes();
-        let (signature, shasum) = sign_package("fresh-toolset", "1.0.0", &package, &sk);
+        let (package, signature, pk, shasum) = build_signed_package(
+            "fresh-toolset",
+            "1.0.0",
+            &toolset_md_no_caps("fresh-toolset"),
+        );
         let trust = write_publisher_trust(dir.path(), pk);
         let auditor_trust = write_empty_auditor_trust(dir.path());
         let mut identities = Vec::new();

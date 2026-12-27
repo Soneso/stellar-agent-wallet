@@ -370,3 +370,26 @@ async fn friendbot_escapes_the_url_and_reports_an_unwritten_result() {
     assert_output_failure(&mut fund());
     server.verify().await;
 }
+
+#[test]
+fn generate_key_refuses_a_pipe_before_printing_a_key() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+    let output = command(home.path(), &["accounts", "generate-key"])
+        .output()
+        .expect("CLI");
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON refusal");
+    assert_eq!(
+        envelope["error"]["code"],
+        "accounts.generate_key.terminal_required"
+    );
+    assert!(envelope.get("data").is_none());
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(
+            !String::from_utf8_lossy(bytes)
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.starts_with('S')
+                    && stellar_strkey::ed25519::PrivateKey::from_string(word).is_ok())
+        );
+    }
+}

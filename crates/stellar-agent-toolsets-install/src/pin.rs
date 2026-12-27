@@ -312,6 +312,16 @@ pub fn write_pin_for_test(
     write_pin_atomic(record, toolsets_root, key)
 }
 
+/// Builds the manifest shared by installation and lease fixtures.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn manifest_for_test(package: &str, capabilities: &[&str]) -> String {
+    format!(
+        "---\nname: {package}\ndescription: test toolset.\nmetadata:\n  \
+         stellar-agent-capabilities: {}\n---\n\nBody.\n",
+        capabilities.join(" ")
+    )
+}
+
 /// Writes an installed toolset as an install leaves it: a `TOOLSET.md` for
 /// `package` declaring `capabilities`, and a version `1.0.0` record of
 /// `package` declaring the same capabilities and `allowed_tools`, carrying the
@@ -335,11 +345,7 @@ pub fn write_toolset_for_test(
     install_id: &str,
     key: &PinKey,
 ) -> Result<ToolsetPinRecord, ToolsetInstallError> {
-    let manifest = format!(
-        "---\nname: {package}\ndescription: test toolset.\nmetadata:\n  \
-         stellar-agent-capabilities: {}\n---\n\nBody.\n",
-        capabilities.join(" ")
-    );
+    let manifest = manifest_for_test(package, capabilities);
     let toolset_dir = toolsets_root.join(package);
     std::fs::create_dir_all(&toolset_dir).map_err(ToolsetInstallError::from_io)?;
     std::fs::write(toolset_dir.join("TOOLSET.md"), &manifest)

@@ -505,7 +505,7 @@ observe_private_directories
 observe_profile_integrity
 observe_acl_refusal
 observe_ownership_eligibility
-observe_process_refusal
+observe_approval_list_beside_server
 observe_mcp_stdio
 observe_file_denial
 observe_keyring_denial

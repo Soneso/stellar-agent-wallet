@@ -58,7 +58,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -68,7 +68,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -130,7 +130,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -140,7 +140,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -195,7 +195,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -205,7 +205,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -274,7 +274,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -284,7 +284,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -318,7 +318,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -328,7 +328,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -362,7 +362,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -372,7 +372,7 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }

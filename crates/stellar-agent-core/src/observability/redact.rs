@@ -39,8 +39,9 @@ const TRUNCATION_MARKER: &str = "...";
 /// (general category Cf). Cf includes the bidirectional overrides, the
 /// zero-width characters, the byte-order mark, and the tag characters.
 ///
-/// Memo input refuses these characters, so an accepted memo needs no escape
-/// from this set.
+/// Memo input refuses this set. For display, [`escape_untrusted_text`] also
+/// escapes backslashes and other default-ignorable characters, including
+/// variation selectors.
 ///
 /// # Examples
 ///
@@ -112,8 +113,10 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
 
 /// Renders untrusted text for an approval surface, in full.
 ///
-/// Backslash and each [`is_untrusted_format_character`] become Rust escape
-/// sequences such as `\u{1b}`. Nothing is removed, so the reader sees that the
+/// In addition to the characters refused by [`is_untrusted_format_character`]
+/// for memo input, this escapes backslashes and every Unicode
+/// `Default_Ignorable_Code_Point`. Even variation selectors appear as Rust
+/// escapes such as `\u{fe0f}`. Nothing is removed, so the reader sees that the
 /// value carried such a character. The escaped backslash keeps a literal
 /// `\u{1b}` in the input distinguishable from an escaped control character.
 ///
@@ -134,7 +137,14 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
 pub fn escape_untrusted_text(text: &str) -> String {
     let mut rendered = String::with_capacity(text.len());
     for c in text.chars() {
-        if c == '\\' || is_untrusted_format_character(c) {
+        // Unicode 16 DerivedCoreProperties.txt, Default_Ignorable_Code_Point
+        // minus the format characters already covered by the memo check.
+        let display_only = matches!(c,
+            '\u{034F}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{2065}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{E0000}' | '\u{E0002}'..='\u{E001F}' | '\u{E0080}'..='\u{E0FFF}');
+        if c == '\\' || is_untrusted_format_character(c) || display_only {
             rendered.extend(c.escape_default());
         } else {
             rendered.push(c);
@@ -234,6 +244,39 @@ mod tests {
                 escape_untrusted_text(&format!("x{control}y")),
                 format!("x{escaped}y"),
                 "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_ignorables_outside_the_memo_check_are_visible_on_display() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2065}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0080}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(!is_untrusted_format_character(c), "{c:?}");
+            assert_eq!(
+                escape_untrusted_text(&format!("x{c}y")),
+                format!("x{}y", c.escape_unicode())
             );
         }
     }

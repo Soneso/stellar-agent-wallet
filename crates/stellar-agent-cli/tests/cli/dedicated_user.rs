@@ -144,23 +144,51 @@ fn stdin_command(
 }
 
 // A terminal for stdin and stderr preserves enrollment's real TTY check.
-// Stdout stays a separate pipe. The serve process receives Ctrl-C after startup.
+// Only the key display needs stdout on the terminal. The serve process receives Ctrl-C after startup.
 const TERMINAL_DRIVER: &str = r#"
 import errno, json, os, pty, selectors, signal, subprocess, sys, time
 master, slave = pty.openpty()
-child = subprocess.Popen(sys.argv[2:], stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+terminal_output = sys.argv[2] != 'pipe'
+disconnect = sys.argv[2] == 'disconnect'
+if disconnect:
+    # Stop the background writer on its first write. Closing earlier can make
+    # is_terminal() fail, testing only the refusal of redirected output.
+    import fcntl, termios
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    attrs = termios.tcgetattr(slave)
+    attrs[3] |= termios.TOSTOP
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+child = subprocess.Popen(sys.argv[3:], stdin=slave,
+                         stderr=subprocess.PIPE if disconnect else slave,
+                         stdout=slave if terminal_output else subprocess.PIPE,
+                         preexec_fn=os.setpgrp if disconnect else None)
 os.close(slave)
 selector = selectors.DefaultSelector()
-selector.register(master, selectors.EVENT_READ, 'stderr')
-selector.register(child.stdout, selectors.EVENT_READ, 'stdout')
+selector.register(master, selectors.EVENT_READ, 'stdout' if terminal_output else 'stderr')
+if child.stdout:
+    selector.register(child.stdout, selectors.EVENT_READ, 'stdout')
+if child.stderr:
+    selector.register(child.stderr, selectors.EVENT_READ, 'stderr')
 streams = {'stderr': bytearray(), 'stdout': bytearray()}
 deadline = time.monotonic() + float(sys.argv[1])
 signaled = False
+stopped = False
 while selector.get_map():
     if time.monotonic() > deadline:
-        child.terminate()
+        child.kill()
         child.wait()
-        raise RuntimeError('ceremony did not finish: ' + repr(streams))
+        raise RuntimeError('terminal command did not finish')
+    if disconnect and not stopped:
+        pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            stopped = os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGTTOU
+            if not stopped:
+                break
+            selector.unregister(master)
+            os.close(master)
+            child.send_signal(signal.SIGCONT)
     for key, _ in selector.select(0.05):
         try:
             chunk = os.read(key.fd, 65536)
@@ -176,8 +204,11 @@ while selector.get_map():
         time.sleep(0.1)
         child.send_signal(signal.SIGINT)
         signaled = True
-os.close(master)
-print(json.dumps({'code': child.wait(), **{k: v.decode() for k, v in streams.items()}}))
+if disconnect:
+    assert stopped, 'the child did not stop on SIGTTOU before disconnect'
+else:
+    os.close(master)
+print(json.dumps({'code': child.wait(timeout=float(sys.argv[1])), **{k: v.decode() for k, v in streams.items()}}))
 "#;
 
 fn ceremony(
@@ -185,11 +216,15 @@ fn ceremony(
     args: &[&str],
     limit: Duration,
 ) -> serde_json::Value {
-    let binary = command(fixture);
+    terminal_run(&command(fixture), args, limit, "pipe")
+}
+
+fn terminal_run(binary: &Command, args: &[&str], limit: Duration, mode: &str) -> serde_json::Value {
     let mut driver = Command::new("python3");
     driver
         .args(["-c", TERMINAL_DRIVER])
         .arg(limit.as_secs_f64().to_string())
+        .arg(mode)
         .arg(binary.get_program())
         .args(args);
     for (key, value) in binary.get_envs() {
@@ -497,4 +532,58 @@ fn signed_origin_refuses_every_operator_form_before_effects() {
             );
         }
     }
+}
+
+#[test]
+fn generate_key_shows_fresh_matching_keys_on_a_terminal() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let generate = || {
+        let binary = super::tx_receipt_clear_integration::command(home.path(), &[]);
+        let output = terminal_run(
+            &binary,
+            &["accounts", "generate-key"],
+            RUN_LIMIT,
+            "terminal",
+        );
+        assert_eq!(output["code"], 0);
+        let mut lines = output["stdout"].as_str().unwrap().lines();
+        let address = lines
+            .next()
+            .unwrap()
+            .strip_prefix("Account address: ")
+            .unwrap();
+        let secret = lines.next().unwrap().strip_prefix("Secret key: ").unwrap();
+        let seed = stellar_strkey::ed25519::PrivateKey::from_string(secret).unwrap();
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed.0).verifying_key();
+        assert_eq!(
+            stellar_strkey::ed25519::PublicKey::from_string(address)
+                .unwrap()
+                .0,
+            public.to_bytes()
+        );
+        assert_eq!(lines.next(), Some(""));
+        assert!(lines.next().unwrap().contains("password manager"));
+        assert!(lines.next().unwrap().contains("first XLM"));
+        address.to_owned()
+    };
+    assert_ne!(generate(), generate());
+}
+
+#[test]
+fn generate_key_fails_when_the_terminal_disconnects_during_output() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let binary = super::tx_receipt_clear_integration::command(home.path(), &[]);
+    let run = |mode| terminal_run(&binary, &["accounts", "generate-key"], RUN_LIMIT, mode);
+    // A terminal-required refusal also writes to stdout and would report the same
+    // write failure after disconnect. First rule it out with the terminal intact.
+    assert_eq!(run("terminal")["code"], 0);
+    let output = run("disconnect");
+    assert_eq!(output["code"], 1);
+    assert!(output["stdout"].as_str().unwrap().is_empty());
+    assert!(
+        output["stderr"]
+            .as_str()
+            .unwrap()
+            .starts_with("stellar-agent: writing the command output failed: ")
+    );
 }

@@ -286,7 +286,7 @@ fn verify(
 ) -> Result<ApprovalWitness, WalletError> {
     let facts = facts.ok_or_else(|| {
         WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "no durable approval record for that nonce".to_owned(),
+            detail: "no durable approval record for that approval ID".to_owned(),
         })
     })?;
     if !profile.protection_requirements().is_protected()

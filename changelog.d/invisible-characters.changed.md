@@ -1,0 +1,1 @@
+- Approval pages and terminal prompts show invisible characters, such as variation selectors after an emoji, as escapes like `\u{fe0f}`.

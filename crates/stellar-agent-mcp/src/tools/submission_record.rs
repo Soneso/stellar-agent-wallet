@@ -322,8 +322,7 @@ fn approval_binding(record: &CommitRecord<'_>) -> Result<Option<ApprovalTombston
                 (None, _) => {
                     return Err(WalletError::Submission(
                         SubmissionError::RecordUnavailable {
-                            detail: "the approved submission presented no approval nonce"
-                                .to_owned(),
+                            detail: "the approved submission presented no approval ID".to_owned(),
                         },
                     ));
                 }
@@ -1504,9 +1503,9 @@ mod tests {
             },
             None,
         )
-        .expect_err("an approved submission must carry its approval nonce");
+        .expect_err("an approved submission must carry its approval ID");
         assert_eq!(error.code(), "submission.record_unavailable");
-        assert!(error.message().contains("approval nonce"));
+        assert!(error.message().contains("approval ID"));
     }
 
     /// A mainnet recorder refuses each defect before any authorization: an

@@ -19,7 +19,7 @@ steps with play money.
   password manager:
 
   ```bash
-  stellar-agent accounts create --generate --fund-with-friendbot
+  stellar-agent accounts generate-key
   ```
 
   A key is valid on every network. Never run it for the owner here: the answer shows the
@@ -37,9 +37,12 @@ stellar-agent profile init --profile main --network mainnet --rpc-url https://rp
 ```
 
 The owner sees questions for the budget for addresses that are not listed (only with an
-`api` preset), for a total budget, and then for the payment key. A preview of the rules
-follows. Explain the lines with
-[Read the preview](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md#read-the-preview).
+`api` preset), for a total budget, and then for the payment key.
+
+Go through the [preview](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md#read-the-preview)
+with the owner. Review the limits, the notes, `tolerated_loss`, and `Recommended balance R`.
+A limit of `none` means there is no such limit. Explain each difference between tools.
+
 The command ends with a list of next steps. The sections below cover them, so stay with this page.
 
 Then the owner sends the XLM that the line "Recommended balance" names from their usual
@@ -108,7 +111,7 @@ stellar-agent profile policy add-counterparty --profile main --recipient G...
 ```
 
 The owner compares the whole address with one that they got from the recipient, not from
-you. Add an address of their own for the test payment.
+you. For the test payment, add an account of their own that is already open on mainnet.
 
 ## 6. Create the passkey (owner), then add the protections (agent)
 

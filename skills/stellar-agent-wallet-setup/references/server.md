@@ -114,18 +114,21 @@ administrator rights or a key. The page for the owner is
 
 ## What differs every day
 
-- After a restart of the computer, the owner runs `wallet keychain-unlock` first.
-- The list of waiting payments does not start while the agent is connected. For each
-  approval, give the owner the id:
+- Before leaving the computer, the owner can lock the keys with `wallet keychain-lock`.
+- Stop immediately with `wallet profile halt`, even with the keyring locked.
+- Only the owner resumes, with the computer password. After a restart, they run
+  `wallet keychain-unlock` first because resuming writes to the audit log.
 
   ```bash
-  wallet approve --id ID --open-by-operator
+  sudo sudo -u stellar-agent /usr/local/libexec/stellar-agent/cli-launch profile resume
   ```
 
-  They open the printed address, on a server through the tunnel from step 5, with the new
-  port.
-- There is no emergency stop. The owner closes the agent program and runs
-  `wallet keychain-lock`.
+- Show waiting requests with `wallet approve list` and rules with
+  `wallet profile enable-mainnet --check`.
+- The owner can run `wallet approve --id APPROVAL_ID --open-by-operator` for one request or keep
+  `wallet approve serve --open-by-operator` open alongside the agent. They open the printed
+  address through the tunnel from step 5 with the new port. Close the page process before
+  restarting the agent server.
 - To change the rules, the owner closes the agent program and copies the current file out
   with the `sudo cat` command of step 6, because the file has changed since. They change
   only the limit or the recipient. Then they run `provision policy-install < rules.toml`

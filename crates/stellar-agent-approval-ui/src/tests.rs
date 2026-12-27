@@ -388,7 +388,7 @@ impl crate::decision::ConsentRecording for RecordingConsent {
         {
             return Err(stellar_agent_core::error::WalletError::Approval(
                 stellar_agent_core::ApprovalFailure::NotFound {
-                    detail: "no durable approval record for that nonce".to_owned(),
+                    detail: "no durable approval record for that approval ID".to_owned(),
                 },
             ));
         }
@@ -856,7 +856,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
-        "32d0698c2d0eaff067e05ad2a82a231b3ebdf940082b6438df2f76f10095b6a3",
+        "013664384217e5817d46dbb789e7309aab42c7574a33aa9e61ce9f8221a27aba",
     ),
     (
         "context",
@@ -864,31 +864,31 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "detail",
-        "60e6c74c2b067f434d5909a0f4063858e9152e9a494e9e42e3a5ffff42b87bac",
+        "32247686e83f9efcca730d4d86312960e0c37cf1f034d564002da2d39abd076b",
     ),
     (
         "consent",
-        "6b79dc317184912a06e52ab30501618478012bacb453fe0ab259d4e2aec66915",
+        "0876b17f1173ce967be13f739d5f96bfc552f9b49b41188411853fb4e96938f1",
     ),
     (
         "intent_pay",
-        "f6d61d08282d882ffa2eeb087a525eedd1fb0f1b77f40c08bc6db7b851156711",
+        "4e0863867835a3b4a5ba585c386cbab592a473aaa8e63f879531f5aafd4346f0",
     ),
     (
         "intent_trustline",
-        "4da31b3b68087b49973ae66bd370e9bb6e05fe6312e67d3e195364f286b8df29",
+        "4dbfea5b149b1b54f1cf7a57d990a44de0706c465ac681d8cd126228bb0a1dce",
     ),
     (
         "intent_unlimited",
-        "928f25f2f34bd306b42cb32dbadd420c945f534a076810e163cd301945d49e26",
+        "eb6867c66104840362b153e3f790f64497947614096d5402a3eee20153aeb38e",
     ),
     (
         "intent_claim",
-        "2ef4f8848564384c762b3c8a683df2e3cf5946722dce1cebcb2d968292f0c6e3",
+        "c1757ba9f20da25bfdb92a231c9fe8d2ae43a7164d6088d7888491f28db2f486",
     ),
     (
         "consent_intent",
-        "72bda6614376cd3f09834630469d9d2e85f051610d72a04c3320c6c35630f4a5",
+        "888b25774c513ae1d8c287a6bd523b788c04ab553bd1d8d90c6bcccff1d0e5cf",
     ),
     (
         "app.js",
@@ -2177,7 +2177,7 @@ async fn detail_page_unknown_nonce_returns_not_found_page() {
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
     let html = std::str::from_utf8(&bytes).unwrap();
     assert!(html.contains("Approval not found"));
-    assert!(html.contains("Approval nonce must identify a pending approval"));
+    assert!(html.contains("Approval ID must identify a pending approval"));
     assert!(html.contains(r#"href="/inbox""#));
     assert!(!html.contains("credmarker7"), "{html}");
 }

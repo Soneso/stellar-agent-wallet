@@ -50,7 +50,7 @@ pub enum ApprovalError {
     WriterLocked,
 
     /// The store already holds an entry with this nonce.
-    #[error("duplicate approval nonce: {approval_nonce_redacted}")]
+    #[error("duplicate approval ID: {approval_nonce_redacted}")]
     DuplicateNonce {
         /// The nonce, redacted by [`redact_nonce`].
         approval_nonce_redacted: String,
@@ -101,7 +101,7 @@ pub enum ApprovalError {
     ///
     /// No store of this crate returns this variant: a stored nonce with a wrong
     /// length is [`Self::Toml`].
-    #[error("invalid approval nonce length: expected {expected} characters, got {actual}")]
+    #[error("invalid approval ID length: expected {expected} characters, got {actual}")]
     InvalidNonceLength {
         /// The required length in characters.
         expected: usize,

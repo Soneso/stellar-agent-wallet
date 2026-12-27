@@ -83,7 +83,18 @@ pub(crate) const REPLACE_KEY: &str = "Replace the key that is already stored; re
 
 pub(crate) const EXPECTED_ADDRESS: &str = "Refuse unless the secret key belongs to this G address";
 
-pub(crate) const APPROVAL_ID: &str = "Approval id that the payment command or the agent reported";
+/// The shared text, as a macro because `concat!` accepts only literals.
+macro_rules! approval_id {
+    () => {
+        "Approval ID that the payment command or the agent reported"
+    };
+}
+
+pub(crate) const APPROVAL_ID: &str = approval_id!();
+
+/// Bare `approve` shares its arguments with subcommands that need no `--id`.
+pub(crate) const APPROVE_ID: &str =
+    concat!(approval_id!(), ". Required, except with a subcommand.");
 
 pub(crate) const AUTHORIZATION_ID: &str =
     "The `authorization_id` that `mpp charge authorize` returned";

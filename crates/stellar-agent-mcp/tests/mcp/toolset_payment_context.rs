@@ -340,48 +340,6 @@ fn signal_and_wait(marker: &str) {
     std::io::stdin().read_exact(&mut [0]).unwrap();
 }
 
-fn reinstall(root: &Path) -> Result<(), ToolsetInstallError> {
-    use base64::Engine as _;
-    use ed25519_dalek::Signer as _;
-    let lock = lock_toolsets(root)?;
-    // A deterministic tar.gz containing the fixture's payment manifest.
-    let package = base64::engine::general_purpose::STANDARD.decode("H4sIAAAAAAACA+3SsU4DMQwG4Mx5iryAy5UrHW5E6obUgb6AyVlVpLskio1E3560EgywMCAW/m9xZMuxB8eSTd6MKl/ISllU7O50PD49H06bdXa/Yuj2u90tdl/jcL8dP9+3/HYcH/YuDO4PvKpx6+Pd/0REPvMqU4jfL8HPorGlaqnkKfTCKtmCiZpfxXhm48mHoCbLwo343MsUufJLWpIl0SloOmf66Kyt1KJC1jgrx+u3/rrAY5kvG+8AAAAAAAAAAAAAAAAAAAAAAADg594B5+fN7gAoAAA=").unwrap();
-    let hash = stellar_agent_toolsets_install::sha256_hex_of(&package);
-    let signer = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
-    let publisher = signer.verifying_key().to_bytes();
-    let signature = signer
-        .sign(&stellar_agent_toolsets_install::signature::build_preimage(
-            TOOLSET, "1.0.0", &hash,
-        ))
-        .to_bytes();
-    std::fs::write(
-        root.join("trust.txt"),
-        stellar_strkey::ed25519::PublicKey(publisher).to_string(),
-    )
-    .unwrap();
-    std::fs::write(root.join("auditor-trust.txt"), "").unwrap();
-    stellar_agent_toolsets_install::install_toolset(
-        TOOLSET,
-        "1.0.0",
-        &package,
-        &hash,
-        &signature,
-        &publisher,
-        root,
-        &root.join("trust.txt"),
-        None,
-        &root.join("auditor-trust.txt"),
-        &stellar_agent_toolsets_install::InstallOptions {
-            force: true,
-            override_attestation: true,
-            ..Default::default()
-        },
-        &lock,
-        &crate::common::toolset_pin_key(),
-    )
-    .map(drop)
-}
-
 fn uninstall(root: &Path) -> Result<(), ToolsetInstallError> {
     let lock = lock_toolsets(root)?;
     stellar_agent_toolsets_install::uninstall_toolset(TOOLSET, root, &lock)
@@ -407,7 +365,14 @@ fn lock_child(role: &str) {
             "grant revocation must refuse while the lease is held"
         );
         assert!(
-            matches!(reinstall(&root), Err(ToolsetInstallError::Busy)),
+            matches!(
+                stellar_agent_toolsets_install::pack::reinstall_payment_for_test(
+                    &root,
+                    TOOLSET,
+                    &crate::common::toolset_pin_key()
+                ),
+                Err(ToolsetInstallError::Busy)
+            ),
             "force reinstall must refuse while the lease is held"
         );
         assert!(
@@ -423,7 +388,12 @@ fn lock_child(role: &str) {
                 .unwrap(),
             2
         );
-        reinstall(&root).unwrap();
+        stellar_agent_toolsets_install::pack::reinstall_payment_for_test(
+            &root,
+            TOOLSET,
+            &crate::common::toolset_pin_key(),
+        )
+        .unwrap();
         uninstall(&root).unwrap();
     } else if role == "root" {
         let _lock = lock_toolsets(&root).unwrap();

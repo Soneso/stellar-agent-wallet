@@ -16,10 +16,15 @@ so nobody needs test USDC.
   rules:
 
   ```bash
-  stellar-agent accounts create --generate --fund-with-friendbot
+  stellar-agent accounts generate-key
   ```
 
-  The keys never serve on mainnet.
+  The owner runs this once for each address so both the payment account and the
+  recipient in step 7 exist on testnet. Never use these keys on mainnet.
+
+  ```bash
+  stellar-agent friendbot --account G...
+  ```
 
 ## 2. Create the profile (owner)
 

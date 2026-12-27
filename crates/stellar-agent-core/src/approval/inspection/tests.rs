@@ -1229,7 +1229,7 @@ fn approval_status_open_failure_matrix() {
                 expected: 22,
                 actual: 1,
             },
-            "nonce decoding",
+            "approval ID decoding",
         ),
         (
             ApprovalError::Io {

@@ -84,8 +84,6 @@ stellar-agent-approval-remote = { path = "../stellar-agent-approval-remote", fea
 stellar-agent-approval-ui = { path = "../stellar-agent-approval-ui", features = ["test-helpers"] }
 stellar-agent-mcp = { path = "../stellar-agent-mcp", default-features = false, features = ["test-helpers"] }
 hmac = { workspace = true }
-flate2 = { workspace = true }
-tar = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 stellar-agent-toolsets = { path = "../stellar-agent-toolsets", features = ["test-helpers"] }

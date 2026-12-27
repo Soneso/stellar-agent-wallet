@@ -9,7 +9,7 @@ use stellar_agent_toolsets_install::ToolsetInstallError;
 ///
 /// This constant MUST be updated whenever a variant is added or removed.
 /// The test below asserts this constant matches the actual variant count.
-const EXPECTED_VARIANT_COUNT: usize = 34;
+const EXPECTED_VARIANT_COUNT: usize = 35;
 
 /// Exercises every variant by constructing it and asserting the Display output
 /// does not panic.  This also acts as a compile-time coverage check — if a
@@ -21,6 +21,9 @@ fn all_variants_covered_and_display_non_panicking() {
     let variants: Vec<ToolsetInstallError> = vec![
         ToolsetInstallError::Io {
             detail: "test".to_owned(),
+        },
+        ToolsetInstallError::InvalidSource {
+            detail: "extra entry".to_owned(),
         },
         ToolsetInstallError::PackageTooLarge { cap: 1024 },
         ToolsetInstallError::HashMismatch,

@@ -727,7 +727,7 @@ mod tests {
     fn render_not_found_page_states_the_check_and_links_inbox() {
         let html = render_not_found_page(&neutral());
         assert!(html.contains(
-            "Approval nonce must identify a pending approval; return to the inbox and\n         \
+            "Approval ID must identify a pending approval; return to the inbox and\n         \
              select an available request."
         ));
         assert!(html.contains(r#"href="/inbox""#));
@@ -1183,7 +1183,7 @@ mod tests {
         );
         assert!(
             html.contains(&format!(
-                "<dt>Nonce</dt><dd>{}</dd>",
+                "<dt>Approval ID</dt><dd>{}</dd>",
                 html_escape(&view.approval_nonce)
             )),
             "{html}"

@@ -212,7 +212,8 @@ pub(crate) struct InitArgs {
     #[arg(long, value_enum, value_name = "yes|no")]
     total_budget: Option<YesNo>,
 
-    /// Format of the result on stdout and of the preview on stderr: `json` or `table`.
+    /// Format the result on stdout and the preview on stderr.
+    /// Choose `json` for the full preview or `table` for a summary.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
     output: OutputFormat,
 }
@@ -1181,6 +1182,7 @@ pub(super) mod tests {
 
     use std::path::PathBuf;
 
+    use crate::common::spending_preview::assert_short_preview;
     use crate::common::test_support::obstruct_profile_write;
     use stellar_agent_core::profile::loader::load_from_dir;
     use stellar_agent_core::profile::schema::signer_identity_entry_ref;
@@ -1927,7 +1929,7 @@ pub(super) mod tests {
                         a.asset = Some(asset);
                         let unlisted = preset.archetype == Archetype::Api && !table_output;
                         a.unlisted_budget = Some(if unlisted { YesNo::Yes } else { YesNo::No });
-                        a.total_budget = Some(if table_output { YesNo::No } else { YesNo::Yes });
+                        a.total_budget = Some(YesNo::Yes);
                         if matches!(asset, PresetAssetArg::Xlm) {
                             a.tolerated_loss = Some("10".into());
                             a.typical_payment = Some("0.01".into());
@@ -1951,6 +1953,7 @@ pub(super) mod tests {
                             Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
                         );
                         if table_output {
+                            assert_short_preview(&out.stderr);
                             assert!(
                                 out.stderr.contains("\nauthority_status: draft\n")
                                     && out
@@ -1976,13 +1979,7 @@ pub(super) mod tests {
                         } else if matches!(asset, PresetAssetArg::Usdc) {
                             assert_eq!(
                                 raw,
-                                usdc_body(
-                                    Caip2::Mainnet,
-                                    &name,
-                                    preset.name,
-                                    unlisted,
-                                    !table_output
-                                )
+                                usdc_body(Caip2::Mainnet, &name, preset.name, unlisted, true)
                             );
                         }
                     }
@@ -3011,43 +3008,55 @@ pub(super) mod tests {
     #[serial_test::serial]
     async fn preview_precedes_every_write() {
         let _wallet = TestWallet::new();
-        let dir = tempfile::tempdir().unwrap();
-        let a = mainnet("observed");
-        let mut observer = Observer {
-            policy: policy_path(dir.path(), "observed"),
-            profile: profile_path(dir.path(), "observed"),
-            seen: Vec::new(),
-            bytes: Vec::new(),
-        };
-        let (code, envelope) = init_into(
-            &a,
-            (&dir.path().join("profiles"), &dir.path().join("policies")),
-            true,
-            &mut observer,
-            queue(&["no", ""]),
-        )
-        .await;
-        assert_eq!(code, 0, "{envelope}");
-        assert!(observer.policy.exists() && observer.profile.exists());
-        assert!(observer.seen.len() >= 5, "{:?}", observer.seen);
-        assert!(
-            observer.seen.iter().all(|seen| *seen == (false, false)),
-            "{:?}",
-            observer.seen
-        );
-        let text = String::from_utf8(observer.bytes).unwrap();
-        // The answers end the prompt lines at a terminal; the captured
-        // stderr holds the prompts and then the preview line.
-        let (prompts, preview) = text
-            .split_once("{\"phase\"")
-            .expect("the preview follows the prompts");
-        assert!(prompts.starts_with("Allow payments to unlisted recipients"));
-        assert!(prompts.ends_with("[Y/n]: "), "{prompts}");
-        let preview: serde_json::Value =
-            serde_json::from_str(&format!("{{\"phase\"{preview}")).unwrap();
-        assert_eq!(preview["phase"], "before_write");
-        assert!(preview["spending_summary"].is_object());
-        assert!(preview["plan"].is_object());
+        for network in [TargetNetwork::Mainnet, TargetNetwork::Testnet] {
+            for format in [OutputFormat::Table, OutputFormat::Json] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut a = mainnet("observed");
+                a.network = network;
+                a.protections = Some(ProtectionSetting::MainnetEquivalent);
+                a.output = format;
+                let mut observer = Observer {
+                    policy: policy_path(dir.path(), "observed"),
+                    profile: profile_path(dir.path(), "observed"),
+                    seen: Vec::new(),
+                    bytes: Vec::new(),
+                };
+                let (code, envelope) = init_into(
+                    &a,
+                    (&dir.path().join("profiles"), &dir.path().join("policies")),
+                    true,
+                    &mut observer,
+                    queue(&["no", ""]),
+                )
+                .await;
+                assert_eq!(code, 0, "{envelope}");
+                assert!(observer.policy.exists() && observer.profile.exists());
+                assert!(observer.seen.len() >= 5, "{:?}", observer.seen);
+                assert!(
+                    observer.seen.iter().all(|seen| *seen == (false, false)),
+                    "{:?}",
+                    observer.seen
+                );
+                let text = String::from_utf8(observer.bytes).unwrap();
+                let marker = if matches!(format, OutputFormat::Table) {
+                    "phase: before_write"
+                } else {
+                    "{\"phase\""
+                };
+                let (prompts, preview) =
+                    text.split_at(text.find(marker).expect("the preview follows the prompts"));
+                assert!(prompts.starts_with("Allow payments to unlisted recipients"));
+                assert!(prompts.ends_with("[Y/n]: "), "{prompts}");
+                if matches!(format, OutputFormat::Table) {
+                    assert_short_preview(preview);
+                } else {
+                    let preview: serde_json::Value = serde_json::from_str(preview).unwrap();
+                    assert_eq!(preview["phase"], "before_write");
+                    assert!(preview["spending_summary"].is_object());
+                    assert!(preview["plan"].is_object());
+                }
+            }
+        }
     }
 
     /// A preview that cannot be written refuses with its code, and nothing

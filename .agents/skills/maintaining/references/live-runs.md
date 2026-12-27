@@ -50,7 +50,7 @@ A person does it. Never answer a dialog yourself.
 3. `stellar-agent profile enroll-owner-key --profile default --secret-env OWNER_KEY`
 4. Write the policy from [Practice on testnet](../../../../docs/rules.md#practice-on-testnet), with `profile:default` as its scope and 50 XLM for `approval_above`. Then run `stellar-agent profile sign-policy --profile default --secret-env OWNER_KEY`.
 5. Start `stellar-agent-mcp --profile default` from an MCP client, and read `stellar_balances`.
-6. Call `stellar_pay` for 60 XLM. Approve it with `stellar-agent approve --id <approval_nonce> --profile default` while the server runs, then call `stellar_pay_commit`.
+6. Call `stellar_pay` for 60 XLM. Approve it with `stellar-agent approve --id APPROVAL_ID --profile default` while the server runs, then call `stellar_pay_commit`.
 7. Stop the server, and wait until its process is gone. Then pay from the CLI: `stellar-agent pay <recipient> "10 XLM" --source <payer> --secret-env WALLET_SK --profile default`.
 8. Start the server again, read the balance, and pay 10 XLM through it.
 9. Stop it, and pay from the CLI again.

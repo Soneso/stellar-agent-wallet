@@ -23,17 +23,19 @@ PREFIX='@PREFIX@'
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment, so no variable of the caller
-# reaches the checks or the wallet.
+# runs itself again with only sudo's caller id. Keep that id local so no
+# native command inherits it.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
   case "$exported" in
-    PWD | SHLVL | _) ;;
-    *) exec "$ENV_TOOL" -i /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
+    PWD | SHLVL | _ | SUDO_UID) ;;
+    *) exec "$ENV_TOOL" -i ${SUDO_UID+"SUDO_UID=$SUDO_UID"} /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
   esac
 done
-unset exported
+# shellcheck disable=SC2034 # Only cli-launch checks who invoked sudo.
+CALLER_UID=${SUDO_UID-}
+unset exported SUDO_UID
 export -n PWD SHLVL
 unset OLDPWD
 set -euo pipefail
@@ -52,7 +54,6 @@ GETFACL='@GETFACL@'
   CLI="$PREFIX/bin/stellar-agent"
   MCP="$PREFIX/bin/stellar-agent-mcp"
   CLI_PATTERN='^@PREFIX_RE@/bin/stellar-agent( |$)'
-  MCP_PATTERN='^@PREFIX_RE@/bin/stellar-agent-mcp( |$)'
   PROFILE_FILE="$DATA_ROOT/profiles/$PROFILE.toml"
   POLICY_FILE="$DATA_ROOT/policies/$PROFILE.toml"
   RUN_DIR="$ACCOUNT_HOME/run"
@@ -396,6 +397,13 @@ elif form_is keychain-lock "$@"; then
   FORM=keychain-lock TIER=R ELIGIBILITY=Y
 elif [ "$PLATFORM" = macos ] && form_is keychain-access-lists "$@"; then
   FORM=keychain-access-lists TIER=B ELIGIBILITY=E
+elif form_is "profile halt" "$@"; then
+  FORM=profile-halt TIER=R ELIGIBILITY=E
+elif form_is "profile resume" "$@"; then
+  [ "$CALLER_UID" = 0 ] || refuse 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume"
+  FORM=profile-resume TIER=R ELIGIBILITY=E
+elif form_is "approve list" "$@"; then
+  FORM=approve-list TIER=R ELIGIBILITY=Y
 elif form_is "profile show" "$@"; then
   FORM=profile-show TIER=R ELIGIBILITY=Y
 elif form_is "profile enable-mainnet --check" "$@"; then
@@ -417,7 +425,7 @@ elif [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ "$1" = approve ] && [ "$2" = --id ]; 
     refuse 64 "the form is not one of the listed forms"
   fi
   if [[ ! "$3" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-    refuse 64 "the approval id does not match the id grammar"
+    refuse 64 "the approval ID does not match the ID grammar"
   fi
   ID=$3
   if [ "$#" -eq 4 ]; then
@@ -432,9 +440,6 @@ fi
 
 prepare_account
 require_tier "$TIER"
-case "$FORM" in
-  serve-open | serve-remote) refuse_while_running "$MCP_PATTERN" "the wallet MCP server" ;;
-esac
 require_eligible "$ELIGIBILITY"
 case "$FORM" in
   keychain-unlock)
@@ -450,10 +455,13 @@ case "$FORM" in
     linux_keychain_lock
     ;;
   keychain-access-lists) exec "$SECURITY" dump-keychain -a "$KEYCHAIN" ;;
+  profile-halt) exec_native "$CLI" profile halt --profile "$PROFILE" ;;
+  profile-resume) exec_native "$CLI" profile resume --profile "$PROFILE" ;;
+  approve-list) exec_native "$CLI" approve list --profile "$PROFILE" ;;
   profile-show) exec_native "$CLI" profile show --profile "$PROFILE" ;;
   enable-check) exec_native "$CLI" profile enable-mainnet --check --profile "$PROFILE" ;;
   enable-state) exec_native "$CLI" profile enable-mainnet --state --profile "$PROFILE" ;;
-  audit-verify) exec_native "$CLI" audit verify "$DATA_ROOT/audit/$PROFILE.jsonl" --profile "$PROFILE" ;;
+  audit-verify) exec_native "$CLI" audit verify --profile "$PROFILE" ;;
   enroll-open)
     require_operator_open
     exec_native "$CLI" approve credential enroll --open-by-operator --profile "$PROFILE"
@@ -471,7 +479,7 @@ case "$FORM" in
   approve)
     classify_origin
     if [ "$ORIGIN" = local ]; then
-      refuse 65 "the profile is local-only; use approve --id <approval-id> --open-by-operator"
+      refuse 65 "the profile is local-only; use approve --id <APPROVAL_ID> --open-by-operator"
     fi
     exec_native "$CLI" approve --id "$ID" --profile "$PROFILE"
     ;;

@@ -92,7 +92,7 @@ enum Commands {
     /// Check and repair the audit log, the wallet's record of its actions.
     Audit(commands::audit::AuditArgs),
 
-    /// Create Stellar accounts and smart accounts.
+    /// Generate a key, create a Stellar account, or deploy a smart account.
     Accounts(commands::accounts::AccountsArgs),
 
     /// Show the XLM and asset balances of an account.
@@ -169,7 +169,7 @@ enum Commands {
     /// The account must be the enrolled signer, on every network. The wallet shows what the
     /// issuer may do with the asset and refuses known imitations. When the issuer can take the
     /// asset back, the wallet needs your approval for that. Without a current one, it asks for
-    /// it. If that works, it returns an approval id with `ok: true` and exit code 1: approve it
+    /// it. If that works, it returns an approval ID with `ok: true` and exit code 1: approve it
     /// and run the command again. A limit of 0 removes the trustline; the balance must be 0 then.
     ///
     /// A protected profile also needs `--business-id`.
@@ -188,7 +188,7 @@ enum Commands {
     /// `BALANCE_ID` and `--source` stay required for each step.
     Claim(Box<commands::claim::ClaimArgs>),
 
-    /// Install and manage signed toolsets for the agent.
+    /// Pack, install, and manage signed toolsets for the agent.
     Toolsets(commands::toolsets::ToolsetsArgs),
 
     /// Smart-account administration (alias `sa`).
@@ -538,6 +538,10 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
 fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<String> {
     for argument in command.get_arguments() {
         if reported == argument.to_string()
+            || (argument.is_positional()
+                && argument.get_value_names().is_some_and(
+                    |names| matches!(names, [name] if reported == format!("<{name}>")),
+                ))
             || argument
                 .get_long()
                 .is_some_and(|long| reported == format!("--{long}"))
@@ -593,18 +597,22 @@ fn run_profile_startup_advisory(
 /// `profile init`, `profile enable-protections` and `profile policy` show a preview before their
 /// first write, and `profile delete` asks for a confirmation. The advisory can append an audit row
 /// and write to stderr, so it would come before that preview or question.
+/// `accounts generate-key` and `toolsets pack` must never touch a profile, even through
+/// the environment.
 fn defers_startup_advisory(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Profile(args)
-            if matches!(
-                args.subcommand,
-                commands::profile::ProfileSubcommand::Init(_)
-                    | commands::profile::ProfileSubcommand::Delete(_)
-                    | commands::profile::ProfileSubcommand::EnableProtections(_)
-                    | commands::profile::ProfileSubcommand::Policy(_)
-            )
-    )
+    matches!(command, Commands::Accounts(args) if args.generates_key_offline())
+        || matches!(command, Commands::Toolsets(args) if args.packs_offline())
+        || matches!(
+            command,
+            Commands::Profile(args)
+                if matches!(
+                    args.subcommand,
+                    commands::profile::ProfileSubcommand::Init(_)
+                        | commands::profile::ProfileSubcommand::Delete(_)
+                        | commands::profile::ProfileSubcommand::EnableProtections(_)
+                        | commands::profile::ProfileSubcommand::Policy(_)
+                )
+        )
 }
 
 fn startup_advisory_for(

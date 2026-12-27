@@ -60,6 +60,7 @@ On a protected profile, payment commands refuse a signing key from an environmen
 
 **Limits.**
 
+- `stellar-agent accounts generate-key` prints a new secret only to a terminal. Run it yourself. Never use a key an agent has seen.
 - `stellar-agent accounts create --generate` prints the secret key of the account it creates, in its JSON output. An agent that runs the command sees it. Protected profiles refuse the option.
 - The buffer of a keyring signature and the short-lived copies of libraries are not locked in memory, so they can reach the swap file.
 
@@ -289,7 +290,7 @@ A payment is recorded as pending before it is sent, and the anchor must cover th
 
 ### Logs and errors do not repeat secrets
 
-**Guarantee.** Apart from the new key that `accounts create --generate` prints, the wallet's own messages contain no secret key that it holds or refuses.
+**Guarantee.** The wallet's own messages omit secret keys except for new keys printed by `accounts create --generate` or, only on a terminal, `accounts generate-key`.
 
 **Against whom.** It holds against readers of logs, terminals, and tool answers, including the agent.
 
@@ -471,7 +472,7 @@ Nothing inside the file can show that it is an older copy. The rollback checks f
 
 **Audit log.** Write the row before the anchor. Add no anchor value that means "empty", because every file would match it. Do not adopt a log without an anchor when anything shows that one existed.
 
-**Halt.** Check the halt in every new command that signs or sends, again after any wait for a foreign server.
+**Halt.** Check the halt in every new command that signs with a key of a profile or sends, again after any wait for a foreign server.
 
 **Logs.** Redact where the message is made.
 

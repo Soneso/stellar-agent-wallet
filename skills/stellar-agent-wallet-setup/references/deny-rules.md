@@ -15,6 +15,8 @@ check of the rules. Each command stands there twice, because `stellar agent` sta
 {
   "permissions": {
     "deny": [
+      "Bash(stellar-agent accounts generate-key *)",
+      "Bash(stellar agent accounts generate-key *)",
       "Bash(stellar-agent approve *)",
       "Bash(stellar agent approve *)",
       "Bash(stellar-agent profile resume *)",
@@ -65,6 +67,8 @@ check of the rules. Each command stands there twice, because `stellar agent` sta
       "Bash(stellar agent tx receipt clear *)",
       "Bash(stellar-agent mpp state prune *)",
       "Bash(stellar agent mpp state prune *)",
+      "Bash(stellar-agent toolsets pack *)",
+      "Bash(stellar agent toolsets pack *)",
       "Bash(stellar-agent toolsets install *)",
       "Bash(stellar agent toolsets install *)",
       "Bash(stellar-agent toolsets uninstall *)",

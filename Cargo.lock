@@ -4661,7 +4661,6 @@ dependencies = [
  "chromiumoxide",
  "clap",
  "ed25519-dalek",
- "flate2",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -4701,7 +4700,6 @@ dependencies = [
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "syn 2.0.118",
- "tar",
  "tempfile",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
@@ -5405,7 +5403,6 @@ name = "stellar-agent-toolsets-runtime"
 version = "0.2.0-alpha.2"
 dependencies = [
  "ed25519-dalek",
- "flate2",
  "serde",
  "serde_json",
  "serial_test",
@@ -5414,7 +5411,6 @@ dependencies = [
  "stellar-agent-toolsets",
  "stellar-agent-toolsets-install",
  "stellar-strkey 1.0.0",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

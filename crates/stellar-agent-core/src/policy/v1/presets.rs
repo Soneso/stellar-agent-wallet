@@ -127,9 +127,11 @@ const PAYMENT_TOOLS: [&str; 4] = [
 
 const FLOOR_TOOLS: [&str; 2] = ["stellar_pay", "stellar_pay_commit"];
 
+/// The x402 payment tools.
+///
 /// On a standard profile these tools evaluate without an account view, so a
 /// balance floor on their rule denies every call.
-const X402_TOOLS: [&str; 2] = [
+pub const X402_TOOLS: [&str; 2] = [
     "stellar_x402_create_payment",
     "stellar_x402_authenticated_payment",
 ];
@@ -1760,10 +1762,10 @@ pub struct AssetBound {
 pub struct AssetLimits {
     /// The policy identity of the asset.
     pub asset: String,
-    /// The identifiers the rules count the asset under; counters keyed by
-    /// different identifiers are separate.
+    /// Identifiers of period caps and the total budget. The total can use
+    /// a contract ID even when all period caps use the classic asset.
     pub identifiers: Vec<String>,
-    /// Whether the asset is counted under more than one identifier.
+    /// Whether period caps alone count the asset under several identifiers.
     pub counted_under_several_identifiers: bool,
     /// The per-payment cap.
     pub per_tx_cap: Agreed<String>,
@@ -2078,6 +2080,9 @@ impl Flags {
         }
     }
 }
+
+/// Period caps keep the asset spelling, unlike the shared total budget.
+const AMOUNT_COUNTER: &str = "amount";
 
 const TOTAL: &str = "total";
 
@@ -3196,8 +3201,8 @@ fn summarize_with_protection(
                         kind: match (cap.kind, cap.unlisted_only, cap.secs) {
                             (CapKind::Calls, ..) => "calls",
                             (_, true, _) => "unlisted",
-                            (_, _, None) => "total",
-                            _ => "amount",
+                            (_, _, None) => TOTAL,
+                            _ => AMOUNT_COUNTER,
                         },
                         identifier: identifier.clone(),
                         window: (*window).to_owned(),
@@ -3236,18 +3241,28 @@ fn summarize_with_protection(
         let mut identifiers: Vec<String> = Vec::new();
         for counter in counters
             .iter()
-            .filter(|c| matches!(c.kind, "amount" | "total"))
+            .filter(|c| matches!(c.kind, AMOUNT_COUNTER | TOTAL))
         {
             if !identifiers.contains(&counter.identifier) {
                 identifiers.push(counter.identifier.clone());
             }
         }
-        if identifiers.len() > 1 {
+        let period_ids: Vec<_> = identifiers
+            .iter()
+            .filter(|id| {
+                counters
+                    .iter()
+                    .any(|c| c.kind == AMOUNT_COUNTER && c.identifier == **id)
+            })
+            .map(String::as_str)
+            .collect();
+        let counted_under_several_identifiers = period_ids.len() > 1;
+        if counted_under_several_identifiers {
             notes_extra.push(format!(
                 "{} is counted under more than one identifier ({}); their counters are \
                  separate, so a bound sums over them.",
                 asset_code(&asset),
-                identifiers.join(", ")
+                period_ids.join(", ")
             ));
         }
         let view_refs: Vec<&ToolView> = views.iter().collect();
@@ -3295,7 +3310,7 @@ fn summarize_with_protection(
             })
             .collect();
         limits.push(AssetLimits {
-            counted_under_several_identifiers: identifiers.len() > 1,
+            counted_under_several_identifiers,
             identifiers,
             per_tx_cap: agreed(|t| &t.per_tx_cap),
             largest_payment: agreed(|t| &t.largest_payment),
@@ -7597,6 +7612,17 @@ mod tests {
             validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE).unwrap();
             let summary = summary_of(&body);
             let limits = &summary.limits[0];
+            assert_eq!(
+                limits.identifiers,
+                [format!("USDC:{ISSUER}"), usdc_sac(Net::Mainnet)]
+            );
+            assert!(!limits.counted_under_several_identifiers);
+            assert!(
+                !summary
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("counted under more than one identifier"))
+            );
             for tool in &limits.tools {
                 assert!(tool.unmodeled_criteria.is_empty(), "{}", spec.name);
                 for bound in tool.bounds.iter().chain(&tool.unlisted_bounds) {

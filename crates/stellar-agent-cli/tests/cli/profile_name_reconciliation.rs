@@ -661,9 +661,8 @@ fn every_fail_open_site_surfaces_the_refusal() {
 
     for (label, argv) in sites {
         let home = mismatched_home();
-        // On Unix `audit verify` checks the parent directory of the log before
-        // it resolves the profile. A parent that is missing or belongs to another
-        // user would refuse first, so the log is in the temp home.
+        // On Unix `audit verify` resolves the profile before checking the log's
+        // parent. Keep the parent valid so only the profile can cause refusal.
         let audit_log = home.path().join("i107-audit.jsonl");
         std::fs::write(&audit_log, "").expect("write empty audit log");
         let audit_log = audit_log.to_string_lossy().into_owned();

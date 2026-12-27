@@ -1,0 +1,1 @@
+- With a separate system user, you can halt the wallet, resume as administrator, list pending requests, and keep the approval page open alongside the agent.

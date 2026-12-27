@@ -1,0 +1,1 @@
+- Authors can run `stellar-agent toolsets pack FOLDER VERSION` with a separate publisher key to create a toolset archive, checksum, and signature.

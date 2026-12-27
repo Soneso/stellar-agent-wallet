@@ -519,7 +519,7 @@ pub fn store_open_error(error: &ApprovalError) -> WalletError {
         ApprovalError::Permission { .. } => "permission",
         ApprovalError::Io { .. } => "I/O",
         ApprovalError::Toml { .. } => "decoding",
-        ApprovalError::InvalidNonceLength { .. } => "nonce decoding",
+        ApprovalError::InvalidNonceLength { .. } => "approval ID decoding",
         ApprovalError::InvalidEntry { .. } => "entry decoding",
         _ => "store",
     };

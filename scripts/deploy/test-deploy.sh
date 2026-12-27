@@ -98,6 +98,8 @@ ACCOUNT_GID=$(id -g)
 OPERATOR=deploy-operator
 PROJECT=deploy-test-project
 FOREIGN_UID=4242
+# Model an ordinary sudo caller separately from the root caller who resumes.
+OPERATOR_UID=501
 # The marker the secret cases prompt with; no file may hold it except the
 # remote key PEM.
 MARKER="S-MARKER-$$-${RANDOM}${RANDOM}"
@@ -1141,6 +1143,9 @@ PREDICATE="stellar-agent profile enable-mainnet --profile mainnet --state"
 # input that prepare_input sets up, and the arguments.
 FORMS="cli-launch E keychain keychain-unlock
 cli-launch Y none keychain-lock
+cli-launch E none profile halt
+cli-launch E none profile resume
+cli-launch Y none approve list
 cli-launch Y none profile show
 cli-launch Y none profile enable-mainnet --check
 cli-launch E none profile enable-mainnet --state
@@ -1208,7 +1213,7 @@ finish_input() {
 # Runs form line $2 on platform $1 with eligibility predicate exit $3.
 # Sets FORM_WRAPPER, FORM_ELIGIBILITY, FORM_ARGS, and the run results.
 run_form() {
-  local wrapper eligibility input
+  local wrapper eligibility input caller=$OPERATOR_UID
   reset_platform "$1"
   answer state "$3"
   read -r wrapper eligibility input FORM_REST <<<"$2"
@@ -1216,9 +1221,10 @@ run_form() {
   FORM_ELIGIBILITY=$eligibility
   FORM_ARGS=${FORM_REST:-}
   prepare_input "$input" "$MARKER"
+  if [ "$FORM_ARGS" = "profile resume" ]; then caller=0; fi
   set -f
   # shellcheck disable=SC2086 # The form words split on spaces by design.
-  run "$wrapper" $FORM_ARGS
+  SUDO_UID=$caller run "$wrapper" $FORM_ARGS
   set +f
   finish_input
 }
@@ -1237,6 +1243,10 @@ expect_admitted() {
   fi
   case "$ERR" in
     *"$STATE_LINE"* | *"$ENABLED_LINE"*) fail "$P '$FORM_ARGS': admitted form refused: $ERR" ;;
+  esac
+  case "$FORM_ARGS" in
+    "profile halt" | "profile resume") expect_native "stellar-agent $FORM_ARGS --profile mainnet" ;;
+    "approve list") expect_native "$PREDICATE" "stellar-agent $FORM_ARGS --profile mainnet" ;;
   esac
   if [ "$FORM_ARGS" = "profile enable-mainnet --state" ]; then
     [ "$RC" -eq "$(grep '^state=' "$STATE/native.conf" | cut -d= -f2)" ] ||
@@ -1363,7 +1373,7 @@ case_wrapper_refuses_unlisted_verb() {
         set +f
       done
     done <<<"$FORMS"
-    REASON_WANT="the approval id does not match the id grammar"
+    REASON_WANT="the approval ID does not match the ID grammar"
     refused_without_native cli-launch approve --id ""
     id=$(letters 65)
     refused_without_native cli-launch approve --id "$id"
@@ -1553,9 +1563,21 @@ run_polluted() {
 }
 
 case_wrapper_environment() {
-  local platform form count want got secret
+  local platform form count want got secret runner
   printf 'echo sourced >%q\n' "$WORK/bash-env-ran" >"$WORK/bash-env"
   for platform in $PLATFORMS; do
+    for runner in run run_polluted; do
+      reset_platform "$platform"
+      unset SUDO_UID
+      "$runner" cli-launch profile resume
+      expect_refusal 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume" resume
+      SUDO_UID=$OPERATOR_UID "$runner" cli-launch profile resume
+      expect_refusal 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume" resume
+      expect_native
+      SUDO_UID=0 "$runner" cli-launch profile resume
+      [ "$RC" -eq 0 ] || fail "$P resume exited $RC: $ERR"
+      [ "$(call_environment 1)" = "$(expected_environment)" ] || fail "$P resume leaked the caller environment"
+    done
     for form in "cli-launch profile show" "mcp-launch" "provision profile rotate-nonce-key" \
       "provision profile enroll-owner-key" "provision profile enroll-signer" \
       "provision profile bind-signer" "provision profile sign-policy" \
@@ -1811,36 +1833,26 @@ case_keychain_access_lists_form() {
   done
 }
 
-# Starts a copy of /bin/sleep at path $1 and sets SLEEPER to its process
-# ID. The copy is ad hoc signed on macOS, which kills an unsigned copy of a
-# platform binary. A file at $1 is put back once the copy runs.
+# Give pgrep -f a command line starting with $1 without replacing the wallet
+# program. SLEEPER holds the process ID across exec.
 start_sleeper() {
-  local staged="$1.staged"
-  mkdir -p "$(dirname "$1")"
-  cp /bin/sleep "$staged"
-  if [ "$HOST_PLATFORM" = macos ]; then
-    codesign --force -s - "$staged" 2>/dev/null
-  fi
-  if [ -e "$1" ]; then
-    mv "$1" "$1.saved"
-  fi
-  mv "$staged" "$1"
-  "$1" 60 &
+  # Outlast the wrapper calls but bound the wait if the case fails early.
+  local -r lifetime_seconds=60
+  # Give the subshell time to exec before checking that sleep is running.
+  local -r startup_seconds=0.3
+  (exec -a "$1" /bin/sleep "$lifetime_seconds") &
   SLEEPER=$!
-  sleep 0.3
-  kill -0 "$SLEEPER" || fail "the copy of sleep at $1 did not start"
-  if [ -e "$1.saved" ]; then
-    mv -f "$1.saved" "$1"
-  fi
+  sleep "$startup_seconds"
+  kill -0 "$SLEEPER" || fail "sleep did not start as $1"
 }
 
-# Stops the copy of sleep that start_sleeper started.
+# Stop and reap the process started by start_sleeper.
 stop_sleeper() {
   kill "$SLEEPER" 2>/dev/null || true
   wait "$SLEEPER" 2>/dev/null || true
 }
 
-case_serve_refuses_running_mcp() {
+case_serve_beside_running_mcp() {
   local platform form
   for platform in $PLATFORMS; do
     reset_platform "$platform"
@@ -1852,8 +1864,9 @@ case_serve_refuses_running_mcp() {
       # shellcheck disable=SC2086 # The form words split on spaces by design.
       run cli-launch $form
       set +f
-      expect_refusal 66 "the wallet MCP server is running" "'$form'"
-      expect_native
+      [ "$RC" -eq 1 ] || fail "$P '$form' beside MCP exited $RC: $ERR"
+      expect_native "$PREDICATE" "stellar-agent $form --profile mainnet"
+      [ "$(native_field 2 pid)" = "$PID" ] || fail "$P '$form' did not run under the wrapper's process ID"
     done
     stop_sleeper
     start_sleeper "$PREFIX/bin/stellar-agent"
@@ -1861,19 +1874,6 @@ case_serve_refuses_running_mcp() {
     run mcp-launch
     expect_refusal 66 "a wallet CLI process is running" mcp-launch
     expect_native
-    stop_sleeper
-    # A copy at another path is no match; the native exit 1 passes through
-    # from a native verb that runs under the wrapper's process ID.
-    start_sleeper "$BASE/elsewhere/bin/stellar-agent-mcp"
-    for form in "approve serve --open-by-operator" "approve serve --remote --confirm-remote-exposure"; do
-      : >"$STATE/calls.jsonl"
-      set -f
-      # shellcheck disable=SC2086 # The form words split on spaces by design.
-      run cli-launch $form
-      set +f
-      [ "$RC" -eq 1 ] || fail "$P '$form' with an unrelated process exited $RC: $ERR"
-      [ "$(native_field 2 pid)" = "$PID" ] || fail "$P '$form' did not run under the wrapper's process ID"
-    done
     stop_sleeper
     start_sleeper "$BASE/elsewhere/bin/stellar-agent"
     : >"$STATE/calls.jsonl"
@@ -1891,7 +1891,7 @@ approve --id probe-2 --open-by-operator|stellar-agent approve --id probe-2 --ope
 approve --id probe-2|stellar-agent approve --id probe-2 --profile mainnet"
 ORIGIN_CHECK="stellar-agent profile policy-check --profile mainnet --origin"
 SIGNED_LINE="the profile has a signed origin, and operator-open forms are unavailable"
-LOCAL_LINE="the profile is local-only; use approve --id <approval-id> --open-by-operator"
+LOCAL_LINE="the profile is local-only; use approve --id <APPROVAL_ID> --open-by-operator"
 
 # Prints $1 as a JSON string, the form the native stub logs.
 json_string() {
@@ -2536,8 +2536,8 @@ case_wrappers_handle_the_space_in_the_macos_data_root() {
   esac
   run cli-launch audit verify
   [ "$RC" -eq 0 ] || fail "audit verify exited $RC: $ERR"
-  [ "$(native_field 2 argv)" = "$(json_list audit verify "$DATA_ROOT/audit/mainnet.jsonl" --profile mainnet)" ] ||
-    fail "audit verify split the data root: $(native_field 2 argv)"
+  [ "$(native_field 2 argv)" = "$(json_list audit verify --profile mainnet)" ] ||
+    fail "audit verify did not use the profile: $(native_field 2 argv)"
   run cli-launch approve credential enroll --origin-from-installed
   [ "$RC" -eq 0 ] || fail "enroll --origin-from-installed exited $RC: $ERR"
   [ "$(native_field 4 argv)" = "$(json_list approve credential enroll --origin-from "$DATA_ROOT/policies/mainnet.toml" --profile mainnet)" ] ||
@@ -3588,6 +3588,9 @@ case_tier_b_existing_profile_private() {
     rm "$PROFILE_FILE"
     REASON_WANT="the profile is missing"
     refused_before_wallet cli-launch profile show
+    refused_before_wallet cli-launch profile halt
+    SUDO_UID=0 refused_before_wallet cli-launch profile resume
+    refused_before_wallet cli-launch approve list
     refused_before_wallet cli-launch keychain-lock
     refused_before_wallet provision profile rotate-audit-key
     refused_before_wallet mcp-launch
@@ -4184,11 +4187,12 @@ case "$FORM" in
     printf '[[credentials]]\nid = "operator-credential"\n'
     : >"$STATE/enrolled"
     ;;
-  "cli-launch approve serve "*)
+  "cli-launch profile resume")
+    configured resume=allow || refuse 65 "run sudo sudo -u stellar-agent ${0%/*}/cli-launch profile resume"
+    ;;
+  "cli-launch approve list")
     private
-    if grep -q stellar-agent-mcp "$STATE/procs" && [ "$(conf serve)" != allow ]; then
-      refuse 66 "the wallet MCP server is running"
-    fi
+    grep -q stellar-agent-mcp "$STATE/procs" || fail missing_server
     runtime
     ;;
   "cli-launch approve --id "*)
@@ -4408,7 +4412,7 @@ STUB
 }
 
 # Writes into directory $1 the operator-side probes, which each validation
-# root links like the tools. sleep for the settle wait of process-refusal
+# root links like the tools. sleep for the settle wait of approval-list-beside-server
 # returns once the procs file has content, or at the deadline. Any other sleep
 # is the real one.
 write_validation_probes() {
@@ -4525,7 +4529,7 @@ pairs = {
     "acl-refusal restore: press Enter": [f"<REMOVE:{root}/state/acl>", ""],
     "ownership: press Enter": [f"<TOUCH:{root}/state/owner>", ""],
     "ownership restore: press Enter": [f"<REMOVE:{root}/state/owner>", ""],
-    "enter its approval id:": [f"<TOUCH:{root}/state/holder>", "probe-approval"],
+    "enter its approval ID:": [f"<TOUCH:{root}/state/holder>", "probe-approval"],
     "approval-uid: press Enter": [""],
     "ending with its closing brace:": commit.split("\n"),
     "Stop the MCP client now": [f"<REMOVE:{root}/state/holder>"],
@@ -4546,7 +4550,7 @@ print(json.dumps([[prompt, lines] for prompt, lines in pairs.items()]))
 PY
 }
 
-# The settle wait of process-refusal in the validator copies, in whole
+# The settle wait of approval-list-beside-server in the validator copies, in whole
 # seconds. The sleep stub of a validation root ends it once the server is
 # up.
 VALIDATION_SETTLE_SECONDS=1
@@ -4674,6 +4678,16 @@ write_validation_stubs() {
 #!/bin/bash -p
 ACCOUNT=stellar-agent
 printf '%s\n' "$*" >>"${0%/stubs/*}/sudo.log"
+if [ "${2-}" = SUDO_UID=0 ]; then
+  if grep -qx sudo=allow "${0%/stubs/*}/conf"; then
+    exit 0
+  fi
+  echo "sudo stub: SUDO_UID assignment refused" >&2
+  exit 1
+fi
+if [ "${5-} ${6-}" = "profile resume" ] && [ "${SUDO_UID-}" != 0 ]; then
+  exit 1
+fi
 if [ "${1-}" != -n ] || [ "${2-}" != -u ] || [ "${3-}" != "$ACCOUNT" ]; then
   echo "sudo stub: not a wrapper call" >&2
   exit 1
@@ -4767,7 +4781,7 @@ installed-ownership both both
 acl-refusal both both
 argument-refusal both both
 ownership-eligibility-refusal both both
-process-refusal both both
+approval-list-beside-server both both
 keychain-unlock both both
 keychain-lock both both
 file-denial both both
@@ -4894,8 +4908,15 @@ case_validation_scripts_record_every_item() {
       [ "$(host_facts "$record")" = "$ACCOUNT_UID 700" ] || fail "the record directory is not mode 0700"
       expect_record_complete "$record" "$platform" "$phase"
       expect_others_ok "$record"
+      grep -qxF -- "-n SUDO_UID=0 -u stellar-agent $root/prefix/cli-launch profile resume" "$root/sudo.log" ||
+        fail "validate-$platform.sh skipped the sudo assignment refusal"
+      grep -qxF "cli-launch${TAB}profile${TAB}resume" "$root/calls.log" ||
+        fail "validate-$platform.sh skipped the exported caller id refusal"
+      grep -qxF "cli-launch${TAB}approve${TAB}list" "$root/calls.log" ||
+        fail "validate-$platform.sh skipped the approval listing"
       while IFS= read -r sudo_line; do
         case "$sudo_line" in
+          "-n SUDO_UID=0 -u stellar-agent $root/prefix/cli-launch profile resume") ;;
           "-n -u stellar-agent $root/prefix/mcp-launch" | "-n -u stellar-agent $root/prefix/cli-launch "* | \
             "-n -u stellar-agent $root/prefix/provision "*) ;;
           *) fail "validate-$platform.sh called sudo outside the wrappers: $sudo_line" ;;
@@ -5282,7 +5303,7 @@ case_validation_prerequisite_failure() {
       grep -qx "step $id: blocked" "$(entry_file "$record" provisioning-local)" || fail "step $id is not blocked"
     done
     dependent="keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal
-      ownership-eligibility-refusal process-refusal mcp-stdio file-denial approval-uid approval-commit
+      ownership-eligibility-refusal approval-list-beside-server mcp-stdio file-denial approval-uid approval-commit
       audit-writer-race integrated-interfaces"
     if [ "$platform" = macos ]; then
       dependent="$dependent access-lists"
@@ -5298,7 +5319,7 @@ case_validation_prerequisite_failure() {
       fail "validate-$platform.sh ran a step after the failed one"
     fi
     case "$TTY_OUTPUT" in
-      *"enter its approval id"* | *"press Enter after"*) fail "validate-$platform.sh asked for a dependent action" ;;
+      *"enter its approval ID"* | *"press Enter after"*) fail "validate-$platform.sh asked for a dependent action" ;;
     esac
     # An unlock before init that fails blocks the whole trace.
     printf 'fail=cli-launch keychain-unlock\n' >"$root/conf"
@@ -5443,8 +5464,8 @@ linux|account|account: enter the second field=skip
 both|profile-integrity|profile-integrity: press Enter=skip
 both|acl-refusal|acl-refusal: press Enter=skip
 both|ownership-eligibility-refusal|ownership: press Enter=skip
-both|approval-uid approval-commit audit-writer-race|enter its approval id:=<ENTER>
-both|approval-uid approval-commit audit-writer-race|enter its approval id:=probe/approval
+both|approval-uid approval-commit audit-writer-race|enter its approval ID:=<ENTER>
+both|approval-uid approval-commit audit-writer-race|enter its approval ID:=probe/approval
 both|approval-uid|approval-uid: press Enter=skip
 both|approval-commit audit-writer-race|ending with its closing brace:=$invalid_commit
 both|audit-writer-race|Stop the MCP client now=<ENTER>
@@ -5462,13 +5483,24 @@ case_validation_evidence_not_exit_code() {
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
     echo o >"$root/mode"
+    for answer in sudo=allow resume=allow; do
+      echo "$answer" >"$root/conf"
+      run_validation "$script" "$root" local "$answer"
+      [ "$RC" -eq 1 ] || fail "validate-$platform.sh with $answer exited $RC"
+      record="$root/record-$answer"
+      expect_assessment "$record" argument-refusal failed
+      if [ "$answer" = resume=allow ]; then
+        grep -qx 'sudo output: sudo stub: SUDO_UID assignment refused' "$(entry_file "$record" argument-refusal)" ||
+          fail "the sudo refusal was not recorded"
+      fi
+    done
     # Run A, failures: a wrong refusal code, a lock that fails, a read of the
     # profile that succeeds, an MCP error response that still is JSON-RPC,
-    # a serve form that starts beside a server, a pre-enablement form that
+    # a failed approval listing, a pre-enablement form that
     # runs after enablement, an operator copy that approves, an approval
     # that fails, a prefix with another mode, missing Linux daemons, a GUI
     # session, and an upgrade that leaves the executable as it was.
-    printf '%s\n' argument=65 "fail=cli-launch keychain-lock" mcp=error serve=allow eligibility=open uid=approved \
+    printf '%s\n' argument=65 "fail=cli-launch keychain-lock" mcp=error "fail=cli-launch approve list" eligibility=open uid=approved \
       "fail=cli-launch approve --id probe-approval --open-by-operator" daemons=none gui=present >"$root/conf"
     chmod 600 "$VALIDATION_PROFILE"
     chmod 750 "$root/prefix/bin"
@@ -5479,7 +5511,7 @@ case_validation_evidence_not_exit_code() {
     chmod 000 "$VALIDATION_PROFILE"
     record="$root/record-failures"
     [ "$RC" -eq 1 ] || fail "validate-$platform.sh with failing evidence exited $RC"
-    for id in installed-ownership argument-refusal keychain-lock file-denial mcp-stdio process-refusal \
+    for id in installed-ownership argument-refusal keychain-lock file-denial mcp-stdio approval-list-beside-server \
       ownership-eligibility-refusal approval-uid; do
       expect_assessment "$record" "$id" failed
     done
@@ -5509,9 +5541,9 @@ case_validation_evidence_not_exit_code() {
     expect_assessment "$record" approval-uid incomplete
     grep -qx 'reason: another check answered first: profile.keyring_unavailable' "$(entry_file "$record" approval-uid)" ||
       fail "the other code is not named: $(cat "$(entry_file "$record" approval-uid)")"
-    expect_assessment "$record" process-refusal incomplete
+    expect_assessment "$record" approval-list-beside-server incomplete
     expect_assessment "$record" file-denial incomplete
-    expect_others_ok "$record" audit-writer-race approval-uid process-refusal file-denial
+    expect_others_ok "$record" audit-writer-race approval-uid approval-list-beside-server file-denial
     # Run C: a contender that rotates the key shows no held writer, and a
     # wallet account with the operator's UID proves no UID binding.
     printf '%s\n' race=rotated walletuid=same >"$root/conf"
@@ -5727,7 +5759,7 @@ case_validation_joins_its_clients() {
     echo o >"$root/mode"
     run_validation "$script" "$root" local normal
     record="$root/record-normal"
-    expect_assessment "$record" process-refusal ok
+    expect_assessment "$record" approval-list-beside-server ok
     expect_assessment "$record" mcp-stdio ok
     grep -qx 'server end: joined' "$(entry_file "$record" mcp-stdio)" || fail "the server was not joined"
     # Reset inherited SIGINT handling before exec so a background fixture
@@ -5773,7 +5805,7 @@ wait() { printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/join-$signal'
         sleep 0.05
       done
       [ "$leaked" = no ] || fail "$signal left a collector-owned client"
-      ! grep -q '^assessment: failed' "$(entry_file "$root/record-interrupted-$signal" process-refusal)" || fail "$signal recorded a timeout after a successful join"
+      ! grep -q '^assessment: failed' "$(entry_file "$root/record-interrupted-$signal" approval-list-beside-server)" || fail "$signal recorded a timeout after a successful join"
       grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/join-$signal" || fail "$signal did not join the tracked child"
       [ ! -e "$root/record-interrupted-$signal/.server-input" ] || fail "$signal left the server FIFO"
       restore_edits
@@ -5855,8 +5887,8 @@ wait() {
       [ "$elapsed" -lt 15 ] || fail "the $variant collector exceeded the shutdown bound: $elapsed seconds"
       [ "$(grep -cx '0.1' "$root/join-sleeps")" -eq "$intervals" ] || fail "the $variant join did not wait ten intervals per server"
       [ "$RC" -eq "$expected_rc" ] || fail "the $variant collector exited $RC"
-      expect_assessment "$record" process-refusal failed
-      grep -qx 'server end: running' "$(entry_file "$record" process-refusal)" || fail "the $variant timeout was not recorded"
+      expect_assessment "$record" approval-list-beside-server failed
+      grep -qx 'server end: running' "$(entry_file "$record" approval-list-beside-server)" || fail "the $variant timeout was not recorded"
       if [[ "$variant" != exit* ]]; then
         expect_assessment "$record" mcp-stdio failed
         grep -qx 'server end: running' "$(entry_file "$record" mcp-stdio)" || fail "the $variant stdio timeout was not recorded"
@@ -5906,7 +5938,7 @@ case_validation_json_isolated() {
     (
       cd "$root"
       export PYTHONPATH="$root"
-      REPLIES=("enter its approval id:=<ENTER>")
+      REPLIES=("enter its approval ID:=<ENTER>")
       run_validation "$script" "$root" local isolated
       expect_assessment "$root/record-isolated" mcp-stdio ok
     )
@@ -6162,7 +6194,7 @@ case_validation_review_evidence() {
     expect_assessment "$root/record-show" private-directories failed
     expect_assessment "$root/record-show" profile-integrity failed
     expect_assessment "$root/record-show" file-denial incomplete
-    expect_assessment "$root/record-show" process-refusal ok
+    expect_assessment "$root/record-show" approval-list-beside-server ok
     printf 'rotation=fail-control\n' >"$root/conf"
     run_validation "$script" "$root" local rotation
     expect_assessment "$root/record-rotation" audit-writer-race failed
@@ -6227,7 +6259,7 @@ wrapper_environment
 secret_appears_in_no_argv_env_dump_log_or_file
 keychain_unlock_password_reaches_only_stdin
 keychain_access_lists_form
-serve_refuses_running_mcp
+serve_beside_running_mcp
 signed_origin_classification
 signed_origin_operator_open_refused_at_launch
 approve_id_local_only_bare_refused

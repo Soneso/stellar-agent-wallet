@@ -17,7 +17,7 @@ use stellar_agent_network::policy_state::approvals::status::{
 use super::common::business_error_result;
 use crate::server::WalletServer;
 
-/// Selects the existing public approval nonce in the active profile.
+/// Selects the existing public approval ID in the active profile.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct ApprovalStatusArgs {

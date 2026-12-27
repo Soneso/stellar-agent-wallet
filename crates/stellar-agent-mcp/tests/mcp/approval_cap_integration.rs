@@ -2901,7 +2901,7 @@ async fn split_approval_round_trip(pair: ClassicPair) {
             result["error"]["message"],
             format!(
                 "This action needs a recorded, valid and unexpired approval; the owner runs `{}`, then repeat the call with approval_nonce",
-                stellar_agent_core::approval::approve_hint("<nonce>", &h.name)
+                stellar_agent_core::approval::approve_hint("<APPROVAL_ID>", &h.name)
             )
         );
         assert!(result["error"].get("details").is_none(), "{result}");

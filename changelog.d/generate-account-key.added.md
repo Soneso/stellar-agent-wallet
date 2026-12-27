@@ -1,0 +1,1 @@
+- Run `stellar-agent accounts generate-key` in your own terminal to make a key offline. Save the secret immediately in your password manager.

@@ -143,12 +143,12 @@ new value in the rules and a new signature.
 ## Check the log
 
 The log holds the payments that were sent, signatures, approvals, stops, and key
-changes. It does not hold what the agent only read. `profile show` prints the
-path of the file as `audit_log_path`:
+changes. It does not hold what the agent only read. Choose the profile explicitly to check
+its log, signatures, anchor, and queue. A path alone checks only the chain. With
+a profile and a copy at another path, the anchor and queue commitment are skipped.
 
 ```bash
-stellar-agent profile show --profile main
-stellar-agent audit verify /path/to/audit/main.jsonl --profile main --output table
+stellar-agent audit verify --profile main --output table
 ```
 
 These lines mean that the file fits what the wallet signed and remembers:

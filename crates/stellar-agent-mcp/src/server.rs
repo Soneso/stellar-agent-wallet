@@ -1408,7 +1408,7 @@ impl ServerHandler for WalletServer {
              set up another way. Never run it yourself.\n\n\
              Payments, new accounts, trustlines and claims take four steps: prepare, approval if \
              the answer asks for one, commit, check. MPP prepares and commits too, but its commit \
-             takes no approval nonce: it finds the approval through authorization_id. The two x402 \
+             takes no approval ID: it finds the approval through authorization_id. The two x402 \
              payment tools, stellar_sep43_sign_transaction and \
              stellar_sep43_sign_and_submit_transaction act in one call; when the answer asks for an \
              approval, repeat the same call with approval_nonce. Unless its text says otherwise, \

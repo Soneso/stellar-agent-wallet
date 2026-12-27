@@ -3408,60 +3408,38 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     struct SignedInstall {
         root: PathBuf,
-        package: Vec<u8>,
-        shasum: String,
-        signature: [u8; 64],
-        publisher: [u8; 32],
+        signed: stellar_agent_toolsets_install::pack::SignedPackage,
     }
 
     #[cfg(feature = "test-helpers")]
     impl SignedInstall {
         /// Builds the package and writes its trust files in `root`.
         fn new(root: &Path) -> Self {
-            let signed = Self::package(root);
+            let install = Self::package(root);
             std::fs::write(
                 root.join("trust.txt"),
-                stellar_strkey::ed25519::PublicKey(signed.publisher).to_string(),
+                stellar_strkey::ed25519::PublicKey(install.signed.publisher).to_string(),
             )
             .unwrap();
             std::fs::write(root.join("auditor-trust.txt"), "").unwrap();
-            signed
+            install
         }
 
         /// Builds the package for a root whose trust files exist.
         fn package(root: &Path) -> Self {
-            use ed25519_dalek::{Signer as _, SigningKey};
-            use std::io::Write as _;
-
-            let manifest = b"---\nname: pay-toolset\ndescription: test payment toolset\nmetadata:\n  stellar-agent-capabilities: sign-payment\n---\nBody.\n";
-            let mut archive = tar::Builder::new(Vec::new());
-            let mut header = tar::Header::new_gnu();
-            header.set_size(u64::try_from(manifest.len()).unwrap());
-            header.set_mode(0o644);
-            header.set_cksum();
-            archive
-                .append_data(&mut header, "pay-toolset/TOOLSET.md", &manifest[..])
-                .unwrap();
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(&archive.into_inner().unwrap()).unwrap();
-            let package = encoder.finish().unwrap();
-            let shasum = stellar_agent_toolsets_install::sha256_hex_of(&package);
-            let signer = SigningKey::from_bytes(&[17; 32]);
-            let publisher = signer.verifying_key().to_bytes();
-            let signature = signer
-                .sign(&stellar_agent_toolsets_install::signature::build_preimage(
-                    "pay-toolset",
-                    "1.0.0",
-                    &shasum,
-                ))
-                .to_bytes();
+            let manifest =
+                stellar_agent_toolsets_install::manifest_for_test("pay-toolset", &["sign-payment"]);
+            let signed = stellar_agent_toolsets_install::pack::CheckedPackage::new(
+                "pay-toolset",
+                "1.0.0",
+                manifest.as_bytes(),
+            )
+            .unwrap()
+            .sign(&ed25519_dalek::SigningKey::from_bytes(&[17; 32]))
+            .unwrap();
             Self {
                 root: root.to_path_buf(),
-                package,
-                shasum,
-                signature,
-                publisher,
+                signed,
             }
         }
 
@@ -3471,10 +3449,10 @@ attestation_version = 3
             stellar_agent_toolsets_install::install_toolset(
                 "pay-toolset",
                 "1.0.0",
-                &self.package,
-                &self.shasum,
-                &self.signature,
-                &self.publisher,
+                &self.signed.archive,
+                &self.signed.shasum,
+                &self.signed.signature,
+                &self.signed.publisher,
                 &self.root,
                 &self.root.join("trust.txt"),
                 None,

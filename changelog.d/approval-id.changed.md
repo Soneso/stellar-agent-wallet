@@ -1,0 +1,1 @@
+- Messages, help, and approval pages say `approval ID`, and commands show it as `APPROVAL_ID`. JSON fields and MCP arguments keep their names.
