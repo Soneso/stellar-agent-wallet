@@ -347,7 +347,7 @@ impl crate::decision::ConsentRecording for RecordingConsent {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(stellar_agent_core::WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+                stellar_agent_core::ApprovalFailure::revoked(),
             ));
         }
         Ok(())
@@ -422,13 +422,17 @@ impl crate::decision::ConsentRecording for RecordingConsent {
     }
 }
 
+/// Counts the lookups of one record, which is pending until its first
+/// revocation.
 pub(crate) struct CountingRevocations {
     pub(crate) calls: std::sync::atomic::AtomicUsize,
+    revoked: std::sync::atomic::AtomicBool,
 }
 impl CountingRevocations {
     pub(crate) fn new() -> Self {
         Self {
             calls: std::sync::atomic::AtomicUsize::new(0),
+            revoked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -437,14 +441,16 @@ impl crate::decision::RevocationAccess for CountingRevocations {
         &self,
         _: &str,
     ) -> Result<crate::decision::RevocationView, crate::decision::RevocationFailure> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        let revoked = self.revoked.load(SeqCst);
         Ok(crate::decision::RevocationView {
-            state: "pending".to_owned(),
+            state: if revoked { "revoked" } else { "pending" }.to_owned(),
             expired: false,
             waiting_expires_at_ms: u64::MAX,
             execution_expires_at_ms: None,
             consent_at_ms: None,
-            revoked_at_ms: None,
+            revoked_at_ms: revoked.then_some(1),
             closed_at_ms: None,
             audit_row: None,
         })
@@ -455,29 +461,33 @@ impl crate::decision::RevocationAccess for CountingRevocations {
         _: stellar_agent_core::approval::Surface,
         _: Option<&str>,
     ) -> Result<crate::decision::RevocationView, crate::decision::RevocationFailure> {
-        let mut view = self.lookup(nonce)?;
-        view.state = "revoked".to_owned();
-        view.revoked_at_ms = Some(1);
-        Ok(view)
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.lookup(nonce)
     }
 }
 
 #[tokio::test]
 #[serial]
 async fn revocation_control_matches_record_eligibility() {
+    const BLOCKED: &str = "Blocked. This request can no longer be approved.";
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let mut h = Harness::new("revoke-controls");
+    // A standard profile has a durable record only from the time when it was
+    // protected, so the record has a protected origin.
+    let consent = Arc::new(RecordingConsent {
+        origin_protected: true.into(),
+        ..RecordingConsent::default()
+    });
     let ctx = Arc::try_unwrap(h.state.ctx).ok().unwrap();
-    h.state.ctx = Arc::new(ctx.with_revocation_access(Arc::new(CountingRevocations::new())));
+    h.state.ctx = Arc::new(
+        ctx.with_revocation_access(Arc::new(CountingRevocations::new()))
+            .with_consent_recording(consent.clone()),
+    );
     let cookie = h.bootstrap().await;
-    for eligible in [true, false] {
-        let mut entry = payment_entry(DEFAULT_TTL_MS);
-        if !eligible {
-            entry.process_uid = "4294967294".to_owned();
-        }
-        let nonce = h.insert(entry);
+    let page = async |nonce: &str| {
         let response = h
             .router()
             .oneshot(
@@ -491,22 +501,94 @@ async fn revocation_control_matches_record_eligibility() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(
+        String::from_utf8(
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap()
                 .to_vec(),
         )
-        .unwrap();
+        .unwrap()
+    };
+    let mut open_page = None;
+    for eligible in [true, false] {
+        let mut entry = payment_entry(DEFAULT_TTL_MS);
+        if !eligible {
+            entry.process_uid = "4294967294".to_owned();
+        }
+        let nonce = h.insert(entry);
+        let html = page(&nonce).await;
         for marker in [
-            "id=\"revoke-btn\"",
+            "id=\"revoke-btn\" type=\"button\">Block this request</button>",
+            "Nothing is approved yet. After a block, this request can never be approved.",
             "id=\"revoke-data\"",
             "/static/revoke.js",
             "/static/revoke.css",
         ] {
             assert_eq!(html.contains(marker), eligible, "{marker}");
         }
+        assert!(!html.contains(BLOCKED), "{html}");
+        open_page.get_or_insert((nonce, html));
     }
+    // A page that was open before the block can still post. A repeated block
+    // answers as the first one, an approve is refused, and a rejection works.
+    let (nonce, html) = open_page.unwrap();
+    let island = json_island(&html, "approval-data");
+    let approve = serde_json::json!({ "view_digest": island["view_digest"] });
+    for (action, body, status, answer) in [
+        (
+            "revoke",
+            None,
+            200,
+            serde_json::json!({ "message": BLOCKED }),
+        ),
+        (
+            "revoke",
+            None,
+            200,
+            serde_json::json!({ "message": BLOCKED }),
+        ),
+        (
+            "approve",
+            Some(approve),
+            503,
+            serde_json::json!({ "error": "approval.presence_policy_unavailable" }),
+        ),
+        (
+            "reject",
+            None,
+            200,
+            serde_json::json!({ "status": "rejected" }),
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/approval/{nonce}/{action}"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .header("x-stellar-approval-csrf", island["csrf"].as_str().unwrap())
+            .header("x-session-proof", h.proof())
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let response = h.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{action}");
+        let body = body_json(response).await;
+        for (field, value) in answer.as_object().unwrap() {
+            assert_eq!(&body[field], value, "{action}: {body}");
+        }
+        if action != "reject" {
+            let html = page(&nonce).await;
+            for shown in ["<h1>Request blocked</h1>", BLOCKED] {
+                assert!(html.contains(shown), "{shown}: {html}");
+            }
+            assert!(!html.contains("<button"), "{html}");
+        }
+    }
+    assert!(
+        consent.calls().is_empty(),
+        "no durable consent is completed"
+    );
     for (path, content) in [
         ("/static/revoke.js", crate::web::REVOKE_JS),
         ("/static/revoke.css", crate::web::REVOKE_CSS),
@@ -772,7 +854,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
-        "affc57a44007272a557beb87cabc27e32ec05d116b057a8c8e23c0f562a32ea2",
+        "32d0698c2d0eaff067e05ad2a82a231b3ebdf940082b6438df2f76f10095b6a3",
     ),
     (
         "context",
@@ -780,43 +862,43 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "detail",
-        "ea8ca599025c533524f83479246fbe4576b090f4b1310a9cc3a465a6280c1d6b",
+        "60e6c74c2b067f434d5909a0f4063858e9152e9a494e9e42e3a5ffff42b87bac",
     ),
     (
         "consent",
-        "3f6a4460cd99d5e5158500f2dfb52bc0cdc21b3b55e861f555f384cf0c859005",
+        "6b79dc317184912a06e52ab30501618478012bacb453fe0ab259d4e2aec66915",
     ),
     (
         "intent_pay",
-        "697cf8a3705b791e4b59ffabc8a5b6dc745aa3cb75c09a5bb8e1ba12fad3b14f",
+        "f6d61d08282d882ffa2eeb087a525eedd1fb0f1b77f40c08bc6db7b851156711",
     ),
     (
         "intent_trustline",
-        "c3cf390434d64615c68d365f57f13de7faf4f1dad17d1032ffd02a7bf7e72470",
+        "4da31b3b68087b49973ae66bd370e9bb6e05fe6312e67d3e195364f286b8df29",
     ),
     (
         "intent_unlimited",
-        "a3b71d75c756a8a3ec744fadde393cbcef26d0ac829364edf4790d9b8920b5ed",
+        "928f25f2f34bd306b42cb32dbadd420c945f534a076810e163cd301945d49e26",
     ),
     (
         "intent_claim",
-        "868acfa84eb594c21b1ea727285b6ce2a343f884f3a4fe2ec50fe9381f472fcc",
+        "2ef4f8848564384c762b3c8a683df2e3cf5946722dce1cebcb2d968292f0c6e3",
     ),
     (
         "consent_intent",
-        "a34387bc2a59d8f597e6081ad97d7a3fbf034907bcf9973f6a17c1e319d25e33",
+        "72bda6614376cd3f09834630469d9d2e85f051610d72a04c3320c6c35630f4a5",
     ),
     (
         "app.js",
-        "eecc132af6f130a034e9c3db60f531e7930af9acbf41ed92d99b1c118a652087",
+        "ddc7ef3f38c86969f0e9243306e067813e745b517910b7178e57fd4c4fa14eb6",
     ),
     (
         "app_shared.js",
-        "00317fc60a1f66d7e601b2ef353977fc13390656a4418daba0fd4fc11f533ad0",
+        "1897db126690701fff968c2e9ba659b143511c8f564e21b87d4ea0ffde5963f7",
     ),
     (
         "mainnet-presence.js",
-        "e962a1f4a70265c8756e26517f3b5bafa91dbf1c14f118de1a827793dfad1e4e",
+        "7d00767486d7d6971419d84bdada7c91d8c3170b8f063595046af2b3b139a6fe",
     ),
 ];
 
@@ -1261,7 +1343,10 @@ async fn a_repeated_decision_on_a_closed_entry_shows_no_approval() {
         ] {
             assert_eq!(
                 body_json(response).await,
-                serde_json::json!({ "status": "already_resolved" }),
+                serde_json::json!({
+                    "status": "already_resolved",
+                    "message": "This request is no longer open.",
+                }),
                 "{closed}"
             );
         }

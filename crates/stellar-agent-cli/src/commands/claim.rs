@@ -4423,7 +4423,7 @@ decision = "allow"
                         .iter()
                         .rfind(|shown| shown.trim_end() != CONSENT_LINE)
                         .unwrap()
-                        .contains("Amount (ledger entry): 100000000 stroops")
+                        .contains("Amount (ledger entry): 10 XLM (100000000 stroops)")
                 );
             }
             let original = fixture.window_body()["operations"]["records"].clone();
@@ -4664,11 +4664,10 @@ decision = "allow"
                 assert_eq!(observations.lock().unwrap().first(), Some(&false));
                 assert_eq!(fixture.sent_envelopes().await.len(), 1);
                 let summaries = fixture.summaries();
-                assert!(summaries[0].contains("Amount (ledger entry): 100000000 stroops"));
                 assert!(summaries[0].contains(if issued {
-                    "Asset (ledger entry): USD"
+                    "Amount (ledger entry): 10 USD (100000000 stroops)\nAsset (ledger entry): USD:"
                 } else {
-                    "Asset (ledger entry): XLM"
+                    "Amount (ledger entry): 10 XLM (100000000 stroops)\nAsset (ledger entry): XLM\n"
                 }));
                 if issued {
                     assert!(summaries[0].contains(ISSUER));
@@ -5454,7 +5453,7 @@ decision = "allow"
             assert!(prompt.contains(balance_id_strkey.as_str()), "{prompt}");
             assert!(prompt.contains(&fixture.agent.g), "{prompt}");
             assert!(
-                prompt.contains("Amount (ledger entry): 100000000 stroops"),
+                prompt.contains("Amount (ledger entry): 10 XLM (100000000 stroops)"),
                 "{prompt}"
             );
             assert!(prompt.contains("Fee at most: 500 stroops"), "{prompt}");

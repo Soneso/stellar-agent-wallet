@@ -31,6 +31,7 @@ use stellar_agent_core::approval::{
     IntentView, PendingApprovalView, RuleProposalContextType, RuleProposalSignerKind,
     try_decode_spending_limit_params,
 };
+use stellar_agent_core::asset_id::asset_code;
 use stellar_agent_core::observability::redact::escape_untrusted_text;
 use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity};
@@ -330,7 +331,33 @@ pub fn render_inbox_shell(
 /// nonce.
 #[must_use]
 pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> String {
-    let title = identity.page_title("Approval not found");
+    render_undecidable_page(
+        "Approval not found",
+        "Approval nonce must identify a pending approval; return to the inbox and
+         select an available request.",
+        identity,
+        trust_line,
+    )
+}
+
+/// Renders the page of a request whose durable record is revoked.
+///
+/// A block ends the request, so the page has no button, no script and no data of
+/// the request. `trust_line` is as for [`render_not_found_page`].
+#[must_use]
+pub(crate) fn render_blocked_page(identity: &PageIdentity, trust_line: &str) -> String {
+    render_undecidable_page("Request blocked", BLOCKED_MESSAGE, identity, trust_line)
+}
+
+/// The page of a request that takes no decision: one sentence and the way back
+/// to the inbox. `heading` and `lead` are fixed texts, inserted unescaped.
+fn render_undecidable_page(
+    heading: &'static str,
+    lead: &'static str,
+    identity: &PageIdentity,
+    trust_line: &str,
+) -> String {
+    let title = identity.page_title(heading);
     let card_header = identity.card_header_html();
     format!(
         r#"<!DOCTYPE html>
@@ -345,9 +372,8 @@ pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> Strin
   <main class="page">
     <div class="card">
 {card_header}
-      <h1>Approval not found</h1>
-      <p class="lead">Approval nonce must identify a pending approval; return to the inbox and
-         select an available request.</p>
+      <h1>{heading}</h1>
+      <p class="lead">{lead}</p>
       <p class="help"><a class="back" href="/inbox">&larr; Back to inbox</a></p>
 {trust_line}
     </div>
@@ -502,7 +528,7 @@ pub fn render_detail_page_with(
         <button class="btn approve" id="approve-btn" type="button">{}</button>
         <button class="btn reject" id="reject-btn" type="button">Reject</button>
       </div>
-      <p class="caution">Approve only if you expected this request. Nothing is signed until you decide.</p>"#,
+      <p class="caution" id="approve-note">Approve only if you expected this request. Nothing is signed until you decide.</p>"#,
             html_escape(approve_button_label(&view.summary))
         )
     } else if !decisions
@@ -663,7 +689,7 @@ pub(crate) fn render_presence_consent_page(
         <button class="btn approve" id="presence-approve" type="button">Approve with passkey</button>
         {second}
       </div>
-      <p class="caution">Review this transaction and approve with a pinned passkey.</p>
+      <p class="caution" id="approve-note">Review this transaction and approve with a pinned passkey.</p>
       <div class="result" id="presence-result" role="status"></div>
     </div>
   </main>
@@ -675,22 +701,19 @@ pub(crate) fn render_presence_consent_page(
     )
 }
 
-/// Adds the revoke button when the durable record of `nonce` can be revoked from
-/// the inbox.
-pub(crate) fn with_revocation_control(
-    page: String,
-    context: &crate::decision::DecisionContext,
-    nonce: &str,
-    data: &serde_json::Value,
-) -> String {
-    if !context.permits_revocation(nonce) {
-        return page;
-    }
+/// What the owner reads after a block, and on every later page of the request.
+pub(crate) const BLOCKED_MESSAGE: &str = "Blocked. This request can no longer be approved.";
+
+/// Adds the button that revokes the durable record of a pending entry.
+///
+/// The owner blocks a request with it: before an approval there is no consent
+/// that a revocation could end.
+pub(crate) fn with_revocation_control(page: &str, data: &serde_json::Value) -> String {
     let island = json_data_island(data);
     let control = format!(
         r#"<section class="revocation">
-  <button class="btn" id="revoke-btn" type="button">Revoke approval</button>
-  <p>Revoking blocks any new signature under this approval.</p>
+  <button class="btn" id="revoke-btn" type="button">Block this request</button>
+  <p id="revoke-note">Nothing is approved yet. After a block, this request can never be approved.</p>
   <div id="revoke-result" role="status"></div>
 </section>
 <script type="application/json" id="revoke-data">{island}</script>
@@ -977,7 +1000,7 @@ fn reason_block(reason: Option<&str>) -> String {
 
 fn facts_block(nonce: &str, rows: &str) -> String {
     format!(
-        "      <dl class=\"facts\">\n{}{rows}      </dl>\n",
+        "      <dl class=\"facts\">\n{rows}{}      </dl>\n",
         fact_row("Nonce", nonce)
     )
 }
@@ -1023,9 +1046,10 @@ fn trustline_headline(code: &str, removal: bool) -> String {
 ///
 /// The view holds only facts that last until the submission, so it shows no
 /// sequence number and no simulated fee. The destination, issuer or balance ID is
-/// shown in full.
+/// shown in full. The asset and the memo come first in the grid, as in
+/// [`render_summary_html`].
 pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
-    let (kind, headline, address, operation) = match intent.payload() {
+    let (kind, headline, address, asset, operation) = match intent.payload() {
         IntentPayloadView::Pay {
             destination,
             asset,
@@ -1044,11 +1068,8 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
                         .map(stellar_agent_core::payment_accounts::PaymentAccount::base_account)
                 )
             ),
-            [
-                fact_row("Asset", asset),
-                fact_row("Amount (stroops)", &amount_stroops.to_string()),
-            ]
-            .concat(),
+            fact_row("Asset", asset),
+            fact_row("Amount (stroops)", &amount_stroops.to_string()),
         ),
         IntentPayloadView::CreateAccount {
             destination,
@@ -1058,14 +1079,11 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
             "Create account",
             amount_headline(*starting_balance_stroops, asset),
             address_block("New account", destination),
-            [
-                fact_row("Asset", asset),
-                fact_row(
-                    "Starting balance (stroops)",
-                    &starting_balance_stroops.to_string(),
-                ),
-            ]
-            .concat(),
+            fact_row("Asset", asset),
+            fact_row(
+                "Starting balance (stroops)",
+                &starting_balance_stroops.to_string(),
+            ),
         ),
         IntentPayloadView::Trustline {
             issuer,
@@ -1076,7 +1094,8 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
             "Trustline",
             trustline_headline(code, *limit_stroops == 0),
             address_block("Issuer", issuer),
-            [fact_row("Asset code", code), fact_row("Limit", limit)].concat(),
+            fact_row("Asset code", code),
+            fact_row("Limit", limit),
         ),
         IntentPayloadView::Claim {
             balance_id_strkey,
@@ -1087,8 +1106,8 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
             "Claim",
             amount_headline(*amount_stroops, asset),
             address_block("Balance id (ledger entry)", balance_id_strkey),
+            fact_row("Asset (ledger entry)", asset),
             [
-                fact_row("Asset (ledger entry)", asset),
                 fact_row(
                     "Amount (stroops, ledger entry)",
                     &amount_stroops.to_string(),
@@ -1106,8 +1125,8 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
             "Contract payment",
             amount_headline(*amount_stroops, asset),
             address_block("Destination", destination),
+            fact_row("Asset", asset),
             [
-                fact_row("Asset", asset),
                 fact_row("Amount (stroops)", &amount_stroops.to_string()),
                 fact_row(
                     "Inclusion bid (stroops)",
@@ -1119,11 +1138,12 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
         ),
     };
     let rows = [
+        asset,
+        fact_row("Memo", &intent.memo().display()),
+        operation,
         fact_row("Kind", kind),
         fact_row("Network", intent.chain_id()),
         fact_row("Source", intent.source()),
-        operation,
-        fact_row("Memo", &intent.memo().display()),
         fact_row(
             if matches!(intent.payload(), IntentPayloadView::ContractPay { .. }) {
                 "Total fee cap (stroops)"
@@ -1141,9 +1161,10 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
 /// Renders the terms of an entry from its view.
 ///
 /// A payment shows its amount in units and in stroops, so the operator can
-/// compare it with the CLI and the audit record. The nonce comes first in the
-/// grid, because the CLI prints it as the handle. A payment destination is shown
-/// in full; an address that the view redacts stays redacted.
+/// compare it with the CLI and the audit record. The asset and the memo come
+/// first in the grid, because the owner compares them with what they asked for.
+/// The nonce comes last: it is only the handle that the CLI prints. A payment
+/// destination is shown in full; an address that the view redacts stays redacted.
 ///
 /// An entry whose envelope does not decode, or does not match its terms, is an
 /// [`ApprovalSummaryView::Inconsistent`] view and shows the reason.
@@ -1179,8 +1200,8 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             inclusion_fee_stroops,
             resource_fee_stroops,
         } => {
-            let mut rows = String::new();
-            rows.push_str(&fact_row("Asset", asset));
+            let mut rows = fact_row("Asset", asset);
+            rows.push_str(&fact_row("Memo", &memo.display()));
             if let (Some(dest_asset), Some(dest_amount)) = (dest_asset, dest_amount_stroops) {
                 rows.push_str(&fact_row(
                     "Path payment",
@@ -1193,7 +1214,6 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
                 ));
             }
             rows.push_str(&fact_row("Source", source));
-            rows.push_str(&fact_row("Memo", &memo.display()));
             rows.push_str(&fact_row(
                 "Simulated fee (stroops)",
                 &fee_stroops.to_string(),
@@ -1231,11 +1251,11 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             seq_num,
             memo,
         } => {
-            let limit = format_trustline_limit(*limit_stroops);
+            let limit = format_trustline_limit(*limit_stroops, asset_code);
             let mut rows = fact_row("Limit", &limit);
             rows.push_str(&fact_row("Issuer", asset_issuer));
-            rows.push_str(&fact_row("Source", holder));
             rows.push_str(&fact_row("Memo", &memo.display()));
+            rows.push_str(&fact_row("Source", holder));
             rows.push_str(&fact_row(
                 "Simulated fee (stroops)",
                 &fee_stroops.to_string(),
@@ -1257,8 +1277,8 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
         } => {
             let mut rows = fact_row("Amount", CLAIM_VALUE_NOTE);
             rows.push_str(&fact_row("Asset", CLAIM_VALUE_NOTE));
-            rows.push_str(&fact_row("Source", source));
             rows.push_str(&fact_row("Memo", &memo.display()));
+            rows.push_str(&fact_row("Source", source));
             rows.push_str(&fact_row(
                 "Simulated fee (stroops)",
                 &fee_stroops.to_string(),
@@ -1429,13 +1449,6 @@ const CLAIM_VALUE_NOTE: &str = "not part of the signed claim transaction";
 #[must_use]
 pub fn escape_value(value: &str) -> String {
     html_escape(&escape_untrusted_text(value))
-}
-
-/// The code of an asset identifier (`"XLM"` or `"<code>:<issuer>"`).
-///
-/// An issuer can use any code, so a caller also shows the full identifier.
-pub fn asset_code(asset: &str) -> &str {
-    asset.split(':').next().unwrap_or(asset)
 }
 
 /// Renders the full rule definition of a rule proposal, for both approval
@@ -2004,6 +2017,72 @@ mod tests {
         })
     }
 
+    /// The labels of the fact rows of `html`, in their order.
+    fn fact_labels(html: &str) -> Vec<&str> {
+        html.split("<dt>")
+            .skip(1)
+            .map(|row| row.split_once("</dt>").unwrap().0)
+            .collect()
+    }
+
+    /// The owner compares the asset and the memo with what they asked for, so
+    /// both come first, and the nonce comes last.
+    #[test]
+    #[serial_test::serial]
+    fn payment_facts_start_with_asset_and_memo_and_end_with_the_nonce() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let mut view = payment_view(&dir, false, NOW_MS);
+        let html = render_summary_html(&view);
+        let labels = fact_labels(&html);
+        assert_eq!(labels[..3], ["Asset", "Memo", "Source"], "{html}");
+        assert_eq!(labels.last(), Some(&"Nonce"), "{html}");
+
+        let ApprovalSummaryView::Payment {
+            dest_asset,
+            dest_amount_stroops,
+            ..
+        } = &mut view.summary
+        else {
+            panic!("a payment view");
+        };
+        *dest_asset = Some("USDC:G".to_owned());
+        *dest_amount_stroops = Some(7);
+        let html = render_summary_html(&view);
+        let labels = fact_labels(&html);
+        assert_eq!(labels[..3], ["Asset", "Memo", "Path payment"], "{html}");
+        assert_eq!(labels[3], "Destination receives asset", "{html}");
+        assert!(labels[4].starts_with("Destination receives"), "{html}");
+
+        let intent = intent_of(serde_json::json!({
+            "base": intent_base(&serde_json::json!("none")),
+            "payload": {"pay": {
+                "destination": "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
+                "asset": "native", "amount_stroops": "1",
+            }},
+        }));
+        let html = render_intent_html(
+            "nonce",
+            &stellar_agent_core::approval::IntentView::new(&intent),
+        );
+        let labels = fact_labels(&html);
+        assert_eq!(
+            labels[..6],
+            [
+                "Asset",
+                "Memo",
+                "Amount (stroops)",
+                "Kind",
+                "Network",
+                "Source"
+            ],
+            "{html}"
+        );
+        assert_eq!(labels.last(), Some(&"Nonce"), "{html}");
+    }
+
     /// The view carries the resolved bound from either an explicit fee or caps.
     fn assert_classic_intent_fee_row(bound: &str) {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2190,7 +2269,11 @@ mod tests {
                 "0 stroops (removes the trustline)",
                 "Remove USDC trustline",
             ),
-            ("100", "100 stroops", "Add or change USDC trustline"),
+            (
+                "100",
+                "0.00001 USDC (100 stroops)",
+                "Add or change USDC trustline",
+            ),
             (
                 "9223372036854775807",
                 "unlimited",
@@ -2973,6 +3056,22 @@ mod tests {
         assert!(html.contains(TRUST_LINE_LOOPBACK));
     }
 
+    #[test]
+    fn render_blocked_page_only_says_so_and_links_the_inbox() {
+        let html = render_blocked_page(&neutral(), TRUST_LINE_LOOPBACK);
+        for shown in [
+            "<h1>Request blocked</h1>",
+            "<p class=\"lead\">Blocked. This request can no longer be approved.</p>",
+            "href=\"/inbox\"",
+            TRUST_LINE_LOOPBACK,
+        ] {
+            assert!(html.contains(shown), "{shown}: {html}");
+        }
+        for absent in ["<script", "<button"] {
+            assert!(!html.contains(absent), "{absent}: {html}");
+        }
+    }
+
     // ── Design surface and per-deployment identity ───────────────────────
 
     fn every_page(dir: &TempDir, identity: &PageIdentity) -> Vec<(&'static str, String)> {
@@ -3009,6 +3108,10 @@ mod tests {
             (
                 "not found",
                 render_not_found_page(identity, TRUST_LINE_LOOPBACK),
+            ),
+            (
+                "blocked",
+                render_blocked_page(identity, TRUST_LINE_LOOPBACK),
             ),
         ]
     }

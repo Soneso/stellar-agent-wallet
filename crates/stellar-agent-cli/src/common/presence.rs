@@ -62,7 +62,7 @@ pub(crate) fn stored_intent(
     name: &str,
     current: &stellar_agent_core::approval::CurrentPresencePolicy,
 ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError> {
-    if entry.subject_kind != stellar_agent_core::approval::subject::SubjectKind::IntentDigest {
+    if !entry.signs_intent() {
         return Ok(None);
     }
     stellar_agent_network::operation_entry::consent_intent(

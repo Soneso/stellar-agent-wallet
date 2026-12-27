@@ -4255,7 +4255,7 @@ pub(super) mod tests {
         );
     }
 
-    fn protected_testnet_profile(name: &str) -> Profile {
+    pub(in crate::commands::profile) fn protected_testnet_profile(name: &str) -> Profile {
         let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
             .build();

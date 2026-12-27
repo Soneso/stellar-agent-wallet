@@ -272,8 +272,9 @@
       .then(function (code) {
         showCode(code);
         setStatus(
-          "Awaiting confirmation. Type the code " + code + " at the terminal that " +
-            "started this enrollment. " + purpose.confirmed,
+          "Type the code " + code + " at the terminal that started this enrollment. " +
+            "The terminal shows the result; this page does not change. " +
+            "If it reports an error, run the command again. " + purpose.confirmed,
           "ok"
         );
       })

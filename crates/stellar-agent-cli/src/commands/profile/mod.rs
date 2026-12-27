@@ -118,7 +118,7 @@ pub(crate) enum ProfileSubcommand {
     /// missing and replaces no key; a message can name another command to run first.
     ///
     /// A protected profile that sends needs a name other than `default`. The options from
-    /// `--preset` to `--output` need a protected profile with `v1`.
+    /// `--preset` to `--total-budget` need a protected profile with `v1`.
     Init(init::InitArgs),
     /// List the names of all profiles.
     List(list::ListArgs),

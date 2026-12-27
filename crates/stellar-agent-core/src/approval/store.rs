@@ -3614,6 +3614,19 @@ impl PendingApproval {
         self.expires_at_unix_ms <= now_unix_ms
     }
 
+    /// Whether the owner's consent to this entry covers a canonical intent.
+    ///
+    /// A rejected or consumed entry has nothing left to consent to, although a
+    /// consumed one keeps its [`Self::subject_kind`].
+    #[must_use]
+    pub fn signs_intent(&self) -> bool {
+        self.subject_kind == SubjectKind::IntentDigest
+            && !matches!(
+                self.kind,
+                ApprovalKind::Rejected { .. } | ApprovalKind::Consumed { .. }
+            )
+    }
+
     fn is_clawback_opt_in_for(&self, network: &str, code: &str, issuer: &str) -> bool {
         matches!(
             &self.kind,

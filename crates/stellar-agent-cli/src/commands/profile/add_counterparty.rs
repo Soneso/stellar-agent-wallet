@@ -23,7 +23,8 @@
 //! # Draft path
 //!
 //! A draft carries no authority, so it needs no seed, keyring, pin or terminal.
-//! `profile sign-policy` signs it afterwards.
+//! `profile sign-policy` signs it afterwards. A protected profile first needs a
+//! passkey in the draft, and the result then names that step first.
 //!
 //! # Result
 //!
@@ -50,8 +51,11 @@ use stellar_agent_core::policy::v1::presets::{
     summarize_for_profile,
 };
 use stellar_agent_core::policy::v1::protected_minimum::PROTECTED_VALUE_OUT_TOOLS;
+use stellar_agent_core::policy::v1::schema::protections_item;
 use stellar_agent_core::policy::v1::signature::digest;
-use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
+use stellar_agent_core::policy::v1::{
+    parse_approval_credentials, validate_unsigned_policy_document,
+};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{enroll_owner_key_command, sign_policy_command};
@@ -67,6 +71,7 @@ use stellar_agent_core::policy::v1::verified::{
     OwnerKeySource, PolicyLoad, acquire_publication_lock, advance_pin_to_signed,
 };
 
+use super::init::passkey_step;
 use super::policy_authoring::{acquire, pin_read_failure, read_pin_checked};
 use super::sign_policy::{
     OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
@@ -794,7 +799,7 @@ where
             denied_tools: edited.denied_tools,
             spending_summary: summary,
             destination_note: start.form.muxed_contract.then_some(W_NOTE),
-            next_steps: Some(vec![sign_policy_command(&start.profile_name)]),
+            next_steps: Some(draft_next_steps(start)),
             owner_address: None,
             previous_sequence: None,
             sequence: None,
@@ -962,6 +967,27 @@ fn preview(
     Ok(shown)
 }
 
+/// Lists what makes the draft effective, in order. The edit leaves the
+/// protections table alone, so the draft as read answers for the edited one too.
+///
+/// The passkey comes first where the rules of a protected profile have none.
+/// `sign-policy` refuses version 2 rules whose protections table has no passkey.
+/// It signs mainnet rules without the table, but they authorize no protected
+/// payment. `sign-policy` checks everything else, also a draft with both names
+/// of the table.
+fn draft_next_steps(start: &Start) -> Vec<String> {
+    let passkey_missing = start.profile.protection_requirements().is_protected()
+        && protections_item(&start.document).is_ok_and(|table| {
+            parse_approval_credentials(table.and_then(|table| table.get("approval_credentials")))
+                .is_err()
+        });
+    passkey_missing
+        .then(|| passkey_step(&start.profile_name))
+        .into_iter()
+        .chain([sign_policy_command(&start.profile_name)])
+        .collect()
+}
+
 /// Writes the notes to stderr and the result to stdout.
 ///
 /// A failed note does not fail the command, because the result repeats it.
@@ -1011,7 +1037,7 @@ fn listed_data(
         denied_tools: listed.denied_tools,
         spending_summary: summary,
         destination_note: start.form.muxed_contract.then_some(W_NOTE),
-        next_steps: draft.then(|| vec![sign_policy_command(&start.profile_name)]),
+        next_steps: draft.then(|| draft_next_steps(start)),
         owner_address: None,
         previous_sequence: None,
         sequence: None,
@@ -1109,8 +1135,8 @@ mod tests {
 
     use super::super::policy_authoring::{missing_pin_lock_detail, pin_read_failure};
     use super::super::sign_policy::tests::{
-        enroll_owner_pubkey, nonce_state, profile_for, provisioning_body, provisioning_profile,
-        seed_material,
+        enroll_owner_pubkey, nonce_state, profile_for, protected_testnet_profile,
+        provisioning_body, provisioning_profile, seed_material,
     };
     use super::*;
     use stellar_agent_core::policy::v1::presets::summarize;
@@ -1906,7 +1932,6 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn protected_counterparty_previews_use_profile_requirements() {
-        use stellar_agent_core::profile::protections::ProtectionSetting;
         let recipient = account(7);
         for signed_body in [false, true] {
             for listed in [false, true] {
@@ -1924,23 +1949,7 @@ mod tests {
                 document.insert("protections", protections);
                 let raw = document.to_string();
                 let raw = if signed_body { signed(&raw) } else { raw };
-                let fixture = Fixture::with(
-                    || {
-                        let mut profile = Profile::builder_testnet(
-                            "stellar-agent-signer",
-                            "default",
-                            "stellar-agent-nonce",
-                            "default",
-                        )
-                        .with_profile_name(NAME)
-                        .protections(ProtectionSetting::MainnetEquivalent)
-                        .build();
-                        profile.wallet = profile_for(NAME).wallet;
-                        profile
-                    },
-                    &raw,
-                    signed_body,
-                );
+                let fixture = Fixture::with(|| protected_testnet_profile(NAME), &raw, signed_body);
                 let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
                 outcome.succeeded();
                 let summary = &outcome.data()["spending_summary"];
@@ -1948,6 +1957,13 @@ mod tests {
                 assert_eq!(
                     summary["authority_status"],
                     if signed_body { "verified" } else { "draft" }
+                );
+                // This table holds a passkey, so a draft needs the signature only.
+                assert_eq!(
+                    outcome.data().get("next_steps"),
+                    (!signed_body)
+                        .then(|| serde_json::json!([SIGN_COMMAND]))
+                        .as_ref()
                 );
                 if !listed {
                     let preview = &outcome.preview()["spending_summary"];
@@ -2315,6 +2331,39 @@ mod tests {
             outcome.data()["next_steps"],
             serde_json::json!([SIGN_COMMAND])
         );
+    }
+
+    /// The table that `profile init` writes for a protected testnet profile
+    /// holds no passkey, so the passkey comes before the signature.
+    #[tokio::test]
+    #[serial]
+    async fn protected_draft_without_a_passkey_names_it_before_the_signature() {
+        const PASSKEY_STEP: &str = "Enroll a real passkey with `stellar-agent approve credential \
+             enroll --profile 'it'\\''s mine'` (add --origin-from ORIGIN_FILE for a signed \
+             origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap \
+             (normally 10000) to the policy's protections table before signing.";
+        for listed in [false, true] {
+            let entries = if listed { vec![account(7)] } else { Vec::new() };
+            let raw = format!(
+                "{}\n[protections]\nchain = \"stellar:testnet\"\n",
+                body_listing(&entries)
+            );
+            let fixture = Fixture::with(|| protected_testnet_profile(NAME), &raw, false);
+            let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+            outcome.succeeded();
+            assert_eq!(outcome.data()["changed"], !listed);
+            assert_eq!(
+                outcome.data()["next_steps"],
+                serde_json::json!([PASSKEY_STEP, SIGN_COMMAND])
+            );
+            assert!(
+                outcome
+                    .stderr
+                    .ends_with(&format!("Next: {PASSKEY_STEP}\nNext: {SIGN_COMMAND}\n")),
+                "{}",
+                outcome.stderr
+            );
+        }
     }
 
     #[tokio::test]

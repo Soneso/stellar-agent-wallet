@@ -310,7 +310,7 @@ async fn staged_from_page(
         .expect("the page's registration must verify within 30s");
     poll_status_contains(
         page,
-        "Awaiting confirmation",
+        "Type the code",
         Instant::now() + Duration::from_secs(5),
     )
     .await;

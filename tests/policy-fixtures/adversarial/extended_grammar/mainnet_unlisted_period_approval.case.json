@@ -28,7 +28,7 @@
       "args": { "amount_stroops": "51", "asset": "native", "destination": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN" },
       "expected": {
         "kind": "RequireApproval",
-        "approval_reason": "counterparty_allowlist: an unlisted recipient requires approval",
+        "approval_reason": "The recipient or the asset issuer is not on your list",
         "approval_ttl_secs": 86400
       }
     },

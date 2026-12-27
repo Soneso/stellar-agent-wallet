@@ -724,7 +724,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .await_completion_until(Instant::now() + STEP_TIMEOUT)
                     .await
                     .map_err(|_| refused("local_enrollment", "registration_failed"))?;
-                wait_text_contains(page, "status", "Awaiting confirmation").await?;
+                wait_text_contains(page, "status", "Type the code").await?;
                 let shown = eval_string(
                     page,
                     "document.getElementById('confirmation-code')?.textContent || ''",
@@ -817,7 +817,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .await_completion_until(Instant::now() + STEP_TIMEOUT)
                     .await
                     .map_err(|_| refused("signed_enrollment", "registration_failed"))?;
-                wait_text_contains(page, "status", "Awaiting confirmation").await?;
+                wait_text_contains(page, "status", "Type the code").await?;
                 let shown = eval_string(
                     page,
                     "document.getElementById('confirmation-code')?.textContent || ''",
@@ -1505,7 +1505,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         .await_completion_until(Instant::now() + STEP_TIMEOUT)
                         .await
                         .map_err(|_| refused("isolated_controls", "control_enroll_failed"))?;
-                    wait_text_contains(iso_page, "status", "Awaiting confirmation").await?;
+                    wait_text_contains(iso_page, "status", "Type the code").await?;
                     let shown = eval_string(
                         iso_page,
                         "document.getElementById('confirmation-code')?.textContent || ''",
@@ -2420,9 +2420,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         )
                         .is_ok();
                 click_selector(page, "#presence-reject").await?;
-                // A refusal reads `Not recorded: rejected`; only an accepted
-                // rejection shows its status.
-                wait_text_contains(page, "presence-result", "Status: rejected").await?;
+                // Only an accepted rejection shows this sentence.
+                wait_text_contains(page, "presence-result", "Rejected. The wallet").await?;
                 Ok(cookie_only_reject_refused)
             }
             .await;

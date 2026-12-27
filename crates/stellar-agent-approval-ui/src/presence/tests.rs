@@ -574,13 +574,9 @@ async fn mainnet_assertion_challenge_is_single_use() {
             ""
         )
     );
-    assert_eq!(
-        [first.0, second.0]
-            .iter()
-            .filter(|&&status| status == StatusCode::OK)
-            .count(),
-        1
-    );
+    let mut answers = [&first.1["status"], &second.1["status"]].map(|status| status.as_str());
+    answers.sort_unstable();
+    assert_eq!(answers, [Some("already_resolved"), Some("attested")]);
     assert_eq!(
         std::fs::read_to_string(h.fixture.audit_path())
             .unwrap()

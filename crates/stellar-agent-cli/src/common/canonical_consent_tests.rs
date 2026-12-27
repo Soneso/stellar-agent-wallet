@@ -577,11 +577,11 @@ async fn canonical_consent_summary_and_completion() {
                 );
             }
             let expected = match kind {
-                0 => "Amount: 37 stroops",
-                1 => "Starting balance: 53 stroops",
+                0 => "Amount: 0.0000037 UsD (37 stroops)",
+                1 => "Starting balance: 0.0000053 XLM (53 stroops)",
                 2 if limit == 0 => "Limit: 0 stroops (removes the trustline)",
                 2 => "Limit: unlimited",
-                _ => "Amount (ledger entry): 71 stroops",
+                _ => "Amount (ledger entry): 0.0000071 UsD (71 stroops)",
             };
             assert!(
                 rendered.contains(expected),
@@ -649,10 +649,10 @@ async fn canonical_consent_summary_and_completion() {
         };
         assert_eq!(consent_line.trim_end(), CONSENT_LINE);
         let lasting = match kind {
-            0 => "Amount: 37 stroops",
-            1 => "Starting balance: 53 stroops",
+            0 => "Amount: 0.0000037 UsD (37 stroops)",
+            1 => "Starting balance: 0.0000053 XLM (53 stroops)",
             2 => "Limit: 0 stroops (removes the trustline)",
-            _ => "Amount (ledger entry): 71 stroops",
+            _ => "Amount (ledger entry): 0.0000071 UsD (71 stroops)",
         };
         for expected in ["Fee at most: 500 stroops", "Memo: id 17", lasting] {
             assert!(

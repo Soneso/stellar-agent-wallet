@@ -4558,7 +4558,7 @@ mod tests {
                 let recorded = recorded.unwrap();
                 for answer in [&answer, &again] {
                     assert_eq!(answer["attestation"], recorded, "{answer}");
-                    assert!(answer.get("message").is_none(), "{answer}");
+                    assert_eq!(answer["message"], "Approved.", "{answer}");
                 }
                 assert!(page.contains(&recorded), "{page}");
             } else {
@@ -4662,7 +4662,10 @@ mod tests {
                 let resp = decide(&fx, &cookie, &nonce, shown.as_deref(), decision, count).await;
                 assert_eq!(
                     body_json(resp).await,
-                    serde_json::json!({ "status": "already_resolved" }),
+                    serde_json::json!({
+                        "status": "already_resolved",
+                        "message": "This request is no longer open.",
+                    }),
                     "{status}, then {decision}"
                 );
             }

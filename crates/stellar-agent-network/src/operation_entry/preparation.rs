@@ -387,9 +387,7 @@ pub(crate) fn intent_for_consent(
         };
     }
     if record.state == crate::policy_state::ApprovalState::Revoked {
-        return Err(WalletError::Approval(ApprovalFailure::Revoked {
-            detail: "this approval has been revoked".to_owned(),
-        }));
+        return Err(WalletError::Approval(ApprovalFailure::revoked()));
     }
     let intent = canonical_slot_intent(operation.intent(), scope).map_err(|_| invalid())?;
     let name = stellar_agent_core::profile::name::profile_name_for_approval(profile);

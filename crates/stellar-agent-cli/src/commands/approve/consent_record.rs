@@ -61,18 +61,13 @@ impl DurableConsents {
 
 impl ConsentRecording for DurableConsents {
     fn check_revocation(&self, nonce: &str) -> Result<(), WalletError> {
-        use stellar_agent_network::checked::CheckedPrecondition;
-        use stellar_agent_network::policy_state::{
-            ApprovalState, ApprovalStatus, WindowStoreError,
-        };
+        use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus};
         let view = ApprovalStatus::new(&self.store, &self.profile)
             .find_by_nonce(nonce)
             .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
         if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
-            return Err(stellar_agent_network::operation_entry::operation_refusal(
-                WindowStoreError::AuthorizationRefused {
-                    precondition: CheckedPrecondition::ApprovalRevoked,
-                },
+            return Err(WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::revoked(),
             ));
         }
         Ok(())
@@ -173,7 +168,8 @@ mod tests {
     use stellar_agent_network::policy_state::{RowProvenance, WindowStoreError};
 
     use super::super::revoke::tests::{
-        Browser, Fixture, island, mint_audit_key, signed_fixture, signed_fixture_of,
+        Browser, Fixture, assert_blocked_page, island, mint_audit_key, signed_fixture,
+        signed_fixture_of,
     };
     use super::{ConsentRecording as _, DurableConsents};
     use crate::common::unenforced_fixture::listed_kinds;
@@ -651,7 +647,7 @@ mod tests {
                     },
                     RequestIdentity::Presence(presence),
                 );
-                assert_eq!(outcome, Outcome::Unavailable);
+                assert_eq!(outcome, Outcome::Revoked);
                 assert_eq!(attested_rows(&f), 0);
                 assert_eq!(std::fs::read(f.core.audit_path()).unwrap(), audit);
                 assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
@@ -659,6 +655,35 @@ mod tests {
                 assert!(f.view().record.consent.is_none());
             }
         }
+    }
+
+    /// The owner blocks an approved request before its durable consent is complete. The page
+    /// tries the completion, which refuses, and then shows the page of a blocked request. An
+    /// approve that tries it answers that the request is blocked.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn an_approved_entry_with_a_revoked_record_shows_the_blocked_page() {
+        let f = Fixture::new();
+        attested_without_consent(&f);
+        let nonce = &f.entry.approval_nonce;
+        let revoked = RevocationAccess::revoke(&f.access(), nonce, Surface::Cli, None).unwrap();
+        assert_eq!(revoked.state, "revoked");
+        let (listener, browser) = Browser::start(&f, false).await;
+        assert_blocked_page(&browser.page(nonce).await, nonce);
+        listener.shutdown().await;
+
+        let policy = f.core.current_policy();
+        let repeated = apply_decision(
+            &f.context(),
+            Decision::Approve {
+                nonce: nonce.clone(),
+                shown_view_digest: Some(approval_view_digest(&f.entry, &f.core.binding()).unwrap()),
+            },
+            RequestIdentity::Presence(f.core.presence(&f.entry, &policy)),
+        );
+        assert_eq!(repeated, Outcome::Revoked);
+        assert!(f.view().record.consent.is_none());
     }
 
     #[tokio::test]
@@ -698,7 +723,14 @@ mod tests {
             assert_eq!(revoked.state, "revoked");
             let (status, body, _) =
                 assert_once(&browser, &f.entry.approval_nonce, &options, &csrf).await;
-            assert_ne!(status, 200, "{body}");
+            // The check of the policy comes before the check of the record, and a standard profile
+            // does not match the signed policy.
+            if disabled {
+                assert_eq!(status, 503, "{body}");
+                assert_eq!(body["error"], "approval.presence_policy_unavailable");
+            } else {
+                assert_eq!((status, &body["status"]), (200, &json!("revoked")));
+            }
             assert!(f.view().record.consent.is_none());
             assert_eq!(f.view().record.provenance, before.provenance);
             assert_eq!(

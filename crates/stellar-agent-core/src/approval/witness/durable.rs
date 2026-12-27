@@ -252,9 +252,7 @@ fn consent(
     now: u64,
 ) -> Result<(&ApprovalConsentFacts, &ApprovalPayloadFacts), WalletError> {
     if record.disposition == ApprovalDisposition::Revoked {
-        return Err(WalletError::Approval(ApprovalFailure::Revoked {
-            detail: "this approval has been revoked".to_owned(),
-        }));
+        return Err(WalletError::Approval(ApprovalFailure::revoked()));
     }
     let Some(consent) = &record.consent else {
         return Err(if now >= record.expires_at_ms {

@@ -246,9 +246,10 @@ impl UnlistedBudget {
     }
 }
 
-/// The fixed reason of an unlisted-recipient approval. It names no address.
-const UNLISTED_APPROVAL_REASON: &str =
-    "counterparty_allowlist: an unlisted recipient requires approval";
+/// The fixed reason of an approval for an unlisted counterparty. It names no
+/// address. It names both parties, because an unlisted issuer of a debited asset
+/// asks for approval too.
+const UNLISTED_APPROVAL_REASON: &str = "The recipient or the asset issuer is not on your list";
 
 /// Checks the destination and the asset issuer of a call against one approved
 /// set.

@@ -987,7 +987,7 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
 /// The expected refusal message for a marker stamped `halted_at` with `reason`.
 fn halted_message(halted_at: &str, reason: &str) -> String {
     format!(
-        "profile \"{PROFILE}\" is halted since {halted_at}: {reason}; run \"stellar-agent profile resume --profile {PROFILE}\" to lift it"
+        "profile \"{PROFILE}\" is halted since {halted_at}: {reason}; only the owner lifts the halt, with \"stellar-agent profile resume --profile {PROFILE}\""
     )
 }
 

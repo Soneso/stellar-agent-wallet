@@ -25,11 +25,13 @@ use stellar_agent_core::{
         presence_policy::PolicyAdmission,
         process_uid_for_attestation,
         subject::approval_subject_classic,
+        view::format_trustline_limit,
         witness::{
             ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_durable_approval,
             verify_durable_intent_approval,
         },
     },
+    asset_id::CanonicalAsset,
     envelope_decode::{
         ClassicMemo, ClassicOperation, ClassicSummary, ClassicTransactionKind, classic_summary,
         decode_authoritative_args,
@@ -175,6 +177,24 @@ fn store_error(error: ApprovalError) -> WalletError {
     record_error(&error)
 }
 
+/// The amount of one leg, escaped for the terminal.
+///
+/// The decimals of a contract token are not known here, so its amount stays in
+/// base units.
+fn leg_amount(amount: i128, asset: Option<&str>) -> String {
+    match asset {
+        Some(asset)
+            if matches!(
+                CanonicalAsset::parse_payment_asset(asset),
+                Ok(CanonicalAsset::Native | CanonicalAsset::Classic { .. })
+            ) =>
+        {
+            super::intent_summary::stroop_amount(amount, asset)
+        }
+        _ => format!("{amount} token base units"),
+    }
+}
+
 impl ProtectedWriteSummary {
     /// Decodes an envelope for the confirmation.
     ///
@@ -246,8 +266,10 @@ impl ProtectedWriteSummary {
                     leg.asset
                         .as_deref()
                         .map_or_else(|| unknown.to_owned(), super::render::escape_for_terminal),
-                    leg.amount
-                        .map_or_else(|| unknown.to_owned(), |amount| amount.to_string()),
+                    leg.amount.map_or_else(
+                        || unknown.to_owned(),
+                        |amount| leg_amount(amount, leg.asset.as_deref())
+                    ),
                     esc(leg.destination.as_deref().unwrap_or(""))
                 )?;
             }
@@ -257,6 +279,15 @@ impl ProtectedWriteSummary {
         } = &self.classic.operation
         {
             writeln!(output, "Balance ID: {}", esc(balance_id_strkey))?;
+        }
+        if let ClassicOperation::ChangeTrust {
+            asset_code,
+            limit_stroops,
+            ..
+        } = &self.classic.operation
+        {
+            let limit = format_trustline_limit(*limit_stroops, asset_code);
+            writeln!(output, "Limit: {}", esc(&limit))?;
         }
         writeln!(output, "Memo: {}", esc(&self.memo))?;
         if self.contract.is_some() {
@@ -1261,6 +1292,25 @@ pub(crate) mod tests {
     pub(crate) mod canonical_consent_tests {
         include!("canonical_consent_tests.rs");
 
+        /// The write context of `fixture`'s profile, whose audit chain key it mints.
+        pub(crate) fn fixture_write_context(
+            fixture: &ProtectedConsentFixture,
+        ) -> stellar_agent_network::MainnetWriteContext {
+            let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &chain_key.service,
+                &chain_key.account,
+            )
+            .unwrap();
+            stellar_agent_network::NetworkContext::mainnet_write(
+                fixture.profile(),
+                &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
+                &fixture.home().join("profiles"),
+                stellar_agent_network::CheckedEndpointFlags::default(),
+            )
+            .unwrap()
+        }
+
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn claim_summary_uses_preview_asset_amount_and_claimant() {
@@ -1394,6 +1444,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The amount of a contract token has no units, because its decimals are not known.
+    #[test]
+    fn a_leg_of_a_contract_token_stays_in_base_units() {
+        let contract = stellar_strkey::Contract([7; 32]).to_string();
+        assert_eq!(leg_amount(23, Some(&contract)), "23 token base units");
+        assert_eq!(leg_amount(23, Some("XLM")), "0.0000023 XLM (23 stroops)");
+    }
+
     #[test]
     #[cfg(feature = "mainnet-write")]
     #[serial_test::serial]
@@ -1437,9 +1495,9 @@ pub(crate) mod tests {
                 }),
                 vec![
                     "Action: Payment",
-                    "Amount: 23",
+                    "Amount: 0.0000023 XLM (23 stroops)",
                     "Action: PathPaymentReceive",
-                    "Amount: 19",
+                    "Amount: 0.0000019 USD (19 stroops)",
                 ],
             ),
             (
@@ -1448,7 +1506,11 @@ pub(crate) mod tests {
                     destination,
                     starting_balance: 29,
                 }),
-                vec!["Action: AccountCreation", "Amount: 29", "Asset: native"],
+                vec![
+                    "Action: AccountCreation",
+                    "Amount: 0.0000029 XLM (29 stroops)",
+                    "Asset: native",
+                ],
             ),
             (
                 ClassicCliConsumer::Trustline,
@@ -1456,7 +1518,11 @@ pub(crate) mod tests {
                     line: ChangeTrustAsset::CreditAlphanum4(credit.clone()),
                     limit: 31,
                 }),
-                vec!["Action: Trustline", "Asset: USD:"],
+                vec![
+                    "Action: Trustline",
+                    "Asset: USD:",
+                    "Limit: 0.0000031 USD (31 stroops)",
+                ],
             ),
             (
                 ClassicCliConsumer::Claim,
@@ -1741,7 +1807,6 @@ pub(crate) mod tests {
         stellar_agent_network::MainnetWriteContext,
         String,
     ) {
-        use stellar_agent_core::profile::name::ResolvedProfileName;
         // The served source account is at sequence 1, so its next
         // transaction carries sequence 2.
         let envelope = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
@@ -1754,19 +1819,7 @@ pub(crate) mod tests {
             profile.mcp_signer_default.account = source;
             edit(profile);
         });
-        let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
-        stellar_agent_network::keyring::rotate_keyring_secret_32(
-            &chain_key.service,
-            &chain_key.account,
-        )
-        .unwrap();
-        let context = stellar_agent_network::NetworkContext::mainnet_write(
-            fixture.profile(),
-            &ResolvedProfileName::from_flag(name),
-            &fixture.home().join("profiles"),
-            stellar_agent_network::CheckedEndpointFlags::default(),
-        )
-        .unwrap();
+        let context = canonical_consent_tests::fixture_write_context(&fixture);
         let fixture = ConfirmationFixture::new(fixture, context.profile_name());
         (fixture, context, envelope.envelope_xdr().to_owned())
     }

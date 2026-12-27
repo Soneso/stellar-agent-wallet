@@ -87,6 +87,19 @@ pub fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload 
     }
 }
 
+/// The code of a classic asset that reads `native`, `XLM` or `CODE:ISSUER`.
+///
+/// Any other text comes back whole. An issuer can use any code, also `XLM`, so a
+/// caller also shows the full asset.
+#[must_use]
+pub fn asset_code(asset: &str) -> &str {
+    if asset == "native" {
+        "XLM"
+    } else {
+        asset.split_once(':').map_or(asset, |(code, _)| code)
+    }
+}
+
 /// The identity of an asset.
 ///
 /// The constructors accept only valid codes and canonical addresses, and

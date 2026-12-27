@@ -2216,11 +2216,28 @@ fn unlisted_approval_escalates_with_default_ttl() {
     assert_eq!(request.ttl_seconds, rule_request.ttl_seconds);
     assert_eq!(
         request.reason.as_deref(),
-        Some("counterparty_allowlist: an unlisted recipient requires approval")
+        Some("The recipient or the asset issuer is not on your list")
     );
     let wire = serde_json::to_string(&request).unwrap();
     assert!(!wire.contains(UNLISTED), "{wire}");
     assert!(!wire.contains(&UNLISTED[..12]), "{wire}");
+
+    // A listed recipient of an asset whose issuer is not listed.
+    let issuers = engine_from_criteria(&counterparty_criterion(
+        "\"G_ACCOUNT\", \"KNOWN_ISSUER\"",
+        &format!("\"{LISTED}\""),
+        "{ mode = \"approval\" }",
+    ));
+    let issued = ValueClass::single(leg(
+        ActionKind::Payment,
+        10,
+        &format!("EUR:{UNLISTED}"),
+        Some(LISTED),
+    ));
+    let Decision::RequireApproval(issuer_request) = decide(&issuers, issued) else {
+        panic!("an unlisted issuer must escalate");
+    };
+    assert_eq!(issuer_request, request);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4857,7 +4874,7 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
     let escalated = |decision: &Decision| {
         matches!(decision, Decision::RequireApproval(request)
             if request.reason.as_deref()
-                == Some("counterparty_allowlist: an unlisted recipient requires approval"))
+                == Some("The recipient or the asset issuer is not on your list"))
     };
     let per_tx = "{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = 1000 }";
     let period =
@@ -5016,7 +5033,7 @@ fn protected_unlisted_exhaustion_uses_requirements() {
                     assert_eq!(u64::from(request.ttl_seconds) * 1_000, DEFAULT_TTL_MS);
                     assert_eq!(
                         request.reason.as_deref(),
-                        Some("counterparty_allowlist: an unlisted recipient requires approval")
+                        Some("The recipient or the asset issuer is not on your list")
                     );
                 } else {
                     assert_eq!(decision, expected);

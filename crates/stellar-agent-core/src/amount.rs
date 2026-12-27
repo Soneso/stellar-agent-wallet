@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use crate::asset_id::asset_code;
 use crate::error::ValidationError;
 use crate::observability::redact::is_untrusted_format_character;
 
@@ -764,6 +765,21 @@ pub fn format_amount(stroops: i128) -> String {
         let digits = format!("{fraction:0width$}");
         format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
     }
+}
+
+/// Formats base units of a classic asset with the asset's code: `200 USDC`.
+///
+/// `asset` reads as [`asset_code`] expects. A code alone can imitate another
+/// asset, so a caller also shows the full asset.
+#[must_use]
+pub fn amount_with_code(stroops: i128, asset: &str) -> String {
+    format!("{} {}", format_amount(stroops), asset_code(asset))
+}
+
+/// [`amount_with_code`] and the exact stroops: `200 USDC (2000000000 stroops)`.
+#[must_use]
+pub fn amount_with_stroops(stroops: i128, asset: &str) -> String {
+    format!("{} ({stroops} stroops)", amount_with_code(stroops, asset))
 }
 
 /// Parses a decimal without a unit, by the grammar and refusals of

@@ -63,6 +63,7 @@ use stellar_agent_network::policy_state::{
 use super::common::approval_store_path;
 use crate::common::consent::{OperatorRowOutcome, WriterHold, acquire_operator_row_sink};
 use crate::common::help;
+use crate::common::intent_summary::stroop_amount;
 use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::protected_confirm::{CONSENT_LINE, SIGNED_CONSENT_LINE, show_summary};
@@ -129,7 +130,7 @@ impl ApproveRunData {
     }
 }
 
-/// Tells the owner how the agent goes on. A rule proposal gets no notice, because the owner has to
+/// Tells the owner how to go on. A rule proposal gets no notice, because the owner has to
 /// hand over the attestation from the JSON. A failed write is ignored: the approval is already
 /// stored.
 fn print_approved_notice(attestation: Option<&str>) {
@@ -566,9 +567,7 @@ fn validate_durable_approval(
     let record = &view.record;
     match record.state {
         ApprovalState::Revoked => {
-            return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                detail: "this approval has been revoked".to_owned(),
-            }));
+            return Err(WalletError::Approval(ApprovalFailure::revoked()));
         }
         ApprovalState::Consumed => {
             return Err(WalletError::Approval(ApprovalFailure::Consumed {
@@ -1150,14 +1149,6 @@ pub(super) fn write_summary(
                     asset_issuer,
                     limit_stroops,
                 } => {
-                    let mut limit = format_trustline_limit(*limit_stroops);
-                    if let Some(n) = limit_stroops.filter(|n| *n != 0) {
-                        limit.push_str(&format!(
-                            " ({} {})",
-                            StellarAmount::from_stroops(n).as_xlm_decimal_string(),
-                            esc(asset_code)
-                        ));
-                    }
                     format!(
                         "  Kind:              trustline change (ChangeTrust)\n  \
                          Account:           {holder}\n  \
@@ -1169,6 +1160,7 @@ pub(super) fn write_summary(
                         holder = esc(&summary.source),
                         code = esc(asset_code),
                         issuer = esc(asset_issuer),
+                        limit = esc(&format_trustline_limit(*limit_stroops, asset_code)),
                     )
                 }
                 ClassicOperation::ClaimClaimableBalance {
@@ -1283,7 +1275,7 @@ pub(super) fn write_summary(
                  Destination:       {dest}\n{base}  \
                  Asset:             {asset_text}\n  \
                  Amount max:        {amount_max}\n  \
-                 Amount min:        {amount_min_stroops} stroops",
+                 Amount min:        {amount_min}",
                 toolset = esc(toolset_name),
                 version = esc(package_version),
                 shasum_short = esc(&package_shasum
@@ -1296,6 +1288,7 @@ pub(super) fn write_summary(
                 base = base_account_line(destination),
                 asset_text = esc(asset),
                 amount_max = stroop_amount(*amount_max_stroops, asset),
+                amount_min = stroop_amount(*amount_min_stroops, asset),
             )
         }
         (
@@ -1441,18 +1434,6 @@ fn base_account_line(destination: &str) -> String {
         .filter(|account| account.muxed_id().is_some())
         .map(|account| format!("  Base account:      {}\n", account.base_account()))
         .unwrap_or_default()
-}
-
-/// Only XLM gets a decimal value, because only its unit is known here.
-fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
-    if asset == "XLM" {
-        format!(
-            "{} XLM ({amount_stroops} stroops)",
-            StellarAmount::from_stroops(amount_stroops).as_xlm_decimal_string()
-        )
-    } else {
-        format!("{amount_stroops} stroops")
-    }
 }
 
 /// Writes the summary to stderr, also with `--yes`, so that the terminal keeps a record.
@@ -1923,7 +1904,7 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap_err();
-            assert_eq!(error.code(), "network.protected_authorization_refused");
+            assert_eq!(error.code(), "approval.revoked");
             assert_nothing_persisted(&store, &entry.approval_nonce);
             assert!(consent_rows(fixture.profile()).is_empty());
             assert_eq!(inspect_outbox(&fixture.audit_path()).unwrap().pending, 0);
@@ -2904,9 +2885,10 @@ pub(crate) mod tests {
         .collect()
     }
 
-    /// The digests of [`rendered_summary_outputs`] as the base tree renders them.
+    /// The pinned digests of [`rendered_summary_outputs`]. A change of the
+    /// summary changes its digest here, so it is never unintended.
     const BASE_SUMMARY_OUTPUTS: &[&str] = &[
-        "8aa1cf42b63bd46b38a8d78e1279e6428c45d7f6f73c9a236f3217f41703caed",
+        "cfc50dd4a6b644082932381fc35cdb1c0dcdb39c82a11f8f6a17661f64d33655",
         "622bccf2ba6a6725e8f305014a3285a4cf2845d9069dbba7aa55a027c04c92e1",
     ];
 
@@ -4847,7 +4829,7 @@ pub(crate) mod tests {
         for (limit, shown) in [
             (None, "unlimited"),
             (Some(0), "0 stroops (removes the trustline)"),
-            (Some(123456789), "123456789 stroops (12.3456789 USDC)"),
+            (Some(123456789), "12.3456789 USDC (123456789 stroops)"),
         ] {
             let entry = fixtures::trustline_pending(
                 SOURCE_G,
@@ -5005,7 +4987,7 @@ pub(crate) mod tests {
         let text = String::from_utf8(sink).unwrap();
         for row in [
             format!("  To:                {DEST_G}"),
-            "  Amount:            500000000 stroops".to_owned(),
+            "  Amount:            50 USDC (500000000 stroops)".to_owned(),
             format!("  Asset:             USDC:{USDC_ISSUER_G}"),
             "  Memo:              text \"invoice 9\"".to_owned(),
             "  Simulated fee:     300 stroops".to_owned(),
@@ -5021,11 +5003,144 @@ pub(crate) mod tests {
             text.lines()
                 .filter(|line| line.trim_start().starts_with("Amount:"))
                 .collect::<Vec<_>>(),
-            ["  Amount:            500000000 stroops"],
+            ["  Amount:            50 USDC (500000000 stroops)"],
             "{text}"
         );
         assert!(!text.contains("10000"), "{text}");
         assert!(!text.contains("refund"), "{text}");
+    }
+
+    /// Every amount of the summary names its unit, and the full asset stands
+    /// beside it, because a code can imitate another asset.
+    #[test]
+    #[serial_test::serial]
+    fn approve_summary_names_the_unit_of_every_amount() {
+        use stellar_xdr::{
+            AccountId, AlphaNum4, Asset, AssetCode4, CreateAccountOp, Memo, OperationBody,
+            PathPaymentStrictSendOp, PublicKey, Uint256, VecM,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let key = |address: &str| {
+            Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(address)
+                    .unwrap()
+                    .0,
+            )
+        };
+        let of_body = |body, amount: i64, asset: &str| {
+            let envelope = fixtures::envelope(SOURCE_G, body, Memo::None, 100, 7);
+            PendingApproval::new_payment_pending(
+                envelope.clone(),
+                envelope.as_bytes(),
+                DEST_G.to_owned(),
+                amount,
+                asset.to_owned(),
+                None,
+                100,
+                7,
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap()
+        };
+        let usdc = format!("USDC:{USDC_ISSUER_G}");
+        let imitation = format!("XLM:{USDC_ISSUER_G}");
+        let path = of_body(
+            OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
+                send_asset: Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USDC"),
+                    issuer: AccountId(PublicKey::PublicKeyTypeEd25519(key(USDC_ISSUER_G))),
+                }),
+                send_amount: 2_000_000_000,
+                destination: stellar_xdr::MuxedAccount::Ed25519(key(DEST_G)),
+                dest_asset: Asset::Native,
+                dest_min: 15_000_000,
+                path: VecM::default(),
+            }),
+            2_000_000_000,
+            &usdc,
+        );
+        let create = of_body(
+            OperationBody::CreateAccount(CreateAccountOp {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(key(DEST_G))),
+                starting_balance: 25_000_000,
+            }),
+            25_000_000,
+            "XLM",
+        );
+        let pay = |asset: &str, amount| {
+            fixtures::payment_pending(
+                SOURCE_G,
+                DEST_G,
+                asset,
+                amount,
+                None,
+                100,
+                7,
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+        };
+        let grant = PendingApproval::new_toolset_first_invoke_gate_pending(
+            "pay-tools".to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            DEST_G.to_owned(),
+            usdc.clone(),
+            1,
+            2_000_000_000,
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        for (entry, rows) in [
+            (
+                path,
+                vec![
+                    "  Amount:            200 USDC (2000000000 stroops) at most".to_owned(),
+                    format!("  Asset:             {usdc}"),
+                    "  Receives:          1.5 XLM (15000000 stroops) at least".to_owned(),
+                    "  Receives asset:    XLM".to_owned(),
+                ],
+            ),
+            (
+                create,
+                vec!["  Amount:            2.5 XLM (25000000 stroops)".to_owned()],
+            ),
+            (
+                pay(&usdc, 1),
+                vec!["  Amount:            0.0000001 USDC (1 stroops)".to_owned()],
+            ),
+            (
+                pay(&imitation, 2_000_000_000),
+                vec![
+                    "  Amount:            200 XLM (2000000000 stroops)".to_owned(),
+                    format!("  Asset:             {imitation}"),
+                ],
+            ),
+            (
+                grant,
+                vec![
+                    format!("  Asset:             {usdc}"),
+                    "  Amount max:        200 USDC (2000000000 stroops)".to_owned(),
+                    "  Amount min:        0.0000001 USDC (1 stroops)".to_owned(),
+                ],
+            ),
+        ] {
+            let mut sink = Vec::new();
+            write_summary(&entry, &test_context(), &mut sink).unwrap();
+            let text = String::from_utf8(sink).unwrap();
+            for row in rows {
+                assert!(
+                    text.lines().any(|line| line == row),
+                    "missing {row}: {text}"
+                );
+            }
+        }
     }
 
     /// A memo holding cursor-up and erase-line sequences renders as escaped
@@ -5068,7 +5183,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             amount_lines,
-            ["  Amount:            500.0000000 XLM (5000000000 stroops)"],
+            ["  Amount:            500 XLM (5000000000 stroops)"],
             "{text}"
         );
     }
@@ -5199,7 +5314,7 @@ pub(crate) mod tests {
         let expected = format!(
             "  Approval nonce:    {}\n  \
              To:                {DEST_G}\n  \
-             Amount:            2.5000000 XLM (25000000 stroops)\n  \
+             Amount:            2.5 XLM (25000000 stroops)\n  \
              Asset:             XLM\n  \
              Memo:              text \"rent\"\n  \
              Simulated fee:     100 stroops\n  \

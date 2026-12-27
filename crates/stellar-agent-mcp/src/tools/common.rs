@@ -2146,7 +2146,7 @@ pub(super) fn approval_required_message(
 
 pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) -> String {
     format!(
-        "Run `{}` in a terminal, then repeat this call with {SENDS_NONCE}",
+        "The owner runs `{}` in their own terminal, then repeat this call with {SENDS_NONCE}",
         stellar_agent_core::approval::approve_hint(approval_nonce, profile_name)
     )
 }

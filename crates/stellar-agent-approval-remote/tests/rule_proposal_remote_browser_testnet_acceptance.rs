@@ -646,9 +646,9 @@ async fn assert_result_status_attested(page: &chromiumoxide::Page) {
         .expect("evaluate must not error")
         .into_value()
         .expect("evaluate result must deserialise as String");
-    assert!(
-        status.contains("attested"),
-        "the rendered #result status line must report 'attested'; got: {status:?}"
+    assert_eq!(
+        status, "Approved.",
+        "the rendered #result line must confirm the approval"
     );
 }
 

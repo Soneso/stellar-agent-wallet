@@ -701,6 +701,11 @@ async fn canonical_routes_refuse_missing_and_changed_intent() {
                     refused["error"], "approval.presence_changed",
                     "{stage} refuses changed {changed}"
                 );
+                if changed == "missing" {
+                    let (status, body) = page_text(h.send(None, json!({})).await).await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                    assert!(body.contains("approval.presence_changed"), "{body}");
+                }
                 assert!(h.recording.calls().is_empty(), "refusal commits no consent");
                 assert_eq!(attested_rows(&h.fixture), 0);
             }

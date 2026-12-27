@@ -1,0 +1,2 @@
+- The refusal of a halted profile says that only the owner lifts the halt, and names the command. It told the reader to run `profile resume`, and an agent reads it too.
+- Refusals and answers that ask for an approval, signed rules or a repaired halt marker name the owner as the one who acts. This covers the approval instructions of the MCP tools, the clawback opt-in, the first use of a toolset, and rules without a valid signature.

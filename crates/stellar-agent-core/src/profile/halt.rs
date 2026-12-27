@@ -139,7 +139,7 @@ pub enum HaltError {
     /// Something other than a regular file stands at the marker path: a
     /// directory, a link, or a special file such as a FIFO.
     #[error(
-        "halt marker {} is not a regular file; remove a directory by hand, or run \
+        "halt marker {} is not a regular file; the owner removes a directory by hand, or runs \
          `profile halt` to replace a link or a special file, then `profile resume`",
         basename_lossy_path(path)
     )]
@@ -550,8 +550,8 @@ mod tests {
         assert_eq!(error.code(), HALTED_CODE);
         assert_eq!(
             error.to_string(),
-            "profile \"alice\" is halted since 2026-10-31T12:00:00Z: incident; run \
-             \"stellar-agent profile resume --profile alice\" to lift it"
+            "profile \"alice\" is halted since 2026-10-31T12:00:00Z: incident; only the \
+             owner lifts the halt, with \"stellar-agent profile resume --profile alice\""
         );
     }
 
@@ -562,8 +562,8 @@ mod tests {
         let error = ensure_not_halted_in(root.path(), "alice").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "profile \"alice\" is halted since 2026-10-31T12:00:00Z; run \
-             \"stellar-agent profile resume --profile alice\" to lift it"
+            "profile \"alice\" is halted since 2026-10-31T12:00:00Z; only the owner lifts \
+             the halt, with \"stellar-agent profile resume --profile alice\""
         );
     }
 
@@ -576,8 +576,8 @@ mod tests {
         assert!(matches!(error, HaltError::NotRegular { .. }), "{error:?}");
         assert_eq!(
             error.to_string(),
-            "halt marker alice.halt is not a regular file; remove a directory by hand, or run \
-             `profile halt` to replace a link or a special file, then `profile resume`"
+            "halt marker alice.halt is not a regular file; the owner removes a directory by hand, or \
+             runs `profile halt` to replace a link or a special file, then `profile resume`"
         );
         let refusal = ensure_not_halted_in(root.path(), "alice").unwrap_err();
         assert_eq!(refusal.code(), HALT_UNREADABLE_CODE);

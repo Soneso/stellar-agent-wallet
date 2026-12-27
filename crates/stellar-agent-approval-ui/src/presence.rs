@@ -45,11 +45,14 @@
 use crate::{
     PageIdentity, PresenceStartRefusal, ServeStartError,
     auth::{AuthState, OpaqueToken, SessionPurpose, SessionState, compute_csrf},
-    decision::{Decision, DecisionContext, Outcome, RequestIdentity, apply_admitted_decision},
+    decision::{
+        Decision, DecisionContext, Outcome, RequestIdentity, RevocationControl,
+        apply_admitted_decision,
+    },
     routes::{SESSION_ACTIVITY_NONCE, authorize_mutation, outcome_to_response, require_session},
     templates::{
-        ConsentPageMode, ConsentState, DetailSurface, render_not_found_page,
-        render_presence_consent_page,
+        ConsentPageMode, ConsentState, DetailSurface, render_blocked_page, render_not_found_page,
+        render_presence_consent_page, with_revocation_control,
     },
 };
 use axum::{
@@ -76,7 +79,7 @@ use stellar_agent_core::{
         CurrentPresencePolicy, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, IntentView,
         ListenerIdentity, PendingApproval, PendingApprovalStore, PendingApprovalView,
         PendingPresence, PresenceApprovalAuthority, PresenceAssertionWire, PresenceListener,
-        VerifiedPresence, approval_view_digest, issue_intent_presence, load_and_validate_entry,
+        VerifiedPresence, approval_view_digest, issue_intent_presence, load_open_entry,
         open_with_retry, presence_intent_consent_view_digest, presence_origin,
         presence_policy::PolicyAdmission, process_uid_for_attestation, store_busy_or,
         verify_presence,
@@ -166,13 +169,6 @@ impl Mode {
             Self::OneShot {
                 nonce: expected, ..
             } => expected == nonce,
-        }
-    }
-
-    fn page_mode(&self) -> ConsentPageMode {
-        match self {
-            Self::Inbox(_) => ConsentPageMode::Inbox,
-            Self::OneShot { .. } => ConsentPageMode::OneShot,
         }
     }
 }
@@ -813,20 +809,10 @@ fn check_presented<G: ConsentSessionGate>(
     check_presented_entry(&state.context, &store, &current, presented, intent.as_ref())
 }
 
-/// The entry `nonce` while it awaits a decision; any other state refuses with its
-/// own entry failure.
+/// [`load_open_entry`] for the user of this process.
 fn live_entry(store: &PendingApprovalStore, nonce: &str) -> Result<PendingApproval, WalletError> {
     let uid = process_uid_for_attestation().map_err(|_| failure(Failure::PresenceUnavailable))?;
-    let entry = load_and_validate_entry(store, nonce, &ApproverIdentity::OsUid(uid), &[])?;
-    match entry.kind {
-        ApprovalKind::Rejected { .. } => Err(failure(Failure::Rejected {
-            detail: "this pending approval was rejected".to_owned(),
-        })),
-        ApprovalKind::Consumed { .. } => Err(failure(Failure::Consumed {
-            detail: "this approval was already spent on a submission".to_owned(),
-        })),
-        _ => Ok(entry),
-    }
+    load_open_entry(store, nonce, &ApproverIdentity::OsUid(uid), &[])
 }
 
 /// Whether `entry` and `intent` belong together.
@@ -839,8 +825,7 @@ fn intent_in_scope(
     context: &ApprovalContext,
     current: &CurrentPresencePolicy,
 ) -> bool {
-    (entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
-        == intent.is_some()
+    entry.signs_intent() == intent.is_some()
         && intent.is_none_or(|intent| {
             intent.base().chain_id() == context.chain_id
                 && *intent.base().policy_digest() == current.policy().digest()
@@ -1177,8 +1162,15 @@ async fn detail_get<G: ConsentSessionGate>(
 /// An entry that awaits consent gets the consent page. An expired, rejected,
 /// spent, inconsistent or attested entry gets its detail card, which shows the
 /// approval message only after the stored consent verifies against the current
-/// signed policy. A nonce without an entry answers `404`. A ceremony refuses
-/// any nonce but its own with `approval.presence_changed`.
+/// signed policy.
+///
+/// In the inbox, an entry whose durable record is revoked gets the page of a
+/// blocked request while it awaits consent, and after a consent that needs a
+/// durable record. A rejected or spent entry keeps its detail card, because
+/// nothing of it can be approved or stopped.
+///
+/// A nonce without an entry answers `404`. A ceremony refuses any nonce but its
+/// own with `approval.presence_changed`.
 pub(crate) fn detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
@@ -1207,7 +1199,20 @@ fn render_detail<G: ConsentSessionGate>(
     // of the page.
     let admission = state.authority.admit()?;
     let key = state.reshow_key(nonce, &admission)?;
-    let (store, current, stored_intent) = state.snapshot(nonce, Some(&admission))?;
+    let trust_line = match state.site {
+        Site::Loopback => TRUST_LINE_LOOPBACK,
+        Site::Signed(_) => TRUST_LINE_SELF_HOSTED,
+    };
+    let blocked = || Html(render_blocked_page(&state.identity, trust_line)).into_response();
+    let (store, current, stored_intent) = match state.snapshot(nonce, Some(&admission)) {
+        // The intent lookup of the inbox refuses a revoked record.
+        Err(WalletError::Approval(Failure::Revoked { .. }))
+            if matches!(state.mode, Mode::Inbox(_)) =>
+        {
+            return Ok(blocked());
+        }
+        snapshot => snapshot?,
+    };
     let intent = stored_intent.as_ref();
     let Some(view) = store
         .snapshot(now_ms()?)
@@ -1217,13 +1222,7 @@ fn render_detail<G: ConsentSessionGate>(
         drop(store);
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(render_not_found_page(
-                &state.identity,
-                match state.site {
-                    Site::Loopback => TRUST_LINE_LOOPBACK,
-                    Site::Signed(_) => TRUST_LINE_SELF_HOSTED,
-                },
-            )),
+            Html(render_not_found_page(&state.identity, trust_line)),
         )
             .into_response());
     };
@@ -1266,6 +1265,7 @@ fn render_detail<G: ConsentSessionGate>(
                     // the page answers busy and its next load retries the
                     // completion.
                     Err(error) if crate::decision::is_policy_busy(&error) => return Err(error),
+                    Err(WalletError::Approval(Failure::Revoked { .. })) => return Ok(blocked()),
                     Err(error) => {
                         tracing::warn!(code = %error.code(), "stored page: consent completion failed");
                         ConsentState::NotSettled
@@ -1325,20 +1325,29 @@ fn render_detail<G: ConsentSessionGate>(
         _ => None,
     };
     let intent_view = intent.map(IntentView::new);
+    let (mode, offers_block) = match &state.mode {
+        Mode::Inbox(context) => match context.revocation_control(nonce) {
+            RevocationControl::Revoked => return Ok(blocked()),
+            control => (
+                ConsentPageMode::Inbox,
+                control == RevocationControl::Offered,
+            ),
+        },
+        Mode::OneShot { .. } => (ConsentPageMode::OneShot, false),
+    };
     let page = render_presence_consent_page(
         &view,
         &state.context,
         &data,
         x402_intent.as_deref(),
         intent_view.as_ref(),
-        state.mode.page_mode(),
+        mode,
         &state.identity,
     );
-    let page = match &state.mode {
-        Mode::Inbox(context) => {
-            crate::templates::with_revocation_control(page, context, nonce, &data)
-        }
-        Mode::OneShot { .. } => page,
+    let page = if offers_block {
+        with_revocation_control(&page, &data)
+    } else {
+        page
     };
     Ok(Html(page).into_response())
 }
@@ -1518,6 +1527,9 @@ async fn challenge<G: ConsentSessionGate>(
         let (store, current, intent) = state.snapshot(&nonce, None)?;
         let entry = live_entry(&store, &nonce)?;
         if let Mode::Inbox(context) = &state.mode {
+            // Refuses before the passkey prompt what the approve would refuse, such
+            // as a revoked record of a published kind. A signed origin then takes
+            // no rejection either, and the page of a blocked request offers none.
             crate::decision::precheck_consent(context, &entry)?;
         }
         let view_digest = hex::encode(presence_intent_consent_view_digest(

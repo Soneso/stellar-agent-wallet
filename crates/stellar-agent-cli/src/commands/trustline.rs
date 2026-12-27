@@ -371,7 +371,7 @@ impl<'a> TrustlineRun<'a> {
                 "approval_nonce": nonce,
                 "expires_at_unix_ms": expires_at_unix_ms,
                 "instructions": format!(
-                    "Run `{}` to record the clawback opt-in, then re-invoke trustline.",
+                    "The owner runs `{}` to record the clawback opt-in, then re-invoke trustline.",
                     approve_hint(&nonce, self.name)
                 ),
             },
@@ -4344,8 +4344,8 @@ pub(crate) mod tests {
         assert_eq!(
             opt_in["instructions"],
             format!(
-                "Run `stellar-agent approve --id {nonce} --profile {quote}{name}{quote}` to record \
-                 the clawback opt-in, then re-invoke trustline."
+                "The owner runs `stellar-agent approve --id {nonce} --profile {quote}{name}{quote}` \
+                 to record the clawback opt-in, then re-invoke trustline."
             )
         );
         let code = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {

@@ -2206,11 +2206,16 @@ mod tests {
                             attempted_stroops: amount,
                         })
                     } else if amount > 100 {
-                        Decision::RequireApproval(crate::policy::ApprovalRequest::new(
-                            String::new(), loader::DEFAULT_APPROVAL_TTL_SECONDS,
-                        ).with_reason(format!(
-                            "approval_above: {amount} stroops of native exceeds threshold 100 stroops"
-                        )))
+                        Decision::RequireApproval(
+                            crate::policy::ApprovalRequest::new(
+                                String::new(),
+                                loader::DEFAULT_APPROVAL_TTL_SECONDS,
+                            )
+                            .with_reason(format!(
+                                "{} XLM is above your approval limit of 0.00001 XLM",
+                                crate::amount::format_amount(amount)
+                            )),
+                        )
                     } else {
                         Decision::Allow
                     };
@@ -2487,7 +2492,7 @@ mod tests {
             } else {
                 assert!(
                     matches!(result, Decision::RequireApproval(ref request) if request.reason.as_deref() == Some(
-                        "approval_above: 150 stroops of native exceeds threshold 100 stroops"
+                        "0.000015 XLM is above your approval limit of 0.00001 XLM"
                     )),
                     "{result:?}"
                 );

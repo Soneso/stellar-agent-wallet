@@ -322,13 +322,19 @@ pub enum ApprovalSummaryView {
     },
 }
 
-/// The text of a trustline limit, which spells out removal and unlimited.
+/// The text of a trustline limit for the asset `code`, in units and in stroops.
+///
+/// It spells out removal and unlimited. `code` stands as it is: `native` is a
+/// valid issued code, which [`crate::asset_id::asset_code`] takes for XLM.
 #[must_use]
-pub fn format_trustline_limit(limit_stroops: Option<i64>) -> String {
+pub fn format_trustline_limit(limit_stroops: Option<i64>, code: &str) -> String {
     match limit_stroops {
         None => "unlimited".to_owned(),
         Some(0) => "0 stroops (removes the trustline)".to_owned(),
-        Some(n) => format!("{n} stroops"),
+        Some(n) => format!(
+            "{} {code} ({n} stroops)",
+            crate::amount::format_amount(i128::from(n))
+        ),
     }
 }
 
@@ -446,6 +452,7 @@ impl IntentView {
                 limit_stroops: *limit_stroops,
                 limit: format_trustline_limit(
                     (*limit_stroops != i64::MAX).then_some(*limit_stroops),
+                    code,
                 ),
             },
             IntentPayload::Claim {

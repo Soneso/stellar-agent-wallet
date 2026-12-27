@@ -205,10 +205,9 @@ pub(crate) struct InitArgs {
     #[arg(long, value_enum, value_name = "yes|no")]
     total_budget: Option<YesNo>,
 
-    /// Format of the preview on stderr: `json` or `table`. Default: `json`. The output on stdout is
-    /// always JSON.
-    #[arg(long, value_name = "FORMAT")]
-    output: Option<OutputFormat>,
+    /// Format of the result on stdout and of the preview on stderr: `json` or `table`.
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    output: OutputFormat,
 }
 
 #[derive(Debug, Serialize)]
@@ -238,18 +237,20 @@ pub(super) async fn run(args: &InitArgs) -> i32 {
     let profile_dir = match loader::default_profile_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            render::render_json(&Envelope::<()>::err(
-                &ProfileSaveError::NoStateDir(e).to_wallet_error(WRITE_OPERATION),
-            ));
+            render::print_error(
+                &Envelope::err(&ProfileSaveError::NoStateDir(e).to_wallet_error(WRITE_OPERATION)),
+                args.output,
+            );
             return 1;
         }
     };
     let policy_dir = match default_policy_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            render::render_json(&internal_refusal(format!(
-                "could not determine policy directory: {e}"
-            )));
+            render::print_error(
+                &internal_refusal(format!("could not determine policy directory: {e}")),
+                args.output,
+            );
             return 1;
         }
     };
@@ -277,7 +278,7 @@ struct Dependencies<'a, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner
     profile_dir: &'a Path,
     policy_dir: &'a Path,
     /// Gets the prompts and the preview, because standard output holds the
-    /// envelope only.
+    /// result only.
     stderr: &'a mut dyn Write,
     read_line: ReadLine,
     /// Must not echo what the operator types.
@@ -435,7 +436,6 @@ fn spending_flags(args: &InitArgs) -> Vec<&'static str> {
         ("--typical-payment", args.typical_payment.is_some()),
         ("--unlisted-budget", args.unlisted_budget.is_some()),
         ("--total-budget", args.total_budget.is_some()),
-        ("--output", args.output.is_some()),
     ]
     .into_iter()
     .filter_map(|(flag, given)| given.then_some(flag))
@@ -913,15 +913,45 @@ where
     PinSigner: Fn(&str, &str) -> Result<PathBuf, ProfileSaveError>,
 {
     match initialize(args, dependencies).await {
-        Ok(data) => {
-            render::render_json(&Envelope::ok(data));
-            0
-        }
+        Ok(data) => render::print_success(&mut std::io::stdout(), data, args.output, |data| {
+            Ok(render_table(data))
+        }),
         Err(refusal) => {
-            render::render_json(&refusal);
+            render::print_error(&refusal, args.output);
             1
         }
     }
+}
+
+/// Renders the result for a person. The spending summary and the plan are left
+/// out, because the preview on stderr has just shown them.
+fn render_table(data: &InitData) -> String {
+    let fields = [
+        ("profile", &data.profile),
+        ("path", &data.path),
+        ("chain_id", &data.chain_id),
+        ("protections", &data.protections),
+        ("rpc_url", &data.rpc_url),
+        ("engine", &data.engine),
+    ]
+    .into_iter()
+    .chain(
+        data.signer_address
+            .iter()
+            .map(|address| ("signer_address", address)),
+    );
+    let mut lines: Vec<String> = fields
+        .map(|(name, value)| format!("{name}: {}", render::escape_for_terminal(value)))
+        .collect();
+    if !data.next_steps.is_empty() {
+        lines.push("Next steps".to_owned());
+        lines.extend(
+            (1..)
+                .zip(&data.next_steps)
+                .map(|(number, step)| format!("{number}. {}", render::escape_for_terminal(step))),
+        );
+    }
+    lines.join("\n")
 }
 
 /// Sets up the profile and returns the payload or the refusal to print.
@@ -992,11 +1022,7 @@ where
     let mut preview = SpendingPreview::new(stderr);
     if let Some(generated) = &generated {
         preview
-            .show(
-                Some(&generated.summary),
-                Some(&generated.plan),
-                args.output.unwrap_or(OutputFormat::Json),
-            )
+            .show(Some(&generated.summary), Some(&generated.plan), args.output)
             .map_err(|(code, message)| Envelope::<()>::err_raw(code, message))?;
     }
 
@@ -1068,6 +1094,19 @@ fn next_steps_for_requirements(
     steps
 }
 
+/// The step that puts a passkey into the rules of `profile_name`. It must come
+/// before the signature, because a protected write needs a passkey that the
+/// owner signed.
+pub(super) fn passkey_step(profile_name: &str) -> String {
+    format!(
+        "Enroll a real passkey with `stellar-agent approve credential enroll --profile {}` (add \
+         --origin-from ORIGIN_FILE for a signed origin), add its public entry and a reviewed \
+         classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the \
+         policy's protections table before signing.",
+        shell_word(profile_name)
+    )
+}
+
 /// Lists the steps that `init` leaves to the operator, in the order in which
 /// they must run.
 fn next_steps(
@@ -1114,7 +1153,7 @@ fn next_steps(
                  protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`."
             ));
-            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {word}` (add --origin-from ORIGIN_FILE for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
+            steps.push(passkey_step(profile_name));
         }
         steps.push(format!(
             "Run `{}` to sign `policies/{profile_name}.toml`.",
@@ -1163,7 +1202,7 @@ pub(super) mod tests {
             typical_payment: None,
             unlisted_budget: None,
             total_budget: None,
-            output: None,
+            output: OutputFormat::DEFAULT,
             secret_env: None,
         }
     }
@@ -1892,7 +1931,7 @@ pub(super) mod tests {
                             a.typical_payment = Some("0.01".into());
                         }
                         if table_output {
-                            a.output = Some(OutputFormat::Table);
+                            a.output = OutputFormat::Table;
                         }
                         let out = init_at(&a, dir.path(), false, queue(&[])).await;
                         assert_eq!(
@@ -1909,11 +1948,22 @@ pub(super) mod tests {
                             profile.classic_max_fee_per_op_stroops,
                             Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
                         );
-                        assert_eq!(
-                            out.envelope["data"]["spending_summary"]["authority_status"],
-                            "draft"
-                        );
-                        assert_eq!(out.envelope["data"]["plan"]["preset"], preset.name);
+                        if table_output {
+                            assert!(
+                                out.stderr.contains("\nauthority_status: draft\n")
+                                    && out
+                                        .stderr
+                                        .contains(&format!("\nPlan\npreset: {}\n", preset.name)),
+                                "{}",
+                                out.stderr
+                            );
+                        } else {
+                            assert_eq!(
+                                out.envelope["data"]["spending_summary"]["authority_status"],
+                                "draft"
+                            );
+                            assert_eq!(out.envelope["data"]["plan"]["preset"], preset.name);
+                        }
                         if network == TargetNetwork::Testnet {
                             let body: toml_edit::DocumentMut = raw.parse().unwrap();
                             assert_eq!(
@@ -2075,6 +2125,7 @@ pub(super) mod tests {
     struct Outcome {
         code: i32,
         stderr: String,
+        /// The JSON envelope, or the whole text of a table as one string.
         envelope: serde_json::Value,
     }
 
@@ -2175,9 +2226,14 @@ pub(super) mod tests {
             },
         )
         .await;
-        let mut rendered = render::take_rendered_for_test();
+        let mut rendered = render::take_rendered_raw_for_test();
         assert_eq!(rendered.len(), 1, "{rendered:?}");
-        (code, rendered.remove(0))
+        let text = rendered.remove(0);
+        let output = match a.output {
+            OutputFormat::Table => text.into(),
+            _ => serde_json::from_str(&text).unwrap(),
+        };
+        (code, output)
     }
 
     /// Runs init with `dir/profiles` and `dir/policies` and a captured
@@ -2610,9 +2666,8 @@ pub(super) mod tests {
         }
     }
 
-    /// The spending flags and `--output` refuse outside protected V1, after
-    /// the existing refusals, naming the flags in help order and never their
-    /// values.
+    /// The spending flags refuse outside protected V1, after the existing
+    /// refusals, naming the flags in help order and never their values.
     #[tokio::test]
     #[serial_test::serial]
     async fn spending_flags_outside_protected_v1_refuse() {
@@ -2621,7 +2676,6 @@ pub(super) mod tests {
         let mut testnet = args("flags-testnet");
         testnet.preset = Some("MARKER-VALUE".to_owned());
         let mut every = args("flags-every");
-        every.output = Some(OutputFormat::Table);
         every.total_budget = Some(YesNo::No);
         every.unlisted_budget = Some(YesNo::Yes);
         every.typical_payment = Some("MARKER-VALUE".to_owned());
@@ -2630,15 +2684,15 @@ pub(super) mod tests {
         every.preset = Some("MARKER-VALUE".to_owned());
         let mut noop = mainnet("flags-noop");
         noop.engine = PolicyEngineKind::Noop;
-        noop.output = Some(OutputFormat::Json);
+        noop.total_budget = Some(YesNo::Yes);
         for (a, flags) in [
             (&testnet, "--preset"),
             (
                 &every,
                 "--preset, --asset, --tolerated-loss, --typical-payment, --unlisted-budget, \
-                 --total-budget, --output",
+                 --total-budget",
             ),
-            (&noop, "--output"),
+            (&noop, "--total-budget"),
         ] {
             let name = a.profile.clone().unwrap();
             let out = init_at(a, dir.path(), false, queue(&[])).await;
@@ -2685,7 +2739,9 @@ pub(super) mod tests {
     }
 
     /// The envelope carries the draft summary and the plan, equal to the
-    /// preview on stderr; `--output table` writes the table form there.
+    /// preview on stderr. `--output table` writes the preview as a table there
+    /// and leaves both out of stdout. It shows the RPC server without the
+    /// path and the query of its URL.
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_init_envelope_carries_summary_and_plan() {
@@ -2705,9 +2761,12 @@ pub(super) mod tests {
         assert_eq!(preview["plan"], data["plan"]);
 
         let mut a = mainnet("envelope-table");
+        a.rpc_url = Some("https://mainnet.example.com:8443/path-key?key=query-key".to_owned());
         a.unlisted_budget = Some(YesNo::No);
-        a.output = Some(OutputFormat::Table);
-        let out = init_at(&a, dir.path(), false, queue(&[])).await;
+        a.total_budget = Some(YesNo::Yes);
+        a.output = OutputFormat::Table;
+        let (address, seams) = with_signer_variable(&mut a);
+        let out = init_at_terminal(&a, dir.path(), seams).await;
         assert_eq!(out.code, 0, "{}", out.envelope);
         assert!(
             out.stderr
@@ -2725,7 +2784,147 @@ pub(super) mod tests {
             "{}",
             out.stderr
         );
-        assert_eq!(out.envelope["data"]["plan"]["preset"], "api-day");
+        assert_eq!(
+            out.envelope,
+            format!(
+                "profile: envelope-table\npath: {}\nchain_id: stellar:mainnet\n\
+                 protections: mainnet-equivalent\nrpc_url: https://mainnet.example.com:8443\n\
+                 engine: v1\nsigner_address: {address}\n\
+                 Next steps\n\
+                 1. Run `stellar-agent profile enroll-owner-key --profile envelope-table \
+                 --secret-env OWNER_SEED` to enroll the policy-file owner key.\n\
+                 2. Review the generated policy file `policies/envelope-table.toml` in the wallet's \
+                 state directory, with `version = 2` and `scope = \"profile:envelope-table\"` (see \
+                 \"Set up mainnet writes\" in the getting-started guide).\n\
+                 3. Run `stellar-agent profile bind-signer --profile envelope-table \
+                 --owner-secret-env OWNER_SEED` to bind the signer to its owner.\n\
+                 4. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
+                 the profile file. Choose an independently administered endpoint on a different \
+                 host; `stellar-agent profile enable-protections --profile envelope-table` refuses \
+                 a protected profile without `oracle_provider_url` with \
+                 `profile.protected_oracle_required`.\n\
+                 5. Enroll a real passkey with `stellar-agent approve credential enroll --profile \
+                 envelope-table` (add --origin-from ORIGIN_FILE for a signed origin), add its \
+                 public entry and a reviewed classic_max_fee_per_op_stroops cap (normally 10000) \
+                 to the policy's protections table before signing.\n\
+                 6. Run `stellar-agent profile sign-policy --profile envelope-table --secret-env \
+                 OWNER_SEED` to sign `policies/envelope-table.toml`.\n\
+                 7. Run `stellar-agent profile enable-protections --profile envelope-table` (alias \
+                 enable-mainnet), then `stellar-agent profile sign-policy --profile envelope-table \
+                 --secret-env OWNER_SEED` to sign the installation binding.\n\
+                 8. Run `stellar-agent profile enable-protections --profile envelope-table --check`, \
+                 which lists what is still missing.\n\
+                 9. Use `stellar-agent approve serve --profile envelope-table --open-by-operator` \
+                 for local consent, or --remote --confirm-remote-exposure for the signed origin. \
+                 Provisioning and consent grant no runtime write permission.",
+                profile_path(dir.path(), "envelope-table").display()
+            )
+        );
+    }
+
+    /// A standard profile takes `--output table` and prints no other line.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_standard_profile_prints_its_result_as_a_table() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args("plain-table");
+        a.output = OutputFormat::Table;
+        let out = init_at(&a, dir.path(), false, queue(&[])).await;
+        assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.envelope);
+        assert_eq!(
+            out.envelope,
+            format!(
+                "profile: plain-table\npath: {}\nchain_id: stellar:testnet\n\
+                 protections: standard\nrpc_url: https://soroban-testnet.stellar.org\n\
+                 engine: v1\nNext steps\n\
+                 1. Run `stellar-agent profile enroll-signer --profile plain-table --secret-env \
+                 SIGNER_SEED` to register the MCP signer seed.\n\
+                 2. Run `stellar-agent profile enroll-owner-key --profile plain-table --secret-env \
+                 OWNER_SEED` to enroll the policy-file owner key.\n\
+                 3. Create the V1 policy file `policies/plain-table.toml` in the wallet's state \
+                 directory, with `version = 1` and `scope = \"profile:plain-table\"` (see \
+                 \"Create the V1 policy file\" in the getting-started guide).\n\
+                 4. Run `stellar-agent profile sign-policy --profile plain-table --secret-env \
+                 OWNER_SEED` to sign `policies/plain-table.toml`.",
+                profile_path(dir.path(), "plain-table").display()
+            )
+        );
+    }
+
+    /// A noop profile with its signer has no step left, so the table has no
+    /// heading for steps.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_finished_noop_profile_prints_a_table_without_steps() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args("noop-table");
+        a.engine = PolicyEngineKind::Noop;
+        a.output = OutputFormat::Table;
+        let (address, seams) = with_signer_variable(&mut a);
+        let out = init_at_terminal(&a, dir.path(), seams).await;
+        assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.envelope);
+        assert_eq!(
+            out.envelope,
+            format!(
+                "profile: noop-table\npath: {}\nchain_id: stellar:testnet\n\
+                 protections: standard\nrpc_url: https://soroban-testnet.stellar.org\n\
+                 engine: noop\nsigner_address: {address}",
+                profile_path(dir.path(), "noop-table").display()
+            )
+        );
+    }
+
+    /// A control character in a value or a step is shown as an escape.
+    #[test]
+    fn the_result_table_escapes_values_and_steps() {
+        let table = render_table(&InitData {
+            profile: "done".to_owned(),
+            path: "/wallet\u{1b}[2J/done.toml".to_owned(),
+            chain_id: "stellar:testnet".to_owned(),
+            protections: "standard".to_owned(),
+            rpc_url: "https://rpc.example".to_owned(),
+            engine: "noop".to_owned(),
+            signer_address: None,
+            next_steps: vec!["Run \u{1b}[2J".to_owned()],
+            spending_summary: None,
+            plan: None,
+        });
+        assert_eq!(
+            table,
+            "profile: done\npath: /wallet\\u{1b}[2J/done.toml\nchain_id: stellar:testnet\n\
+             protections: standard\nrpc_url: https://rpc.example\nengine: noop\nNext steps\n\
+             1. Run \\u{1b}[2J"
+        );
+    }
+
+    /// With `--output table`, a refusal before the profile name is resolved and
+    /// one after it both print the error line.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_table_run_prints_its_refusals_as_the_error_line() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args("refused-table");
+        a.output = OutputFormat::Table;
+        a.preset = Some("api-day".to_owned());
+        let out = init_at(&a, dir.path(), false, queue(&[])).await;
+        assert_eq!(out.code, 1);
+        assert_eq!(
+            out.envelope,
+            "Error: validation.usage_error \u{2014} --preset: these flags apply only to protected \
+             profiles with --engine v1"
+        );
+
+        let _no_home = crate::common::test_support::EnvGuard::cleared("STELLAR_AGENT_HOME".into());
+        assert_eq!(run(&a).await, 1);
+        assert_eq!(
+            render::take_rendered_raw_for_test(),
+            [
+                "Error: io.profile_save \u{2014} io (profile save): failed to write the profile: could not determine the profile directory"
+            ]
+        );
     }
 
     /// The summary `init` previews equals, field by field, the summary of
@@ -3417,6 +3616,25 @@ pub(super) mod tests {
         )
     }
 
+    /// The name the tests pass to `--secret-env`. Only the seams read it, so
+    /// the process environment never holds it.
+    const SIGNER_VAR: &str = "SIGNER_VAR";
+
+    /// Gives `a` a `--secret-env` variable that holds the key of `signer(1)`.
+    /// Returns the address of that signer and the seams that read the variable.
+    fn with_signer_variable(a: &mut InitArgs) -> (String, Seams<'static>) {
+        a.secret_env = Some(SIGNER_VAR.to_owned());
+        let (secret, address) = signer(1);
+        let seams = Seams {
+            read_secret: Box::new(move |variable| {
+                assert_eq!(variable, SIGNER_VAR);
+                Ok(secret.clone())
+            }),
+            ..Seams::default()
+        };
+        (address, seams)
+    }
+
     /// The value the store holds at `coordinate`.
     fn stored(coordinate: &KeyringEntryRef) -> Option<String> {
         read_keyring_string(coordinate).unwrap()
@@ -3557,7 +3775,7 @@ pub(super) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (secret, address) = signer(2);
+        let (secret, address) = signer(1);
         for from_variable in [false, true] {
             let name = if from_variable {
                 "signer-env"
@@ -3566,18 +3784,17 @@ pub(super) mod tests {
             };
             let dir = tempfile::tempdir().unwrap();
             let mut a = args(name);
-            let mut seams = Seams {
-                read_hidden: typed(&secret),
-                ..Seams::default()
+            let seams = if from_variable {
+                Seams {
+                    read_hidden: Box::new(|_, _| panic!("the variable answers the question")),
+                    ..with_signer_variable(&mut a).1
+                }
+            } else {
+                Seams {
+                    read_hidden: typed(&secret),
+                    ..Seams::default()
+                }
             };
-            if from_variable {
-                a.secret_env = Some("SIGNER_VAR".to_owned());
-                seams.read_hidden = Box::new(|_, _| panic!("the variable answers the question"));
-                seams.read_secret = Box::new(|variable| {
-                    assert_eq!(variable, "SIGNER_VAR");
-                    Ok(secret.clone())
-                });
-            }
             let mut outcome = None;
             let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
                 outcome = Some(runtime.block_on(init_at_terminal(&a, dir.path(), seams)));
@@ -3715,7 +3932,7 @@ pub(super) mod tests {
         assert!(out.message().contains("terminal gone"), "{}", out.message());
         assert_nothing_written(dir.path(), "refused-secret");
 
-        a.secret_env = Some("SIGNER_VAR".to_owned());
+        a.secret_env = Some(SIGNER_VAR.to_owned());
         for (value, code) in [
             (Err(VarError::NotPresent), "validation.secret_env_not_set"),
             (Ok("not a key".to_owned()), "validation.secret_env_invalid"),

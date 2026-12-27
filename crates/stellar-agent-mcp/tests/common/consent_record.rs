@@ -1,11 +1,9 @@
 use stellar_agent_approval_ui::decision::{ConsentRecording, ConsentRowSource, VerifiedConsent};
 use stellar_agent_core::approval::{PendingApproval, witness::ApprovedKind};
-use stellar_agent_core::error::WalletError;
+use stellar_agent_core::error::{ApprovalFailure, WalletError};
 use stellar_agent_core::profile::Profile;
 use stellar_agent_network::operation_entry::operation_refusal;
-use stellar_agent_network::policy_state::{
-    ApprovalState, ApprovalStatus, PersistedWindowStore, WindowStoreError,
-};
+use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus, PersistedWindowStore};
 
 /// Reads durable origin and revocation as the CLI's consent recorder does.
 /// These ordinary testnet fixtures never record protected consent.
@@ -36,9 +34,7 @@ impl ConsentRecording for TestConsents {
             .find_by_nonce(nonce)
             .map_err(operation_refusal)?;
         if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
-            return Err(operation_refusal(WindowStoreError::AuthorizationRefused {
-                precondition: stellar_agent_network::checked::CheckedPrecondition::ApprovalRevoked,
-            }));
+            return Err(WalletError::Approval(ApprovalFailure::revoked()));
         }
         Ok(())
     }

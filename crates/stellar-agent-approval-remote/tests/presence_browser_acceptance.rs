@@ -229,7 +229,7 @@ async fn presence_page_drives_real_webauthn() {
         .await_completion_until(std::time::Instant::now() + Duration::from_secs(30))
         .await
         .unwrap();
-    wait_text(&page, "status", "Awaiting confirmation").await;
+    wait_text(&page, "status", "Type the code").await;
     let code = text(
         &page,
         "document.getElementById('confirmation-code').textContent",

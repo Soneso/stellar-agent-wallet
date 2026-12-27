@@ -97,8 +97,10 @@ impl ApprovalContext {
 }
 
 /// What the owner reads after an approval whose attestation nobody passes on.
-/// The wallet reads it from its own record, so the agent only repeats its call.
-pub const APPROVED_MESSAGE: &str = "Approved. Repeat the request, or tell your agent to go on.";
+/// The wallet reads it from its own record, so the agent, or the owner at a
+/// terminal, only repeats the call.
+pub const APPROVED_MESSAGE: &str =
+    "Approved. Tell your agent to go on. If you ran a command yourself, run it again.";
 
 /// The command an operator runs to approve `approval_nonce`.
 ///
