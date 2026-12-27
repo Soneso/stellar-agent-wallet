@@ -95,9 +95,9 @@ certificate for the name that the phone trusts. Only their user may read its key
    stellar-agent approve credential enroll --profile main --origin-from "/full/path/to/policies/main.toml"
    ```
 
-4. **Agent.** Replace the entry in `approval_credentials` with the two values that the
-   command printed. Check the draft and let the owner sign, as in
-   [rules.md](rules.md#change-rules-later).
+4. **Owner.** Enrollment adds the new passkey to the file you named. Remove the old
+   entry from `approval_credentials`. Compare all remaining fingerprints with your
+   enrollment answers before you [sign](rules.md#change-rules-later).
 5. **Owner.** Start the page, now and after every later signature:
 
    ```bash

@@ -73,38 +73,43 @@ stellar-agent profile policy add-counterparty --profile main --recipient G...
 ```
 
 If the rules are signed, the wallet shows the change, asks for the owner key, and
-signs. Then restart as in step 4 of
-[Change a limit](#change-a-limit). If they are still a draft, sign them later.
+signs. Then [restart the agent](#change-a-limit). If they are still a draft, sign them later.
 
 To remove a recipient, delete the address from every `allowlist` in the file, and
 sign.
 
 ## Change a limit
 
-1. Open the rules file. The numbers count in units of 0.0000001, so `"2000000"`
-   is 0.2 USDC, and `"10000000"` is 1 USDC.
-2. Make the same change in all four payment rules: `stellar_pay`,
-   `stellar_pay_commit`, `stellar_x402_create_payment`, and
-   `stellar_x402_authenticated_payment`. A normal payment must pass the first two, and
-   an x402 payment only the rule of its tool.
-3. Sign the file with the owner key. If something is wrong, the wallet names
-   the place and signs nothing.
+```bash
+stellar-agent profile policy set-limit per-day 3 --profile main
+```
 
-   ```bash
-   printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
-   ```
+This sets the daily limit to 3 units of the asset in your payment rules.
+For USDC, that means 3 USDC over the last 24 hours. Check the asset and
+issuer in the preview.
 
-   ```bash
-   stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
-   unset OWNER_KEY
-   ```
+Choose `per-payment`, `per-day`, `per-week`, `total`, or `approval-above`.
+Use a positive amount with up to seven decimal places. Keep `approval-above`
+below `per-payment`. The command can add an approval threshold or a total
+budget. It never removes a limit. It leaves limits for unlisted recipients
+and account creation alone.
+`total` and `approval-above` do not apply to rules that ask the owner before
+every payment.
 
-4. Restart the agent program. Until then, its server refuses every payment of a
-   mainnet profile or a rehearsal, and a normal testnet profile uses the old rules. If you
-   approve from [another device](daily-use.md#on-a-mainnet-profile), restart that page too.
+For signed rules, review the change and enter the owner key at the hidden
+prompt. A draft stays unsigned. If the amount already applies, the wallet
+leaves the file alone. Every new signature, including one for a recipient,
+starts the total budget at zero again.
 
-`sign-policy` shows no preview. Close the agent program and read the file right before
-you sign. Every signature, also for a recipient, starts the total budget at zero again.
+After signing, restart the agent program. Until then, its server refuses
+payments on mainnet and in rehearsals. On normal testnet it uses the old
+rules. If you approve from [another device](daily-use.md#on-a-mainnet-profile),
+restart that page too.
+
+For other changes, such as rate limits, unlisted recipients, a memo, or a
+minimum balance, edit the file by hand. In a preset, change all four payment
+rules together. File amounts count in units of 0.0000001, so `"2000000"`
+means 0.2 USDC in a USDC rule.
 
 You can change these parts:
 
@@ -119,14 +124,6 @@ You can change these parts:
 | Number of payments per minute or hour | `rate_limit` |
 | XLM that stays in the account | `balance_floor`. The presets set it for normal payments, not for x402. |
 | A fixed memo for a recipient, as exchanges need it | `memo_binding` |
-
-Presets that never ask have no `approval_above`. Add it to all four rules, directly
-below the line with `per_tx_cap`, and copy the `asset` from that line. This one asks
-you above 0.1 USDC:
-
-```toml
-{ kind = "approval_above", asset = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", max_stroops = "1000000" },
-```
 
 To be asked before every payment, change all four payment rules. Delete the lines
 with `approval_above` and `total_budget`, and the part `, unlisted = { ... }` if it
@@ -144,6 +141,32 @@ To fix the memo for an exchange, add this line to all four rules:
 
 ```toml
 { kind = "memo_binding", bindings = [{ destination = "G...", kind = "id", value = "123456" }] },
+```
+
+Close the agent before signing a draft or edit. Enter the owner key in your
+terminal. Check the profile, network, file, scope, limits, full addresses,
+protections, passkey fingerprints, and decisions. Escapes like `\u{43e}` show
+non-ASCII characters. `require_approval` always asks. `allow` pays within limits
+but asks above the `approval_above` amount, if set. `any recipient` means no list
+limits who gets the money. `any asset` means no asset allowlist. Other assets may
+have no limit.
+
+Type `yes` only if the preview matches. Any other answer cancels signing.
+Clear the variable even if you cancel. Restart the agent after signing.
+
+Scripts without a terminal on stdin and stderr need `--yes`. It skips the question
+and keeps the preview on stderr. The JSON answer stays on stdout.
+
+```bash
+printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
+```
+
+```bash
+stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
+unset OWNER_KEY
 ```
 
 ## See the current rules
@@ -174,6 +197,9 @@ you above 10 XLM. Type the owner key as in [Change a limit](#change-a-limit), th
 ```bash
 stellar-agent profile enroll-owner-key --profile practice --secret-env OWNER_KEY
 stellar-agent profile sign-policy --profile practice --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 ```
 

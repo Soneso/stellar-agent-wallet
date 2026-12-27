@@ -134,6 +134,16 @@ struct Export {
     _fingerprint: Option<String>,
     #[serde(rename = "policy_entry_toml")]
     _entry: Option<String>,
+    #[serde(rename = "policy_path")]
+    _policy_path: Option<PathBuf>,
+    #[serde(rename = "credential_count")]
+    _credential_count: Option<usize>,
+    #[serde(rename = "classic_max_fee_per_op_stroops")]
+    _classic_max_fee_per_op_stroops: Option<u32>,
+    #[serde(rename = "signature_voided")]
+    _signature_voided: Option<bool>,
+    #[serde(rename = "next_steps")]
+    _next_steps: Option<Vec<String>>,
 }
 
 pub(crate) struct Inputs {
@@ -1985,7 +1995,7 @@ pub(crate) fn provision(
             .map(str::to_owned)
             .into();
         let seed = if command == "sign-policy" {
-            args.extend(["--secret-env".into(), OWNER_SEED.into()]);
+            args.extend(["--yes".into(), "--secret-env".into(), OWNER_SEED.into()]);
             Some((OWNER_SEED, secrets.owner.as_str()))
         } else {
             None

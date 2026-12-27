@@ -38,10 +38,8 @@
       proofKey: "stellar-agent-mainnet-approval-enroll-session-proof",
       codeDomain: "stellar-agent-mainnet-approval-enrollment-confirmation:v1",
       confirmed:
-        "The terminal prints the policy entry only after it accepts the code. The " +
-        "credential approves protected writes only after the owner adds it to " +
-        "[protections].approval_credentials (legacy [mainnet].approval_credentials " +
-        "is also accepted) and signs the policy.",
+        "After the terminal accepts the code, the wallet adds the passkey to the rules. " +
+        "It can approve payments only after the owner signs the rules.",
     },
   };
 

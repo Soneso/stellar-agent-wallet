@@ -225,7 +225,21 @@ fn manifest() -> String {
 }
 fn configuration() -> String {
     let authenticator = fixture_authenticator();
-    let export = json!({"profile":"informational-other-profile", "rp_id":"untrusted-export.invalid", "credential_id_b64url":authenticator.credential_id_b64url(), "public_key_sec1_b64url":authenticator.public_key_sec1_b64url()});
+    let credential = stellar_agent_core::approval::PresenceApprovalCredential::from_encoded(
+        &authenticator.credential_id_b64url(),
+        &authenticator.public_key_sec1_b64url(),
+    )
+    .unwrap();
+    let export = json!({"ok": true, "request_id": "offline", "data": {
+        "profile": "informational-other-profile", "rp_id": "untrusted-export.invalid",
+        "credential_id_b64url": credential.credential_id_b64url(),
+        "public_key_sec1_b64url": credential.public_key_sec1_b64url(),
+        "credential_fingerprint": credential.fingerprint(),
+        "policy_entry_toml": credential.policy_entry_toml(),
+        "policy_path": "policies/main.toml", "credential_count": 1,
+        "classic_max_fee_per_op_stroops": 10000, "signature_voided": false,
+        "next_steps": ["Run profile sign-policy."]
+    }});
     format!(
         "schema = 2\nenvironment = 'offline-maintained'\nconfiguration = 'offline-revision-1'\nsetup = '{}'\nno_unlock_secret = true\nprefix = 'acceptance-offline'\napproval_export = '{}'\nrp_id = 'localhost'\norigin_mode = 'local'\npreset = 'api-day'\nasset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'\nunlisted_budget = true\ntotal_budget = true\nclassic_max_fee_per_op_stroops = 1000\ncontract_transfer_max_fee_stroops = 1000000\n",
         platform::SETUP,

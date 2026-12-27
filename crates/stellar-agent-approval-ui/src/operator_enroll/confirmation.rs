@@ -249,8 +249,9 @@ pub struct ConfirmedOperatorEnrollment<K: EnrollmentKind> {
 }
 
 impl ConfirmedOperatorEnrollment<PresenceApprovalEnrollment> {
-    /// Returns the credential for the owner to add to the policy's
-    /// `approval_credentials` and sign. Nothing is written.
+    /// Returns the credential in the form used by `approval_credentials` and
+    /// writes nothing. It can approve only after the owner signs the policy
+    /// that lists it.
     ///
     /// # Errors
     ///

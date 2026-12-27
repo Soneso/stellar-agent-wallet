@@ -136,10 +136,14 @@ stellar-agent profile resume main
 The old key stays in the keyring of your system, so send no more money to the old
 address. Delete its entry in the keyring app when you no longer need the key.
 
-**Owner key.** You need the old and the new one:
+**Owner key.** You need the old and the new one. Check the rules in the preview
+before you type `yes`.
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env NEW_KEY --previous-owner-secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enroll-owner-key --profile main --secret-env NEW_KEY --force
 stellar-agent profile bind-signer --profile main --owner-secret-env NEW_KEY
 unset NEW_KEY OWNER_KEY
@@ -149,8 +153,10 @@ If the old one is lost, set up a new profile. The payment key can stay the same.
 
 **Passkey.** Create a new one as in
 [Create your passkey](getting-started.md#6-create-your-passkey), or with the command
-for [another device](daily-use.md#on-a-mainnet-profile) if you approve there. Replace
-the entry in the rules, and [sign](rules.md#change-a-limit).
+for [another device](daily-use.md#on-a-mainnet-profile) if you approve there.
+Enrollment adds the new passkey. Remove the old entry from `approval_credentials`
+before you [sign](rules.md#change-a-limit). Check every fingerprint against your
+enrollment answers.
 
 ## You have a new computer
 

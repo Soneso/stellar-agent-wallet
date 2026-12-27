@@ -86,13 +86,8 @@ pub(super) fn render_enroll_page(
         ),
         EnrollmentPurpose::PresenceApproval => (
             "Enroll approval passkey",
-            "Nothing is exported until the terminal accepts the code.
-         The terminal then prints this credential's policy entry. It approves
-         protected writes only after the owner adds it to
-         <code>[protections].approval_credentials</code> (legacy
-         <code>[mainnet].approval_credentials</code> is also accepted)
-         and signs the policy.
-         Enrolling here does not grant that by itself.",
+            "After the terminal accepts the code, the wallet adds the passkey to the rules.
+         It can approve payments only after the owner signs the rules.",
         ),
     };
     let title = identity.page_title(heading);
@@ -513,7 +508,7 @@ mod tests {
     }
 
     /// The server renders the purpose into the island's `data-purpose`
-    /// attribute; the approval credential page names the policy list and the owner's
+    /// attribute; the approval credential page describes the edit and the owner's
     /// signature as the step that grants anything, and not the remote
     /// allowlist.
     #[test]
@@ -535,10 +530,8 @@ mod tests {
         );
         assert!(mainnet.contains(r#"id="enroll-data" data-purpose="mainnet-approval">"#));
         assert!(mainnet.contains("<h1>Enroll approval passkey</h1>"));
-        assert!(mainnet.contains("<code>[protections].approval_credentials</code>"));
-        assert!(mainnet.contains("<code>[mainnet].approval_credentials</code>"));
-        assert!(mainnet.contains("signs the policy"));
-        assert!(mainnet.contains("Nothing is exported until the terminal accepts the code."));
+        assert!(mainnet.contains("the wallet adds the passkey to the rules"));
+        assert!(mainnet.contains("only after the owner signs the rules"));
         assert!(!mainnet.contains("allowed_credentials"));
         assert_eq!(parse_island(&mainnet)["csrfToken"], "m".repeat(64));
     }

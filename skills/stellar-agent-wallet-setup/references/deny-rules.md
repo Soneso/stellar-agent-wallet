@@ -80,7 +80,9 @@ check of the rules. Each command stands there twice, because `stellar agent` sta
       "Bash(stellar-agent profile apply-fragment *)",
       "Bash(stellar agent profile apply-fragment *)",
       "Bash(stellar-agent profile policy add-counterparty *)",
-      "Bash(stellar agent profile policy add-counterparty *)"
+      "Bash(stellar agent profile policy add-counterparty *)",
+      "Bash(stellar-agent profile policy set-limit *)",
+      "Bash(stellar agent profile policy set-limit *)"
     ]
   }
 }

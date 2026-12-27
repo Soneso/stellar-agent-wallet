@@ -38,7 +38,7 @@ use stellar_agent_core::error::{
 };
 use stellar_agent_core::policy::v1::presets::{
     self, Archetype, AuthorityStatus, DEFAULT_PRESET, DerivedSpending,
-    PRESET_FEE_PER_OPERATION_STROOPS, PresetAsset, PresetError, PresetInput, PresetPlan,
+    PROVISIONING_CLASSIC_FEE_CAP_STROOPS, PresetAsset, PresetError, PresetInput, PresetPlan,
     SpendingSummary,
 };
 use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
@@ -62,7 +62,6 @@ use stellar_agent_nonce::mint::NONCE_KEY_FIELD;
 use stellar_agent_nonce::{NonceError, NonceMint};
 use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
-use super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
 use super::enroll_signer::{
     CheckedSigner, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE, IDENTITY_INCOMPLETE,
     check_signer_secret, enroll, signer_from_secret_env, stored_signer_ref,
@@ -1103,9 +1102,8 @@ fn next_steps_for_requirements(
 pub(super) fn passkey_step(profile_name: &str) -> String {
     format!(
         "Enroll a real passkey with `stellar-agent approve credential enroll --profile {}` (add \
-         --origin-from ORIGIN_FILE for a signed origin), add its public entry and a reviewed \
-         classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the \
-         policy's protections table before signing.",
+         --origin-from ORIGIN_FILE for a signed origin). The wallet adds it to the rules. \
+         Check all passkey fingerprints before signing.",
         shell_word(profile_name)
     )
 }
@@ -2803,9 +2801,8 @@ pub(super) mod tests {
                  a protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`.\n\
                  5. Enroll a real passkey with `stellar-agent approve credential enroll --profile \
-                 envelope-table` (add --origin-from ORIGIN_FILE for a signed origin), add its \
-                 public entry and a reviewed classic_max_fee_per_op_stroops cap (normally 10000) \
-                 to the policy's protections table before signing.\n\
+                 envelope-table` (add --origin-from ORIGIN_FILE for a signed origin). The wallet \
+                 adds it to the rules. Check all passkey fingerprints before signing.\n\
                  6. Run `stellar-agent profile sign-policy --profile envelope-table --secret-env \
                  OWNER_SEED` to sign `policies/envelope-table.toml`.\n\
                  7. Run `stellar-agent profile enable-protections --profile envelope-table` (alias \
@@ -2946,6 +2943,7 @@ pub(super) mod tests {
             "signed",
             &policy_path(dir.path(), "signed"),
             &dir.path().join("state.window"),
+            None,
         )
         .unwrap();
         let summary = serde_json::to_value(presets::summarize(

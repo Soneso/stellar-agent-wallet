@@ -449,10 +449,8 @@ mod tests {
         assert_eq!(std::fs::read(&default_path).unwrap(), default_bytes);
     }
 
-    /// `profile init`, `profile enable-protections` (alias `enable-mainnet`)
-    /// and the `profile policy` verbs skip the startup scan. No startup
-    /// advisory precedes the spending preview, and no advisory row precedes
-    /// their first write. Every other command still scans.
+    /// No startup advisory precedes a spending preview or confirmation.
+    /// No advisory row precedes the first write of these commands.
     #[test]
     #[serial_test::serial]
     fn startup_advisory_skips_preview_commands() {
@@ -498,6 +496,14 @@ mod tests {
             ][..],
             &["profile", "enable-mainnet", "--profile", "operator"][..],
             &["profile", "init", "--profile", "operator"][..],
+            &[
+                "profile",
+                "sign-policy",
+                "--profile",
+                "operator",
+                "--secret-env",
+                "OWNER_KEY",
+            ][..],
             &[
                 "profile",
                 "policy",

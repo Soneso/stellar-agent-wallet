@@ -17,6 +17,7 @@ mod list;
 mod migrate;
 mod owner_seed;
 mod policy_authoring;
+pub(super) use policy_authoring::{EnrollmentChanges, EnrollmentPolicy};
 pub(crate) mod policy_check;
 mod reset_mpp_state;
 mod reset_window_state;
@@ -25,6 +26,7 @@ pub(crate) mod rotate_audit_key;
 mod rotate_counterparty_key;
 pub(crate) mod rotate_nonce_key;
 mod rotate_policy_state_key;
+mod set_limit;
 mod show;
 pub(crate) mod sign_policy;
 
@@ -36,18 +38,6 @@ use crate::common::help;
 /// input. Scripts tell it from `1`, which means that the profile or the input
 /// could not be read.
 pub(super) const INVALID_INPUT_EXIT_CODE: i32 = 65;
-
-/// Classic fee cap per operation that a new mainnet or protected testnet
-/// profile with V1 policy gets.
-///
-/// A classic operation of a protected profile is refused before it is signed or
-/// sent when no cap is stored. The operator changes the value in the profile
-/// file.
-pub(super) const PROVISIONING_CLASSIC_FEE_CAP_STROOPS: u32 = {
-    const CAP: i128 = stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS;
-    const _: () = assert!(CAP >= 0 && CAP <= u32::MAX as i128);
-    CAP as u32
-};
 
 /// Returns the profile name of a command that takes it as `NAME` or
 /// `--profile`.
@@ -152,6 +142,9 @@ pub(crate) enum ProfileSubcommand {
     EnrollRpcCredential(enroll_rpc_credential::EnrollRpcCredentialArgs),
     /// Sign the rules of a profile with the owner key.
     ///
+    /// Review the rules shown on stderr and type yes to sign. Without a terminal on stdin and
+    /// stderr, pass `--yes` to skip the question. The preview still appears.
+    ///
     /// Changed rules count only once they are signed, so run this after every change to the rules
     /// file. The command refuses rules that the wallet could not use and a key that is not the
     /// enrolled owner. Once a protected profile has used the new rules, it no longer accepts an
@@ -222,6 +215,12 @@ enum PolicySubcommand {
     /// to sign them again. Unsigned rules are only edited: sign them with `profile sign-policy`.
     /// An address that is already allowed changes nothing.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
+    /// Change a payment limit in the asset named by the rules.
+    ///
+    /// For signed rules, review the summary and enter the owner's secret key in the terminal.
+    /// Sign a draft later with profile sign-policy. A new signature resets the total budget.
+    /// The command can add total or approval-above. It never removes a limit.
+    SetLimit(set_limit::SetLimitArgs),
 }
 
 /// Runs the selected subcommand and returns its exit code.
@@ -234,7 +233,8 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
         ProfileSubcommand::Policy(policy) => match &policy.subcommand {
-            PolicySubcommand::AddCounterparty(a) => add_counterparty::run(a).await,
+            PolicySubcommand::AddCounterparty(a) => policy_authoring::run(a).await,
+            PolicySubcommand::SetLimit(a) => policy_authoring::run(a).await,
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
@@ -273,6 +273,7 @@ impl ProfileArgs {
             ProfileSubcommand::PolicyCheck(a) => Some(&a.profile),
             ProfileSubcommand::Policy(policy) => match &policy.subcommand {
                 PolicySubcommand::AddCounterparty(a) => Some(&a.profile),
+                PolicySubcommand::SetLimit(a) => Some(&a.profile),
             },
             ProfileSubcommand::ApplyFragment(a) => Some(&a.profile),
             ProfileSubcommand::BindSigner(a) => Some(&a.profile),

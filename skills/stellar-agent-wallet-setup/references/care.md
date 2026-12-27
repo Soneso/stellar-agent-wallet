@@ -122,10 +122,14 @@ Check: `stellar_sep43_get_address` returns the new address.
 ## New owner key
 
 **Owner.** Close the agent program. Fill `NEW_KEY` with the new owner key and `OWNER_KEY`
-with the old one, with the two lines from step 4 above. Then:
+with the old one, with the two lines from step 4 above. They check the rules in the
+preview before they type `yes`. Then:
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env NEW_KEY --previous-owner-secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enroll-owner-key --profile main --secret-env NEW_KEY --force
 stellar-agent profile bind-signer --profile main --owner-secret-env NEW_KEY
 unset NEW_KEY OWNER_KEY
@@ -137,10 +141,11 @@ owner key is lost, set up a new profile with [mainnet.md](mainnet.md); the payme
 ## New passkey
 
 The owner creates one as in step 6 of
-[mainnet.md](mainnet.md#6-create-the-passkey-owner-then-add-the-protections-agent), or as in
-[other-device.md](other-device.md#mainnet-profile) if they approve on another device. You
-replace the entry in `approval_credentials`, and they
-[sign](rules.md#change-rules-later).
+[mainnet.md](mainnet.md#6-create-the-passkey-owner), or as in
+[other-device.md](other-device.md#mainnet-profile) if they approve on another device.
+Enrollment adds the new passkey. Have the owner remove the old entry from
+`approval_credentials` and compare all remaining fingerprints with their enrollment
+answers before they [sign](rules.md#change-rules-later).
 
 ## Remove
 

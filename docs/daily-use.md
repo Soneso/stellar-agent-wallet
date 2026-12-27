@@ -126,9 +126,10 @@ chmod 600 key.pem
    stellar-agent approve credential enroll --profile main --origin-from "/full/path/to/policies/main.toml"
    ```
 
-5. Replace the entry in `approval_credentials`,
-   [sign the rules](rules.md#change-a-limit), restart the agent program, and start
-   the page:
+5. Enrollment appends the new passkey to this file. Remove the old entry from
+   `approval_credentials`. Compare the remaining fingerprints with your enrollment
+   answers when you [sign the rules](rules.md#change-a-limit). Restart the agent
+   program and start the page with this command.
 
    ```bash
    stellar-agent approve serve --profile main --remote --confirm-remote-exposure

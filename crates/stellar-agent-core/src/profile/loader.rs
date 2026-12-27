@@ -2056,8 +2056,9 @@ pub fn set_provider_credential_on_disk(
     .map(|(path, _)| path)
 }
 
-/// `toml_edit` renders LF only.
-fn restore_line_endings(raw: &str, rendered: String) -> String {
+/// Restores CRLF when a TOML file used it throughout. `toml_edit` renders LF.
+#[must_use]
+pub fn restore_line_endings(raw: &str, rendered: String) -> String {
     if uses_crlf_throughout(raw) {
         rendered.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {

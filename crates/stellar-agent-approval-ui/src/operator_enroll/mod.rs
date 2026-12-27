@@ -11,9 +11,9 @@
 //! - [`EnrollmentPurpose::RemoteOperator`]: the credential is persisted for the
 //!   remote approval listener. It can approve only after its ID is added to the
 //!   profile's `[remote_approval] allowed_credentials`.
-//! - [`EnrollmentPurpose::PresenceApproval`]: the credential is only exported. It
-//!   can approve only after the owner adds it to the policy's
-//!   `approval_credentials` and signs the policy.
+//! - [`EnrollmentPurpose::PresenceApproval`]: the command that started the server
+//!   writes the credential into the policy's `approval_credentials`. It can
+//!   approve only after the owner signs the policy.
 //!
 //! Enrollment alone therefore grants no authority. The purposes have their own
 //! cookie names, proof storage keys and code domains, so a code of one purpose
@@ -100,8 +100,8 @@ pub enum EnrollmentPurpose {
     /// An operator credential of the remote approval listener, persisted in the
     /// profile's credential store.
     RemoteOperator,
-    /// An approval credential of the owner-signed policy, exported for the owner
-    /// and never persisted here.
+    /// An approval credential of the owner-signed policy, returned to the
+    /// command that writes it into the rules and never persisted here.
     PresenceApproval,
 }
 

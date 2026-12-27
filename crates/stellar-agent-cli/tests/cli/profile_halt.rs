@@ -1051,6 +1051,7 @@ fn every_cli_write_has_a_protected_profile_path() {
             | "counterparty rotate-hmac-key"
             | "profile delete"
             | "profile policy add-counterparty"
+            | "profile policy set-limit"
             | "profile apply-fragment"
             | "profile bind-signer"
             | "profile enable-protections"

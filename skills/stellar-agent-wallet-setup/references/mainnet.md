@@ -113,29 +113,17 @@ stellar-agent profile policy add-counterparty --profile main --recipient G...
 The owner compares the whole address with one that they got from the recipient, not from
 you. For the test payment, add an account of their own that is already open on mainnet.
 
-## 6. Create the passkey (owner), then add the protections (agent)
+## 6. Create the passkey (owner)
 
 ```bash
 stellar-agent approve credential enroll --profile main
 ```
 
 The browser creates the passkey, and the page shows a code. The owner types it into the
-terminal within five minutes. The command prints an entry with `credential_id_b64url` and
-`public_key_sec1_b64url`. Both are public, so the owner can give them to you.
-
-Add this at the end of `policies/main.toml` in the
-[wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are):
-
-```toml
-[protections]
-classic_max_fee_per_op_stroops = 10000
-approval_credentials = [
-    { credential_id_b64url = "...", public_key_sec1_b64url = "..." },
-]
-```
-
-Keep the line with the fee, because the owner cannot sign without it. Check the file before
-they sign. If something is wrong, the answer says what:
+terminal within five minutes. The wallet adds the passkey to `policies/main.toml`
+and sets the fee limit to 10,000 stroops per classic operation if absent. Ask the owner
+to save `credential_fingerprint` and compare the count and every fingerprint with
+their enrollment answers before signing. Check the rules first.
 
 ```bash
 stellar-agent profile policy-check --profile main < "/full/path/to/policies/main.toml"
@@ -145,14 +133,21 @@ Go on when the answer has `valid: true`.
 
 ## 7. Sign and switch on (owner)
 
-Signing shows no preview. Ask the owner to read the limits, the recipients, and the two
-values of the passkey in the file first. Do not touch the file from here on. The first
-line of step 4 comes first, alone. Then:
+Ask the owner to check the network, limits, recipients, protections, and passkey
+fingerprints in each preview before typing `yes`. Do not touch the file from here on.
+Run one block at a time. If they cancel, they run `unset OWNER_KEY` and stop.
+The first line of step 4 comes first, alone. Then:
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enable-protections --profile main
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```

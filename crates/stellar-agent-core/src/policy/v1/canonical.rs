@@ -243,7 +243,7 @@ fn canonical_value(item: &Item) -> Result<Value, PolicyError> {
 
 /// Copies `val` without comments, spacing, and the number or string notation of
 /// the source.
-fn strip_value_decor(val: &Value) -> Value {
+pub(super) fn strip_value_decor(val: &Value) -> Value {
     match val {
         Value::String(s) => {
             let mut out = toml_edit::Formatted::new(s.value().to_owned());
@@ -353,7 +353,7 @@ fn sort_value(value: Value, sorted: bool) -> Value {
 
 /// Returns the canonical value of a rule field. A standard table becomes an
 /// inline table, so both notations give the same bytes.
-fn canonical_item_as_value(item: &Item) -> Result<Value, PolicyError> {
+pub(super) fn canonical_item_as_value(item: &Item) -> Result<Value, PolicyError> {
     match item {
         Item::Value(v) => Ok(strip_value_decor(v)),
         Item::Table(t) => {
