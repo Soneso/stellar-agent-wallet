@@ -44,7 +44,7 @@ pub(super) fn validate_nonblank_reason(reason: &str) -> Result<(), Envelope<()>>
 
 /// Refuses a key that is not the one the operator expects, before it is stored.
 ///
-/// `source` names the origin of the key in the message. `code_prefix` starts
+/// `source` introduces the derived address in the message. `code_prefix` starts
 /// the error code, which scripts read per command. Call this before the first
 /// write: the message states that no entry was written.
 pub(super) fn check_expected_address(
@@ -66,7 +66,7 @@ pub(super) fn check_expected_address(
         return Err(Envelope::<()>::err_raw(
             format!("{code_prefix}.expected_address_mismatch"),
             format!(
-                "{source} derives to {derived}, which does not match --expected-address; no \
+                "{source} {derived}, which does not match --expected-address; no \
                  entry was written"
             ),
         ));

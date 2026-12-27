@@ -1666,6 +1666,9 @@ pub enum PartialRotationState {
     },
 }
 
+/// The preview lets an owner inspect the proposed anchor before accepting a rollback.
+const REANCHOR_PREVIEW: &str = "`stellar-agent audit reanchor` shows what it would accept.";
+
 /// Errors of audit-log verification.
 ///
 /// Every variant has one wire code; see [`VerifyError::wire_code`].
@@ -1789,7 +1792,9 @@ pub enum VerifyError {
     /// establishing why the file changed.
     #[error(
         "audit.tip_anchor_mismatch: {reason}; anchored at {expected_count} entries / \
-         {expected_offset} bytes, file holds {actual_count} entries / {actual_offset} bytes"
+         {expected_offset} bytes, file holds {actual_count} entries / {actual_offset} bytes. \
+         Find out why the log changed before you accept it. {REANCHOR_PREVIEW} \
+         See {AUDIT_RECOVERY_GUIDE}"
     )]
     TipAnchorMismatch {
         /// Entry count the anchor names for the active file.
@@ -1813,7 +1818,9 @@ pub enum VerifyError {
     /// after establishing why the anchor is gone.
     #[error(
         "audit.tip_anchor_missing: anchor: missing; no tip anchor is stored for this log path, \
-         although {evidence}; file holds {actual_count} entries / {actual_offset} bytes"
+         although {evidence}; file holds {actual_count} entries / {actual_offset} bytes. \
+         Find out why the anchor is gone before you accept the log. {REANCHOR_PREVIEW} \
+         See {AUDIT_RECOVERY_GUIDE}"
     )]
     TipAnchorMissing {
         /// What shows the log was anchored before.
@@ -3192,6 +3199,8 @@ mod tests {
             "expected a tip-anchor mismatch naming both counts, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_mismatch");
+        assert!(err.to_string().contains("stellar-agent audit reanchor"));
+        assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(
             !err.to_string().contains("sha256:"),
             "the refusal must not carry a digest: {err}"
@@ -3531,6 +3540,8 @@ mod tests {
             "expected a missing anchor naming {evidence:?} at {count} entries, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_missing");
+        assert!(err.to_string().contains("stellar-agent audit reanchor"));
+        assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(err.to_string().contains("anchor: missing"), "{err}");
         assert!(
             !err.to_string().contains("sha256:"),

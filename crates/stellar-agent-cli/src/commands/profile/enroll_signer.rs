@@ -294,7 +294,7 @@ where
                     "enroll_signer",
                     args.expected_address.as_deref(),
                     &signer.address,
-                    &format!("the seed in '{secret_env}'"),
+                    &format!("the seed in '{secret_env}' derives to"),
                 )?;
                 check_signer_account(&target, &signer.address)?;
                 init_keyring().map_err(|e| Envelope::err(&e))?;
@@ -445,7 +445,7 @@ fn check_repair_target(
         "enroll_signer",
         expected_address,
         &signer_ref.account,
-        "the pinned signer",
+        "the pinned signer derives to",
     )
 }
 

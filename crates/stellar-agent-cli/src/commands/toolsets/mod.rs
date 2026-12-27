@@ -36,7 +36,7 @@ enum ToolsetsSubcommand {
     /// List the installed toolsets and their actions.
     List(list::ToolsetListArgs),
 
-    /// Pack and sign a toolset in the current folder.
+    /// Pack and sign a toolset and write the archive to the current folder.
     ///
     /// The source folder must have the manifest's name and contain only a regular TOOLSET.md.
     /// Read the TOOLSET.md text shown in the terminal. Your signature covers exactly that text.

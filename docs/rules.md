@@ -51,11 +51,11 @@ No preset lets the agent create accounts.
 
 ```text
 limits[USDC:...].approval_above: none
-limits[USDC:...].per_tx_cap: 0.2
-limits[USDC:...].period_caps[1d].amount: 2
-limits[USDC:...].total_budget: 2
-limits[USDC:...].unlisted_per_tx_cap: 0.1
-limits[USDC:...].unlisted_period_cap.amount: 0.5
+limits[USDC:...].per_tx_cap: 0.2 USDC
+limits[USDC:...].period_caps[1d].amount: 2 USDC
+limits[USDC:...].total_budget: 2 USDC
+limits[USDC:...].unlisted_per_tx_cap: 0.1 USDC
+limits[USDC:...].unlisted_period_cap.amount: 0.5 USDC
 tolerated_loss: 2
 Recommended balance R: 2 XLM
 ```

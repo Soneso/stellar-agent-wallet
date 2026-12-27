@@ -36,7 +36,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use super::policy_authoring::{
-    Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path, refuse, render_refusal,
+    PolicyPathSource, RESTART, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
+    refuse, render_refusal, replaces_installed, write_notes,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -67,7 +68,9 @@ use stellar_agent_core::policy::v1::{
     refuse_unmeetable_criteria, validate_policy_keys, validate_unsigned_policy,
 };
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::{ENROLL_OWNER_KEY_HELP_COMMAND, enroll_owner_key_command};
+use stellar_agent_core::profile::name::{
+    ENROLL_OWNER_KEY_HELP_COMMAND, bind_signer_command, enroll_owner_key_command,
+};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 use stellar_agent_core::wallet::MlockRequired;
@@ -97,7 +100,7 @@ pub(crate) struct SignPolicyArgs {
     #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     pub(crate) secret_env: String,
 
-    /// Hand the rules to a new owner: name the variable with the secret key of the owner so far,
+    /// Hand the rules to a new owner: name the variable with the previous owner key,
     /// and give the new one in `--secret-env`.
     #[arg(long, value_name = "VAR")]
     pub(crate) previous_owner_secret_env: Option<String>,
@@ -137,6 +140,8 @@ struct SignPolicyData {
     previous_sequence: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    next_steps: Vec<String>,
 }
 
 pub(crate) async fn run(args: &SignPolicyArgs) -> i32 {
@@ -193,20 +198,13 @@ where
 
     // The default must be the path from which the policy engines of the CLI and
     // the MCP server load. Another path would sign a file that no engine reads.
-    let (policy_path, path_source) = match args.file.clone() {
-        Some(p) => (p, super::policy_authoring::PolicyPathSource::ExplicitFile),
+    let (policy_path, path_source) = match &args.file {
+        Some(path) => (path.clone(), PolicyPathSource::ExplicitFile),
         None => match installed_path(&profile_name) {
-            Ok(path) => (
-                path,
-                super::policy_authoring::PolicyPathSource::ProfileDefault,
-            ),
-            Err(error) => {
-                render::render_json(&error);
-                return 1;
-            }
+            Ok(path) => (path, PolicyPathSource::ProfileDefault),
+            Err(error) => return render_refusal(error, None),
         },
     };
-
     let _authoring = match super::policy_authoring::acquire_for(&policy_path, path_source) {
         Ok(guard) => guard,
         Err((code, detail)) => {
@@ -224,6 +222,12 @@ where
         }
     };
 
+    // For --file the installed location only determines the advice. If it
+    // cannot be resolved, omit the steps instead of refusing the chosen file.
+    let installed = args.file.is_none()
+        || installed_path(&profile_name)
+            .and_then(|path| replaces_installed(&policy_path, &path))
+            .unwrap_or(false);
     let window_path =
         stellar_agent_core::profile::schema::default_policy_window_state_path_for(&profile_name);
     let prepared = match prepare_policy(
@@ -260,11 +264,12 @@ where
         raw,
         document: prepared.document,
     };
+    let rotating = args.previous_owner_secret_env.is_some();
     let mut warnings = prepared.warnings;
     let shown = match show_rules(
         stderr,
         &start,
-        args.previous_owner_secret_env.is_some(),
+        rotating,
         &enrolled_pubkey,
         pinned_owner,
         &mut warnings,
@@ -358,10 +363,10 @@ where
             return refuse(
                 "sign_policy.owner_key_mismatch",
                 format!(
-                    "the seed in '{}' derives to owner key {derived_address} (fingerprint {derived_fingerprint}), \
-                     but the profile's enrolled owner key has fingerprint {enrolled_fingerprint}; \
-                     a policy signed with this seed would be rejected by the engine. Supply the \
-                     enrolled owner's seed. No file was written. {}",
+                    "the key in '{}' belongs to owner {derived_address} (fingerprint {derived_fingerprint}), \
+                     but the enrolled owner has fingerprint {enrolled_fingerprint}; \
+                     a policy signed with this key would be rejected by the engine. Supply the \
+                     key of the enrolled owner. No file was written. {}",
                     args.secret_env,
                     change_owner_hint()
                 ),
@@ -390,9 +395,9 @@ where
             return refuse(
                 "sign_policy.owner_key_mismatch",
                 format!(
-                    "the seed in '{}' derives to owner key {derived_address}, but the previous \
-                     owner of this rotation is {expected_identity}, {source}. Supply that \
-                     owner's seed. No file was written.",
+                    "the key in '{}' belongs to owner {derived_address}, but the previous \
+                     owner of this rotation is {expected_identity}, {source}. Supply the \
+                     key of that owner. No file was written.",
                     args.previous_owner_secret_env
                         .as_deref()
                         .unwrap_or_default()
@@ -421,6 +426,30 @@ where
         return refuse(code, detail, shown);
     }
 
+    let mut next_steps = Vec::new();
+    if installed {
+        // Both commands need the new key, even if the previous one is still enrolled.
+        const NEW_KEY: &str = "OWNER_SEED holds the new owner key.";
+        if rotating && enrolled_pubkey != derived_pubkey {
+            next_steps.push(format!(
+                "Run `{} --force` to enroll the new owner. {NEW_KEY}",
+                enroll_owner_key_command(&profile_name)
+            ));
+        }
+        if rotating && profile.protection_requirements().is_protected() {
+            next_steps.push(format!(
+                "Run `{}` to bind the signer to the new owner. {NEW_KEY}",
+                bind_signer_command(&profile_name)
+            ));
+        }
+        next_steps.push(RESTART.to_owned());
+    }
+    let new_owner = rotating.then(|| render::escape_for_terminal(&owner_address));
+    write_notes(
+        stderr,
+        new_owner.as_deref().map(|address| ("New owner", address)),
+        &next_steps,
+    );
     tracing::info!("policy file signed for profile '{profile_name}'");
     render::render_json(&Envelope::ok(SignPolicyData {
         profile: profile_name.clone(),
@@ -434,22 +463,9 @@ where
         sequence: prepared.sequence,
         previous_sequence: prepared.previous_sequence,
         warnings,
+        next_steps,
     }));
     0
-}
-
-/// Make look-alike letters visible without changing the signed text or the JSON preview.
-fn signing_detail_for_terminal(line: &str) -> String {
-    let escaped = render::escape_for_terminal(line);
-    let mut visible = String::with_capacity(escaped.len());
-    for c in escaped.chars() {
-        if c.is_ascii() {
-            visible.push(c);
-        } else {
-            visible.extend(c.escape_unicode());
-        }
-    }
-    visible
 }
 
 /// Keep the lines beside the spending table with the preview on later refusals.
@@ -489,19 +505,14 @@ fn show_rules(
     }
     if has_total_budget(&start.document) {
         warnings.push(TOTAL_RESTART.to_owned());
-        details.push(TOTAL_RESTART.to_owned());
     }
-    let text = |lines: &[String], escape: fn(&str) -> String| {
-        let mut text = String::new();
-        for line in lines {
-            text.push_str(&escape(line));
-            text.push('\n');
-        }
-        text
-    };
-    write_preview_text(stderr, &text(&lines, render::escape_for_terminal))
-        .map_err(before_preview)?;
-    let tail = text(&details, signing_detail_for_terminal);
+    details.extend_from_slice(warnings);
+    write_preview_text(
+        stderr,
+        &render::preview_lines(&lines, render::escape_for_terminal),
+    )
+    .map_err(before_preview)?;
+    let tail = render::preview_lines(&details, render::signing_detail_for_terminal);
     lines.extend(details);
     let shown = SpendingPreview::new(stderr)
         .show_with(
@@ -549,7 +560,7 @@ fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, S
 pub(super) const POLICY_BODY_INVALID: &str = "sign_policy.policy_body_invalid";
 
 const SIGN_POLICY_RECOVERY: &str =
-    "Once the file can be written, run this command again with all owner seeds it took.";
+    "Once the file can be written, run this command again with all owner keys it took.";
 
 /// The refusal of a signed policy file that could not be written.
 ///
@@ -941,7 +952,7 @@ impl From<OwnerSeedError> for OwnerSignError {
             ),
             OwnerSeedError::Invalid => Self::Env(
                 "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that does not hold a valid S-strkey"
+                 that does not hold a valid secret key (S...)"
                     .to_owned(),
             ),
             OwnerSeedError::Unlock(message) => Self::Unlock(message),
@@ -1067,7 +1078,9 @@ pub(super) enum PromptSignError {
 impl From<SeedError> for PromptSignError {
     fn from(error: SeedError) -> Self {
         match error {
-            SeedError::Invalid => Self::Env("the entered text is not a valid S-strkey".to_owned()),
+            SeedError::Invalid => {
+                Self::Env("the entered text is not a valid secret key (S...)".to_owned())
+            }
             SeedError::Unlock(message) => Self::Unlock(message.to_string()),
         }
     }
@@ -1300,7 +1313,12 @@ pub(super) mod tests {
                 .unwrap()
                 .starts_with("could not read the policy file --file names: ")
         );
-        assert!(!dir.path().join("missing").exists());
+        let parent = dir.path().join("missing");
+        assert!(!parent.exists());
+        std::fs::write(&parent, "").unwrap();
+        let (status, output) = native_sign(&profile, &parent.join("x/y.toml"), false).await;
+        assert_eq!(status, 1);
+        assert_eq!(output["error"]["code"], "sign_policy.authoring_lock_io");
     }
 
     #[tokio::test]
@@ -1475,11 +1493,19 @@ pub(super) mod tests {
 
     /// The mock keyring is already installed. No test with `--yes` may read stdin.
     async fn run_unattended(args: &SignPolicyArgs, profile: &Profile) -> i32 {
+        run_unattended_to(args, profile, &mut io::sink()).await
+    }
+
+    async fn run_unattended_to(
+        args: &SignPolicyArgs,
+        profile: &Profile,
+        stderr: &mut dyn Write,
+    ) -> i32 {
         run_with_dependencies(
             args,
             |_| Ok(profile.clone()),
             || Ok(()),
-            &mut io::sink(),
+            stderr,
             async |_| panic!("unexpected question"),
         )
         .await
@@ -1508,6 +1534,7 @@ pub(super) mod tests {
             let mut stderr = TestStderr::default();
             let buffer = stderr.buffer.clone();
             let _trap = SecretTrapGuard::arm();
+            render::take_rendered_for_test();
             let status = run_with_dependencies(
                 &arguments,
                 |_| Ok(fixture.profile.clone()),
@@ -1532,7 +1559,30 @@ pub(super) mod tests {
                 },
             )
             .await;
-            assert_eq!(status, 0, "{:?}", render::take_rendered_for_test());
+            let output = render::take_rendered_for_test().remove(0);
+            assert_eq!(status, 0, "{output}");
+            let steps = &output["data"]["next_steps"];
+            if rotate {
+                let address = seed_material([42; 32]).2;
+                assert!(
+                    buffer
+                        .text()
+                        .contains(&format!("New owner: {address}\nNext: "))
+                );
+                assert_eq!(
+                    steps,
+                    &serde_json::json!([
+                        format!(
+                            "Run `{} --force` to enroll the new owner. OWNER_SEED holds the new owner key.",
+                            enroll_owner_key_command(PROFILE_NAME)
+                        ),
+                        RESTART
+                    ])
+                );
+            } else {
+                assert_eq!(steps, &serde_json::json!([RESTART]));
+            }
+            assert!(buffer.text().ends_with(&format!("Next: {RESTART}\n")));
         }
     }
 
@@ -1615,14 +1665,7 @@ pub(super) mod tests {
             let _trap = (!yes).then(SecretTrapGuard::arm);
             let mut out = Vec::new();
             render::take_rendered_for_test();
-            let status = run_with_dependencies(
-                &arguments,
-                |_| Ok(fixture.profile.clone()),
-                || Ok(()),
-                &mut out,
-                async |_| panic!("unexpected question"),
-            )
-            .await;
+            let status = run_unattended_to(&arguments, &fixture.profile, &mut out).await;
             let envelope = &render::take_rendered_for_test()[0];
             if yes {
                 assert_eq!(status, 0, "{envelope}");
@@ -1789,14 +1832,7 @@ pub(super) mod tests {
             arguments.profile = Some("operator".into());
             let mut out = Vec::new();
             render::take_rendered_for_test();
-            let status = run_with_dependencies(
-                &arguments,
-                |_| Ok(fixture.profile.clone()),
-                || Ok(()),
-                &mut out,
-                async |_| panic!("unexpected question"),
-            )
-            .await;
+            let status = run_unattended_to(&arguments, &fixture.profile, &mut out).await;
             let envelope = &render::take_rendered_for_test()[0];
             assert_eq!(status, 0, "{network}: {envelope}");
             let text = String::from_utf8(out).unwrap();
@@ -1880,7 +1916,7 @@ pub(super) mod tests {
             .collect();
         let expected: Vec<_> = retained
             .iter()
-            .map(|line| signing_detail_for_terminal(line))
+            .map(|line| render::signing_detail_for_terminal(line))
             .collect();
         let shown: Vec<_> = text
             .strip_suffix(CONFIRM_PROMPT)
@@ -3016,6 +3052,14 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(pinned().0, 3);
+
+        #[cfg(unix)]
+        {
+            std::fs::rename(&directory, home.path().join("saved-policies")).unwrap();
+            std::os::unix::fs::symlink(&directory, &directory).unwrap();
+            let signed = sign(&elsewhere).await;
+            assert!(signed.get("next_steps").is_none());
+        }
     }
 
     /// An owner rotation whose file replacement fails after the pin advanced
@@ -3244,7 +3288,7 @@ pub(super) mod tests {
         );
     }
 
-    /// An unset seed variable, a seed variable without a valid S-strkey, an
+    /// An unset seed variable, a seed variable without a valid secret key (S...), an
     /// unreadable `--file` path and an owner-key service without the owner
     /// prefix refuse by the flag or the field, and no refusal repeats the
     /// refused value.
@@ -3283,7 +3327,7 @@ pub(super) mod tests {
                 args(&path, &invalid_var),
                 "sign_policy.invalid_owner_seed",
                 "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that does not hold a valid S-strkey",
+                 that does not hold a valid secret key (S...)",
             ),
             (
                 args(&missing, &unset_var),
@@ -3513,7 +3557,7 @@ pub(super) mod tests {
         let message = output["error"]["message"].as_str().unwrap();
         assert!(
             message.ends_with(
-                "Supply the enrolled owner's seed. No file was written. To change the owner, see \
+                "Supply the key of the enrolled owner. No file was written. To change the owner, see \
                  \"stellar-agent profile enroll-owner-key --help\"."
             ),
             "{message}"
@@ -4289,7 +4333,7 @@ pub(super) mod tests {
             policy_body(PROFILE_NAME).replace("version = 1", "version = 2"),
         )
         .unwrap();
-        let mut profile = profile_for(PROFILE_NAME);
+        let profile = profile_for(PROFILE_NAME);
         for expected in [1, 2] {
             render::take_rendered_for_test();
             assert_eq!(run_unattended(&args(&path, &var), &profile).await, 0);
@@ -4316,19 +4360,28 @@ pub(super) mod tests {
             PinState::Absent
         );
         std::fs::write(&path, policy_body(PROFILE_NAME)).unwrap();
-        profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-        profile.network_passphrase = profile.chain_id.network_passphrase().into();
-        profile.rpc_url = "https://rpc.example.invalid".into();
+        let _tty = test_tty(true, true);
+        let mut arguments = args(&path, &var);
+        arguments.yes = false;
+        let mut stderr = Vec::new();
         render::take_rendered_for_test();
-        assert_eq!(run_unattended(&args(&path, &var), &profile).await, 0);
+        let status = run_with_dependencies(
+            &arguments,
+            |_| Ok(mainnet_profile_for(PROFILE_NAME)),
+            || Ok(()),
+            &mut stderr,
+            async |_| Ok(Some("yes".into())),
+        )
+        .await;
         let output = render::take_rendered_for_test();
-        assert!(
-            output[0]["data"]["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w.as_str().unwrap().contains("v2"))
-        );
+        assert_eq!(status, 0, "{output:?}");
+        let warnings = output[0]["data"]["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let warning = warnings[0].as_str().unwrap();
+        assert!(warning.contains("v2"));
+        let text = String::from_utf8(stderr).unwrap();
+        assert_eq!(text.matches(warning).count(), 1);
+        assert!(text.ends_with(&format!("{warning}\n{CONFIRM_PROMPT}")));
         assert!(output[0]["data"].get("sequence").is_none());
     }
     /// A pin that cannot be read refuses with its state code and the rendered
@@ -4379,6 +4432,50 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn protected_rotation_names_only_remaining_steps() {
+        let name = "operator";
+        for already_enrolled in [false, true] {
+            let fixture = Fixture::with(
+                || protected_testnet_profile(name),
+                &protected_testnet_unbound_body(Some("stellar:testnet")),
+                true,
+            );
+            let (new_key, new_public, _) = seed_material([42; 32]);
+            if already_enrolled {
+                fixture.pin(1, [0; 32], owner_public());
+                enroll_owner_pubkey(name, &new_public);
+            }
+            let old = unique_var("OLD");
+            let new = unique_var("NEW");
+            let _previous = EnvGuard::set(old.clone(), &owner_seed());
+            let _new = EnvGuard::set(new.clone(), &new_key);
+            let mut arguments = args(&fixture.path, &new);
+            arguments.profile = Some(name.into());
+            arguments.file = None;
+            arguments.previous_owner_secret_env = Some(old);
+            render::take_rendered_for_test();
+            let status = run_unattended(&arguments, &fixture.profile).await;
+            let output = render::take_rendered_for_test().remove(0);
+            assert_eq!(status, 0, "{output}");
+            let steps = output["data"]["next_steps"].as_array().unwrap();
+            let bind = usize::from(!already_enrolled);
+            assert_eq!(steps.len(), bind + 2);
+            if !already_enrolled {
+                assert!(steps[0].as_str().unwrap().contains(" --force`"));
+            }
+            assert_eq!(
+                steps[bind],
+                format!(
+                    "Run `{}` to bind the signer to the new owner. OWNER_SEED holds the new owner key.",
+                    bind_signer_command(name)
+                )
+            );
+            assert_eq!(steps[bind + 1], RESTART);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn previous_owner_seed_signs_a_loadable_rotation_without_secret_output() {
         use stellar_agent_core::policy::{
             pin::{self, Pin, PinScope},
@@ -4398,7 +4495,7 @@ pub(super) mod tests {
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let (previous_secret, previous_public, _) = seed_material([41; 32]);
-        let (new_secret, new_public, _) = seed_material([42; 32]);
+        let (new_secret, new_public, new_address) = seed_material([42; 32]);
         enroll_owner_pubkey(PROFILE_NAME, &previous_public);
         let previous_var = unique_var("PREVIOUS");
         let new_var = unique_var("NEW");
@@ -4423,8 +4520,22 @@ pub(super) mod tests {
         let mut arguments = args(&path, &new_var);
         arguments.previous_owner_secret_env = Some(previous_var);
         render::take_rendered_for_test();
-        assert_eq!(run_unattended(&arguments, &profile).await, 0);
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_unattended_to(&arguments, &profile, &mut stderr).await,
+            0
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("New owner: {new_address}"))
+        );
+        assert!(!stderr.contains("Next:"));
+        assert!(!stderr.contains(&previous_secret));
+        assert!(!stderr.contains(&new_secret));
         let output = render::take_rendered_for_test();
+        assert!(output[0]["data"].get("next_steps").is_none());
         let text = serde_json::to_string(&output).unwrap();
         assert!(!text.contains(&previous_secret));
         assert!(!text.contains(&new_secret));

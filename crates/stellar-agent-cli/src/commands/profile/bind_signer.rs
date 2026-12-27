@@ -63,7 +63,7 @@ impl From<OwnerSeedError> for Failure {
             }
             OwnerSeedError::Invalid => {
                 "--owner-secret-env names an environment variable that does not hold a valid \
-                 S-strkey"
+                 secret key (S...)"
                     .to_owned()
             }
             OwnerSeedError::Unlock(detail) => detail,
@@ -303,7 +303,7 @@ fn bind_validated_with_key(
     if owner != expected_owner {
         return Err(Failure::Refused(
             "profile.bind_signer_owner_mismatch",
-            "the supplied owner seed does not match the established owner".into(),
+            "the supplied owner key does not match the established owner".into(),
         ));
     }
     if owner == input.agent {
@@ -552,7 +552,7 @@ mod tests {
         assert_eq!(code, "profile.bind_signer_owner_seed");
         assert_eq!(
             detail,
-            "--owner-secret-env names an environment variable that does not hold a valid S-strkey"
+            "--owner-secret-env names an environment variable that does not hold a valid secret key (S...)"
         );
         assert_no_marker_in_text(&detail, CREDENTIAL_MARKER);
         let error = with_owner_seed(

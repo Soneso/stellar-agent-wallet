@@ -331,6 +331,31 @@ pub(crate) fn escape_for_terminal(s: &str) -> String {
     stellar_agent_core::observability::redact::escape_untrusted_text(s)
 }
 
+/// Keep one physical line per detail, even for text from a rules file.
+pub(crate) fn preview_lines(lines: &[String], escape: fn(&str) -> String) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&escape(line));
+        text.push('\n');
+    }
+    text
+}
+
+/// Make look-alike letters visible without changing the signed text or the JSON preview.
+#[must_use]
+pub(crate) fn signing_detail_for_terminal(line: &str) -> String {
+    let escaped = escape_for_terminal(line);
+    let mut visible = String::with_capacity(escaped.len());
+    for c in escaped.chars() {
+        if c.is_ascii() {
+            visible.push(c);
+        } else {
+            visible.extend(c.escape_unicode());
+        }
+    }
+    visible
+}
+
 /// Parses `bytes` as exactly one JSON document and panics on anything else,
 /// trailing content included.
 ///
