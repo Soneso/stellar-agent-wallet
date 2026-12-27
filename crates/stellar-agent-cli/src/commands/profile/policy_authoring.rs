@@ -99,7 +99,7 @@ use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_term
 
 const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
 const PROMPT_REQUIRED: &str = "profile.policy_owner_prompt_required";
-const SEED_PROMPT: &str = "Policy owner seed (hidden): ";
+const SEED_PROMPT: &str = "Owner key (hidden): ";
 /// The signed body, the public key, the signature and the digest.
 type Signed = (String, [u8; 32], [u8; 64], [u8; 32]);
 
@@ -270,6 +270,9 @@ pub(super) fn pin_read_failure(name: &str, error: PolicyError) -> Failure {
 /// A signature changes the digest that keys the total budget.
 pub(super) const TOTAL_RESTART: &str = "The total budget of these rules starts again at zero.";
 
+/// Running services load the signed rules at startup.
+pub(super) const RESTART: &str = "Restart the agent program and, if used, the approval page.";
+
 /// Commands validate their arguments before the first profile read.
 pub(super) trait EditCommand {
     type Input;
@@ -286,11 +289,7 @@ pub(super) trait EditCommand {
     fn file_text(_raw: &str, rendered: String) -> String {
         rendered
     }
-    fn signed(
-        fields: &mut Self::Fields,
-        owner: String,
-        previous_sequence: Option<i64>,
-    ) -> Option<Vec<String>>;
+    fn signed(_fields: &mut Self::Fields, _owner: String, _previous_sequence: Option<i64>) {}
 }
 
 /// The body is absent for an edit that would change nothing.
@@ -302,6 +301,16 @@ pub(super) struct Edit<T> {
     pub(super) updated_rules: Vec<usize>,
     pub(super) destination_note: Option<&'static str>,
     pub(super) warnings: Vec<String>,
+}
+
+impl<T> Edit<T> {
+    fn show_confirmation(&mut self, stderr: &mut dyn Write) -> Result<(), Failure> {
+        self.confirmation.push_str(&render::preview_lines(
+            &self.warnings,
+            render::escape_for_terminal,
+        ));
+        write_preview_text(stderr, &self.confirmation)
+    }
 }
 
 #[derive(Serialize)]
@@ -590,7 +599,7 @@ where
             ..
         } = self;
         let path = start.policy_path.as_path();
-        let first = match prepare(&start, &body) {
+        let mut first = match prepare(&start, &body) {
             Ok(prepared) => prepared,
             Err((code, message)) => return refuse(code, message, None),
         };
@@ -598,7 +607,7 @@ where
             return refuse(
                 PROMPT_REQUIRED,
                 format!(
-                    "a signed policy change needs the owner seed from a terminal prompt, and \
+                    "a signed policy change needs the owner key from a terminal prompt, and \
                      stdin or stderr is not a terminal. Run the command in a terminal, or sign \
                      the edited body with `{}`. The policy file is unchanged.",
                     sign_policy_command(&start.profile_name)
@@ -628,19 +637,18 @@ where
         if let Err(refusal) = recheck.revalidate(&load_profile, &mut read_policy) {
             return render_refusal(refusal, shown);
         }
-        let restarts_total_budget = has_total_budget(document);
-        if restarts_total_budget {
-            edited.confirmation.push_str(TOTAL_RESTART);
-            edited.confirmation.push('\n');
+        edited.warnings.append(&mut first.warnings);
+        if has_total_budget(document) {
+            edited.warnings.push(TOTAL_RESTART.to_owned());
         }
-        if let Err((code, message)) = write_preview_text(stderr, &edited.confirmation) {
+        if let Err((code, message)) = edited.show_confirmation(stderr) {
             return refuse(code, message, shown);
         }
         let unread = |cause: &str| {
             refuse(
                 PROMPT_REQUIRED,
                 format!(
-                    "the owner seed could not be read from the terminal: {cause}. The policy file \
+                    "the owner key could not be read from the terminal: {cause}. The policy file \
                      is unchanged."
                 ),
                 shown,
@@ -698,11 +706,7 @@ where
             start.profile_name
         );
         let summary = summarize_for_profile(document, &start.profile, AuthorityStatus::Verified);
-        edited.warnings.extend(first.warnings);
-        if restarts_total_budget {
-            edited.warnings.push(TOTAL_RESTART.to_owned());
-        }
-        let next_steps = C::signed(&mut edited.fields, owner_address, first.previous_sequence);
+        C::signed(&mut edited.fields, owner_address, first.previous_sequence);
         finish(
             stderr,
             &start,
@@ -711,7 +715,6 @@ where
             Some(Publication {
                 sequence: first.sequence,
                 digest: stellar_agent_core::hex::encode(&body_digest),
-                next_steps,
             }),
         )
     }
@@ -742,7 +745,7 @@ where
     ///
     /// The draft keeps its `sequence` and gets no `signature`, because
     /// `sign-policy` assigns both.
-    fn draft(self, start: &Start, body: &str, edited: Edit<impl Serialize>, log: &str) -> i32 {
+    fn draft(self, start: &Start, body: &str, mut edited: Edit<impl Serialize>, log: &str) -> i32 {
         let Self {
             load_profile,
             mut read_policy,
@@ -783,6 +786,9 @@ where
             Err((code, message)) => return refuse(code, message, None),
         };
         let shown = Some(&shown);
+        if let Err((code, message)) = edited.show_confirmation(stderr) {
+            return refuse(code, message, shown);
+        }
         if let Err(refusal) = replace_unsigned(
             start,
             &load_profile,
@@ -909,23 +915,7 @@ impl EnrollmentPolicy {
             return Err(Envelope::err_raw(Self::FORMAT_CODE, Self::FORMAT_MESSAGE));
         }
         let sign = sign_policy_command(name);
-        // Atomic replacement acts on the last component itself, even for a link.
-        let resolve = |path: &Path| {
-            normalized_path(path).map_err(|error| {
-                Envelope::err_raw(
-                    "sign_policy.policy_file_unreadable",
-                    format!(
-                        "Cannot resolve {} ({error}). Check the rules path and its permissions.",
-                        path.display()
-                    ),
-                )
-            })
-        };
-        let is_installed = same_path(&policy_path, &installed)
-            || matches!(
-                (resolve(&policy_path)?, resolve(&installed)?),
-                (Some(selected), Some(default)) if same_path(&selected, &default)
-            );
+        let is_installed = replaces_installed(&policy_path, &installed)?;
         let next_steps = if is_installed {
             vec![format!(
                 "Payments that need these rules are refused until you run `{sign}`."
@@ -1192,6 +1182,29 @@ impl Recheck<'_> {
     }
 }
 
+/// Compare replacement locations without following the last link.
+pub(super) fn replaces_installed(
+    policy_path: &Path,
+    installed: &Path,
+) -> Result<bool, Envelope<()>> {
+    let resolve = |path: &Path| {
+        normalized_path(path).map_err(|error| {
+            Envelope::err_raw(
+                "sign_policy.policy_file_unreadable",
+                format!(
+                    "Cannot resolve {} ({error}). Check the rules path and its permissions.",
+                    path.display()
+                ),
+            )
+        })
+    };
+    Ok(same_path(policy_path, installed)
+        || matches!(
+            (resolve(policy_path)?, resolve(installed)?),
+            (Some(selected), Some(default)) if same_path(&selected, &default)
+        ))
+}
+
 fn preview(
     stderr: &mut dyn Write,
     summary: &SpendingSummary,
@@ -1202,7 +1215,7 @@ fn preview(
         Some(summary),
         None,
         std::slice::from_ref(extra),
-        OutputFormat::Json,
+        OutputFormat::Table,
     )
 }
 
@@ -1230,7 +1243,6 @@ fn draft_next_steps(start: &Start) -> Vec<String> {
 struct Publication {
     sequence: Option<i64>,
     digest: String,
-    next_steps: Option<Vec<String>>,
 }
 
 /// Writes the notes to stderr and the result to stdout.
@@ -1258,30 +1270,29 @@ fn finish(
         next_steps: if draft {
             Some(draft_next_steps(start))
         } else {
-            publication.and_then(|p| p.next_steps)
+            publication.map(|_| vec![RESTART.to_owned()])
         },
         warnings: edit.warnings,
     };
-    let notes = data
-        .destination_note
-        .iter()
-        .map(|note| format!("Note: {note}"))
-        .chain(
-            data.next_steps
-                .iter()
-                .flatten()
-                .map(|step| format!("Next: {step}")),
-        );
-    for note in notes {
-        if writeln!(stderr, "{note}")
-            .and_then(|()| stderr.flush())
-            .is_err()
-        {
-            tracing::debug!("a note could not be written to stderr; the envelope carries it");
-        }
-    }
+    write_notes(
+        stderr,
+        data.destination_note.map(|note| ("Note", note)),
+        data.next_steps.as_deref().unwrap_or_default(),
+    );
     render::render_json(&Envelope::ok(data));
     0
+}
+
+/// After publication, a failed note cannot undo the write. The answer repeats it.
+pub(super) fn write_notes(stderr: &mut dyn Write, first: Option<(&str, &str)>, steps: &[String]) {
+    for (label, text) in first
+        .into_iter()
+        .chain(steps.iter().map(|step| ("Next", step.as_str())))
+    {
+        if let Err(error) = writeln!(stderr, "{label}: {text}").and_then(|()| stderr.flush()) {
+            tracing::debug!(%error, "a note could not be written to stderr; the envelope carries it");
+        }
+    }
 }
 
 /// Adds the signature to the previewed body and verifies the result.
@@ -1337,9 +1348,9 @@ fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
             (
                 "sign_policy.owner_key_mismatch",
                 format!(
-                    "the entered seed derives to owner key {derived_address} (fingerprint {}), \
-                     but the profile's enrolled owner key has fingerprint {}. Enter the enrolled \
-                     owner's seed. The policy file is unchanged. {}",
+                    "the entered key belongs to owner {derived_address} (fingerprint {}), \
+                     but the enrolled owner has fingerprint {}. Enter the key of the enrolled \
+                     owner. The policy file is unchanged. {}",
                     owner_key_fingerprint(&derived),
                     owner_key_fingerprint(enrolled),
                     change_owner_hint()
@@ -1556,6 +1567,11 @@ pub(super) mod tests {
             std::fs::read_to_string(&self.path).unwrap()
         }
 
+        fn written_summary(&self, authority: AuthorityStatus) -> SpendingSummary {
+            let written = self.contents().parse::<DocumentMut>().unwrap();
+            summarize(&written, &self.profile.network_passphrase, authority)
+        }
+
         pub(in crate::commands::profile) fn digest(&self) -> [u8; 32] {
             digest(&canonical_bytes(&self.contents()).unwrap())
         }
@@ -1587,10 +1603,7 @@ pub(super) mod tests {
 
         fn has_preview(&self) -> bool {
             self.text()
-                .lines()
-                .next()
-                .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                .is_some_and(|line| line["phase"] == "before_write")
+                .starts_with("phase: before_write\nSpending summary\n")
         }
     }
 
@@ -1716,8 +1729,29 @@ pub(super) mod tests {
             &self.envelope["data"]
         }
 
-        fn preview(&self) -> Value {
-            serde_json::from_str(self.stderr.lines().next().unwrap()).unwrap()
+        fn assert_pay_scope(scope: &Value) {
+            assert_eq!(
+                scope,
+                &serde_json::json!([{"rule": 0, "tools": ["stellar_pay"], "wildcard": false}])
+            );
+        }
+
+        fn assert_refusal_preview(&self) {
+            let preview = &self.envelope["error"]["details"]["preview"];
+            assert_eq!(preview["phase"], "before_write");
+            Self::assert_pay_scope(&preview["edit_scope"]);
+            assert_eq!(
+                preview["spending_summary"]["authority_status"],
+                "requires_signature"
+            );
+            assert!(
+                self.stderr
+                    .starts_with("phase: before_write\nSpending summary\n")
+            );
+        }
+
+        fn addition(&self) -> &str {
+            &self.stderr[self.stderr.find("You add ").unwrap()..]
         }
 
         fn refused(&self, code: &str) {
@@ -1880,6 +1914,21 @@ pub(super) mod tests {
             assert_eq!(data["amount"], "300.0000001");
             assert_eq!(data["asset"], "native");
             assert_eq!(data["signed"], enroll);
+            assert!(
+                outcome
+                    .stderr
+                    .starts_with("phase: before_write\nSpending summary\n")
+            );
+            assert!(
+                outcome
+                    .stderr
+                    .contains("limits[native].approval_above: 10 XLM\n")
+            );
+            assert!(
+                outcome
+                    .stderr
+                    .contains("You change per-day from 200 to 300.0000001 XLM")
+            );
             if enroll {
                 assert_eq!(
                     fixture.contents(),
@@ -1955,8 +2004,18 @@ pub(super) mod tests {
                 .unwrap()
                 .contains(&Value::from(TOTAL_RESTART))
         );
-        assert_eq!(outcome.preview()["phase"], "before_write");
-        assert!(outcome.stderr.contains(&format!("\nYou change per-day from 2 to 3 {asset} in 4 payment rules.\n{TOTAL_RESTART}\n{SEED_PROMPT}")), "{}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .starts_with("phase: before_write\nSpending summary\n")
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains(&format!("limits[{asset}].per_tx_cap: 0.2 USDC\n"))
+        );
+        assert!(outcome.stderr.contains(".approval_above: none\n"));
+        assert!(outcome.stderr.contains(&format!("\nYou change per-day from 2 to 3 {asset} in 4 payment rules.\nper-day has no effect because of per-week.\nper-day has no effect because of total.\n{TOTAL_RESTART}\n{SEED_PROMPT}")), "{}", outcome.stderr);
         load_signed_policy_text(
             &fixture.contents(),
             NAME,
@@ -2213,7 +2272,31 @@ pub(super) mod tests {
                     .contains(&format!("{tool} did not change"))
             }));
         }
+        for warning in warnings {
+            assert!(
+                outcome
+                    .stderr
+                    .lines()
+                    .any(|line| line == warning.as_str().unwrap())
+            );
+        }
         assert_eq!(fixture.contents().matches(TOTAL_BUDGET).count(), 2);
+        drop(fixture);
+        let fixture = Fixture::signed(&raw);
+        let outcome = drive(&args, Seams::new(&fixture)).await;
+        outcome.succeeded();
+        let (before, _) = outcome.stderr.split_once(SEED_PROMPT).unwrap();
+        let signed = outcome.data()["warnings"].as_array().unwrap();
+        for warning in warnings.iter().chain([&Value::from(TOTAL_RESTART)]) {
+            assert_eq!(signed.iter().filter(|w| *w == warning).count(), 1);
+            assert_eq!(
+                before
+                    .lines()
+                    .filter(|line| *line == warning.as_str().unwrap())
+                    .count(),
+                1
+            );
+        }
     }
 
     // ── Common start ─────────────────────────────────────────────────────────
@@ -2438,6 +2521,7 @@ pub(super) mod tests {
                 "edit_scope",
                 "kind",
                 "kinds_added",
+                "next_steps",
                 "owner_address",
                 "policy_path",
                 "previous_sequence",
@@ -2461,10 +2545,7 @@ pub(super) mod tests {
         assert_eq!(data["updated_rules"], serde_json::json!([0]));
         assert_eq!(data["kinds_added"], serde_json::json!([]));
         assert_eq!(data["split_rules"], serde_json::json!([]));
-        assert_eq!(
-            data["edit_scope"],
-            serde_json::json!([{"rule": 0, "tools": ["stellar_pay"], "wildcard": false}])
-        );
+        Outcome::assert_pay_scope(&data["edit_scope"]);
         assert_eq!(data["ungated_tools"], serde_json::json!([]));
         assert_eq!(
             data["denied_tools"],
@@ -2544,23 +2625,21 @@ pub(super) mod tests {
         drive(&args(&account(7)), seams).await.succeeded();
     }
 
+    fn assert_preview(stderr: &str, expected: &SpendingSummary) {
+        let (text, _) =
+            crate::common::spending_preview::tests::shown(OutputFormat::Table, expected, None);
+        assert!(stderr.starts_with(&text), "{stderr}");
+    }
+
     #[tokio::test]
     #[serial]
     async fn preview_matches_the_signed_body() {
         let fixture = Fixture::signed(&body());
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        let written = fixture.contents().parse::<DocumentMut>().unwrap();
-        let expected = summarize(
-            &written,
-            &fixture.profile.network_passphrase,
-            AuthorityStatus::RequiresSignature,
-        );
-        assert_eq!(
-            outcome.preview()["spending_summary"],
-            serde_json::to_value(&expected).unwrap()
-        );
-        assert_eq!(outcome.preview()["spending_summary"]["sequence"], 2);
+        let expected = fixture.written_summary(AuthorityStatus::RequiresSignature);
+        assert_eq!(expected.sequence, Some(2));
+        assert_preview(&outcome.stderr, &expected);
     }
 
     #[tokio::test]
@@ -2569,7 +2648,7 @@ pub(super) mod tests {
         let fixture = Fixture::signed(&rule_body(NAME, "*", BOTH_KINDS, &[]));
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        let scope = &outcome.preview()["edit_scope"];
+        let scope = &outcome.data()["edit_scope"];
         assert_eq!(scope[0]["rule"], 0);
         assert_eq!(scope[0]["wildcard"], true);
         let tools: Vec<&str> = scope[0]["tools"]
@@ -2586,7 +2665,11 @@ pub(super) mod tests {
         ] {
             assert!(tools.contains(&tool), "{tool}: {tools:?}");
         }
-        assert_eq!(outcome.data()["edit_scope"], *scope);
+        assert!(
+            outcome
+                .addition()
+                .contains("rule 0: every tool that reaches this rule")
+        );
     }
 
     #[tokio::test]
@@ -2598,17 +2681,26 @@ pub(super) mod tests {
         ));
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        let mut previewed = outcome.preview()["spending_summary"].clone();
-        assert_eq!(previewed["authority_status"], "requires_signature");
-        assert_eq!(
-            previewed["contract_transfer_fee_cap"]["status"],
-            "requires_signature"
+        assert!(
+            outcome
+                .stderr
+                .contains("contract_transfer_fee_cap.status: requires_signature\n")
         );
-        assert_eq!(
-            previewed["contract_transfer_fee_cap"]["effective_stroops"],
-            Value::Null
+        assert!(
+            outcome
+                .stderr
+                .contains("contract_transfer_fee_cap.effective_stroops: none\n")
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("contract_transfer_fee_cap.configured_stroops: 500000\n")
         );
         let returned = &outcome.data()["spending_summary"];
+        assert_eq!(
+            returned,
+            &serde_json::to_value(fixture.written_summary(AuthorityStatus::Verified)).unwrap()
+        );
         assert_eq!(returned["contract_transfer_fee_cap"]["status"], "verified");
         assert_eq!(
             returned["contract_transfer_fee_cap"]["effective_stroops"],
@@ -2618,14 +2710,6 @@ pub(super) mod tests {
             returned["contract_transfer_fee_cap"]["configured_stroops"],
             500000
         );
-        assert_eq!(
-            previewed["contract_transfer_fee_cap"]["configured_stroops"],
-            500000
-        );
-        previewed["authority_status"] = Value::from("verified");
-        previewed["contract_transfer_fee_cap"]["status"] = Value::from("verified");
-        previewed["contract_transfer_fee_cap"]["effective_stroops"] = Value::from(500000);
-        assert_eq!(outcome.data()["spending_summary"], previewed);
     }
 
     #[tokio::test]
@@ -2660,14 +2744,18 @@ pub(super) mod tests {
                 // This table holds a passkey, so a draft needs the signature only.
                 assert_eq!(
                     outcome.data().get("next_steps"),
-                    (!signed_body)
-                        .then(|| serde_json::json!([SIGN_COMMAND]))
-                        .as_ref()
+                    if !signed_body {
+                        Some(serde_json::json!([SIGN_COMMAND]))
+                    } else if listed {
+                        None
+                    } else {
+                        Some(serde_json::json!([RESTART]))
+                    }
+                    .as_ref()
                 );
                 if !listed {
-                    let preview = &outcome.preview()["spending_summary"];
-                    assert_eq!(preview["unlisted_exhaustion"]["uniform"], "approval");
-                    assert_eq!(preview["limits"], summary["limits"]);
+                    assert!(outcome.stderr.contains("unlisted_exhaustion: approval\n"));
+                    assert!(outcome.stderr.contains(".per_tx_cap: 0.00001 XLM\n"));
                 }
             }
         }
@@ -2683,9 +2771,10 @@ pub(super) mod tests {
             outcome.data()["spending_summary"]["authority_status"],
             "verified"
         );
-        assert_eq!(
-            outcome.preview()["spending_summary"]["authority_status"],
-            "requires_signature"
+        assert!(
+            outcome
+                .stderr
+                .contains("authority_status: requires_signature\n")
         );
     }
 
@@ -2747,10 +2836,7 @@ pub(super) mod tests {
         let _guard = acquire(&fixture.path).unwrap();
         let outcome = drive(&args(&account(7)), Seams::new(&fixture).seed_panics()).await;
         outcome.refused("sign_policy.authoring_lock_busy");
-        assert_eq!(
-            outcome.envelope["error"]["details"]["preview"],
-            outcome.preview()
-        );
+        outcome.assert_refusal_preview();
     }
 
     // ── Listed recipients ────────────────────────────────────────────────────
@@ -2883,11 +2969,21 @@ pub(super) mod tests {
     async fn note_failure_keeps_exit_zero() {
         let fixture = Fixture::draft(&body());
         let mut seams = Seams::new(&fixture);
-        seams.fail_from = Some(2);
+        seams.fail_from = Some(3);
         let outcome = drive(&args(&w_address(8, 9)), seams).await;
         outcome.succeeded();
         assert!(fixture.contents().contains(&w_address(8, 9)));
         assert!(!outcome.stderr.contains("Note:"));
+        drop(fixture);
+
+        let fixture = Fixture::signed(&body());
+        let mut seams = Seams::new(&fixture);
+        seams.fail_from = Some(4);
+        let outcome = drive(&args(&account(7)), seams).await;
+        outcome.succeeded();
+        assert!(fixture.contents().contains(&account(7)));
+        assert_eq!(outcome.data()["next_steps"], serde_json::json!([RESTART]));
+        assert!(!outcome.stderr.contains("Next:"));
     }
 
     // ── Draft path ───────────────────────────────────────────────────────────
@@ -2950,10 +3046,9 @@ pub(super) mod tests {
         let fixture = Fixture::draft(&body());
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        assert_eq!(
-            outcome.preview()["spending_summary"]["authority_status"],
-            "draft"
-        );
+        assert!(outcome.stderr.contains("authority_status: draft\n"));
+        assert!(outcome.addition().contains("rule 0: stellar_pay"));
+        assert!(!outcome.stderr.contains(RESTART));
     }
 
     #[tokio::test]
@@ -3147,6 +3242,27 @@ pub(super) mod tests {
         assert_eq!(fixture.contents(), raw);
     }
 
+    #[test]
+    fn confirmation_escapes_warnings() {
+        let warning = "first\u{1b}[2Jsecond".to_owned();
+        let mut edit = Edit {
+            body: None,
+            fields: (),
+            preview: ("edit_scope", Value::Null),
+            updated_rules: Vec::new(),
+            destination_note: None,
+            confirmation: "Confirm\n".into(),
+            warnings: vec![warning.clone()],
+        };
+        let mut output = Vec::new();
+        edit.show_confirmation(&mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Confirm\nfirst\\u{1b}[2Jsecond\n"
+        );
+        assert_eq!(edit.warnings, [warning]);
+    }
+
     #[tokio::test]
     #[serial]
     async fn warnings_present_when_empty() {
@@ -3301,10 +3417,7 @@ pub(super) mod tests {
             let outcome = drive(&args(&account(7)), seams).await;
             outcome.refused(CHANGED_DURING_EDIT);
             assert_eq!(outcome.message(), "policy_state: changed during edit");
-            assert_eq!(
-                outcome.envelope["error"]["details"]["preview"],
-                outcome.preview()
-            );
+            outcome.assert_refusal_preview();
             assert_eq!(fixture.contents(), before);
         }
     }
@@ -3927,16 +4040,12 @@ criteria = []
         );
         seams.write_policy = Box::new(move |path, text| {
             let line = buffer.text();
-            let previewed: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
             let written = summarize(
                 &text.parse::<DocumentMut>().unwrap(),
                 &passphrase,
                 AuthorityStatus::RequiresSignature,
             );
-            assert_eq!(
-                previewed["spending_summary"],
-                serde_json::to_value(&written).unwrap()
-            );
+            assert_preview(&line, &written);
             atomic_write_string(path, text)
         });
         drive(&args(&account(7)), seams).await.succeeded();
@@ -4019,10 +4128,8 @@ criteria = []
         let fixture = Fixture::signed(&body());
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        let mut lines = outcome.stderr.split_inclusive('\n');
-        lines.next();
         assert_eq!(
-            lines.collect::<String>(),
+            outcome.addition(),
             format!(
                 "You add {} as a recipient to the rules of profile {NAME}:\n  \
                  rule 0: stellar_pay\n  \
@@ -4031,7 +4138,7 @@ criteria = []
                  stellar_create_account_commit: the rules deny this tool\n  \
                  stellar_x402_create_payment: the rules deny this tool\n  \
                  stellar_x402_authenticated_payment: the rules deny this tool\n\
-                 Policy owner seed (hidden): ",
+                 Owner key (hidden): Next: {RESTART}\n",
                 account(7)
             )
         );
@@ -4057,7 +4164,7 @@ criteria = []
         let fixture = Fixture::signed(&raw);
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
-        assert_eq!(outcome.preview()["edit_scope"][0]["rule"], 0);
+        assert_eq!(outcome.data()["edit_scope"][0]["rule"], 0);
         assert_eq!(outcome.data()["updated_rules"], serde_json::json!([2, 3]));
         assert_eq!(outcome.data()["split_rules"], serde_json::json!([2]));
         let signed: toml::Table = toml::from_str(&fixture.contents()).unwrap();
@@ -4068,16 +4175,15 @@ criteria = []
         ))
         .unwrap();
         assert_eq!(signed["rules"][2]["criteria"], expected["criteria"]);
-        let (_, text) = outcome.stderr.split_once('\n').unwrap();
         assert_eq!(
-            text,
+            outcome.addition(),
             format!(
                 "You add {} as a recipient to the rules of profile {NAME}:\n  \
                  rule 2: stellar_pay\n  \
                  rule 3: every tool that reaches this rule\n  \
                  stellar_create_account: its first matching rule has no address allowlist\n  \
                  stellar_x402_create_payment: the rules deny this tool\n\
-                 The total budget of these rules starts again at zero.\n{SEED_PROMPT}",
+                 The total budget of these rules starts again at zero.\n{SEED_PROMPT}Next: {RESTART}\n",
                 account(7)
             )
         );
@@ -4100,11 +4206,10 @@ criteria = []
             .enumerate()
             .map(|(index, tool)| format!("  rule {index}: {tool}\n"))
             .collect();
-        let (_, text) = outcome.stderr.split_once('\n').unwrap();
         assert_eq!(
-            text,
+            outcome.addition(),
             format!(
-                "You add {} as a recipient to the rules of profile {NAME}:\n{changed}{SEED_PROMPT}",
+                "You add {} as a recipient to the rules of profile {NAME}:\n{changed}{SEED_PROMPT}Next: {RESTART}\n",
                 account(7)
             )
         );
@@ -4127,10 +4232,7 @@ criteria = []
             let outcome = drive(&args(&account(7)), seams).await;
             outcome.refused("profile.spending_preview_unwritable");
             assert!(outcome.message().contains(cause), "{}", outcome.message());
-            assert_eq!(
-                outcome.envelope["error"]["details"]["preview"],
-                outcome.preview()
-            );
+            outcome.assert_refusal_preview();
             assert!(!outcome.stderr.contains(SEED_PROMPT));
             assert_eq!(fixture.contents(), before);
         }
@@ -4144,7 +4246,7 @@ criteria = []
         let buffer = seams.buffer.clone();
         seams.read_seed = Box::new(move || {
             assert!(
-                buffer.text().ends_with("\nPolicy owner seed (hidden): "),
+                buffer.text().ends_with("\nOwner key (hidden): "),
                 "{}",
                 buffer.text()
             );
@@ -4175,7 +4277,7 @@ criteria = []
         outcome.refused(PROMPT_REQUIRED);
         assert_eq!(
             outcome.message(),
-            "the owner seed could not be read from the terminal: no terminal. The policy file is \
+            "the owner key could not be read from the terminal: no terminal. The policy file is \
              unchanged."
         );
         assert_eq!(fixture.contents(), before);
@@ -4191,7 +4293,7 @@ criteria = []
         outcome.refused("sign_policy.invalid_owner_seed");
         assert_eq!(
             outcome.message(),
-            "the entered text is not a valid S-strkey"
+            "the entered text is not a valid secret key (S...)"
         );
     }
 
@@ -4206,7 +4308,7 @@ criteria = []
         outcome.refused("sign_policy.owner_key_mismatch");
         let message = outcome.message();
         assert!(
-            message.starts_with("the entered seed derives to owner key "),
+            message.starts_with("the entered key belongs to owner "),
             "{message}"
         );
         assert!(message.contains(&other_address), "{message}");
@@ -4220,7 +4322,7 @@ criteria = []
         );
         assert!(
             message.ends_with(
-                "Enter the enrolled owner's seed. The policy file is unchanged. To change the \
+                "Enter the key of the enrolled owner. The policy file is unchanged. To change the \
                  owner, see \"stellar-agent profile enroll-owner-key --help\"."
             ),
             "{message}"

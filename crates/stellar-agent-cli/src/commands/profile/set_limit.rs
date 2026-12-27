@@ -101,12 +101,17 @@ impl EditCommand for SetLimitArgs {
             amount: format_amount(i128::from(amount)),
         };
         let count = change.updated_rules.len();
+        let asset = if fields.asset == "native" {
+            stellar_agent_core::asset_id::asset_code(&fields.asset)
+        } else {
+            &fields.asset
+        };
         let confirmation = format!(
             "You change {} from {} to {} {} in {count} payment {}.\n",
             fields.limit,
             fields.previous.as_deref().unwrap_or("no limit"),
             fields.amount,
-            escape_for_terminal(&fields.asset),
+            escape_for_terminal(asset),
             if count == 1 { "rule" } else { "rules" }
         );
         Ok(Edit {
@@ -122,11 +127,5 @@ impl EditCommand for SetLimitArgs {
 
     fn file_text(raw: &str, rendered: String) -> String {
         super::policy_authoring::preserve_lines(raw, rendered)
-    }
-
-    fn signed(_: &mut LimitFields, _: String, _: Option<i64>) -> Option<Vec<String>> {
-        Some(vec![
-            "Restart the agent program and, if used, the approval page.".into(),
-        ])
     }
 }

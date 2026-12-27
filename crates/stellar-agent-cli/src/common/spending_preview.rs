@@ -11,7 +11,7 @@
 //! phase: before_write
 //! Spending summary
 //! authority_status: draft
-//! limits[USDC:G...].per_tx_cap: 0.2
+//! limits[USDC:G...].per_tx_cap: 0.2 USDC
 //! Plan
 //! Floor M: 1.7 XLM
 //! ```
@@ -19,6 +19,7 @@
 use std::io::Write;
 
 use serde_json::{Map, Value};
+use stellar_agent_core::asset_id::asset_code;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::policy::v1::presets::{
     Agreed, AssetLimits, PresetPlan, SpendingSummary, X402_TOOLS,
@@ -51,6 +52,17 @@ const LIMIT_KEYS: [&str; 7] = [
     "unlisted_mode",
     "unlisted_per_tx_cap",
     "unlisted_period_cap",
+];
+
+/// Only these leaves of a limit are amounts, including in the per-tool form.
+const AMOUNT_FIELDS: [&str; 7] = [
+    "approval_above",
+    "per_tx_cap",
+    "total_budget",
+    "unlisted_per_tx_cap",
+    "largest_payment",
+    "unlisted_largest_payment",
+    "amount",
 ];
 
 /// The order of the table lines for [`PresetPlan`].
@@ -202,16 +214,11 @@ fn table(summary: Option<&SpendingSummary>, preview: &Value) -> String {
                 "recommended_balance_xlm" => {
                     lines.push(format!("Recommended balance R: {} XLM", leaf(value)));
                 }
-                _ => flatten(key, value, &mut lines),
+                _ => flatten(key, value, None, &mut lines),
             }
         }
     }
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(&render::sanitize_for_table(&line));
-        text.push('\n');
-    }
-    text
+    render::preview_lines(&lines, render::signing_detail_for_terminal)
 }
 
 fn needs_tool_details(asset: &AssetLimits) -> bool {
@@ -248,16 +255,17 @@ fn needs_tool_details(asset: &AssetLimits) -> bool {
 
 fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<String>) {
     for key in RULE_KEYS {
-        flatten(key, &value[key], lines);
+        flatten(key, &value[key], None, lines);
     }
     if summary.limits.is_empty() {
-        flatten("limits", &value["limits"], lines);
+        flatten("limits", &value["limits"], None, lines);
     }
     for (index, asset) in summary.limits.iter().enumerate() {
         let path = format!("limits[{}]", asset.asset);
         let entry = &value["limits"][index];
+        let unit = Some(asset_code(&asset.asset));
         if needs_tool_details(asset) {
-            flatten(&path, entry, lines);
+            flatten(&path, entry, unit, lines);
             continue;
         }
         for key in LIMIT_KEYS {
@@ -267,11 +275,12 @@ fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<Strin
                     flatten(
                         &format!("{field}[{}].amount", cap.window),
                         &entry[key][i]["amount"],
+                        unit,
                         lines,
                     );
                 }
             } else {
-                flatten(&field, &entry[key], lines);
+                flatten(&field, &entry[key], unit, lines);
             }
         }
         if matches!(summary.unlisted_exhaustion, Agreed::PerTool) {
@@ -279,13 +288,24 @@ fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<Strin
                 flatten(
                     &format!("{path}.tools[{}].unlisted_exhaustion", tool.tool),
                     &entry["tools"][i]["unlisted_exhaustion"],
+                    None,
                     lines,
                 );
             }
         }
     }
-    flatten("unlisted_exhaustion", &value["unlisted_exhaustion"], lines);
-    flatten("balance_floor_xlm", &value["balance_floor_xlm"], lines);
+    flatten(
+        "unlisted_exhaustion",
+        &value["unlisted_exhaustion"],
+        None,
+        lines,
+    );
+    flatten(
+        "balance_floor_xlm",
+        &value["balance_floor_xlm"],
+        None,
+        lines,
+    );
     // The agreed floor omits tools with no floor.
     if matches!(summary.balance_floor_xlm, Agreed::PerTool)
         || summary.balance_floors.iter().any(|floor| {
@@ -293,12 +313,12 @@ fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<Strin
                 && floor.floor_xlm.as_deref() != summary.balance_floor_xlm.as_deref()
         })
     {
-        flatten("balance_floors", &value["balance_floors"], lines);
+        flatten("balance_floors", &value["balance_floors"], None, lines);
     }
     for key in FEE_KEYS {
-        flatten(key, &value[key], lines);
+        flatten(key, &value[key], None, lines);
     }
-    flatten("notes", &value["notes"], lines);
+    flatten("notes", &value["notes"], None, lines);
 }
 
 fn ordered<'v>(value: &'v Value, order: &[&'static str]) -> Vec<(&'v str, &'v Value)> {
@@ -317,14 +337,19 @@ fn ordered<'v>(value: &'v Value, order: &[&'static str]) -> Vec<(&'v str, &'v Va
     entries
 }
 
-fn flatten(path: &str, value: &Value, lines: &mut Vec<String>) {
+fn flatten(path: &str, value: &Value, unit: Option<&str>, lines: &mut Vec<String>) {
     match value {
         Value::Object(map) if map.len() == 1 && map.contains_key("uniform") => {
-            flatten(path, &map["uniform"], lines);
+            flatten(path, &map["uniform"], unit, lines);
         }
         Value::Object(map) if !map.is_empty() => {
             for (key, child) in map {
-                flatten(&format!("{path}.{key}"), child, lines);
+                flatten(
+                    &format!("{path}.{key}"),
+                    child,
+                    unit.filter(|_| key != "counters"),
+                    lines,
+                );
             }
         }
         Value::Array(items) if !items.is_empty() => {
@@ -332,11 +357,26 @@ fn flatten(path: &str, value: &Value, lines: &mut Vec<String>) {
                 flatten(
                     &format!("{path}[{}]", element_name(item, index)),
                     item,
+                    unit,
                     lines,
                 );
             }
         }
-        _ => lines.push(format!("{path}: {}", leaf(value))),
+        _ => {
+            let mut text = leaf(value);
+            if let Some(unit) = unit
+                && path
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|field| AMOUNT_FIELDS.contains(&field))
+                && value.is_string()
+                && value != "per_tool"
+            {
+                text.push(' ');
+                text.push_str(unit);
+            }
+            lines.push(format!("{path}: {text}"));
+        }
     }
 }
 
@@ -381,7 +421,7 @@ pub(crate) fn assert_short_preview(text: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -439,7 +479,7 @@ mod tests {
         )
     }
 
-    fn shown(
+    pub(crate) fn shown(
         format: OutputFormat,
         summary: &SpendingSummary,
         plan: Option<&PresetPlan>,
@@ -481,6 +521,14 @@ mod tests {
                 assert_short_preview(&text);
                 let limits = &summary.limits[0];
                 let path = format!("limits[{}]", limits.asset);
+                let unit = if limits.asset == "native" {
+                    "XLM"
+                } else {
+                    "USDC"
+                };
+                let amount = |value: Option<&str>| {
+                    value.map_or_else(|| "none".to_owned(), |v| format!("{v} {unit}"))
+                };
                 let mut expected = vec![
                     "phase: before_write".to_owned(),
                     "Spending summary".to_owned(),
@@ -489,16 +537,16 @@ mod tests {
                     "sequence: 1".to_owned(),
                     format!(
                         "{path}.approval_above: {}",
-                        limits.approval_above.as_deref().unwrap_or("none")
+                        amount(limits.approval_above.as_deref())
                     ),
                     format!(
-                        "{path}.per_tx_cap: {}",
+                        "{path}.per_tx_cap: {} {unit}",
                         limits.per_tx_cap.uniform().unwrap()
                     ),
                 ];
                 for cap in &limits.period_caps {
                     expected.push(format!(
-                        "{path}.period_caps[{}].amount: {}",
+                        "{path}.period_caps[{}].amount: {} {unit}",
                         cap.window,
                         cap.amount.uniform().unwrap()
                     ));
@@ -506,7 +554,7 @@ mod tests {
                 expected.extend([
                     format!(
                         "{path}.total_budget: {}",
-                        limits.total_budget.as_deref().unwrap_or("none")
+                        amount(limits.total_budget.as_deref())
                     ),
                     format!(
                         "{path}.unlisted_mode: {}",
@@ -514,12 +562,15 @@ mod tests {
                     ),
                     format!(
                         "{path}.unlisted_per_tx_cap: {}",
-                        limits.unlisted_per_tx_cap.as_deref().unwrap_or("none")
+                        amount(limits.unlisted_per_tx_cap.as_deref())
                     ),
                 ]);
                 if unlisted {
                     let cap = limits.unlisted_period_cap.uniform().unwrap();
-                    expected.push(format!("{path}.unlisted_period_cap.amount: {}", cap.amount));
+                    expected.push(format!(
+                        "{path}.unlisted_period_cap.amount: {} {unit}",
+                        cap.amount
+                    ));
                     expected.push(format!("{path}.unlisted_period_cap.window: {}", cap.window));
                 } else {
                     expected.push(format!("{path}.unlisted_period_cap: none"));
@@ -608,15 +659,16 @@ mod tests {
         );
     }
 
-    fn assert_tool_limits(summary: &SpendingSummary) -> String {
+    fn assert_tool_limits(summary: &SpendingSummary, unit: &str) -> String {
         let limits = &summary.limits[0];
         let (text, _) = shown(OutputFormat::Table, summary, None);
         for tool in &limits.tools {
             let path = format!("limits[{}].tools[{}]", limits.asset, tool.tool);
             assert!(
                 text.contains(&format!(
-                    "{path}.per_tx_cap: {}\n",
-                    tool.per_tx_cap.as_ref().unwrap()
+                    "{path}.per_tx_cap: {} {}\n",
+                    tool.per_tx_cap.as_ref().unwrap(),
+                    unit
                 )),
                 "{text}"
             );
@@ -643,7 +695,13 @@ mod tests {
         cap.as_inline_table_mut().unwrap()["max_stroops"] = "1000000".into();
         let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
         assert_eq!(summary.limits[0].per_tx_cap, Agreed::PerTool);
-        assert_tool_limits(&summary);
+        let text = assert_tool_limits(&summary, "USDC");
+        assert!(text.contains(".per_tx_cap: per_tool\n"));
+        for field in [".calls:", ".counters["] {
+            let mut lines = text.lines().filter(|line| line.contains(field)).peekable();
+            assert!(lines.peek().is_some(), "{text}");
+            assert!(lines.all(|line| !line.ends_with(" USDC")));
+        }
     }
 
     #[test]
@@ -673,17 +731,30 @@ mod tests {
         let limits = &summary.limits[0];
         assert!(limits.counted_under_several_identifiers);
         assert!(limits.bounds.iter().any(|b| b.summed_over_counters));
-        let text = assert_tool_limits(&summary);
+        let text = assert_tool_limits(&summary, &contract);
         assert!(text.contains(".bounds[1d].summed_over_counters: yes"));
     }
 
     #[test]
     fn denied_calls_show_all_tools() {
-        let (mut summary, _) = summary_and_plan("api-day", usdc(), false, false);
+        let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
         // Isolate this flag from differences in the computed bounds.
         summary.limits[0].tools[0].denies_every_call = true;
-        let text = assert_tool_limits(&summary);
+        let text = assert_tool_limits(&summary, "USDC");
         assert!(text.contains(".tools[stellar_pay].denies_every_call: yes"));
+        for field in [
+            "largest_payment",
+            "unlisted_largest_payment",
+            "bounds[1d].amount",
+            "unlisted_bounds[1d].amount",
+        ] {
+            let prefix = format!(".tools[stellar_pay].{field}: ");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(&prefix) && line.ends_with(" USDC")),
+                "{field}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -695,7 +766,7 @@ mod tests {
             MAINNET_PASSPHRASE,
             AuthorityStatus::Draft,
         );
-        let text = assert_tool_limits(&summary);
+        let text = assert_tool_limits(&summary, "USDC");
         assert!(text.contains(".unmodeled_criteria[0]: counterparty_allowlist.kinds"));
     }
 
@@ -704,7 +775,7 @@ mod tests {
         let (mut body, _) = derived("api-day", usdc(), false, false);
         body["rules"][0]["decision"] = toml_edit::value("require_approval");
         let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
-        assert_tool_limits(&summary);
+        assert_tool_limits(&summary, "USDC");
     }
 
     #[test]
@@ -867,8 +938,16 @@ mod tests {
     #[test]
     fn table_lines_are_sanitized() {
         let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
+        summary.limits[0].asset = "XLM\u{43e}:issuer".into();
         summary.notes = vec!["a\u{1b}[2Jb\u{202e}c".to_owned()];
         let (text, _) = shown(OutputFormat::Table, &summary, None);
-        assert!(text.ends_with("notes[0]: a[2Jbc\n"), "{text}");
+        assert!(
+            text.contains("limits[XLM\\u{43e}:issuer].per_tx_cap: 0.2 XLM\\u{43e}\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("notes[0]: a\\u{1b}[2Jb\\u{202e}c\n"),
+            "{text}"
+        );
     }
 }

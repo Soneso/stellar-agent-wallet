@@ -119,14 +119,9 @@ impl EditCommand for AddCounterpartyArgs {
         })
     }
 
-    fn signed(
-        fields: &mut RecipientFields,
-        owner: String,
-        previous_sequence: Option<i64>,
-    ) -> Option<Vec<String>> {
+    fn signed(fields: &mut RecipientFields, owner: String, previous_sequence: Option<i64>) {
         fields.owner_address = Some(owner);
         fields.previous_sequence = previous_sequence;
-        None
     }
 }
 
@@ -161,10 +156,10 @@ fn edit_scope(scope: &[RuleScope]) -> Value {
     )
 }
 
-/// What the owner is about to sign, in plain lines for the terminal.
+/// What the owner is about to change, in plain lines for the terminal.
 ///
 /// The rules and tools come from `edited`, like the body that is signed. The
-/// rule numbers are those of the JSON preview.
+/// rule numbers match the edit scope in the JSON answer.
 fn addition_text(recipient: &str, profile_name: &str, edited: &RecipientAddition) -> String {
     let mut lines = vec![format!(
         "You add {recipient} as a recipient to the rules of profile {profile_name}:"

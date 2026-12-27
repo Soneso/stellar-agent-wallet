@@ -77,7 +77,7 @@ pub(crate) const OVERRIDE_UPGRADABLE: &str =
     "Use the vault although its owner can replace its code; refused without this";
 
 pub(crate) const OWNER_SECRET_ENV: &str = "Name of the environment variable that holds the \
-     owner's secret key, never the key itself";
+     owner key, never the key itself";
 
 pub(crate) const REPLACE_KEY: &str = "Replace the key that is already stored; refused without this";
 

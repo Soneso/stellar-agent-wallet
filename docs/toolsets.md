@@ -20,6 +20,7 @@ not that it is harmless.
    place than the package, such as the website.
 2. **Owner.** Write the address into the file `toolsets/trust.txt` in the
    [wallet folder](settings.md#where-the-files-are), one address per line.
+   Create the folder if it is missing.
 3. Install it:
 
    ```bash

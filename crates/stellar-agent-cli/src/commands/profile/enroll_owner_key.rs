@@ -127,7 +127,7 @@ where
         "enroll_owner_key",
         args.expected_address.as_deref(),
         &owner_address,
-        &format!("the seed in '{}'", args.secret_env),
+        &format!("the key in '{}' belongs to owner", args.secret_env),
     ) {
         render::render_json(&envelope);
         return 1;
@@ -811,7 +811,7 @@ mod tests {
                 other_g.clone(),
                 "enroll_owner_key.expected_address_mismatch",
                 format!(
-                    "the seed in '{var}' derives to {derived_g}, which does not match \
+                    "the key in '{var}' belongs to owner {derived_g}, which does not match \
                      --expected-address; no entry was written"
                 ),
             ),

@@ -629,6 +629,7 @@ where
 }
 
 struct GeneratedPolicy {
+    refuses_unlisted: bool,
     body: String,
     summary: SpendingSummary,
     plan: PresetPlan,
@@ -661,6 +662,7 @@ where
         validate_unsigned_policy_document(&body, profile_name, &profile.network_passphrase)
             .map_err(|error| does_not_load(error.to_string()))?;
     Ok(GeneratedPolicy {
+        refuses_unlisted: derived.unlisted.is_none(),
         summary: presets::summarize_for_profile(&document, profile, AuthorityStatus::Draft),
         plan: presets::plan(&derived),
         body,
@@ -1057,6 +1059,9 @@ where
         args.engine,
         requirements,
         signer_address.is_some(),
+        generated
+            .as_ref()
+            .is_some_and(|policy| policy.refuses_unlisted),
     );
     let (spending_summary, plan) = generated.map_or((None, None), |generated| {
         (Some(generated.summary), Some(generated.plan))
@@ -1082,6 +1087,7 @@ fn next_steps_for_requirements(
     engine: PolicyEngineKind,
     requirements: ProtectionRequirements,
     signer_enrolled: bool,
+    refuses_unlisted: bool,
 ) -> Vec<String> {
     let protected = requirements.is_protected();
     let mut steps = Vec::new();
@@ -1089,9 +1095,21 @@ fn next_steps_for_requirements(
         steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace NAME below with that profile's name. The default profile cannot be enabled.".into());
         // The dedicated profile has no signer yet, even when this run enrolled
         // one for `default`.
-        steps.extend(next_steps("NAME", engine, protected, false));
+        steps.extend(next_steps(
+            "NAME",
+            engine,
+            protected,
+            false,
+            refuses_unlisted,
+        ));
     } else {
-        steps.extend(next_steps(profile_name, engine, protected, signer_enrolled));
+        steps.extend(next_steps(
+            profile_name,
+            engine,
+            protected,
+            signer_enrolled,
+            refuses_unlisted,
+        ));
     }
     steps
 }
@@ -1115,6 +1133,7 @@ fn next_steps(
     engine: PolicyEngineKind,
     protected: bool,
     signer_enrolled: bool,
+    refuses_unlisted: bool,
 ) -> Vec<String> {
     let word = shell_word(profile_name);
     let mut steps = Vec::new();
@@ -1130,11 +1149,15 @@ fn next_steps(
             enroll_owner_key_command(profile_name)
         ));
         steps.push(if protected {
-            format!(
+            let mut review = format!(
                 "Review the generated policy file `policies/{profile_name}.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:{profile_name}\"` \
                  (see \"Set up mainnet writes\" in the getting-started guide)."
-            )
+            );
+            if refuses_unlisted {
+                review.push_str(&format!(" Add each recipient with `stellar-agent profile policy add-counterparty --profile {word} --recipient ADDRESS`. The rules refuse all others."));
+            }
+            review
         } else {
             format!(
                 "Create the V1 policy file `policies/{profile_name}.toml` in the wallet's state \
@@ -1152,7 +1175,7 @@ fn next_steps(
                  the profile file. Choose an independently administered endpoint on a different \
                  host; `stellar-agent profile enable-protections --profile {word}` refuses a \
                  protected profile without `oracle_provider_url` with \
-                 `profile.protected_oracle_required`."
+                 `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile {word}` reads these settings from standard input."
             ));
             steps.push(passkey_step(profile_name));
         }
@@ -1766,10 +1789,10 @@ pub(super) mod tests {
     /// the V1 setup.
     #[test]
     fn next_steps_for_noop_list_only_the_skipped_signer() {
-        let steps = next_steps("alpha", PolicyEngineKind::Noop, false, false);
+        let steps = next_steps("alpha", PolicyEngineKind::Noop, false, false, false);
         assert_steps_in_order(&steps, &["profile enroll-signer --profile alpha "]);
         assert_eq!(
-            next_steps("alpha", PolicyEngineKind::Noop, false, true),
+            next_steps("alpha", PolicyEngineKind::Noop, false, true, false),
             Vec::<String>::new()
         );
     }
@@ -1778,7 +1801,7 @@ pub(super) mod tests {
     /// with the policy file right before `sign-policy`.
     #[test]
     fn next_steps_for_v1_create_the_policy_file_before_signing_it() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, false, false);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, false, false, false);
         assert_steps_in_order(
             &steps,
             &[
@@ -1798,7 +1821,7 @@ pub(super) mod tests {
     /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
     #[test]
     fn next_steps_for_protected_v1_set_the_oracle_before_signing_the_policy() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
         assert_steps_in_order(
             &steps,
             &[
@@ -1964,6 +1987,12 @@ pub(super) mod tests {
                             assert_eq!(
                                 out.envelope["data"]["spending_summary"]["authority_status"],
                                 "draft"
+                            );
+                            assert_eq!(
+                                out.envelope["data"]["next_steps"]
+                                    .to_string()
+                                    .contains("add-counterparty"),
+                                !unlisted
                             );
                             assert_eq!(out.envelope["data"]["plan"]["preset"], preset.name);
                         }
@@ -2792,14 +2821,14 @@ pub(super) mod tests {
                  --secret-env OWNER_SEED` to enroll the policy-file owner key.\n\
                  2. Review the generated policy file `policies/envelope-table.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:envelope-table\"` (see \
-                 \"Set up mainnet writes\" in the getting-started guide).\n\
+                 \"Set up mainnet writes\" in the getting-started guide). Add each recipient with `stellar-agent profile policy add-counterparty --profile envelope-table --recipient ADDRESS`. The rules refuse all others.\n\
                  3. Run `stellar-agent profile bind-signer --profile envelope-table \
                  --owner-secret-env OWNER_SEED` to bind the signer to its owner.\n\
                  4. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
                  the profile file. Choose an independently administered endpoint on a different \
                  host; `stellar-agent profile enable-protections --profile envelope-table` refuses \
                  a protected profile without `oracle_provider_url` with \
-                 `profile.protected_oracle_required`.\n\
+                 `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile envelope-table` reads these settings from standard input.\n\
                  5. Enroll a real passkey with `stellar-agent approve credential enroll --profile \
                  envelope-table` (add --origin-from ORIGIN_FILE for a signed origin). The wallet \
                  adds it to the rules. Check all passkey fingerprints before signing.\n\
@@ -3377,7 +3406,8 @@ pub(super) mod tests {
                 ProtectionRequirements::derive(chain, Some(ProtectionSetting::MainnetEquivalent))
                     .unwrap();
             for engine in [PolicyEngineKind::V1, PolicyEngineKind::Noop] {
-                let steps = next_steps_for_requirements("default", engine, requirements, true);
+                let steps =
+                    next_steps_for_requirements("default", engine, requirements, true, false);
                 let text = steps.join("\n");
                 assert!(text.contains("default profile cannot be enabled"));
                 assert!(text.contains("enroll-signer --profile NAME "));
@@ -3394,7 +3424,7 @@ pub(super) mod tests {
     /// A mainnet V1 profile reviews the generated version 2 body.
     #[test]
     fn next_steps_for_protected_v1_require_policy_body_version_2() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
         assert_eq!(steps.len(), 10, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
@@ -3572,10 +3602,11 @@ pub(super) mod tests {
             PolicyEngineKind::Noop,
             built_testnet.protection_requirements(),
             false,
+            false,
         );
         assert_eq!(
             steps,
-            next_steps("test-prot", PolicyEngineKind::Noop, true, false)
+            next_steps("test-prot", PolicyEngineKind::Noop, true, false, false)
         );
 
         let mainnet_steps = next_steps_for_requirements(
@@ -3583,10 +3614,11 @@ pub(super) mod tests {
             PolicyEngineKind::Noop,
             built_mainnet.protection_requirements(),
             false,
+            false,
         );
         assert_eq!(
             mainnet_steps,
-            next_steps("main-prot", PolicyEngineKind::Noop, true, false)
+            next_steps("main-prot", PolicyEngineKind::Noop, true, false, false)
         );
     }
 
@@ -3596,7 +3628,7 @@ pub(super) mod tests {
             ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
                 .unwrap();
         let standard_steps =
-            next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false);
+            next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false, false);
         assert_eq!(
             standard_steps[2],
             "Create the V1 policy file `policies/p.toml` in the wallet's state directory, with \
@@ -3605,7 +3637,8 @@ pub(super) mod tests {
         );
 
         let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
-        let mainnet_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet, false);
+        let mainnet_steps =
+            next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet, false, false);
         assert_eq!(
             mainnet_steps[2],
             "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
@@ -4301,7 +4334,7 @@ pub(super) mod tests {
         use stellar_agent_test_support::command_text::{
             NAME_TO_QUOTE, assert_commands_quote_the_name,
         };
-        let steps = next_steps(NAME_TO_QUOTE, PolicyEngineKind::V1, true, false);
+        let steps = next_steps(NAME_TO_QUOTE, PolicyEngineKind::V1, true, false, true);
         assert_commands_quote_the_name(&steps.join("\n"));
         let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();

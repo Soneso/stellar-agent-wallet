@@ -211,13 +211,13 @@ pub(crate) struct PolicyArgs {
 enum PolicySubcommand {
     /// Allow payments to one more address.
     ///
-    /// Signed rules are shown with the change, and the terminal asks for the owner's secret key
+    /// Signed rules are shown with the change, and the terminal asks for the owner key
     /// to sign them again. Unsigned rules are only edited: sign them with `profile sign-policy`.
     /// An address that is already allowed changes nothing.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
     /// Change a payment limit in the asset named by the rules.
     ///
-    /// For signed rules, review the summary and enter the owner's secret key in the terminal.
+    /// For signed rules, review the summary and enter the owner key in the terminal.
     /// Sign a draft later with profile sign-policy. A new signature resets the total budget.
     /// The command can add total or approval-above. It never removes a limit.
     SetLimit(set_limit::SetLimitArgs),
