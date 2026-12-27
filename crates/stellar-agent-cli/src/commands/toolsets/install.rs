@@ -241,19 +241,14 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
-    use std::io::Write as _;
     use std::path::Path;
 
     use ed25519_dalek::{Signer, SigningKey};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use sha2::{Digest, Sha256};
     use stellar_agent_network::keyring::read_secret_32;
     use stellar_agent_test_support::keyring_mock;
     use stellar_agent_toolsets::parse_capability_value_pub;
     use stellar_agent_toolsets_install::attestation::build_attestation_preimage;
     use stellar_agent_toolsets_install::read_pin;
-    use stellar_agent_toolsets_install::signature::build_preimage;
     use stellar_strkey::ed25519::PublicKey as StrPublicKey;
     use tempfile::TempDir;
 
@@ -275,46 +270,24 @@ mod tests {
 
     // ── Fixture helpers ───────────────────────────────────────────────────────
 
-    fn sha256_hex(data: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(data);
-        hex::encode(h.finalize())
-    }
-
-    fn make_toolset_tar_gz(package_name: &str, toolset_md_content: &str) -> Vec<u8> {
-        let mut ar = tar::Builder::new(Vec::new());
-        let mut dir_hdr = tar::Header::new_gnu();
-        dir_hdr.set_entry_type(tar::EntryType::Directory);
-        dir_hdr.set_path(format!("{package_name}/")).unwrap();
-        dir_hdr.set_size(0);
-        dir_hdr.set_mode(0o755);
-        dir_hdr.set_cksum();
-        ar.append(&dir_hdr, &[][..]).unwrap();
-        let content = toolset_md_content.as_bytes();
-        let mut file_hdr = tar::Header::new_gnu();
-        file_hdr.set_entry_type(tar::EntryType::Regular);
-        file_hdr
-            .set_path(format!("{package_name}/TOOLSET.md"))
-            .unwrap();
-        file_hdr.set_size(content.len() as u64);
-        file_hdr.set_mode(0o644);
-        file_hdr.set_cksum();
-        ar.append(&file_hdr, content).unwrap();
-        let tar_bytes = ar.into_inner().unwrap();
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&tar_bytes).unwrap();
-        gz.finish().unwrap()
-    }
-
-    fn toolset_md_sign_payment(name: &str) -> String {
-        format!(
-            "---\nname: {name}\ndescription: test.\nmetadata:\n  \
-             stellar-agent-capabilities: sign-payment\n---\n\nBody.\n"
+    fn write_package(
+        dir: &Path,
+        name: &str,
+        capabilities: &[&str],
+        key: &SigningKey,
+    ) -> (PathBuf, String, String) {
+        let manifest = stellar_agent_toolsets_install::manifest_for_test(name, capabilities);
+        let signed = stellar_agent_toolsets_install::pack::CheckedPackage::new(
+            name,
+            "1.0.0",
+            manifest.as_bytes(),
         )
-    }
-
-    fn toolset_md_no_caps(name: &str) -> String {
-        format!("---\nname: {name}\ndescription: test.\n---\n\nBody.\n")
+        .unwrap()
+        .sign(key)
+        .unwrap();
+        let path = dir.join(format!("{name}-1.0.0.tar.gz"));
+        std::fs::write(&path, signed.archive).unwrap();
+        (path, signed.shasum, hex::encode(signed.signature))
     }
 
     /// Writes a publisher trust file; returns its path.
@@ -360,10 +333,124 @@ mod tests {
         path
     }
 
-    /// Builds a publisher signature as a lowercase hex string.
-    fn publisher_sig_hex(sk: &SigningKey, package: &str, version: &str, shasum: &str) -> String {
-        let preimage = build_preimage(package, version, shasum);
-        hex::encode(sk.sign(&preimage).to_bytes())
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn packed_examples_install_with_the_reported_proofs() {
+        use crate::commands::toolsets::{ToolsetsArgs, ToolsetsSubcommand, pack};
+        use crate::common::{render, tty};
+        use clap::Parser as _;
+        use stellar_agent_toolsets::parse::TOOLSET_MD_FILE_NAME;
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let _tty = tty::tests::test_tty(true, true);
+        let publisher = keyring_mock::gstrkey_for_seed(PUBLISHER_SEED);
+        let secret = keyring_mock::sstrkey_for_seed(PUBLISHER_SEED);
+        let auditor = SigningKey::from_bytes(&AUDITOR_SEED);
+        let auditor_pk = auditor.verifying_key().to_bytes();
+        for (name, caps, required) in [
+            ("balance-reporter", "read-balance", false),
+            ("payment-sender", "propose-transaction sign-payment", true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let source = root.join(name);
+            std::fs::create_dir(&source).unwrap();
+            let manifest = source.join(TOOLSET_MD_FILE_NAME);
+            let original = std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../examples/toolsets")
+                    .join(name)
+                    .join(TOOLSET_MD_FILE_NAME),
+            )
+            .unwrap();
+            std::fs::write(&manifest, &original).unwrap();
+            let cli = crate::Cli::try_parse_from([
+                "stellar-agent",
+                "toolsets",
+                "pack",
+                source.to_str().unwrap(),
+                "1.0.0",
+            ])
+            .unwrap();
+            let crate::Commands::Toolsets(ToolsetsArgs {
+                command: ToolsetsSubcommand::Pack(args),
+            }) = cli.command
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = pack::run_with(&args, root, &mut out, &mut err, |prompt, stderr| {
+                tty::read_hidden_line_with(prompt, stderr, || {
+                    std::fs::write(&manifest, "changed while prompting").unwrap();
+                    Ok(secret.clone())
+                })
+            })
+            .await;
+            let answer = render::single_json_document(&out);
+            assert_eq!(code, 0, "{answer}");
+            let data = &answer["data"];
+            assert_eq!(data["package"], name);
+            assert_eq!(data["version"], "1.0.0");
+            assert_eq!(data["file"], format!("{name}-1.0.0.tar.gz"));
+            assert_eq!(data["publisher"], publisher);
+            assert_eq!(data["attestation_required"], required);
+            let value = |field: &str| data[field].as_str().unwrap().to_owned();
+            let shasum = value("shasum");
+            let stderr = String::from_utf8(err).unwrap();
+            let (displayed, rest) = stderr
+                .strip_prefix(&format!("----- BEGIN TOOLSET.md {shasum} -----\n"))
+                .unwrap()
+                .split_once(&format!("\n----- END TOOLSET.md {shasum} -----\n"))
+                .unwrap();
+            assert_eq!(displayed.as_bytes(), original);
+            let (summary, _) = rest.split_once("Publisher secret key").unwrap();
+            for text in [
+                name,
+                "1.0.0",
+                caps,
+                &shasum,
+                "Read from the BEGIN line with this checksum to the END line with the same checksum.",
+                "Cancel if you cannot see that BEGIN line. Your signature covers all of that text.",
+                "accounts generate-key",
+                "payment key",
+                "owner key",
+            ] {
+                assert!(summary.contains(text), "{text}");
+            }
+            assert!(!stderr.contains(&secret) && !answer.to_string().contains(&secret));
+            let installed = root.join("installed");
+            let args = ToolsetInstallArgs {
+                pkg_at_version: format!("{}@{}", value("package"), value("version")),
+                file: root.join(value("file")),
+                signature: value("signature"),
+                publisher: value("publisher"),
+                trust_set: Some(write_publisher_trust(
+                    root,
+                    decode_publisher_key(&publisher).unwrap(),
+                )),
+                toolsets_dir: Some(installed.clone()),
+                force: false,
+                allow_downgrade: false,
+                attestation_file: required.then(|| {
+                    write_attestation_file(root, &auditor, auditor_pk, name, "1.0.0", &shasum, caps)
+                }),
+                shasum,
+                auditor_trust_set: required.then(|| write_auditor_trust(root, auditor_pk)),
+                override_attestation: false,
+            };
+            let result = run_inner(&args).unwrap();
+            assert_eq!(
+                result.attestation,
+                if required { "attested" } else { "not-required" }
+            );
+            assert_eq!(
+                std::fs::read(installed.join(name).join(TOOLSET_MD_FILE_NAME)).unwrap(),
+                displayed.as_bytes()
+            );
+        }
     }
 
     // ── `run_inner` end-to-end assertions ─────────────────────────────────────
@@ -393,11 +480,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = write_auditor_trust(tmp.path(), auditor_pk);
@@ -414,8 +498,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -455,11 +539,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = write_auditor_trust(tmp.path(), auditor_pk);
@@ -468,8 +549,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -508,11 +589,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         // No auditor-trust.txt — would fail the gate if it fires; override bypasses it.
@@ -521,8 +599,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -562,10 +640,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes = make_toolset_tar_gz("read-toolset", &toolset_md_no_caps("read-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("read-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "read-toolset", &[], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = tmp.path().join("auditor-trust.txt"); // absent; fine for no-gate
@@ -573,8 +649,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "read-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "read-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -621,11 +697,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         // Only `auditor_pk` is in the trust file; `untrusted_pk` is NOT.
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
@@ -645,8 +718,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root.clone()),
@@ -724,15 +797,13 @@ mod tests {
 
         for package in ["alpha-toolset", "beta-toolset"] {
             let toolsets_root = tmp.path().join(package);
-            let pkg_bytes = make_toolset_tar_gz(package, &toolset_md_no_caps(package));
-            let shasum = sha256_hex(&pkg_bytes);
-            let pkg_path = tmp.path().join(format!("{package}-1.0.0.tar.gz"));
-            std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+            let (pkg_path, shasum, signature) =
+                write_package(tmp.path(), package, &[], &publisher_sk);
             let args = ToolsetInstallArgs {
                 pkg_at_version: format!("{package}@1.0.0"),
                 file: pkg_path,
-                shasum: shasum.clone(),
-                signature: publisher_sig_hex(&publisher_sk, package, "1.0.0", &shasum),
+                shasum,
+                signature,
                 publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
                 trust_set: Some(trust_path.clone()),
                 toolsets_dir: Some(toolsets_root.clone()),
@@ -795,10 +866,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes = make_toolset_tar_gz("read-toolset", &toolset_md_no_caps("read-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("read-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "read-toolset", &[], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = tmp.path().join("auditor-trust.txt");
@@ -806,8 +875,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "read-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "read-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),

@@ -3417,6 +3417,10 @@ mod tests {
             ),
             ("add_counterparty.rs", before_tests(own)),
             ("owner_seed.rs", before_tests(seed)),
+            (
+                "seed.rs",
+                before_tests(include_str!("../../common/seed.rs")),
+            ),
         ] {
             assert!(!text.contains("set_var"), "{file}");
             assert!(!text.contains("remove_var"), "{file}");

@@ -6,11 +6,9 @@
 
 #[cfg(test)]
 use super::owner_seed::with_owner_seed;
-use super::{
-    audit_emit::emit_signer_identity_enrolled,
-    owner_seed::{OwnerSeedError, with_owner_seed_text},
-};
+use super::{audit_emit::emit_signer_identity_enrolled, owner_seed::OwnerSeedError};
 use crate::common::help;
+use crate::common::seed::with_seed_text;
 use crate::common::{
     profile_access::{injected_profile_load, profile_access_envelope, reconcile_loaded_profile},
     render,
@@ -224,7 +222,7 @@ where
             .map(Zeroizing::new)
             .map_err(|_| Failure::from(OwnerSeedError::NotSet))?;
         let window = window_path(&resolved.name);
-        with_owner_seed_text(
+        with_seed_text(
             seed,
             "profile-bind-signer",
             profile.wallet.mlock_required,
@@ -234,6 +232,7 @@ where
             },
         )
         .await
+        .map_err(OwnerSeedError::from)?
     }
     .await;
     match result {

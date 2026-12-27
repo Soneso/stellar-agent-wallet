@@ -63,10 +63,6 @@ const HELD: &str = "insert=busy revoke=busy reinstall=busy uninstall=busy unchan
 /// What a peer meets once the lease dropped: every writer succeeds, and the
 /// revocation removes the case's grant and the peer's own.
 const ADMITTED: &str = "insert=ok revoke=2 reinstall=ok uninstall=ok";
-/// A signed package of [`TOOLSET`] with the payment capabilities, which the
-/// peer force-reinstalls.
-const PACKAGE: &str = "H4sIAAAAAAACA+3SsU4DMQwG4Mx5iryAy5UrHW5E6obUgb6AyVlVpLskio1E3560EgywMCAW/m9xZMuxB8eSTd6MKl/ISllU7O50PD49H06bdXa/Yuj2u90tdl/jcL8dP9+3/HYcH/YuDO4PvKpx6+Pd/0REPvMqU4jfL8HPorGlaqnkKfTCKtmCiZpfxXhm48mHoCbLwo343MsUufJLWpIl0SloOmf66Kyt1KJC1jgrx+u3/rrAY5kvG+8AAAAAAAAAAAAAAAAAAAAAAADg594B5+fN7gAoAAA=";
-
 const PEER_ROLE: &str = "LEASE_PEER_ROLE";
 const PEER_ROOT: &str = "LEASE_PEER_ROOT";
 const PEER_GRANTS: &str = "LEASE_PEER_GRANTS";
@@ -363,7 +359,13 @@ pub(crate) fn peer() -> bool {
         Err(ToolsetInstallError::Busy) => "busy".to_owned(),
         Err(other) => format!("{other:?}"),
     };
-    let reinstall = install(reinstall(&root));
+    let reinstall = install(
+        stellar_agent_toolsets_install::pack::reinstall_payment_for_test(
+            &root,
+            TOOLSET,
+            &pin_key(),
+        ),
+    );
     let uninstall =
         install(lock_toolsets(&root).and_then(|lock| {
             stellar_agent_toolsets_install::uninstall_toolset(TOOLSET, &root, &lock)
@@ -377,52 +379,6 @@ pub(crate) fn peer() -> bool {
 #[allow(clippy::print_stdout, reason = "the peer's report to its parent")]
 fn report(line: &str) {
     println!("peer: {line}");
-}
-
-/// Force-reinstalls [`TOOLSET`] from [`PACKAGE`] under the exclusive root lock.
-fn reinstall(root: &Path) -> Result<(), ToolsetInstallError> {
-    use base64::Engine as _;
-    use ed25519_dalek::Signer as _;
-    let lock = lock_toolsets(root)?;
-    let package = base64::engine::general_purpose::STANDARD
-        .decode(PACKAGE)
-        .unwrap();
-    let hash = stellar_agent_toolsets_install::sha256_hex_of(&package);
-    let signer = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
-    let publisher = signer.verifying_key().to_bytes();
-    let signature = signer
-        .sign(&stellar_agent_toolsets_install::signature::build_preimage(
-            TOOLSET, "1.0.0", &hash,
-        ))
-        .to_bytes();
-    std::fs::write(
-        root.join("trust.txt"),
-        stellar_strkey::ed25519::PublicKey(publisher)
-            .to_string()
-            .as_str(),
-    )
-    .unwrap();
-    std::fs::write(root.join("auditor-trust.txt"), "").unwrap();
-    stellar_agent_toolsets_install::install_toolset(
-        TOOLSET,
-        "1.0.0",
-        &package,
-        &hash,
-        &signature,
-        &publisher,
-        root,
-        &root.join("trust.txt"),
-        None,
-        &root.join("auditor-trust.txt"),
-        &stellar_agent_toolsets_install::InstallOptions {
-            force: true,
-            override_attestation: true,
-            ..Default::default()
-        },
-        &lock,
-        &pin_key(),
-    )
-    .map(drop)
 }
 
 /// The writer peers of one toolset and what they met at each stage.

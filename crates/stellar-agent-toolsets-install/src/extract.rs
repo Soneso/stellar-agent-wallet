@@ -294,16 +294,19 @@ pub(crate) fn extract_to_new_staging(
 /// - [`ToolsetInstallError::Io`]: `path` cannot be examined, so it could be a
 ///   symlink.
 pub fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
+    if is_symlink_leaf(path)? {
+        return Err(ToolsetInstallError::ToolsetsRootInvalid {
+            detail: "the toolsets root must be a real directory; correct --toolsets-dir".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn is_symlink_leaf(path: &Path) -> Result<bool, ToolsetInstallError> {
     let leaf: PathBuf = path.components().collect();
     match std::fs::symlink_metadata(leaf) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(ToolsetInstallError::ToolsetsRootInvalid {
-                detail: "the toolsets root must be a real directory; correct --toolsets-dir"
-                    .to_owned(),
-            })
-        }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) => Ok(meta.is_symlink()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(ToolsetInstallError::from_io(e)),
     }
 }

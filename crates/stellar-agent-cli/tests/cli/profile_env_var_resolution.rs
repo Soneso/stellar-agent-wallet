@@ -517,6 +517,13 @@ fn startup_advisory_scans_the_audit_log_of_the_environment_variable_profile() {
     write_malformed_audit_log(home.path(), ENV_PROFILE);
     write_malformed_audit_log(home.path(), "default");
 
+    let offline = run_cli(
+        home.path(),
+        Some(ENV_PROFILE),
+        &["toolsets", "pack", "missing", "1.0.0"],
+    );
+    assert!(!offline.stderr.contains(&audit_parse_error_for(ENV_PROFILE)));
+
     // `counterparty list` resolves the variable, so the advisory must too.
     let run = run_cli(home.path(), Some(ENV_PROFILE), &["counterparty", "list"]);
 

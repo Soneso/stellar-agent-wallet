@@ -41,6 +41,7 @@ use super::key_ops::{OwnerKeyReadError, read_enrolled_owner_pubkey};
 use super::owner_seed::OwnerSeedError;
 #[cfg(not(test))]
 use super::owner_seed::with_owner_seed;
+use crate::common::seed::{SeedError, with_seed_text};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::policy::v1::canonical::canonical_bytes;
@@ -885,14 +886,11 @@ pub(super) enum PromptSignError {
     },
 }
 
-impl From<OwnerSeedError> for PromptSignError {
-    fn from(error: OwnerSeedError) -> Self {
+impl From<SeedError> for PromptSignError {
+    fn from(error: SeedError) -> Self {
         match error {
-            // A prompted seed has no variable, so `NotSet` cannot occur here.
-            OwnerSeedError::NotSet | OwnerSeedError::Invalid => {
-                Self::Env("the entered text is not a valid S-strkey".to_owned())
-            }
-            OwnerSeedError::Unlock(message) => Self::Unlock(message),
+            SeedError::Invalid => Self::Env("the entered text is not a valid S-strkey".to_owned()),
+            SeedError::Unlock(message) => Self::Unlock(message.to_string()),
         }
     }
 }
@@ -909,7 +907,7 @@ pub(super) async fn sign_with_seed_text(
     enrolled_pubkey: &[u8; 32],
     raw: &str,
 ) -> Result<(String, [u8; 32], [u8; 64], [u8; 32]), PromptSignError> {
-    super::owner_seed::with_owner_seed_text(
+    with_seed_text(
         seed,
         "profile-policy-add-counterparty",
         mlock_required,
@@ -924,7 +922,7 @@ pub(super) async fn sign_with_seed_text(
             Ok((raw.to_owned(), derived, sign(&digest, key), digest))
         },
     )
-    .await
+    .await?
 }
 
 /// Replaces the file at `path` atomically, through a synced temporary file in

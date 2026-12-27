@@ -188,7 +188,7 @@ enum Commands {
     /// `BALANCE_ID` and `--source` stay required for each step.
     Claim(Box<commands::claim::ClaimArgs>),
 
-    /// Install and manage signed toolsets for the agent.
+    /// Pack, install, and manage signed toolsets for the agent.
     Toolsets(commands::toolsets::ToolsetsArgs),
 
     /// Smart-account administration (alias `sa`).
@@ -593,18 +593,20 @@ fn run_profile_startup_advisory(
 /// `profile init`, `profile enable-protections` and `profile policy` show a preview before their
 /// first write, and `profile delete` asks for a confirmation. The advisory can append an audit row
 /// and write to stderr, so it would come before that preview or question.
+/// `toolsets pack` must never touch a profile, even through the environment.
 fn defers_startup_advisory(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Profile(args)
-            if matches!(
-                args.subcommand,
-                commands::profile::ProfileSubcommand::Init(_)
-                    | commands::profile::ProfileSubcommand::Delete(_)
-                    | commands::profile::ProfileSubcommand::EnableProtections(_)
-                    | commands::profile::ProfileSubcommand::Policy(_)
-            )
-    )
+    matches!(command, Commands::Toolsets(args) if args.packs_offline())
+        || matches!(
+            command,
+            Commands::Profile(args)
+                if matches!(
+                    args.subcommand,
+                    commands::profile::ProfileSubcommand::Init(_)
+                        | commands::profile::ProfileSubcommand::Delete(_)
+                        | commands::profile::ProfileSubcommand::EnableProtections(_)
+                        | commands::profile::ProfileSubcommand::Policy(_)
+                )
+        )
 }
 
 fn startup_advisory_for(

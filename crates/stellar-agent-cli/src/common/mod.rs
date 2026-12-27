@@ -40,6 +40,7 @@ pub(crate) mod refusal_log_fixture;
 #[cfg(test)]
 pub(crate) mod remote_consent_fixture;
 pub(super) mod render;
+pub(crate) mod seed;
 #[cfg(test)]
 pub(crate) mod selection_fixture;
 pub(super) mod served_pages;

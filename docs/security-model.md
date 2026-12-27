@@ -471,7 +471,7 @@ Nothing inside the file can show that it is an older copy. The rollback checks f
 
 **Audit log.** Write the row before the anchor. Add no anchor value that means "empty", because every file would match it. Do not adopt a log without an anchor when anything shows that one existed.
 
-**Halt.** Check the halt in every new command that signs or sends, again after any wait for a foreign server.
+**Halt.** Check the halt in every new command that signs with a key of a profile or sends, again after any wait for a foreign server.
 
 **Logs.** Redact where the message is made.
 

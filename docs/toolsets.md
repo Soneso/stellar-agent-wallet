@@ -49,4 +49,11 @@ stellar-agent toolsets uninstall my-toolset
 
 ## Write one
 
-The [examples](../examples/toolsets/) show how to pack and sign one.
+Run `stellar-agent toolsets pack ./balance-reporter 1.0.0` in a terminal to
+make the archive, checksum, and signature. Read the `TOOLSET.md` text shown
+in the terminal. Your signature covers exactly that text. At the hidden
+prompt, enter a separate publisher key made with `accounts generate-key`.
+Never use your payment or owner key. If `attestation_required` is true, an
+auditor signs the finished package next. No command makes that attestation.
+The [examples](../examples/toolsets/) show how the auditor uses
+`build_attestation_preimage` from the installer crate.

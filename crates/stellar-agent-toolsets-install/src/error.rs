@@ -29,6 +29,13 @@ pub enum ToolsetInstallError {
         detail: String,
     },
 
+    /// The publisher must supply a real folder containing only `TOOLSET.md`.
+    #[error("invalid toolset source: {detail}")]
+    InvalidSource {
+        /// The problem with the folder, with any entry name sanitized.
+        detail: String,
+    },
+
     /// The package exceeds the size limit.
     #[error("package too large: exceeds {cap} bytes")]
     PackageTooLarge {

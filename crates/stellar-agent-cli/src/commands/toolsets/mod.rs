@@ -1,7 +1,8 @@
-//! `stellar-agent toolsets`: installs, lists, checks and removes toolsets.
+//! `stellar-agent toolsets`: packs, installs, lists, checks, and removes toolsets.
 
 mod install;
 mod list;
+mod pack;
 mod run;
 mod uninstall;
 
@@ -35,6 +36,18 @@ enum ToolsetsSubcommand {
     /// List the installed toolsets and their actions.
     List(list::ToolsetListArgs),
 
+    /// Pack and sign a toolset in the current folder.
+    ///
+    /// The source folder must have the manifest's name and contain only a regular TOOLSET.md.
+    /// Read the TOOLSET.md text shown in the terminal. Your signature covers exactly that text.
+    /// At the hidden prompt, use a separate publisher key made with `accounts generate-key`.
+    /// Never enter the payment key or the owner key.
+    ///
+    /// If attestation_required is true, an auditor signs the finished package next. No command
+    /// makes this attestation. The auditor uses build_attestation_preimage from
+    /// stellar-agent-toolsets-install.
+    Pack(pack::ToolsetPackArgs),
+
     /// Check whether a toolset may use an action.
     ///
     /// Despite its name, this runs nothing: `routed_to` in the answer names the tool that the
@@ -50,17 +63,25 @@ pub(crate) async fn run(args: &ToolsetsArgs) -> i32 {
     match &args.command {
         ToolsetsSubcommand::Install(install_args) => install::run(install_args).await,
         ToolsetsSubcommand::List(list_args) => list::run(list_args).await,
+        ToolsetsSubcommand::Pack(pack_args) => pack::run(pack_args).await,
         ToolsetsSubcommand::Run(run_args) => run::run(run_args).await,
         ToolsetsSubcommand::Uninstall(uninstall_args) => uninstall::run(uninstall_args).await,
     }
 }
 
 impl ToolsetsArgs {
-    /// No toolset command takes a profile, so the startup advisory scans the fallback profile.
+    /// Packing must not open a wallet profile.
+    pub(crate) fn packs_offline(&self) -> bool {
+        matches!(self.command, ToolsetsSubcommand::Pack(_))
+    }
+
+    /// No toolset command takes a profile. The startup advisory scans the fallback
+    /// profile for every toolset command except `pack`, which skips the advisory.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             ToolsetsSubcommand::Install(_)
             | ToolsetsSubcommand::List(_)
+            | ToolsetsSubcommand::Pack(_)
             | ToolsetsSubcommand::Run(_)
             | ToolsetsSubcommand::Uninstall(_) => None,
         }
