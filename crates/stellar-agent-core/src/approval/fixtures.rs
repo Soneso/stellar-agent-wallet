@@ -117,6 +117,25 @@ pub const UNUSABLE_APPROVAL_EDITS: [(&str, InboxRowEdit); 3] = [
     ("inconsistent", CONTRADICT_ROW),
 ];
 
+/// Each stored kind name that
+/// [`ApprovalKind::shown_name`](super::store::ApprovalKind::shown_name)
+/// translates, with its words, then an unknown and a hostile name, which it
+/// returns unchanged.
+pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
+    ("PaymentSimulated", "payment"),
+    ("X402Payment", "x402 payment"),
+    ("TrustlineSimulated", "trustline"),
+    ("ClaimSimulated", "claim"),
+    ("MppChargeSimulated", "charge"),
+    ("ToolsetFirstInvokeGate", "toolset access"),
+    ("TrustlineClawbackOptIn", "clawback opt-in"),
+    ("RuleProposalSimulated", "rule proposal"),
+    ("SignWithPasskey", "passkey signature"),
+    ("RegisterPasskey", "passkey registration"),
+    ("LaterKind", "LaterKind"),
+    ("<b>\u{202e}\u{1b}[2K", "<b>\u{202e}\u{1b}[2K"),
+];
+
 /// Inserts one payment per state into the approval store at `path`: undecided,
 /// approved, rejected and spent. Returns the nonces in that order. Each payment
 /// carries `memo`, which a rejected or spent entry no longer shows.

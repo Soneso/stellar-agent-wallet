@@ -27,9 +27,9 @@ use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
 use stellar_agent_core::approval::{
-    APPROVED_MESSAGE, ApprovalSummaryView, ContextRuleProposalSnapshot, IntentPayloadView,
-    IntentView, PendingApprovalView, RuleProposalContextType, RuleProposalSignerKind,
-    try_decode_spending_limit_params,
+    APPROVED_MESSAGE, ApprovalKind, ApprovalSummaryView, ContextRuleProposalSnapshot,
+    IntentPayloadView, IntentView, PendingApprovalView, RuleProposalContextType,
+    RuleProposalSignerKind, try_decode_spending_limit_params,
 };
 use stellar_agent_core::asset_id::asset_code;
 use stellar_agent_core::observability::redact::escape_untrusted_text;
@@ -80,6 +80,7 @@ pub const INBOX_STYLE: &str = r"
 .empty p { font-size: 13px; color: var(--muted-blue); margin-top: 8px; }
 .ap-meta.muxed,
 .ap-meta.clawback-opt-in,
+.ap-meta.x402-payment,
 .ap-meta.toolset-gate { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 ";
 
@@ -143,6 +144,11 @@ pub const DETAIL_STYLE: &str = r"
 
 /// The entries as JSON for the inbox script.
 ///
+/// The summary of a trustline gets `limit_text`, and that of a closed or
+/// inconsistent entry gets `original_kind_text`. The fields are only for display,
+/// so they are added here and not in [`PendingApprovalView`], which the CLI prints
+/// as JSON.
+///
 /// Control and direction-override characters in every string become visible
 /// escapes. The strings are not HTML-escaped, so a script must insert them as
 /// text.
@@ -158,9 +164,36 @@ pub fn pending_json_value(pending: &[PendingApprovalView]) -> serde_json::Value 
             _ => {}
         }
     }
-    let mut value = serde_json::json!(pending);
-    escape(&mut value);
-    value
+    let mut entries: Vec<serde_json::Value> = pending
+        .iter()
+        .map(|view| {
+            let mut entry = serde_json::json!(view);
+            match &view.summary {
+                ApprovalSummaryView::Trustline {
+                    asset_code,
+                    limit_stroops,
+                    ..
+                } => {
+                    entry["summary"]["limit_text"] =
+                        format_trustline_limit(*limit_stroops, asset_code).into();
+                }
+                ApprovalSummaryView::Inconsistent {
+                    original_kind_name, ..
+                }
+                | ApprovalSummaryView::Rejected { original_kind_name }
+                | ApprovalSummaryView::Consumed {
+                    original_kind_name, ..
+                } => {
+                    entry["summary"]["original_kind_text"] =
+                        ApprovalKind::shown_name(original_kind_name).into();
+                }
+                _ => {}
+            }
+            entry
+        })
+        .collect();
+    entries.iter_mut().for_each(escape);
+    entries.into()
 }
 
 /// Renders the page that hands the session proof to the browser.
@@ -920,6 +953,7 @@ pub const SIMULATED_FEE_NOTE: &str = "checked at commit";
 pub fn kind_pill(view: &PendingApprovalView) -> (String, bool) {
     match &view.summary {
         ApprovalSummaryView::Payment { .. } => ("PAYMENT".to_owned(), false),
+        ApprovalSummaryView::X402Payment { .. } => ("X402 PAYMENT".to_owned(), false),
         ApprovalSummaryView::Trustline { .. } => ("TRUSTLINE".to_owned(), false),
         ApprovalSummaryView::Claim { .. } => ("CLAIM".to_owned(), false),
         ApprovalSummaryView::MppCharge { .. } => ("CHARGE".to_owned(), false),
@@ -1294,7 +1328,7 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             original_kind_name,
             reason,
         } => {
-            let mut rows = fact_row("Kind", original_kind_name);
+            let mut rows = fact_row("Kind", ApprovalKind::shown_name(original_kind_name));
             rows.push_str(&fact_row("Reason", reason));
             facts(&rows)
         }
@@ -1416,18 +1450,19 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
                 facts(&rows)
             )
         }
-        ApprovalSummaryView::Rejected { original_kind_name } => {
-            facts(&fact_row("Rejected kind", original_kind_name))
-        }
+        ApprovalSummaryView::Rejected { original_kind_name } => facts(&fact_row(
+            "Rejected kind",
+            ApprovalKind::shown_name(original_kind_name),
+        )),
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
             outcome,
         } => {
-            let mut rows = fact_row("Spent kind", original_kind_name);
+            let mut rows = fact_row("Spent kind", ApprovalKind::shown_name(original_kind_name));
             rows.push_str(&fact_row("Outcome", outcome));
-            // Not always a transaction hash: an x402 payment or a rule proposal
-            // is spent on a digest.
+            // Not always a transaction hash: an x402 payment, a rule proposal or an
+            // MPP charge is spent on a digest.
             rows.push_str(&fact_row("Reference", tx_hash_redacted));
             facts(&rows)
         }
@@ -1674,7 +1709,7 @@ mod tests {
         store.snapshot(snapshot_at).into_iter().next().unwrap()
     }
 
-    /// A bidirectional override inside a rendered value is neutralised.
+    /// A bidirectional override inside a rendered value is neutralized.
     ///
     /// U+202E reverses the rendering of everything after it: a memo or asset
     /// code carrying one makes the operator read a different destination or
@@ -2731,7 +2766,7 @@ mod tests {
         );
         assert_eq!(kind_pill(&view).0, "SPENT (UNKNOWN)");
         for row in [
-            "<dt>Spent kind</dt><dd>PaymentSimulated</dd>",
+            "<dt>Spent kind</dt><dd>payment</dd>",
             "<dt>Outcome</dt><dd>unknown</dd>",
             "<dt>Reference</dt><dd>abababab...abababab</dd>",
         ] {
@@ -2804,8 +2839,10 @@ mod tests {
     fn render_summary_html_covers_rejected() {
         let dir = TempDir::new().unwrap();
         let html = render_summary_html(&rejected_view(&dir));
-        assert!(html.contains("Rejected kind"));
-        assert!(html.contains("PaymentSimulated"));
+        assert!(
+            html.contains("<dt>Rejected kind</dt><dd>payment</dd>"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -3375,7 +3412,7 @@ mod tests {
         );
     }
 
-    /// The conversion is `StellarAmount`'s, so the seven-decimal quantisation
+    /// The conversion is `StellarAmount`'s, so the seven-decimal quantization
     /// holds at a magnitude a float would already have rounded.
     #[test]
     #[serial_test::serial]
@@ -3479,8 +3516,8 @@ mod tests {
         );
     }
 
-    /// The kind pill is total over every summary variant, and the two passkey
-    /// kinds take the amber variant.
+    /// Each stored kind has its own pill text, except that the two passkey kinds
+    /// share one. Of the stored kinds, only these two are amber.
     #[test]
     #[serial_test::serial]
     fn detail_page_kind_pill_covers_every_kind() {
@@ -3490,7 +3527,19 @@ mod tests {
         // A store file holds one entry per fixture, so each fixture gets its
         // own directory rather than reading back the first entry written.
         type Fixture = fn(&TempDir) -> PendingApprovalView;
-        let fixtures: [(Fixture, &str, bool); 10] = [
+        let fixtures: [(Fixture, &str, bool); 11] = [
+            (
+                |_| {
+                    view_of(fixtures::x402_pending_on_chain(
+                        stellar_agent_core::profile::caip2::Caip2::Testnet,
+                        fixtures::sc_contract(4),
+                        fixtures::sc_contract(5),
+                        DEFAULT_TTL_MS,
+                    ))
+                },
+                "X402 PAYMENT",
+                false,
+            ),
             (trustline_view, "TRUSTLINE", false),
             (claim_view, "CLAIM", false),
             (mpp_charge_view, "CHARGE", false),
@@ -4025,22 +4074,24 @@ mod tests {
         );
     }
 
+    /// A pending USDC trustline with the limit `limit_stroops`.
+    fn trustline_entry(limit_stroops: Option<i64>) -> PendingApproval {
+        fixtures::trustline_pending(
+            SOURCE_G,
+            "USDC",
+            USDC_ISSUER_G,
+            limit_stroops,
+            100,
+            42,
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+    }
+
     fn trustline_view(dir: &TempDir) -> PendingApprovalView {
         let mut store = PendingApprovalStore::open(dir.path().join("trustline.toml")).unwrap();
         store
-            .insert(
-                fixtures::trustline_pending(
-                    SOURCE_G,
-                    "USDC",
-                    USDC_ISSUER_G,
-                    Some(123_456_789),
-                    100,
-                    42,
-                    "1000".to_owned(),
-                    DEFAULT_TTL_MS,
-                ),
-                NOW_MS,
-            )
+            .insert(trustline_entry(Some(123_456_789)), NOW_MS)
             .unwrap();
         store.snapshot(NOW_MS).remove(0)
     }
@@ -4466,6 +4517,95 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         assert_edited_mpp_inconsistent(false);
+    }
+
+    /// The three summaries of a closed or inconsistent entry that was `name`.
+    fn closed_summaries(name: &str) -> [ApprovalSummaryView; 3] {
+        [
+            ApprovalSummaryView::Inconsistent {
+                original_kind_name: name.to_owned(),
+                reason: "test".to_owned(),
+            },
+            ApprovalSummaryView::Rejected {
+                original_kind_name: name.to_owned(),
+            },
+            ApprovalSummaryView::Consumed {
+                original_kind_name: name.to_owned(),
+                tx_hash_redacted: "abababab...abababab".to_owned(),
+                outcome: "unknown".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_card_names_a_closed_request_in_words() {
+        let mut view = view_of(fixtures::mpp_pending());
+        for (name, shown) in fixtures::SHOWN_KIND_NAMES {
+            let shown = if shown.contains('\u{1b}') {
+                r"&lt;b&gt;\u{202e}\u{1b}[2K"
+            } else {
+                shown
+            };
+            for (summary, label) in
+                closed_summaries(name)
+                    .into_iter()
+                    .zip(["Kind", "Rejected kind", "Spent kind"])
+            {
+                view.summary = summary;
+                let html = render_summary_html(&view);
+                let row = format!("<dt>{label}</dt><dd>{shown}</dd>");
+                assert!(html.contains(&row), "missing {row}: {html}");
+                assert!(
+                    !html.contains("<b>") && !html.contains('\u{202e}'),
+                    "{html}"
+                );
+            }
+        }
+    }
+
+    /// The inbox JSON with the fields that only the display needs, which the
+    /// JavaScript test renders.
+    const INBOX_DISPLAY_FIXTURE: &str = include_str!("web/testdata/inbox_display.json");
+
+    /// The inbox JSON gives each closed kind in words and each trustline limit as
+    /// text. The view that the CLI prints as JSON has neither field.
+    #[test]
+    fn inbox_json_display_fixture() {
+        let limits = [
+            None,
+            Some(0),
+            Some(123_456_789),
+            Some(9_007_199_254_740_993),
+            Some(i64::MAX),
+        ]
+        .map(|limit| view_of(trustline_entry(limit)));
+        let closed = fixtures::SHOWN_KIND_NAMES
+            .into_iter()
+            .flat_map(|(name, _)| {
+                closed_summaries(name)
+                    .into_iter()
+                    .zip([name, "Rejected", "Consumed"])
+            })
+            .map(|(summary, kind_name)| {
+                let mut view = limits[0].clone();
+                view.summary = summary;
+                view.kind_name = kind_name;
+                view
+            });
+        let mut views: Vec<_> = limits.iter().cloned().chain(closed).collect();
+        for (index, view) in views.iter_mut().enumerate() {
+            view.approval_nonce = format!("fixture-nonce-{index}");
+            view.created_at_unix_ms = NOW_MS;
+            view.expires_at_unix_ms = NOW_MS + DEFAULT_TTL_MS;
+            let cli = serde_json::to_string(view).unwrap();
+            assert!(
+                !cli.contains("limit_text") && !cli.contains("original_kind_text"),
+                "{cli}"
+            );
+        }
+        let json = pending_json_value(&views);
+        let expected: serde_json::Value = serde_json::from_str(INBOX_DISPLAY_FIXTURE).unwrap();
+        assert!(json == expected, "{json}");
     }
 
     /// Rule name and summary the bidi fixture binds through the constructor.

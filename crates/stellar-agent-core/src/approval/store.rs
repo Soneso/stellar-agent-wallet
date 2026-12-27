@@ -646,6 +646,29 @@ impl ApprovalKind {
         }
     }
 
+    /// What an approval surface shows for a stored kind name. The words are lower
+    /// case, because most surfaces show them after `Spent`, `Rejected` or
+    /// `Inconsistent`.
+    ///
+    /// An unknown name comes back unchanged. The pending file is not
+    /// authenticated, so the caller escapes the result.
+    #[must_use]
+    pub fn shown_name(kind_name: &str) -> &str {
+        match kind_name {
+            "PaymentSimulated" => "payment",
+            "X402Payment" => "x402 payment",
+            "TrustlineSimulated" => "trustline",
+            "ClaimSimulated" => "claim",
+            "MppChargeSimulated" => "charge",
+            "ToolsetFirstInvokeGate" => "toolset access",
+            "TrustlineClawbackOptIn" => "clawback opt-in",
+            "RuleProposalSimulated" => "rule proposal",
+            "SignWithPasskey" => "passkey signature",
+            "RegisterPasskey" => "passkey registration",
+            unknown => unknown,
+        }
+    }
+
     /// Whether an entry of this kind can hold a passkey receipt: a kind with a
     /// protected consent, or its consumed form.
     #[must_use]
@@ -5706,7 +5729,7 @@ mod tests {
     /// All test entries are constructed with `DEFAULT_TTL_MS` (24 h) or a
     /// deliberately short TTL.  Using `now = 1` ms ensures that entries built
     /// with `DEFAULT_TTL_MS` are never accidentally pruned by the insert-time
-    /// expiry sweep.  Tests that intentionally verify expiry behaviour set
+    /// expiry sweep.  Tests that intentionally verify expiry behavior set
     /// their own `now` values.
     const TEST_NOW_MS: u64 = 1;
 

@@ -1217,12 +1217,8 @@ mod tests {
         );
     }
 
-    /// The kind pill is total over every summary variant, and the two
-    /// passkey kinds take the amber variant.
-    ///
-    /// The pill itself is `stellar-agent-approval-ui`'s, pinned there too;
-    /// what this copy guards is that THIS surface routes every kind through
-    /// it rather than growing a local fallback.
+    /// This page shows the shared pill of each stored kind. Of the stored kinds,
+    /// only the two passkey kinds are amber.
     #[test]
     #[serial_test::serial]
     fn detail_page_kind_pill_covers_every_kind() {
@@ -1232,7 +1228,20 @@ mod tests {
         // A store file holds one entry per fixture, so each fixture gets its
         // own directory rather than reading back the first entry written.
         type Fixture = fn(&TempDir) -> PendingApprovalView;
-        let fixtures: [(Fixture, &str, bool); 10] = [
+        let fixtures: [(Fixture, &str, bool); 12] = [
+            (|dir| payment_view(dir, false, NOW_MS), "PAYMENT", false),
+            (
+                |_| {
+                    view_of(fixtures::x402_pending_on_chain(
+                        stellar_agent_core::profile::caip2::Caip2::Testnet,
+                        fixtures::sc_contract(4),
+                        fixtures::sc_contract(5),
+                        DEFAULT_TTL_MS,
+                    ))
+                },
+                "X402 PAYMENT",
+                false,
+            ),
             (trustline_view, "TRUSTLINE", false),
             (claim_view, "CLAIM", false),
             (mpp_charge_view, "CHARGE", false),
@@ -1247,16 +1256,14 @@ mod tests {
         for (build, expected, warn) in fixtures {
             let dir = TempDir::new().unwrap();
             let view = build(&dir);
-            assert_context_header(&view);
+            let html = assert_context_header(&view);
             let (label, is_warn) = kind_pill(&view);
             assert_eq!(label, expected, "kind pill for {}", view.kind_name);
             assert_eq!(is_warn, warn, "warn variant for {}", view.kind_name);
+            let class = if warn { "kind warn" } else { "kind" };
+            let pill = format!(r#"<span class="{class}">{expected}</span>"#);
+            assert!(html.contains(&pill), "missing {pill}: {html}");
         }
-
-        let dir = TempDir::new().unwrap();
-        let payment = payment_view(&dir, false, NOW_MS);
-        assert_context_header(&payment);
-        assert_eq!(kind_pill(&payment), ("PAYMENT".to_owned(), false));
     }
 
     // ── Wiring pins ──────────────────────────────────────────────────────
@@ -1267,7 +1274,7 @@ mod tests {
     // presenting it some other way. They fail if this crate ever grows a local
     // rendering path.
 
-    /// The conversion is `StellarAmount`'s, so the seven-decimal quantisation
+    /// The conversion is `StellarAmount`'s, so the seven-decimal quantization
     /// holds at a magnitude a float would already have rounded.
     #[test]
     #[serial_test::serial]
@@ -1425,7 +1432,9 @@ mod tests {
         );
     }
 
-    fn assert_context_header(view: &PendingApprovalView) {
+    /// Checks the header of the page with an enrolled signer and without one.
+    /// Returns the page with the signer.
+    fn assert_context_header(view: &PendingApprovalView) -> String {
         let mut context = test_context();
         context.profile_name = "treasury <&\"".to_owned();
         context.chain_id = "stellar:mainnet".to_owned();
@@ -1452,7 +1461,7 @@ mod tests {
             );
         }
         context.signer_account = None;
-        let html = render_detail_page(
+        let without_signer = render_detail_page(
             view,
             &context,
             "csrf",
@@ -1460,7 +1469,8 @@ mod tests {
             None,
             &neutral(),
         );
-        assert!(html.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
+        assert!(without_signer.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
+        html
     }
 
     /// A claim page shows the envelope's source and no stored summary field.

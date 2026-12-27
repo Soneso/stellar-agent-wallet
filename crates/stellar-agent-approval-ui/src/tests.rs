@@ -894,7 +894,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "1897db126690701fff968c2e9ba659b143511c8f564e21b87d4ea0ffde5963f7",
+        "c14a2cdaa6f41c74ea200d651bd8df97dc6cdd22927c4424b370795f01fac28f",
     ),
     (
         "mainnet-presence.js",

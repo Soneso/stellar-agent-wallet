@@ -72,9 +72,9 @@ test("a settled row says how it settled, never approve within", () => {
 
 test("a spent row names its kind, its outcome and its reference", () => {
   const row = renderedRow({ summary: {
-    kind: "consumed", original_kind_name: "PaymentSimulated", outcome: "confirmed", tx_hash_redacted: "abcd" } });
+    kind: "consumed", original_kind_text: "payment", outcome: "confirmed", tx_hash_redacted: "abcd" } });
   assert.equal(row.kind, "SPENT");
-  assert.equal(row.headline, "Spent PaymentSimulated");
+  assert.equal(row.headline, "Spent payment");
   assert.equal(row.meta, "outcome confirmed · reference abcd");
 });
 
@@ -85,35 +85,31 @@ test("the subtitle says that expired entries are not shown only when they are no
   assert.equal(renderers.subtitleText(1, 2, true), waiting + " 2 expired.");
 });
 
-for (const [limit, rendered] of [
-  [null, "unlimited"],
-  ["0", "0 stroops (remove)"],
-  ["123456789", "123456789 stroops"],
-  ["9007199254740993", "9007199254740993 stroops"],
-  ["9223372036854775807", "9223372036854775807 stroops"],
-]) {
-  test(`trustline summary preserves limit ${limit}`, () => {
-    const issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
-    const holder = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const view = { kind_name: "TrustlineSimulated", summary: {
-      kind: "trustline", holder, asset_code: "USDC", asset_issuer: issuer,
-      limit_stroops: limit, fee_stroops: "100", seq_num: 42,
-    }};
-    const row = renderedRow(view);
-    assert.equal(row.kind, "TRUSTLINE");
-    assert.equal(row.headline, `Trustline USDC:${issuer}`);
-    assert.equal(row.meta, `limit ${rendered} for ${holder} · memo none`);
-  });
-}
+// testdata/inbox_display.json is the inbox JSON that the Rust test
+// `inbox_json_display_fixture` asserts: five trustline limits, then an
+// inconsistent, a rejected and a spent entry of each kind.
+const DISPLAYED = JSON.parse(readFileSync(new URL("./testdata/inbox_display.json", import.meta.url), "utf8"));
+const LIMITS = [
+  "unlimited",
+  "0 stroops (removes the trustline)",
+  "12.3456789 USDC (123456789 stroops)",
+  "900719925.4740993 USDC (9007199254740993 stroops)",
+  // The largest limit is the one without a bound.
+  "unlimited",
+];
+const KIND_WORDS = [
+  "payment", "x402 payment", "trustline", "claim", "charge", "toolset access", "clawback opt-in",
+  "rule proposal", "passkey signature", "passkey registration", "LaterKind", "<b>\\u{202e}\\u{1b}[2K",
+];
 
 test("an inconsistent entry reads as one that cannot be approved", () => {
   const view = { kind_name: "PaymentSimulated", expires_at_unix_ms: Date.now() + 600_000, summary: {
-    kind: "inconsistent", original_kind_name: "PaymentSimulated",
+    kind: "inconsistent", original_kind_text: "payment",
     reason: "the stored digest is not the digest of the stored envelope",
   }};
   const row = renderedRow(view);
   assert.equal(row.kind, "INCONSISTENT");
-  assert.equal(row.headline, "Inconsistent PaymentSimulated");
+  assert.equal(row.headline, "Inconsistent payment");
   assert.equal(row.meta, "cannot be approved");
   assert.equal(row.expiry, undefined, "no deadline to approve by");
 });
@@ -144,9 +140,17 @@ test("claim row renders signed fields and the ledger-value qualification", () =>
 });
 
 test("x402 payment row shows its amount in base units", () => {
+  const payee = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+  const asset = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
   const row = renderedRow({ kind_name: "X402Payment", summary: {
-    kind: "x402_payment", payee: "G123", amount: "2500000", asset: "C456", home_domain: null } });
+    kind: "x402_payment", payee, amount: "2500000", asset, home_domain: null } });
+  assert.equal(row.kind, "X402 PAYMENT");
   assert.equal(row.headline, "2500000 base units");
+  assert.equal(row.meta, `to ${payee} · asset ${asset}`);
+  assert.deepEqual(row.metaClasses, ["ap-meta", "x402-payment"]);
+  assert.equal(resolved(row.metaClasses, "overflow"), "visible");
+  assert.equal(resolved(row.metaClasses, "white-space"), "normal");
+  assert.equal(resolved(row.metaClasses, "overflow-wrap"), "anywhere");
 });
 
 test("path payment row labels the ceiling and destination terms", () => {
@@ -572,6 +576,32 @@ for (const [server, script, url] of [
     await poll(page);
     assert.equal(page.document.title, "treasury approvals");
     assert.deepEqual(page.fetches.map((request) => request.url), [url, url]);
+  });
+
+  test(`the ${server} inbox shows limits and closed kinds in words, at first and after a poll`, async () => {
+    const page = inboxPage(script, { pending: DISPLAYED }, [
+      () => jsonReply(200, { pending: [], settled: [] }),
+      () => jsonReply(200, { pending: DISPLAYED, settled: [] }),
+    ]);
+    const shown = () => page.byId.inbox.children;
+    const assertShown = () => {
+      const texts = shown().map((row) => row.children[1].children);
+      assert.equal(texts.length, DISPLAYED.length);
+      assert.deepEqual(shown().map((row) => row.children[0].textContent),
+        [...LIMITS.map(() => "TRUSTLINE"), ...KIND_WORDS.flatMap(() => ["INCONSISTENT", "REJECTED", "SPENT"])]);
+      LIMITS.forEach((limit, index) => {
+        const { holder, asset_issuer: issuer } = DISPLAYED[index].summary;
+        assert.equal(texts[index][0].textContent, `Trustline USDC:${issuer}`);
+        assert.equal(texts[index][1].textContent, `limit ${limit} for ${holder} · memo none`);
+      });
+      assert.deepEqual(texts.slice(LIMITS.length).map(([headline]) => headline.textContent),
+        KIND_WORDS.flatMap((word) => ["Inconsistent", "Rejected", "Spent"].map((state) => `${state} ${word}`)));
+    };
+    assertShown();
+    await poll(page);
+    assert.deepEqual(shown(), []);
+    await poll(page);
+    assertShown();
   });
 
   test(`the ${server} inbox lists settled entries below their heading and the empty state`, async () => {

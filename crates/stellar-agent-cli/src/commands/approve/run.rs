@@ -42,9 +42,10 @@ use stellar_agent_core::approval::{
     ConsentAudit, ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
     DEFAULT_RETRY_BACKOFF, OperatorRowSink, PendingApproval, PendingApprovalStore,
     PresenceApprovalAuthority, RuleProposalContextType, RuleProposalSignerKind, Surface,
-    ToolsetGrantRequest, attest::attest_and_persist_with_row, classic_entry_summary,
-    load_and_validate_entry, load_attestation_key, open_with_retry, presence_consent_subject,
-    process_uid_for_attestation, try_decode_spending_limit_params,
+    ToolsetGrantRequest,
+    attest::{attest_and_persist_with_row, consumed_error},
+    classic_entry_summary, load_and_validate_entry, load_attestation_key, open_with_retry,
+    presence_consent_subject, process_uid_for_attestation, try_decode_spending_limit_params,
 };
 use stellar_agent_core::audit_log::audit_writer_refusal;
 use stellar_agent_core::envelope::Envelope;
@@ -237,6 +238,15 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
     let entry = match load_and_validate_entry(&store, &nonce, &identity, &[]) {
         Ok(entry) => entry,
         Err(e) => {
+            // A spent entry keeps its attestation, but nothing is left of the approval.
+            let spent = matches!(
+                e,
+                WalletError::Approval(ApprovalFailure::AlreadyAttested { .. })
+            ) && matches!(
+                store.get(&nonce).map(|entry| &entry.kind),
+                Some(ApprovalKind::Consumed { .. })
+            );
+            let e = if spent { consumed_error() } else { e };
             render::render_json(&Envelope::<()>::err(&e));
             return 1;
         }
@@ -1070,13 +1080,14 @@ pub(super) fn write_summary(
     let created = unix_ms_to_rfc3339(entry.created_at_unix_ms);
     let expires = unix_ms_to_rfc3339(entry.expires_at_unix_ms);
 
+    let kind = esc(ApprovalKind::shown_name(entry.kind.kind_name()));
+
     let body = match (&entry.kind, classic) {
         (_, Some(Err(error))) => format!(
-            "  Kind:              {}\n  \
+            "  Kind:              {kind}\n  \
              INCONSISTENT:      {}\n  \
              {}\n  \
              To reject it, run `stellar-agent approve serve --profile {}`.",
-            entry.kind.kind_name(),
             esc(&error.message()),
             stellar_agent_approval_ui::INCONSISTENT_MESSAGE,
             esc(&context.profile_name),
@@ -1167,7 +1178,7 @@ pub(super) fn write_summary(
                     balance_id_hex72,
                     balance_id_strkey,
                 } => format!(
-                    "  Kind:              ClaimSimulated\n  \
+                    "  Kind:              {kind}\n  \
                      Balance ID:        {strkey}\n  \
                      Balance ID (hex):  {hex}\n  \
                      Asset:             {CLAIM_VALUE_NOTE}\n  \
@@ -1202,9 +1213,8 @@ pub(super) fn write_summary(
                     )
                 }
                 other => format!(
-                    "  Kind:              {}\n  \
-                     Terms:             this build cannot show this operation ({other:?})",
-                    entry.kind.kind_name()
+                    "  Kind:              {kind}\n  \
+                     Terms:             this build cannot show this operation ({other:?})"
                 ),
             }
         }
@@ -1238,7 +1248,7 @@ pub(super) fn write_summary(
         ),
         (ApprovalKind::Rejected { original_kind_name }, None) => format!(
             "  Kind:              Rejected ({})",
-            esc(original_kind_name)
+            esc(ApprovalKind::shown_name(original_kind_name))
         ),
         (
             ApprovalKind::Consumed {
@@ -1246,8 +1256,8 @@ pub(super) fn write_summary(
             },
             None,
         ) => format!(
-            "  Kind:              Consumed ({})",
-            esc(original_kind_name)
+            "  Kind:              Spent ({})",
+            esc(ApprovalKind::shown_name(original_kind_name))
         ),
         (
             ApprovalKind::ToolsetFirstInvokeGate {
@@ -1266,7 +1276,7 @@ pub(super) fn write_summary(
             // The full destination with the base account of an M address, because the grant covers
             // exactly that address.
             format!(
-                "  Kind:              ToolsetFirstInvokeGate\n  \
+                "  Kind:              {kind}\n  \
                  Toolset:           {toolset}\n  \
                  Version:           {version}\n  \
                  Package SHA-256:   {shasum_short}\n  \
@@ -1300,7 +1310,7 @@ pub(super) fn write_summary(
             None,
         ) => {
             format!(
-                "  Kind:              TrustlineClawbackOptIn\n  \
+                "  Kind:              {kind}\n  \
                  Network:           {}\n  \
                  Asset code:        {}\n  \
                  Issuer:            {}\n  \
@@ -1350,7 +1360,7 @@ pub(super) fn write_summary(
             },
             None,
         ) => format!(
-            "  Kind:              MppChargeSimulated\n  \
+            "  Kind:              {kind}\n  \
              Profile:           {}\n  \
              Network:           {}\n  \
              Payer:             {}\n  \
@@ -1386,23 +1396,24 @@ pub(super) fn write_summary(
                     |error| format!("  {}", esc(&error.message())),
                     |terms| {
                         format!(
-                            "  Payee: {}\n  Amount: {}\n  Asset: {}",
+                            "  Payee:             {}\n  \
+                             Amount:            {} base units of the token contract\n  \
+                             Asset:             {}",
                             terms.payee, terms.amount, terms.asset
                         )
                     },
                 );
             format!(
-                "  Kind: X402Payment\n{details}\n  Home domain: {}",
+                "  Kind:              {kind}\n{details}\n  Home domain:       {}",
                 esc(home_domain.as_deref().unwrap_or("none"))
             )
         }
-        (other, _) => {
+        _ => {
             // A newer kind. It cannot be attested, so the operator learns that its terms are not
             // shown.
             format!(
-                "  Kind:              {}\n  \
-                 Terms:             this build cannot show the terms of this kind",
-                other.kind_name()
+                "  Kind:              {kind}\n  \
+                 Terms:             this build cannot show the terms of this kind"
             )
         }
     };
@@ -2751,6 +2762,54 @@ pub(crate) mod tests {
             (profile, entry)
         }
 
+        /// A spent entry answers that it is spent, and only while it is live: the
+        /// expiry comes first. A rejected entry keeps its own answer.
+        #[tokio::test]
+        #[serial]
+        async fn a_spent_request_answers_that_it_is_spent() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(sandbox.path());
+            keyring_mock::install().unwrap();
+            let dir = TempDir::new().unwrap();
+            let name = "approve-spent";
+            let (_, spent) = standard_entry(name, &dir);
+            assert_eq!(invoke(name, &spent.approval_nonce, true).await.0, 0);
+            let path = approval_store_path(name).unwrap();
+            let rejected = make_entry(300_000);
+            {
+                let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+                store
+                    .consume(
+                        &spent.approval_nonce,
+                        &"ab".repeat(32),
+                        stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                    )
+                    .unwrap();
+                let now = rejected.created_at_unix_ms;
+                store.insert(rejected.clone(), now).unwrap();
+                store
+                    .reject(&rejected.approval_nonce, now, 300_000)
+                    .unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let (code, output) = invoke(name, &spent.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.consumed", "{output}");
+            assert_eq!(
+                output["error"]["message"],
+                "this pending approval was already spent on a submission and cannot be attested"
+            );
+            let (code, output) = invoke(name, &rejected.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.rejected", "{output}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+
+            fixtures::edit_inbox_row(&path, &spent.approval_nonce, fixtures::EXPIRE_ROW);
+            let (code, output) = invoke(name, &spent.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.expired", "{output}");
+        }
+
         #[tokio::test]
         #[serial]
         async fn testnet_consent_calls_no_facade() {
@@ -2973,8 +3032,6 @@ pub(crate) mod tests {
         let expected = timefmt::format_rfc3339_utc(UNIX_EPOCH + Duration::from_secs(1_777_552_496));
         assert_eq!(unix_ms_to_rfc3339(unix_ms), expected);
     }
-
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
 
     // ── Full run with mock profile+store (--yes path) ─────────────────────────
     // Command tests resolve profiles and approvals under a temporary home.
@@ -3560,7 +3617,7 @@ pub(crate) mod tests {
             .unwrap();
         drop(store); // release lock
 
-        // Load key and compute + record attestation via the extracted helper.
+        // Load the key and record the attestation as the command does.
         let entry_ref = KeyringEntryRef::new(svc, "default");
         let key = load_attestation_key(
             &entry_ref,
@@ -3859,6 +3916,7 @@ pub(crate) mod tests {
             text.contains(&format!("  Issuer:            {USDC_ISSUER_G}\n")),
             "{text}"
         );
+        assert_eq!(kind_line(&text), "  Kind:              clawback opt-in");
     }
 
     #[test]
@@ -4185,6 +4243,7 @@ pub(crate) mod tests {
             !text.contains(&fixtures::balance_ids([0x0b; 32]).1),
             "{text}"
         );
+        assert_eq!(kind_line(&text), "  Kind:              claim");
     }
 
     // ── The consent row: written, queued, or refused ─────────────────────────
@@ -5125,6 +5184,7 @@ pub(crate) mod tests {
             (
                 grant,
                 vec![
+                    "  Kind:              toolset access".to_owned(),
                     format!("  Asset:             {usdc}"),
                     "  Amount max:        200 USDC (2000000000 stroops)".to_owned(),
                     "  Amount min:        0.0000001 USDC (1 stroops)".to_owned(),
@@ -5204,6 +5264,7 @@ pub(crate) mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.contains("INCONSISTENT"), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              rule proposal");
         assert!(!text.contains("replacement-rule"), "{text}");
         assert_eq!(
             prompt_approval(&entry, &test_context(), true)
@@ -5240,6 +5301,7 @@ pub(crate) mod tests {
             write_summary(&entry, &test_context(), &mut sink).unwrap();
             let text = String::from_utf8(sink).unwrap();
             assert!(text.contains("  INCONSISTENT:      "), "{text}");
+            assert_eq!(kind_line(&text), "  Kind:              x402 payment");
             assert!(!text.contains("Payee"), "{text}");
             assert_eq!(
                 prompt_approval(&entry, &test_context(), true)
@@ -5272,6 +5334,7 @@ pub(crate) mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.contains("  INCONSISTENT:      "), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              payment");
         assert!(
             text.contains(stellar_agent_approval_ui::INCONSISTENT_MESSAGE),
             "{text}"
@@ -5325,6 +5388,55 @@ pub(crate) mod tests {
         assert!(prompt_approval(&entry, &test_context(), true).unwrap());
     }
 
+    fn kind_line(text: &str) -> &str {
+        text.lines()
+            .find(|line| line.trim_start().starts_with("Kind:"))
+            .unwrap()
+    }
+
+    /// The summary of a rejected or spent entry names the original kind in
+    /// words, and escapes a name that somebody edited in the file.
+    #[test]
+    #[serial_test::serial]
+    fn closed_summaries_name_the_kind_in_words() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut entry = make_entry(DEFAULT_TTL_MS);
+        for (name, shown) in fixtures::SHOWN_KIND_NAMES {
+            let shown = if shown.contains('\u{1b}') {
+                r"<b>\u{202e}\u{1b}[2K"
+            } else {
+                shown
+            };
+            for (kind, state) in [
+                (
+                    ApprovalKind::Rejected {
+                        original_kind_name: name.to_owned(),
+                    },
+                    "Rejected",
+                ),
+                (
+                    ApprovalKind::Consumed {
+                        original_kind_name: name.to_owned(),
+                        tx_hash: "ab".repeat(32),
+                        outcome: stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                    },
+                    "Spent",
+                ),
+            ] {
+                entry.kind = kind;
+                let mut sink = Vec::new();
+                write_summary(&entry, &test_context(), &mut sink).unwrap();
+                let text = String::from_utf8(sink).unwrap();
+                assert_eq!(
+                    kind_line(&text),
+                    format!("  Kind:              {state} ({shown})")
+                );
+            }
+        }
+    }
+
     /// The MPP charge prompt names every charge term, escaped.
     #[test]
     #[serial_test::serial]
@@ -5358,7 +5470,7 @@ pub(crate) mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         for row in [
-            "  Kind:              MppChargeSimulated".to_owned(),
+            "  Kind:              charge".to_owned(),
             format!("  Payer:             {SOURCE_G}"),
             "  Transport:         http".to_owned(),
             "  Authority:         merchant.example".to_owned(),
@@ -5433,9 +5545,22 @@ pub(crate) mod tests {
         let payee = stellar_strkey::ed25519::PublicKey([5; 32])
             .to_string()
             .to_string();
-        assert!(text.contains(&format!("  Payee: {payee}\n")), "{text}");
-        assert!(text.contains("123"));
-        assert!(text.contains("merchant.example.invalid"));
+        assert_eq!(
+            kind_line(&text),
+            "  Kind:              x402 payment",
+            "{text}"
+        );
+        for row in [
+            format!("  Payee:             {payee}"),
+            "  Asset:             CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3"
+                .to_owned(),
+            r"  Home domain:       merchant.example.invalid\u{1b}[2J\u{7}".to_owned(),
+        ] {
+            assert!(
+                text.lines().any(|line| line == row),
+                "missing {row}: {text}"
+            );
+        }
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains('\u{7}'));
         assert!(!text.contains("untrusted-payee"));
@@ -5443,11 +5568,10 @@ pub(crate) mod tests {
             text.lines()
                 .filter(|line| line.trim_start().starts_with("Amount:"))
                 .collect::<Vec<_>>(),
-            ["  Amount: 123"],
+            ["  Amount:            123 base units of the token contract"],
             "{text}"
         );
         assert!(!text.contains("999"), "{text}");
-        assert!(text.contains(&stellar_strkey::Contract([3; 32]).to_string().to_string()));
         assert!(!text.contains("untrusted-asset"));
     }
 
@@ -5477,10 +5601,11 @@ pub(crate) mod tests {
             .unwrap();
             let mut output = Vec::new();
             write_summary(&entry, &test_context(), &mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains(&destination.to_string()), "{text}");
             assert!(
-                String::from_utf8(output)
-                    .unwrap()
-                    .contains(&destination.to_string())
+                text.lines().any(|line| line == "  Home domain:       none"),
+                "{text}"
             );
         }
     }
@@ -5602,6 +5727,7 @@ pub(crate) mod tests {
         write_summary(&entry, &test_context(), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("INCONSISTENT"), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              charge");
         assert!(
             text.contains(stellar_agent_approval_ui::INCONSISTENT_MESSAGE),
             "{text}"

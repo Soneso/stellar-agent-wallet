@@ -42,10 +42,11 @@ use stellar_agent_approval_ui::{
 };
 use stellar_agent_core::approval::OperatorRowSinkSource;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, WalletError};
+use stellar_agent_core::error::{ApprovalFailure, InternalError, WalletError};
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
-use crate::commands::profile::policy_check::guard_consent_operator_open;
+use crate::commands::profile::policy_check::{guard_consent_operator_open, has_signed_origin};
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
 use crate::common::help;
 use crate::common::presence::{OpenMode, register_interrupt};
@@ -125,15 +126,18 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
     };
 
     let protected = profile.protection_requirements().is_protected();
-    let signed_remote = protected
-        && args.remote
-        && crate::commands::profile::policy_check::has_signed_origin(&profile_name, &profile);
+    let signed_origin = protected && has_signed_origin(&profile_name, &profile);
     if let Some(failure) = protected_browser_refusal(
-        protected && !signed_remote,
+        protected && !(args.remote && signed_origin),
         &args,
         crate::common::display_available(),
     ) {
-        render_json(&Envelope::<()>::err(&WalletError::Approval(failure)));
+        render_json(&match failure {
+            ApprovalFailure::PresenceBrowserRequired => {
+                browser_required_refusal(&profile_name, args.no_open, signed_origin)
+            }
+            other => Envelope::err(&WalletError::Approval(other)),
+        });
         return 1;
     }
     if args.open_by_operator
@@ -241,6 +245,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
 
     let code = if protected {
         serve_protected(
+            &profile_name,
             handle,
             &bootstrap_url,
             port,
@@ -287,20 +292,57 @@ pub(super) fn install_durable_access(
         ))
 }
 
+/// Refuses the options under which a protected profile without a signed remote inbox cannot show
+/// its page. `display` tells whether this host can open a browser.
 fn protected_browser_refusal(
     protected: bool,
     args: &ServeArgs,
     display: bool,
-) -> Option<stellar_agent_core::ApprovalFailure> {
+) -> Option<ApprovalFailure> {
     if protected && (args.remote || args.no_open || (!args.open_by_operator && !display)) {
         Some(if args.remote {
-            stellar_agent_core::ApprovalFailure::PresenceRemoteUnsupported
+            ApprovalFailure::PresenceRemoteUnsupported
         } else {
-            stellar_agent_core::ApprovalFailure::PresenceBrowserRequired
+            ApprovalFailure::PresenceBrowserRequired
         })
     } else {
         None
     }
+}
+
+/// The refusal of a local browser that is missing or does not open, with the command to use instead.
+///
+/// Only `approve serve` adds the command, because the other commands with this refusal have other
+/// options. A policy with an approval origin refuses `--open-by-operator`, so the text then names
+/// the remote inbox.
+fn browser_required_refusal(
+    profile_name: &str,
+    no_open: bool,
+    signed_origin: bool,
+) -> Envelope<()> {
+    let refusal = ApprovalFailure::PresenceBrowserRequired;
+    let option = if no_open {
+        " A protected profile does not take `--no-open`."
+    } else {
+        ""
+    };
+    let serve = format!(
+        "stellar-agent approve serve --profile {}",
+        shell_word(profile_name)
+    );
+    let way_on = if signed_origin {
+        format!(
+            "The policy names an approval origin, so run \
+             `{serve} --remote --confirm-remote-exposure` instead."
+        )
+    } else {
+        format!(
+            "Run `{serve} --open-by-operator` in a terminal that only you see, because it prints a \
+             secret address, and open that address in a browser on this computer or through an SSH \
+             tunnel to it."
+        )
+    };
+    Envelope::err_raw(refusal.code(), format!("{refusal}{option} {way_on}"))
 }
 
 /// Serves a protected profile until `interrupt` resolves.
@@ -309,6 +351,7 @@ fn protected_browser_refusal(
 /// command. In the other mode a browser that does not open stops the server, because the URL is not
 /// printed.
 async fn serve_protected(
+    profile_name: &str,
     handle: ServeHandle,
     url: &str,
     port: u16,
@@ -320,9 +363,8 @@ async fn serve_protected(
         Ok(handoff) => handoff,
         Err(_) => {
             let _ = handle.shutdown().await;
-            render_json(&Envelope::<()>::err(&WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::PresenceBrowserRequired,
-            )));
+            // `start_serve` has refused a policy with an approval origin.
+            render_json(&browser_required_refusal(profile_name, false, false));
             return 1;
         }
     };
@@ -912,14 +954,25 @@ pub(crate) mod tests {
 
         let (handle, url, _) = start_test_inbox(&dir).await;
         let opener = opener_that_blocks_cleanup(&left);
-        let code = serve_protected(handle, &url, 0, OpenMode::Private, opener, async { Ok(()) });
+        let code = serve_protected("main", handle, &url, 0, OpenMode::Private, opener, async {
+            Ok(())
+        });
         assert_eq!(code.await, 1);
         remove_left(&left);
 
         let (handle, url, _) = start_test_inbox(&dir).await;
         crate::common::render::take_rendered_for_test();
         let wait = async { Err(io::Error::other("no signal handler")) };
-        let code = serve_protected(handle, &url, 0, OpenMode::Operator, |_| Ok(()), wait).await;
+        let code = serve_protected(
+            "main",
+            handle,
+            &url,
+            0,
+            OpenMode::Operator,
+            |_| Ok(()),
+            wait,
+        )
+        .await;
         assert_eq!(code, 1);
         let rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(rendered.len(), 1, "{rendered:?}");
@@ -1075,6 +1128,7 @@ pub(crate) mod tests {
         let exit = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             serve_protected(
+                "main",
                 handle,
                 &url,
                 addr.port(),
@@ -1320,6 +1374,79 @@ pub(crate) mod tests {
                 "refusal must not advance policy pins"
             );
         }
+    }
+
+    /// A missing display, a browser that does not open, `--no-open` and a signed
+    /// origin each name the command that goes on.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_missing_browser_names_the_way_on() {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        const REFUSAL: &str = "Protected consent requires a local browser with WebAuthn user \
+             verification; no approval is recorded.";
+        let operator = |name: &str| {
+            format!(
+                "Run `stellar-agent approve serve --profile {name} --open-by-operator` in a \
+                 terminal that only you see, because it prints a secret address, and open that \
+                 address in a browser on this computer or through an SSH tunnel to it."
+            )
+        };
+        // The child process has neither `DISPLAY` nor `WAYLAND_DISPLAY`. Only on Linux does that mean
+        // that there is no display, so only there do the two cases without `--no-open` run.
+        if crate::common::test_support::capture("a_missing_browser_names_the_way_on").is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        assert!(!crate::common::display_available());
+        let refusal = || crate::common::render::take_rendered_for_test().remove(0)["error"].take();
+        let mut cases = vec![(false, vec!["--no-open"]), (true, vec!["--no-open"])];
+        if !crate::common::display_available() {
+            cases.extend([(false, vec![]), (true, vec![])]);
+        }
+        for (signed, flags) in cases {
+            let name = "way-on";
+            let mut fixture = ProtectedConsentFixture::new(name);
+            if signed {
+                fixture.sign_signed_origin_policy(
+                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+                    &[7; 32],
+                );
+            }
+            let option = if flags.is_empty() {
+                ""
+            } else {
+                " A protected profile does not take `--no-open`."
+            };
+            let way_on = if signed {
+                format!(
+                    "The policy names an approval origin, so run `stellar-agent approve serve \
+                     --profile {name} --remote --confirm-remote-exposure` instead."
+                )
+            } else {
+                operator(name)
+            };
+            let args = Wrap::try_parse_from(["prog", "--profile", name].into_iter().chain(flags))
+                .unwrap()
+                .args;
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(run(args).await, 1);
+            let error = refusal();
+            assert_eq!(error["code"], "approval.presence_browser_required");
+            assert_eq!(error["message"], format!("{REFUSAL}{option} {way_on}"));
+        }
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, url, _) = start_test_inbox(&dir).await;
+        let opener = |_: &str| Err(io::Error::other("no browser"));
+        let wait = async { Ok(()) };
+        let code = serve_protected("main", handle, &url, 0, OpenMode::Private, opener, wait).await;
+        assert_eq!(code, 1);
+        let error = refusal();
+        assert_eq!(error["code"], "approval.presence_browser_required");
+        assert_eq!(error["message"], format!("{REFUSAL} {}", operator("main")));
     }
 
     #[tokio::test]
