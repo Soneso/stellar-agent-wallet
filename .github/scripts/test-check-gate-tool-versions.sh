@@ -49,22 +49,22 @@ make_fixture() {
 jobs:
   machete:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-machete@0.9.2
   deny:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.19.9
   nextest:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
   nextest-off:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
 EOF
@@ -72,12 +72,12 @@ EOF
 jobs:
   coverage-off:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.8.7
   coverage-on:
     steps:
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.8.7
 EOF
@@ -87,7 +87,7 @@ jobs:
     steps:
       # The release cut checks the dependency graph with cargo-deny again.
       - name: Check cargo-deny
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.19.9
       - run: cargo deny check
@@ -173,7 +173,7 @@ fixture_mismatch_release() {
 # cargo-llvm-cov and prints exactly that one mismatch.
 fixture_llvm_cov_in_ci() {
   make_fixture "$TMP/llvm-cov-in-ci"
-  printf '  coverage:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-llvm-cov@0.8.6\n' \
+  printf '  coverage:\n    steps:\n      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: cargo-llvm-cov@0.8.6\n' \
     >>"$TMP/llvm-cov-in-ci/.github/workflows/ci.yml"
   expect_exact_fail "$TMP/llvm-cov-in-ci" "error: cargo-llvm-cov version mismatch:
   .github/workflows/coverage.yml:6 pins 0.8.7
@@ -196,7 +196,7 @@ fixture_mismatch_yaml() {
 fixture_mismatch_action() {
   make_fixture "$TMP/mismatch-action"
   mkdir -p "$TMP/mismatch-action/.github/actions/lint"
-  printf 'runs:\n  using: composite\n  steps:\n    - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n      with:\n        tool: cargo-machete@0.9.3\n' \
+  printf 'runs:\n  using: composite\n  steps:\n    - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n      with:\n        tool: cargo-machete@0.9.3\n' \
     >"$TMP/mismatch-action/.github/actions/lint/action.yml"
   expect_fail "$TMP/mismatch-action" "cargo-machete version mismatch" \
     ".github/actions/lint/action.yml:6 pins 0.9.3"
@@ -238,7 +238,7 @@ error: .github/workflows/release.yml:10 names cargo-llvm-cov with a version outs
 # A second pin of the same tool in ci.yml fails, even at the reference version.
 fixture_duplicate_ci() {
   make_fixture "$TMP/duplicate-ci"
-  printf '  extra:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-deny@0.19.9\n' \
+  printf '  extra:\n    steps:\n      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: cargo-deny@0.19.9\n' \
     >>"$TMP/duplicate-ci/.github/workflows/ci.yml"
   expect_fail "$TMP/duplicate-ci" "2 'tool: cargo-deny@<version>' pins found"
 }
@@ -283,7 +283,7 @@ fixture_coverage_single_pin() {
 # A third coverage.yml pin fails, even at the reference version.
 fixture_coverage_third_pin() {
   make_fixture "$TMP/coverage-third-pin"
-  printf '  coverage-extra:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-llvm-cov@0.8.7\n' \
+  printf '  coverage-extra:\n    steps:\n      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: cargo-llvm-cov@0.8.7\n' \
     >>"$TMP/coverage-third-pin/.github/workflows/coverage.yml"
   expect_fail "$TMP/coverage-third-pin" "3 'tool: cargo-llvm-cov@<version>' pins found"
 }
@@ -355,7 +355,7 @@ fixture_trailing_comment_ci() {
 # A tool whose name starts or ends with a gate tool's name is a different tool.
 fixture_other_tool() {
   make_fixture "$TMP/other-tool"
-  printf '  wasm:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: wasm-cargo-deny@2.0.0\n' \
+  printf '  wasm:\n    steps:\n      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: wasm-cargo-deny@2.0.0\n' \
     >>"$TMP/other-tool/.github/workflows/ci.yml"
   printf '      - run: cargo install --locked cargo-deny-ext --version 2.0.0\n' \
     >>"$TMP/other-tool/.github/workflows/ci.yml"
@@ -386,7 +386,7 @@ fixture_nextest_single() {
 
 fixture_nextest_third() {
   make_fixture "$TMP/nextest-third"
-  printf '  extra:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-nextest@0.9.152\n' \
+  printf '  extra:\n    steps:\n      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: cargo-nextest@0.9.152\n' \
     >>"$TMP/nextest-third/.github/workflows/ci.yml"
   expect_fail "$TMP/nextest-third" "3 'tool: cargo-nextest@<version>' pins found"
 }
@@ -399,7 +399,7 @@ fixture_nextest_second_version() {
 
 # The coverage jobs pin nextest outside its reference workflow: each pin
 # carries the reference version and leaves the reference count unchanged.
-COVERAGE_NEXTEST='      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-nextest@%s\n'
+COVERAGE_NEXTEST='      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n        with:\n          tool: cargo-nextest@%s\n'
 fixture_coverage_nextest() {
   make_fixture "$TMP/coverage-nextest"
   for version in 0.9.152 0.9.152; do

@@ -5228,7 +5228,7 @@ COVERAGE_PART_BLOCKS = {
                              "feature-on coverage job"),
 }
 COVERAGE_COMMANDS = {"coverage-off": COVERAGE_OFF_COMMAND, "coverage-on": COVERAGE_ON_COMMAND}
-COVERAGE_NEXTEST_INSTALL = ("      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n"
+COVERAGE_NEXTEST_INSTALL = ("      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n"
                             "        with:\n          tool: cargo-nextest@0.9.152\n")
 COVERAGE_LLVM_COV_TOOL = "          tool: cargo-llvm-cov@0.8.7\n"
 COVERAGE_TOOLCACHE_LINE = "          sudo rm -rf /opt/hostedtoolcache/CodeQL\n"
