@@ -100,8 +100,7 @@ fn harden_with(set_flag: impl Fn(ProcessFlag) -> Result<(), i32>) -> Result<(), 
     Ok(())
 }
 
-/// Sets no flag on this platform; see `docs/mcp.md#launching-the-server` for
-/// what the operator does instead.
+/// Sets no flag on this platform, because only Linux has `PR_SET_NO_NEW_PRIVS`.
 ///
 /// # Errors
 ///

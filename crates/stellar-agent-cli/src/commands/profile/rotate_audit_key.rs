@@ -5,14 +5,14 @@
 //! verifiable under the one key that the keyring holds, although the old key is
 //! destroyed on the way.
 //!
-//! See `docs/cli-reference/profile-and-governance.md#key-rotation-subcommands`
-//! for the writer lock and the prerequisites of a rotation.
+//! The rotation holds the writer lock of the log, so it refuses while a server
+//! holds that lock.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::audit_log::{
-    AuditWriter, BindingCheck, BindingHistory, KeyPurpose, WriterError, audit_writer_refusal,
-    resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
+    AUDIT_RECOVERY_GUIDE, AuditWriter, BindingCheck, BindingHistory, KeyPurpose, WriterError,
+    audit_writer_refusal, resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
@@ -146,11 +146,6 @@ fn key_not_rotated(profile_name: &str) -> String {
     )
 }
 
-/// Where a refusal sends an operator who has no copy of the audit key. That
-/// section moves the log aside and starts a new one.
-pub(super) const LOST_AUDIT_KEY_RUNBOOK: &str =
-    "see docs/maintainers/audit-log-recovery.md section 10";
-
 /// Adds the remedy to the refusal of a stored audit key that cannot be read or
 /// decoded.
 ///
@@ -167,7 +162,7 @@ fn unusable_stored_key(error: WalletError, profile_name: &str) -> WalletError {
          entry: a log under entry tags takes rows only under its own key, and \
          `stellar-agent profile rotate-audit-key {}` mints a key only for a log \
          without entry tags, once the entry is removed; without a copy, \
-         {LOST_AUDIT_KEY_RUNBOOK}",
+         see {AUDIT_RECOVERY_GUIDE}",
         shell_word(profile_name)
     );
     match error {
@@ -1252,8 +1247,8 @@ mod tests {
                          a copy of its keyring entry: a log under entry tags takes rows only \
                          under its own key, and `stellar-agent profile rotate-audit-key {name}` \
                          mints a key only for a log without entry tags, once the entry is \
-                         removed; without a copy, see docs/maintainers/audit-log-recovery.md \
-                         section 10",
+                         removed; without a copy, see docs/when-something-goes-wrong.md, \
+                         section \"The log does not verify\"",
                         expected.message()
                     )
                 );
@@ -1469,7 +1464,8 @@ mod tests {
                      its keyring entry: a log under entry tags takes rows only under its own \
                      key, and `stellar-agent profile rotate-audit-key {name}` mints a key only \
                      for a log without entry tags, once the entry is removed; without a copy, \
-                     see docs/maintainers/audit-log-recovery.md section 10"
+                     see docs/when-something-goes-wrong.md, section \"The log does not \
+                     verify\""
                 )),
                 "{message}"
             );
@@ -2146,7 +2142,7 @@ mod tests {
                      the tip anchor does not cover the audit log's last entry and could not be \
                      written (audit tip anchor store: anchor write failed); {not_rotated}; the \
                      command refuses to proceed unaudited. See \
-                     docs/maintainers/audit-log-recovery.md"
+                     docs/when-something-goes-wrong.md, section \"The log does not verify\""
                 )
             )
         );

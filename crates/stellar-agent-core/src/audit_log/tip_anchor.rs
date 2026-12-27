@@ -98,7 +98,7 @@
 //!
 //! Two profiles with different audit keys on one log path hold two anchors. Each
 //! advances only with its own appends, so neither guards the other's rows. That
-//! configuration is unsupported; see `docs/maintainers/audit-log-recovery.md`.
+//! configuration is unsupported.
 
 use super::outbox::OutboxState;
 use std::path::{Component, Path, PathBuf};

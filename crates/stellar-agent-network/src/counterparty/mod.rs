@@ -77,9 +77,8 @@ pub enum CounterpartyError {
 
     /// The cache file was changed, or was written under another key.
     ///
-    /// [`CounterpartyResolver::list_cached`] skips such a file and leaves it on disk. See
-    /// the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty)
-    /// for recovery.
+    /// [`CounterpartyResolver::list_cached`] skips such a file and leaves it on disk.
+    /// The next refresh of the domain replaces it.
     #[error("counterparty cache HMAC mismatch — possible tampering or rotation")]
     HmacMismatch,
 

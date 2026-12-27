@@ -1,9 +1,10 @@
 //! Source-scan regression test: nothing substitutes the literal `"default"`
 //! for a profile selector, in either of the two shapes that can (issue #113).
 //!
-//! `docs/cli-reference/index.md` documents one resolution order for the whole
-//! CLI: `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`. Two
-//! constructs defeat it, and neither is caught by the compiler:
+//! Every command that falls back to a default profile resolves it in one order:
+//! `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`. Commands that
+//! require the flag, and `audit verify`, do not read the variable. Two
+//! constructs defeat the order, and neither is caught by the compiler:
 //!
 //! 1. **A clap `default_value` on the profile flag.** Clap substitutes the
 //!    literal before the command runs, so `resolve_profile_name` can never see

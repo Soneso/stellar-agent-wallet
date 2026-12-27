@@ -1,17 +1,8 @@
 # stellar-agent-xdr-limits
 
-Internal support crate for the stellar-agent-wallet.
+Limits the depth and length of Stellar XDR data from untrusted sources, so that a crafted input cannot exhaust the stack or the memory of the program that decodes it.
 
-This leaf crate provides `untrusted_decode_limits`, the recursion-depth and length bounds every site in the workspace uses when decoding XDR that originates from an untrusted caller or network peer, instead of an unbounded `Limits::none()`. The depth bound matches the limit `soroban-env-host` applies to its own XDR and prevents a crafted depth-bomb from exhausting the stack and aborting the process. The length bound is capped to the input buffer size and prevents a forged length field from driving an oversized allocation. It is a separate leaf so lean crates can apply the policy without depending on the heavier `stellar-agent-core` substrate.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. It is internal to the wallet: other projects should not depend on it, because its API carries no stability promise. It is on crates.io only because published crates of the wallet depend on it.
 
-It is published as part of the stellar-agent-wallet workspace to complete the dependency graph on crates.io and is not designed for standalone use.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-xdr-limits)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

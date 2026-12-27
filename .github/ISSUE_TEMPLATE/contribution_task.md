@@ -11,44 +11,32 @@ To work on this issue, let your coding agent claim and solve it with this prompt
 <summary>Prompt for your coding agent</summary>
 
 ```text
-You are contributing to https://github.com/Soneso/stellar-agent-wallet for me,
-as an outside contributor, with my GitHub account through the `gh` CLI. The
-issue is #NNN.
+Solve issue #NNN of https://github.com/Soneso/stellar-agent-wallet for me, with
+my GitHub account through `gh`.
 
-1. Read the issue with `gh issue view NNN --repo Soneso/stellar-agent-wallet`.
-If nobody is assigned, ask me, then comment exactly "I'll take this" on it. A
-workflow assigns the issue to me. Confirm the assignment before you continue.
-If nothing assigns it within a few minutes, stop and tell me.
-2. Fork and clone with `gh repo fork Soneso/stellar-agent-wallet --clone`
-and `cd stellar-agent-wallet`, or `cd` into the clone you already have. Then
-start a branch named for the change from the current upstream `next`:
-`git fetch upstream` and `git switch -c <branch> upstream/next`.
-3. Read `AGENTS.md`, the sections "Contributing with a coding agent",
-"Changelog entries", "Commit and pull request conventions", and "Writing
-style" in `CONTRIBUTING.md`, and
-the section "Self-review before you open a pull request" in
-`docs/maintainers/review-checklist.md`. Follow them.
-4. Make exactly the changes the issue describes, nothing more. A test asserts
-the correct behavior. If a test passes only by accepting something wrong, the
-code is wrong, not the test. If you add or change a test, revert the behavior
-it pins and confirm the test fails, then restore it and note how you checked.
-5. Verify the result: every acceptance command in the issue gives the value
-the issue states, and `bash .github/scripts/preflight.sh` passes.
-6. Show me the diff, the gate results, a commit message, and a pull request
-description. The commit message has one imperative subject line and a short
-body that states what was wrong and what the change does. The pull request
-description fills in `.github/PULL_REQUEST_TEMPLATE.md` with the preflight
-table and "Closes #NNN". After I confirm, commit with that message, push to
-my fork, and open the pull request against `next` with
-`gh pr create --base next` and that description.
-Keep "Allow edits by maintainers" enabled.
-7. When a review comment arrives, show it to me with your proposed answer or
-change before you reply or push.
+1. Read the issue with
+`gh issue view NNN --repo Soneso/stellar-agent-wallet --json title,body,labels,assignees,comments`.
+If someone else is assigned, stop and tell me. If nobody is, comment exactly
+"I'll take this". A workflow assigns me. Continue only when I am in `assignees`.
+If it replies instead, or nothing happens within five minutes, stop and tell me.
+2. Run `gh repo fork Soneso/stellar-agent-wallet --clone` and
+`cd stellar-agent-wallet`, or go to the clone of my fork that I already have.
+If it has no remote `upstream`, run
+`git remote add upstream https://github.com/Soneso/stellar-agent-wallet.git`.
+Then run `git fetch upstream` and
+`git switch -c <branch> upstream/next`, with a branch name that describes the
+change.
+3. Read `AGENTS.md` and follow it.
+4. Show me the diff, the results of the checks, the commit message, and the
+text of the pull request, and wait. After my yes, push and open the pull
+request.
+5. Show me each review comment with your answer or change, and wait for my yes
+before you reply or push.
 ```
 
 </details>
 
-Without an agent, follow [Your first pull request](https://github.com/Soneso/stellar-agent-wallet/blob/next/CONTRIBUTING.md#your-first-pull-request).
+[Contributing](https://github.com/Soneso/stellar-agent-wallet/blob/next/CONTRIBUTING.md) says what happens after the pull request, and how to work without an agent.
 The maintainer filing this issue replaces NNN in the prompt once the issue number exists.
 A maintainer adds `agent-ready` when Where and Acceptance contain commands.
 
@@ -77,7 +65,7 @@ Give commands with their current and expected results.
 
 ## Tools
 
-List the required tools from `bash .github/scripts/preflight.sh --list` when filing this issue.
+List the tools that the change and its checks need, such as Rust, Node, or `shellcheck`.
 
 ## Gates
 

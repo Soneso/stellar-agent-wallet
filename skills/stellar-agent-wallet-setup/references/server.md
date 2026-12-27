@@ -1,0 +1,133 @@
+# A server, or the wallet under its own user
+
+Read when the wallet runs on a computer without a desktop, or when an agent with a terminal
+should not be able to reach the wallet's keys.
+
+The scripts create a separate system user for the wallet, on Linux or a Mac. Tell the owner
+before they start:
+
+- The setup is for mainnet only, with one profile named `mainnet`.
+- Nobody has recorded a complete run on a real computer. Rehearse on one without money.
+- An agent that can use `sudo` freely can still take over the wallet.
+
+You only prepare files here. The owner runs every command, because each one needs
+administrator rights or a key. The page for the owner is
+[Run the wallet as its own user](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/dedicated-user.md).
+
+## Set up
+
+1. **Agent.** Get the [source code](https://github.com/Soneso/stellar-agent-wallet) for the
+   scripts, and install the program as in [SKILL.md](../SKILL.md#set-up-on-testnet). On
+   Linux, the packages `acl`, `dbus`, and `gnome-keyring` must be there. The owner prepares
+   endpoints and keys as in [mainnet.md](mainnet.md#1-prepare-owner), and creates the two keys
+   on their own computer, not on the server. They send at least 2 XLM to the payment key.
+2. **Agent.** Write `providers.toml` as in
+   [mainnet.md](mainnet.md#3-enter-the-providers-agent-then-owner). If a provider needs an access key,
+   add two lines to its table, or the wallet asks for no key in step 4 and the provider
+   refuses it. `account` is `primary` or `oracle`, like the table. The name of the header
+   comes from the provider:
+
+   ```toml
+   credential = { service = "stellar-agent-rpc-mainnet", account = "primary" }
+   placement = { kind = "header", name = "X-Api-Key" }
+   ```
+
+   The key itself does not belong in this file.
+3. **Owner.** In the folder with the source code:
+
+   ```bash
+   sudo bash scripts/deploy/bootstrap.sh --operator YOUR_USER --project my-agent --cli /full/path/to/stellar-agent
+   ```
+
+4. **Owner.** Close the agent program until step 7 is done, because an agent with a terminal
+   could use the same commands. So give the owner all remaining steps before they close it.
+   These two lines make the commands shorter:
+
+   ```bash
+   provision() { sudo -n -u stellar-agent /usr/local/libexec/stellar-agent/provision "$@"; }
+   wallet() { sudo -n -u stellar-agent /usr/local/libexec/stellar-agent/cli-launch "$@"; }
+   ```
+
+   Then one command after the other. Each asks for the key that it needs:
+
+   ```bash
+   wallet keychain-unlock
+   provision profile init --network mainnet --rpc-url https://rpc.example.com
+   provision profile enroll-owner-key
+   provision profile bind-signer
+   provision providers < providers.toml
+   ```
+
+   The last command also asks for each access key from step 2.
+
+5. **Owner.** Create the passkey:
+
+   ```bash
+   wallet approve credential enroll --open-by-operator
+   ```
+
+   It prints an address that starts with `http://localhost:` and a port. On a server, the
+   browser is on another computer. There, the owner opens a tunnel with this port and then
+   the address, within five minutes:
+
+   ```bash
+   ssh -L PORT:localhost:PORT YOUR_USER@SERVER
+   ```
+
+6. **Owner.** Copy the rules out. They are those of `api-day`, without a budget for
+   addresses that are not listed. On Linux:
+
+   ```bash
+   sudo cat /var/lib/stellar-agent/.local/share/stellar-agent/policies/mainnet.toml > rules.toml
+   ```
+
+   On a Mac:
+
+   ```bash
+   sudo cat "/Users/stellar-agent/Library/Application Support/Soneso.stellar-agent/policies/mainnet.toml" > rules.toml
+   ```
+
+   In `rules.toml`, write the recipients into every `allowlist`, as `["G..."]`, and add the
+   table `[protections]` from
+   [mainnet.md](mainnet.md#6-create-the-passkey-owner-then-add-the-protections-agent) at the
+   end.
+7. **Owner.** Install and sign:
+
+   ```bash
+   provision policy-install < rules.toml
+   provision profile sign-policy
+   provision profile enable-mainnet
+   provision profile sign-policy
+   wallet profile enable-mainnet --check
+   ```
+
+   The last command shows the limits and recipients that are signed, and what is missing.
+8. **Agent.** Use this command for the MCP server in place of the usual one. It has no
+   `--profile`:
+
+   ```bash
+   sudo -n -u stellar-agent /usr/local/libexec/stellar-agent/mcp-launch
+   ```
+
+9. **Agent.** For USDC, open the trustline with `stellar_trustline`, once the owner agrees.
+   Then the owner sends a small amount of USDC to the account. Make a small test payment.
+
+## What differs every day
+
+- After a restart of the computer, the owner runs `wallet keychain-unlock` first.
+- The list of waiting payments does not start while the agent is connected. For each
+  approval, give the owner the id:
+
+  ```bash
+  wallet approve --id ID --open-by-operator
+  ```
+
+  They open the printed address, on a server through the tunnel from step 5, with the new
+  port.
+- There is no emergency stop. The owner closes the agent program and runs
+  `wallet keychain-lock`.
+- To change the rules, the owner closes the agent program and copies the current file out
+  with the `sudo cat` command of step 6, because the file has changed since. They change
+  only the limit or the recipient. Then they run `provision policy-install < rules.toml`
+  and `provision profile sign-policy`.
+- For an update, they run step 3 again with the new program.

@@ -48,8 +48,8 @@ CLIENT_SECONDS=5
 MCP_RELEASE_SECONDS=60
 SIGNER_SERVICE=stellar-agent-signer-mainnet
 SERVICE_PREFIX=stellar-agent-
-# The dialog texts that keychain-measurement.md classes as an application
-# request for an item and as a keychain password request.
+# The dialog texts of an application request for an item and of a keychain
+# password request.
 ITEM_PROMPT='wants to use your confidential information stored in|wants to access key|wants to sign using key|wants to export key'
 PASSWORD_PROMPT='wants to use the .*keychain|wants to make changes to the .*keychain'
 # An event record of log show --style compact: date, time, type, and the

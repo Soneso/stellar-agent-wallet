@@ -197,11 +197,6 @@ def scanned_markdown(root: pathlib.Path) -> list[str]:
     return sorted(path for path in paths if is_scanned(path))
 
 
-def scanned_files(root: pathlib.Path) -> list[str]:
-    """Return every path the check reads: the Markdown set and the three manifests."""
-    return scanned_markdown(root) + ["Cargo.toml", *WALLET_MANIFESTS]
-
-
 def find_spans(text: str, line_starts: list[int], first_line: int) -> list[Span]:
     """Parse CommonMark inline code spans in one paragraph's text."""
     spans = []

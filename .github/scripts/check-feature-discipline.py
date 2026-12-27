@@ -15,11 +15,11 @@ Rules:
   D6  Cross.toml holds only a digest-pinned image and two pre-build commands
   D7  no workflow, action or named script sets a variable that injects
       compiler flags, compiler wrappers or features
-  D8  no workflow, named script or building.md enables every feature
+  D8  no workflow and no named script enables every feature
   D9  only the feature-on CI and coverage jobs and the testnet build and
       acceptance jobs name mainnet-write in a feature list
-  D10 the CI and documented feature lists equal the declared features
-      except default and mainnet-write
+  D10 the CI feature list equals the declared features except default and
+      mainnet-write
   D11 the release, publish and rehearsal workflows expect the marker on
   D12 the marker literal appears in crates/ only in core's two cfg arms
   D13 every feature is classified as product or test, and no product feature
@@ -1641,7 +1641,7 @@ class Checker:
                     self.fail('D7', f'{path}:{node.lineno}: refused Python environment {key.value}')
 
     def D8(self):
-        """No workflow, named script or building.md enables every feature."""
+        """No workflow or named script enables every feature."""
         for name, text in self.texts():
             if ALL_FEATURES in text:
                 self.fail('D8', f'{name}: forbidden feature umbrella')
@@ -1652,7 +1652,6 @@ class Checker:
         for path, text in self.scripts.items():
             if path not in EXEMPT:
                 yield path, text
-        yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text(encoding='utf-8')
 
     def D9(self):
         """Only the feature-on jobs and the testnet jobs name mainnet-write."""
@@ -1716,15 +1715,11 @@ class Checker:
                     self.fail('D9', f'{path}: feature activation: {command}')
 
     def D10(self):
-        """CI and documented feature lists equal the declared features."""
+        """The CI feature list equals the declared features."""
         expected = set().union(*(p['features'] for p in self.packages.values())) - {'default', FEATURE}
         actual = self.workflows['ci.yml'].get('env', {}).get('FEATURES_EXCEPT_MAINNET_WRITE', '')
         if set(actual.split(',')) != expected:
             self.fail('D10', 'CI feature set differs from metadata')
-        docs = (self.root / 'docs/maintainers/building.md').read_text(encoding='utf-8')
-        match = re.search(r'^FEATURES_EXCEPT_MAINNET_WRITE=["\']?([\w,-]+)', docs, re.M)
-        if not match or set(match[1].split(',')) != expected:
-            self.fail('D10', 'documented feature set differs from metadata')
 
     def D11(self):
         """Release, publish and rehearsal expect the marker on."""

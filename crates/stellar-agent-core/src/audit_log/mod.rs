@@ -48,6 +48,11 @@
 //! The handoff names the archive its own file was renamed to, so a file put in
 //! the place of another fails verification.
 
+/// Where the refusals of the audit log send the operator: the page of the
+/// repository and its section, from which every repair of the log starts.
+pub const AUDIT_RECOVERY_GUIDE: &str =
+    "docs/when-something-goes-wrong.md, section \"The log does not verify\"";
+
 pub mod binding;
 mod carriers;
 pub mod chain;

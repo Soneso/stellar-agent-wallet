@@ -5,7 +5,7 @@
 # the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, seven crate
 # sources, and the cap85-beacon record of the smart-account crate. It also
 # holds .github, scripts/deploy, changelog.d, CHANGELOG.md, CONTRIBUTING.md,
-# the building guide, and the skill.
+# a page, and the skill.
 # Each case copies that repository onto a branch. Scoped cases use main;
 # base cases use the default base, and quick cases resolve no base.
 #
@@ -270,10 +270,12 @@ build_fixture() {
     crates/stellar-agent-windows-identity/src/lib.rs crates/stellar-agent-test-support/src/lib.rs \
     crates/stellar-agent-mpp/src/lib.rs crates/stellar-agent-x402/src/lib.rs \
     crates/stellar-agent-network/src/clock.rs \
-    CHANGELOG.md CONTRIBUTING.md docs/maintainers/building.md skills/stellar-agent-wallet/SKILL.md; do
+    CHANGELOG.md CONTRIBUTING.md skills/stellar-agent-wallet/SKILL.md; do
     mkdir -p "$dir/$(dirname "$file")"
     cp "$ROOT/$file" "$dir/$file"
   done
+  mkdir -p "$dir/docs"
+  printf '# Guide\n' >"$dir/docs/guide.md"
   cp -R "$ROOT/.github" "$dir/.github"
   cp -R "$ROOT/changelog.d" "$dir/changelog.d"
   mkdir -p "$dir/scripts"
@@ -396,7 +398,7 @@ expect_list() {
     ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py self-test:test-check-test-results.py-mutations) ;;
   esac
   case "$CASE_NAME" in
-    deleted-install-surface-doc | build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | unowned-rust-path | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | no-suites-libraries | no-suites-features | no-suites-featureless | no-suites-no-library)
+    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | unowned-rust-path | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | no-suites-libraries | no-suites-features | no-suites-featureless | no-suites-no-library)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation serial-order) ;;
     welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations)
@@ -1225,21 +1227,19 @@ case_local_next_base() {
   expect_list --default-base next "${ALWAYS[@]}"
 }
 
-# The install-surface check reads CONTRIBUTING.md, and its self-test injects
-# into copies of the files that check reads.
+# The install-surface check reads CONTRIBUTING.md, which selects its self-test.
 case_install_surface_doc() {
   start_case
   edit CONTRIBUTING.md
   expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py
 }
 
-# A deleted path of the surface scope selects the self-test too: a case that
-# injects into the deleted file fails.
+# A deleted path of the surface scope selects the self-test too.
 case_deleted_install_surface_doc() {
   start_case
-  git rm -q docs/maintainers/building.md
-  git commit -q -m "remove the building guide"
-  assert_changed docs/maintainers/building.md
+  git rm -q docs/guide.md
+  git commit -q -m "remove the guide"
+  assert_changed docs/guide.md
   expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py
 }
 
@@ -1548,7 +1548,11 @@ with tempfile.TemporaryDirectory() as temporary:
     source.mkdir(parents=True)
     document = source / 'SKILL.md'
     document.write_text('# Skill\n')
+    setup = root / 'skills/stellar-agent-wallet-setup'
+    setup.mkdir()
+    (setup / 'SKILL.md').write_text('# Setup skill\n')
     archive = root / 'skills/stellar-agent-wallet.zip'
+    setup_archive = setup.with_suffix('.zip')
     stale = b'stale archive\n'
     archive.write_bytes(stale)
     tools = root / 'bin'
@@ -1612,7 +1616,7 @@ with tempfile.TemporaryDirectory() as temporary:
         zipinfo.chmod(0o755)
         result = run([], {**env, 'PATH': str(tools) + os.pathsep + os.environ['PATH']})
         assert result.returncode != 0, 'failed archive listing accepted'
-        assert 'matches source' not in result.stdout and 'built skills/' not in result.stdout, result
+        assert 'match source' not in result.stdout and 'built skills/' not in result.stdout, result
         assert archive.read_bytes() == stale, 'failed listing changed archive'
     elif case == 'archive-junk':
         zipinfo = tools / 'zipinfo'
@@ -1668,7 +1672,13 @@ with tempfile.TemporaryDirectory() as temporary:
         assert archive.read_bytes() == stale, 'archive comparison changed the archive'
         built = run([], os.environ)
         assert built.returncode == 0, built
-        assert run(['--check'], os.environ).returncode == 0, 'fresh archive rejected'
+        assert archive.is_file() and setup_archive.is_file(), 'the build left out an archive'
+        assert run(['--check'], os.environ).returncode == 0, 'fresh archives rejected'
+        setup_archive.write_bytes(stale)
+        checked = run(['--check'], os.environ)
+        assert checked.returncode == 1, checked
+        stale_path = setup_archive.relative_to(root).as_posix()
+        assert f'skill archive is stale: {stale_path};' in checked.stderr, checked
         archive.write_bytes(stale)
     assert archive.read_bytes() == stale, 'source validation changed the archive'
 PY
@@ -3248,8 +3258,8 @@ apply_mutation() {
       replace_line "$file" $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov,cargo-nextest\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' \
         $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' ;;
     archive-list-status)
-      replace_line "${file%preflight.sh}package-skill.sh" 'archive_entries=$(zipinfo -1 "$TMP/first.zip")' \
-        'archive_entries=$(zipinfo -1 "$TMP/first.zip") || true' ;;
+      replace_line "${file%preflight.sh}package-skill.sh" '  archive_entries=$(zipinfo -1 "$WORK/first.zip")' \
+        '  archive_entries=$(zipinfo -1 "$WORK/first.zip") || true' ;;
     serial-source-selection)
       replace_line "$file" '      select_gate serial-order' '      :' ;;
     serial-normal-selection)

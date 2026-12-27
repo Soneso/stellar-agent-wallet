@@ -1,19 +1,8 @@
 # stellar-agent-sep5
 
-SEP-5 / BIP-44 HD-path ed25519 key derivation for Stellar.
+Derives Stellar key pairs from a 64-byte BIP-39 seed (SEP-5). It works locally, without network or file access.
 
-This crate performs deterministic derivation of ed25519 Stellar keypairs along the BIP-44 path `m/44'/148'/index'` using SLIP-0010 hardened child-key derivation. Input is a pre-computed 64-byte BIP-39 seed in a `Zeroizing<[u8; 64]>` buffer. The output is a `DerivedAccount` that exposes the `G...` public key freely and wraps the 32-byte secret seed in a `secrecy::SecretBox`.
+You can use this crate on its own; it is also a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet). It does not read mnemonics: you turn the words into the seed first. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-It does not generate or parse mnemonics. It does not expose non-hardened derivation (ed25519 SLIP-0010 is hardened-only), and performs no network I/O, file I/O, or random number generation. It is a pure local-derivation substrate with no MCP tools or CLI commands.
-
-It is part of the stellar-agent-wallet workspace and is used by the wallet's key-management paths rather than directly by most users.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-sep5)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

@@ -1,26 +1,8 @@
 # stellar-agent-network
 
-Stellar RPC access, account queries, transaction assembly, memo checks, Friendbot funding, and transaction submission for embedded wallets. Software, Ledger, and keyring signers implement `Signer`; see the [API catalog](https://docs.rs/stellar-agent-network). External embedders pair this crate with `stellar-agent-core` to sign and submit transactions without spawning the CLI. See [Mainnet configurations and scope](../../docs/getting-started.md#mainnet-configurations-and-scope) for build configuration, admitted operations, and exclusions.
+Connects a wallet to Stellar through RPC: it reads accounts, builds transactions, signs them with a software, keyring, or Ledger key, and submits them.
 
-Policy evaluation lives in `stellar-agent-core`. This crate resolves sealed
-authorization and independently checks it at signing and submission. All account
-and submission traffic goes through Stellar RPC.
+You can use this crate outside the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet), together with `stellar-agent-core`, which holds the policy and the shared types. It belongs to the stable core: breaking changes are avoided where possible and come with migration notes. It is an alpha release, so its API can still change. Mainnet writes need the feature `mainnet-write`, which is off by default, and an authorization by the owner's policy.
 
-For mainnet signing restrictions, see [Authorized signing and submission](../../docs/maintainers/security-internals.md#authorized-signing-and-submission).
-See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
-and checked-chain authorization interfaces.
-
-Checked protected-Testnet message mint, consume, and receipt
-validation are available at the shared library boundary in both builds.
-
-It is part of the stellar-agent-wallet workspace and backs the `stellar-agent` executable, which holds the CLI and the MCP server.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-network)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

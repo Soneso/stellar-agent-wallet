@@ -1,6 +1,6 @@
 name: Install surface
 
-# Checks the install documentation, the gate tool versions, the writing style
+# Checks the documented install commands, the gate tool versions, the writing style
 # of the Markdown files, the contributor preflight, and the syntax of
 # every workflow (actionlint). On next, runs self-tests when their inputs
 # change; an uncertain diff and every other event run them all.

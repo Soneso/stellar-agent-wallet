@@ -1,0 +1,47 @@
+version = 2
+scope = "profile:practice"
+
+[[rules]]
+match = { tool = "stellar_pay", chain = "stellar:testnet" }
+criteria = [
+    { kind = "asset_allowlist", assets = ["native"] },
+    { kind = "approval_above", asset = "native", max_stroops = 100000000 },
+    { kind = "per_tx_cap", asset = "native", max_stroops = 1000000000 },
+    { kind = "per_period_cap", asset = "native", window = "1d", max_stroops = 2000000000 },
+]
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_pay_commit", chain = "stellar:testnet" }
+criteria = [
+    { kind = "asset_allowlist", assets = ["native"] },
+    { kind = "approval_above", asset = "native", max_stroops = 100000000 },
+    { kind = "per_tx_cap", asset = "native", max_stroops = 1000000000 },
+    { kind = "per_period_cap", asset = "native", window = "1d", max_stroops = 2000000000 },
+]
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_balances", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_sep43_get_address", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_sep43_get_network", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_transaction_status", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"
+
+[[rules]]
+match = { tool = "stellar_approval_status", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"

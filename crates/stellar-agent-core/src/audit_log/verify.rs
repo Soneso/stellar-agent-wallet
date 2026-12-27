@@ -37,6 +37,7 @@ use crate::regular_file::{self, FileAccess, FinalLink, RegularFileError};
 
 use super::outbox::effective_parent;
 use super::{
+    AUDIT_RECOVERY_GUIDE,
     binding::BindingHistory,
     carriers::entry_exists,
     chain::{
@@ -178,8 +179,7 @@ pub enum VerifyWarning {
         torn_bytes: usize,
     },
     /// Complete lines of the outbox do not parse as audit entries. Drains refuse
-    /// until an operator resolves it; see
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// until an operator acknowledges the loss.
     OutboxUnparseable {
         /// One-based numbers of the lines that do not parse.
         lines: Vec<usize>,
@@ -1607,8 +1607,7 @@ fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> S
 /// What an interrupted write or rotation left in the audit directory.
 ///
 /// A writer open that finds one refuses with
-/// [`VerifyError::PartialRotation`]. The recovery runbook has a section for each
-/// variant.
+/// [`VerifyError::PartialRotation`], whose hint names the remedy of the variant.
 ///
 /// The messages name files without their directory, so that no full path reaches
 /// an operator-visible message. The fields hold full paths.
@@ -1754,17 +1753,8 @@ pub enum VerifyError {
     #[error("audit.io_error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Malformed canonical-body computation on signer-set state.
-    ///
-    /// Wraps a [`super::signer_set::SignerSetCanonicalBodyError`] from the
-    /// signer-set primitive (`compute_signer_set_digest` / `canonical_scaddress`).
-    ///
-    /// Distinct from [`VerifyError::ParseError`], which reports a line whose
-    /// entry cannot be decoded, validated, or hashed. This variant signals
-    /// malformed canonical-body computation on signer-set state that can fire
-    /// path with no associated audit-log line number.  Using a dedicated variant
-    /// rather than routing through `ParseError { line: 0, ... }` prevents the
-    /// two integrity classes from being indistinguishable in wire logs.
+    /// The canonical form of a signer set cannot be computed. Unlike
+    /// [`VerifyError::ParseError`], this error belongs to no line of the log.
     ///
     /// Wire code: `audit.signer_set_canonical_body`.
     #[error("audit.signer_set_canonical_body: {0}")]
@@ -1778,15 +1768,14 @@ pub enum VerifyError {
     /// [`WriterError::IntegrityViolation`](crate::audit_log::writer::WriterError::IntegrityViolation).
     /// The writer repairs nothing, because a silent repair could hide tampering
     /// that produced the same state. The operator must inspect the directory and
-    /// follow the recovery runbook before the log is opened again.
-    #[error(
-        "audit.partial_rotation: {state}; \
-         recovery runbook: docs/maintainers/audit-log-recovery.md"
-    )]
+    /// follow the hint before the log is opened again.
+    #[error("{}; see {AUDIT_RECOVERY_GUIDE}", partial_rotation_condition(.state, .recovery_hint))]
     PartialRotation {
         /// Detected partial-rotation state with associated file metadata.
         state: PartialRotationState,
-        /// Human-readable hint pointing to the recovery runbook.
+        /// What the operator does about `state`. The message shows it after the
+        /// state, so it repeats no file name or size. The message adds the link
+        /// to the recovery page.
         recovery_hint: String,
     },
 
@@ -1853,6 +1842,15 @@ pub enum VerifyError {
         /// `missing` or `mismatch`.
         reason: &'static str,
     },
+}
+
+/// The message of [`VerifyError::PartialRotation`] without its link to the
+/// recovery page, for a refusal that prints the link itself.
+pub(super) fn partial_rotation_condition(
+    state: &PartialRotationState,
+    recovery_hint: &str,
+) -> String {
+    format!("audit.partial_rotation: {state}; {recovery_hint}")
 }
 
 impl From<RegularFileError> for VerifyError {
@@ -5079,7 +5077,7 @@ mod tests {
                 tmp_path: PathBuf::from("/tmp/audit.jsonl.tmp"),
                 size_bytes: 0,
             },
-            recovery_hint: "see runbook".to_owned(),
+            recovery_hint: "test hint".to_owned(),
         };
         assert_eq!(err.wire_code(), "audit.partial_rotation");
     }
@@ -5091,16 +5089,13 @@ mod tests {
                 sidecar_path: PathBuf::from("/tmp/audit.jsonl.root_hmac"),
                 expected_log_path: PathBuf::from("/tmp/audit.jsonl"),
             },
-            recovery_hint: "docs/maintainers/audit-log-recovery.md".to_owned(),
+            recovery_hint: "ask the owner of this test".to_owned(),
         };
-        let display = err.to_string();
-        assert!(
-            display.contains("audit.partial_rotation"),
-            "display must include wire code prefix: {display}"
-        );
-        assert!(
-            display.contains("docs/maintainers/audit-log-recovery.md"),
-            "display must include recovery hint: {display}"
+        assert_eq!(
+            err.to_string(),
+            "audit.partial_rotation: orphan sidecar: audit.jsonl.root_hmac exists without \
+             matching log file audit.jsonl; ask the owner of this test; see \
+             docs/when-something-goes-wrong.md, section \"The log does not verify\""
         );
     }
 

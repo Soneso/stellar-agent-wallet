@@ -1,17 +1,8 @@
 # stellar-agent-stablecoin
 
-Stablecoin substrate for the stellar-agent-wallet.
+Finds out which stablecoin a user means before a Stellar account opens a trustline. It knows the issuers of USDC and EURC, refuses USDT, and refuses an issuer that can claw tokens back unless the operator accepts that.
 
-This crate provides issuer-account pins (USDC and EURC per network) and a denomination-explicit resolver. The resolver maps a code plus issuer or a bare code through the pin table. It refuses a validated SEP-41 C-address with `UnresolvableSacAddress`. The crate also provides a hard-refusal rule for USDT, which lets only the removal of a held line pass, clawback-flag disclosure types, and a typed trustline preview surface. It registers no MCP tool and no CLI subcommand, performs no on-chain submission, and covers classic G-account trustlines only, with no Soroban or smart-account paths.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. The `trustline` command and the MCP server use it. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-It is part of the stellar-agent-wallet workspace. Most users reach this logic through the CLI `trustline` command and the MCP tools `stellar_trustline` and `stellar_trustline_commit` rather than directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-stablecoin)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

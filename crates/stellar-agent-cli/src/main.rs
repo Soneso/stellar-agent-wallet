@@ -151,6 +151,7 @@ enum Commands {
     /// - `credentials delete <name> [--yes]` — delete a named passkey.
     /// - `credentials show <name>` — show credential metadata (no secret
     ///   material).
+    #[command(after_help = commands::smart_account::SMART_ACCOUNT_STATUS)]
     Credentials(commands::credentials::CredentialsArgs),
 
     /// Deposit into a DeFindex vault or withdraw from it.
@@ -224,7 +225,10 @@ enum Commands {
     /// Every subcommand that signs refuses mainnet. `signers list`,
     /// `signers refresh`, the read verbs, and the multicall registry verbs
     /// accept a mainnet profile.
-    #[command(visible_alias = "sa")]
+    #[command(
+        visible_alias = "sa",
+        after_help = commands::smart_account::SMART_ACCOUNT_STATUS
+    )]
     SmartAccount(commands::smart_account::SmartAccountArgs),
 }
 

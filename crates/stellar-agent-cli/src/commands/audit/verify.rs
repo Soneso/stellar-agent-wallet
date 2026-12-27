@@ -843,7 +843,7 @@ mod tests {
                         tmp_path: "audit.tmp".into(),
                         size_bytes: 1,
                     },
-                    recovery_hint: "recovery runbook".to_owned(),
+                    recovery_hint: "test hint".to_owned(),
                 },
                 "audit.partial_rotation",
             ),

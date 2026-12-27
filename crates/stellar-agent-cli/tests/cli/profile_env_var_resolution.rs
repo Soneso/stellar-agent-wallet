@@ -1,13 +1,14 @@
 //! `--profile` beats `STELLAR_AGENT_PROFILE`, which beats `"default"` — pinned
 //! per verb family through the release BINARY.
 //!
-//! `docs/cli-reference/index.md` documents that order for every command. A
-//! subcommand whose `--profile` carries a clap `default_value` can never
-//! observe the environment variable, because clap has already substituted the
-//! literal, so this order is only real if each verb takes an `Option<String>`
-//! and resolves it. Driving `env!("CARGO_BIN_EXE_stellar-agent")` as a
-//! subprocess is what makes the assertion cover real clap dispatch rather than
-//! a re-implementation of it.
+//! That order holds for every command whose `--profile` may be left out for a
+//! default. Commands that require the flag never read the variable, and
+//! `audit verify` without `--profile` checks no signatures. A subcommand whose
+//! `--profile` carries a clap `default_value` can never observe the environment
+//! variable, because clap has already substituted the literal, so this order is
+//! only real if each verb takes an `Option<String>` and resolves it. Driving
+//! `env!("CARGO_BIN_EXE_stellar-agent")` as a subprocess is what makes the
+//! assertion cover real clap dispatch rather than a re-implementation of it.
 //!
 //! `balances` and `fees stats` do not fall back to `"default"` for their
 //! endpoint. The startup advisory of the same run still does.

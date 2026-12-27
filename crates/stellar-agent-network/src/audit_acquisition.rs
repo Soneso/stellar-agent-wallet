@@ -737,7 +737,7 @@ mod tests {
             mapped.message(),
             format!(
                 "profile 'default' cannot be audited: {detail}; the command refuses to proceed \
-             unaudited. See docs/maintainers/audit-log-recovery.md"
+             unaudited. See docs/when-something-goes-wrong.md, section \"The log does not verify\""
             )
         );
     }
@@ -1226,8 +1226,8 @@ mod tests {
                  proceed unaudited. A profile whose audit log carries no entry tags mints one \
                  with `stellar-agent profile rotate-audit-key {name}`. A log under entry tags \
                  takes rows only under its own key: restore that key to its keyring \
-                 entry, or see docs/maintainers/audit-log-recovery.md section 10. A stored key \
-                 that cannot be read or decoded is refused by the rotation too"
+                 entry, or see docs/when-something-goes-wrong.md, section \"The log does not \
+                 verify\". A stored key that cannot be read or decoded is refused by the rotation too"
             )
         );
     }

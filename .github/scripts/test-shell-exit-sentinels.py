@@ -35,6 +35,7 @@ def probe(bash, name, args, source, mode):
         assert count == 1, (name, 'one EXIT trap required')
         script.write_text(text, encoding='utf-8', newline='\n')
         for directory in ('scratch', 'bin', 'target/tmp', 'skills/stellar-agent-wallet',
+                          'skills/stellar-agent-wallet-setup',
                           'crates/stellar-agent-smart-account/src/managers', 'target/fixture/debug'):
             (root / directory).mkdir(parents=True, exist_ok=True)
         (root / 'crates/stellar-agent-smart-account/src/managers/signers.rs').touch()

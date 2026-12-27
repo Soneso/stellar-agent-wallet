@@ -15,7 +15,7 @@ name: Release
 # changelog.yml; a dispatched ci.yml run can stand in for the ci.yml one.
 # A tag push runs the workflow file of the tagged commit, so these checks
 # bind only tags whose commit carries them. The tag ruleset and environment
-# rules in docs/maintainers/releasing.md bind the rest.
+# rules in .agents/skills/maintaining/references/release.md bind the rest.
 #
 # No job that holds a signing credential, a write-scoped token, or an OIDC
 # token compiles code or runs dependency code. Such a job keeps artifacts of

@@ -20,8 +20,7 @@
 //!
 //! `add-passkey` warns before the first registration ceremony that the
 //! passkey will be bound to the RP-ID and is unrecoverable if the RP-ID is
-//! lost. Prompts `[y/N]` before proceeding. If the user declines, directs
-//! them to `docs/remote-approval.md#making-rp_id-resolve`.
+//! lost. Prompts `[y/N]` before proceeding.
 
 mod add_passkey;
 mod delete;

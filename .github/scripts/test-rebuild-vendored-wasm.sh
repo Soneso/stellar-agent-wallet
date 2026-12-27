@@ -1261,7 +1261,7 @@ setup_rn_control() {
   printf 'v0\n' >"$RN/$CRATE/vendor/x/f"
   printf 'v0\n' >"$RN/contracts/c/f"
   printf 'v0\n' >"$RN/$CRATE/src.txt"
-  printf 'v0\n' >"$RN/docs/README.md"
+  printf 'v0\n' >"$RN/docs/rules.md"
   printf 'v0\n' >"$RN/.github/scripts/rebuild-vendored-wasm.sh"
   printf 'v0\n' >"$RN/.github/workflows/vendored-wasm.yml"
   "$REAL_GIT" -C "$RN" add -A
@@ -1478,7 +1478,7 @@ control_gate_tag_rebuild() {
 
 control_rebuild_needed_event() {
   setup_rn_control
-  printf 'v1\n' >>"$RN/docs/README.md"
+  printf 'v1\n' >>"$RN/docs/rules.md"
   "$REAL_GIT" -C "$RN" add -A
   "$REAL_GIT" -C "$RN" commit -q -m docs
   RN_HEAD=$("$REAL_GIT" -C "$RN" rev-parse HEAD)
@@ -2082,7 +2082,7 @@ RN="$TMP/rebuild-needed"
 mkdir -p "$RN/$CRATE/vendor/x" "$RN/$CRATE/src" "$RN/contracts/c" "$RN/.github/scripts" "$RN/.github/workflows" "$RN/docs"
 for f in "$CRATE/vendor/x/f" "$CRATE/build.rs" "$CRATE/src/lib.rs" contracts/c/f \
   .github/scripts/rebuild-vendored-wasm.sh .github/scripts/test-rebuild-vendored-wasm.sh \
-  .github/workflows/vendored-wasm.yml docs/README.md; do
+  .github/workflows/vendored-wasm.yml docs/rules.md; do
   printf 'v0\n' >"$RN/$f"
 done
 "$REAL_GIT" -C "$RN" add -A
@@ -2113,7 +2113,7 @@ mkdir -p "$RN/moved"
 "$REAL_GIT" -C "$RN" commit -q -m "move out of contracts"
 [ "$(rn --event push --base "$before" --head "$("$REAL_GIT" -C "$RN" rev-parse HEAD)")" = true ] ||
   fail "rebuild-needed: a file moved out of contracts/ did not print true"
-for f in docs/README.md "$CRATE/src/lib.rs"; do
+for f in docs/rules.md "$CRATE/src/lib.rs"; do
   change "$f"
   [ "$(rn --event pull_request --base "$CHANGE_BASE" --head "$CHANGE_HEAD")" = false ] ||
     fail "rebuild-needed: a change to $f did not print false"
@@ -2128,7 +2128,7 @@ for event in tag schedule workflow_dispatch unknown_event; do
     fail "rebuild-needed: the event $event did not print true"
 done
 # A diff that fails after both revisions resolve prints true.
-change docs/README.md
+change docs/rules.md
 RN_STUBS=$DIFF_FAILS
 [ "$(rn --event pull_request --base "$CHANGE_BASE" --head "$CHANGE_HEAD")" = true ] ||
   fail "rebuild-needed: a failing git diff did not print true"
@@ -2136,10 +2136,10 @@ RN_STUBS=$NO_STUBS
 # The workflow's pull_request form: base HEAD^1 and head HEAD on a merge commit,
 # whose first parent is the base branch tip.
 main_branch=$("$REAL_GIT" -C "$RN" symbolic-ref --short HEAD)
-merge_change pr-vendor "$CRATE/vendor/x/f" docs/README.md
+merge_change pr-vendor "$CRATE/vendor/x/f" docs/rules.md
 [ "$(rn --event pull_request --base 'HEAD^1' --head HEAD)" = true ] ||
   fail "rebuild-needed: a merge commit that brings a vendor/ change did not print true"
-merge_change pr-docs docs/README.md "$CRATE/vendor/x/f"
+merge_change pr-docs docs/rules.md "$CRATE/vendor/x/f"
 [ "$(rn --event pull_request --base 'HEAD^1' --head HEAD)" = false ] ||
   fail "rebuild-needed: a merge commit that brings only a docs/ change did not print false"
 pass "18 --rebuild-needed prints true for each rebuild prefix, a move out of contracts/, bad bases, a failing diff, and other events, and false otherwise, also on a merge commit against HEAD^1"

@@ -43,7 +43,7 @@ Three things that save a review round:
 - Keep one pull request per issue.
 - Keep editor and tool directories out of the branch.
 
-The checks CI runs are listed in CONTRIBUTING.md under "Gate suite". Nothing else is needed from you until the review."""
+The checks to run are in AGENTS.md under "Verify". Nothing else is needed from you until the review."""
 ISSUE_BODY = "Thanks for the report, @<login>, and welcome. A maintainer replies within one working day. A security vulnerability goes through SECURITY.md, never a public issue."
 
 # Exact blocks pin the job, step, environment, and permission boundaries.

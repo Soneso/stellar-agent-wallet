@@ -3637,7 +3637,7 @@ mod tests {
                     tmp_path: PathBuf::from("/tmp/audit.tmp"),
                     size_bytes: 42,
                 },
-                recovery_hint: "see runbook".to_owned(),
+                recovery_hint: "test hint".to_owned(),
             },
             AuditLogIntegrityError::TipAnchorMismatch {
                 expected_count: 12,
