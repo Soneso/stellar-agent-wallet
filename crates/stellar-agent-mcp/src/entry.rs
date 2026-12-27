@@ -772,13 +772,11 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
 fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, profile_name: &str) {
     match build_failure_next_step(err, profile_name) {
         Some(next_step) => tracing::error!(
-            error = %err,
             profile = %profile_name,
             "stellar-agent-mcp: cannot start the server for profile '{profile_name}': {err}; \
              {next_step}"
         ),
         None => tracing::error!(
-            error = %err,
             profile = %profile_name,
             "stellar-agent-mcp: cannot start the server for profile '{profile_name}': {err}"
         ),
@@ -789,7 +787,8 @@ fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, pr
 /// the error text is the guidance.
 ///
 /// A policy file with a wrong body gets no hint, because signing it again does
-/// not clear the error.
+/// not clear the error. A file that does not match its owner signature gets
+/// none, because the error names the step itself.
 fn build_failure_next_step(
     err: &stellar_agent_core::policy::BuildRegistryError,
     profile_name: &str,
@@ -830,13 +829,6 @@ fn build_failure_next_step(
              `{}`",
             sign_policy_command(profile_name)
         )),
-        E::PolicyFileLoadFailed {
-            source: PolicyError::OwnerSignatureInvalid { .. },
-            ..
-        } => Some(format!(
-            "review the V1 policy file and re-sign it with `{}`",
-            sign_policy_command(profile_name)
-        )),
         _ => None,
     }
 }
@@ -851,6 +843,13 @@ mod tests {
         BuildRegistryError::PolicyFileLoadFailed {
             profile: "alice".to_owned(),
             source,
+        }
+    }
+
+    /// The refusal of a policy file that does not exist.
+    fn unreadable_policy_file() -> PolicyError {
+        PolicyError::PolicyFileLoadFailed {
+            detail: "alice.toml: No such file or directory".to_owned(),
         }
     }
 
@@ -899,44 +898,31 @@ mod tests {
         );
     }
 
-    /// An owner-signature failure, with or without rule indexes, points at
-    /// review and re-signing.
-    #[test]
-    fn owner_signature_failure_hint_asks_to_review_and_re_sign() {
-        for rules_with_signed_optional_keys in [vec![], vec![0, 2]] {
-            let err = policy_load_failure(PolicyError::OwnerSignatureInvalid {
-                profile: "alice".to_owned(),
-                rules_with_signed_optional_keys,
-            });
-            assert_eq!(
-                build_failure_next_step(&err, "alice").as_deref(),
-                Some(
-                    "review the V1 policy file and re-sign it with `stellar-agent profile \
-                     sign-policy --profile alice --secret-env OWNER_SEED`"
-                )
-            );
-        }
-    }
-
     /// A policy file that fails a body check, such as an unknown key, gets no
-    /// signing hint: re-signing does not clear it.
+    /// hint, because re-signing does not clear it. One that does not match its
+    /// owner signature gets none, because its error names the step.
     #[test]
-    fn policy_parse_failure_gets_no_signing_hint() {
-        let err = policy_load_failure(PolicyError::PolicyFileParseFailed {
-            detail: "rule[0]: unknown key; a rule accepts match, criteria, decision, reason, \
-                     ttl_secs, allow_opaque_signing"
-                .to_owned(),
-        });
-        assert_eq!(build_failure_next_step(&err, "alice"), None);
+    fn policy_parse_and_signature_failures_get_no_hint() {
+        for source in [
+            PolicyError::PolicyFileParseFailed {
+                detail: "rule[0]: unknown key; a rule accepts match, criteria, decision, reason, \
+                         ttl_secs, allow_opaque_signing"
+                    .to_owned(),
+            },
+            PolicyError::OwnerSignatureInvalid {
+                profile: "alice".to_owned(),
+            },
+        ] {
+            let err = policy_load_failure(source);
+            assert_eq!(build_failure_next_step(&err, "alice"), None, "{err}");
+        }
     }
 
     /// A policy file that cannot be read points at creating it if missing,
     /// then signing it.
     #[test]
     fn unreadable_policy_file_hint_asks_to_create_and_sign_it() {
-        let err = policy_load_failure(PolicyError::PolicyFileLoadFailed {
-            detail: "alice.toml: No such file or directory".to_owned(),
-        });
+        let err = policy_load_failure(unreadable_policy_file());
         assert_eq!(
             build_failure_next_step(&err, "alice").as_deref(),
             Some(
@@ -962,10 +948,6 @@ mod tests {
                 detail: detail(),
             },
             policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
-            policy_load_failure(PolicyError::OwnerSignatureInvalid {
-                profile: profile(),
-                rules_with_signed_optional_keys: Vec::new(),
-            }),
         ] {
             assert_commands_quote_the_name(&build_failure_next_step(&err, NAME_TO_QUOTE).unwrap());
         }
@@ -1097,15 +1079,22 @@ mod tests {
             .is_err()
         );
     }
+
+    /// The startup error holds the message of the policy error once, so a
+    /// command in it is printed once. It also holds the wire code when the
+    /// message starts with it, and the next step when there is one.
     #[test]
-    fn new_policy_codes_are_rendered_from_typed_causes() {
-        let capture = stellar_agent_test_support::CaptureWriter::new();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(capture.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn startup_error_prints_the_policy_error_once() {
+        let startup_output = |error: PolicyError| {
+            let message = error.to_string();
+            let err = policy_load_failure(error);
+            let output = stellar_agent_test_support::with_captured_logs(|| {
+                super::report_build_failure(&err, "alice");
+            });
+            assert_eq!(output.matches(&message).count(), 1, "{message}: {output}");
+            (output, build_failure_next_step(&err, "alice"))
+        };
         for error in [
             PolicyError::SequenceRollback,
             PolicyError::SequenceFork,
@@ -1120,8 +1109,14 @@ mod tests {
             },
         ] {
             let code = error.wire_code();
-            super::report_build_failure(&policy_load_failure(error), "operator");
-            assert!(capture.captured_str().contains(code));
+            let (output, _) = startup_output(error);
+            assert!(output.contains(code), "{code}: {output}");
         }
+        startup_output(PolicyError::OwnerSignatureInvalid {
+            profile: "alice".to_owned(),
+        });
+        let (output, next_step) = startup_output(unreadable_policy_file());
+        let next_step = next_step.unwrap();
+        assert!(output.contains(&next_step), "{next_step}: {output}");
     }
 }

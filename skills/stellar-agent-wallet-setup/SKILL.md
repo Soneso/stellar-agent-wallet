@@ -33,6 +33,17 @@ and what they will see, and wait until they say that it worked:
 - The line that starts with `printf` waits for a key. The owner runs it alone. If they
   paste more lines with it, the next line becomes the key.
 
+**On Windows**, translate the blocks of this skill to PowerShell. Run the same commands in one
+window, and stop at the first that fails:
+
+- `ConvertFrom-Json` reads the fields of an answer, in place of Python.
+- `Get-Content FILE | command` replaces `command < FILE`.
+- The owner types a key into the prompt of this line. `Remove-Item Env:OWNER_KEY` replaces `unset`.
+
+  ```powershell
+  $env:OWNER_KEY = [Net.NetworkCredential]::new('', (Read-Host 'OWNER_KEY' -AsSecureString)).Password
+  ```
+
 Never search the keyring of the system yourself, for example with `secret-tool search`: the
 output can hold the secret keys.
 

@@ -220,13 +220,23 @@ impl RecoverySubjectResult {
     }
 }
 
-/// A refusal without provider text, URLs or credentials.
+/// Why recovery, or the receipt repair after it, did not run or finish.
+///
+/// `code` never holds provider text, a URL, a credential, or a directory of the
+/// host. For `message`, see the field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecoveryRefusal {
     /// The original stable wire code.
     pub code: &'static str,
     /// Whether the authenticated state could not be read after the refusal.
     pub state_unavailable: bool,
+    /// What happened and what to do, when the refusal says more than its code.
+    ///
+    /// It is the text of the error that the caller's audit writer function
+    /// returned. The wallet's own functions that open the writer put none of the
+    /// texts that `code` excludes into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl From<RecoveryStopReason> for RecoveryReason {
@@ -364,6 +374,7 @@ impl RecoveryReport {
                 self.refusal = Some(RecoveryRefusal {
                     code: error.submission_code(),
                     state_unavailable: true,
+                    message: None,
                 })
             }
         }
@@ -414,6 +425,7 @@ impl RecoveryReport {
         status: &OperationStatus<'_>,
         hash: Option<&[u8; 32]>,
         code: &'static str,
+        message: Option<String>,
     ) -> Self {
         let read = super::super::store::now_ms().and_then(|now| Self::read(status, hash, now));
         let unavailable = read.is_err();
@@ -421,6 +433,7 @@ impl RecoveryReport {
         report.refusal = Some(RecoveryRefusal {
             code,
             state_unavailable: unavailable,
+            message,
         });
         report
     }

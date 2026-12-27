@@ -16,8 +16,9 @@
 //! answers with exit code 0. Checked recovery does not run, and an owed audit event stays owed. The
 //! reconciliation needs no writer, so it can still end a hold whose accounting horizon has passed.
 //!
-//! `recovery.refusal.code` names the writer refusal for a mainnet or protected testnet target that
-//! may settle. For every other target only the log does. Stop that process and run the verb again.
+//! For a mainnet or protected testnet target that may settle, `recovery.refusal.code` names the
+//! writer refusal, and `recovery.refusal.message` says why and what to do. For every other target
+//! only the log names it. Stop that process and run the verb again.
 
 use clap::Args;
 use serde::Serialize;
@@ -454,6 +455,7 @@ pub(crate) mod tests {
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
+            message: None,
         });
         let value = serde_json::to_value(super::status_data(HASH, outcome(recovery.clone())))
             .expect("payload");
@@ -2834,9 +2836,10 @@ pub(crate) mod tests {
 
         /// While another writer holds the profile's audit log, `tx status`
         /// at maxTime + 6 s refuses recovery with
-        /// `audit.chain_key_unavailable`, logged with `audit.writer_locked`,
-        /// exits 0 with UNKNOWN and keeps the hold. After the holder
-        /// releases the log, the same command settles it.
+        /// `audit.chain_key_unavailable` and the message of the held lock,
+        /// logs `audit.writer_locked`, exits 0 with UNKNOWN and keeps the
+        /// hold. After the holder releases the log, the same command settles
+        /// it.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
@@ -2860,6 +2863,15 @@ pub(crate) mod tests {
             assert_eq!(cli["ok"], true, "{cli}");
             assert_eq!(
                 cli["data"]["recovery"]["refusal"]["code"], "audit.chain_key_unavailable",
+                "{cli}"
+            );
+            assert_eq!(
+                cli["data"]["recovery"]["refusal"]["message"],
+                stellar_agent_core::audit_log::audit_writer_refusal(
+                    paid.fixture.name,
+                    &stellar_agent_core::audit_log::WriterError::FileLocked,
+                )
+                .message(),
                 "{cli}"
             );
             paid.assert_open(&cli["data"], "locked", "RecoveryRequired");

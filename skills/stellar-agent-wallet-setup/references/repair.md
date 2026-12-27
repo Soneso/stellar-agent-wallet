@@ -34,7 +34,8 @@ name in the MCP settings, and restart the agent program. Any other error names t
   registered yet. See step 4 of [mainnet.md](mainnet.md#4-register-the-owner-owner).
 - **Protections or signature**: rules that were changed count only once the owner has signed
   them again. The owner runs `stellar-agent profile enable-protections --profile main --check`,
-  which lists what is missing.
+  which lists what is missing. If the rules have a total budget, tell them before they sign that
+  every signature starts it at zero again.
 
 ## The keyring is locked or missing
 
@@ -78,6 +79,18 @@ only shows one.
    deletes them.
 6. **Verify again** with the command from step 3. Start the agent program only when it answers
    without an error, and read its `warnings`.
+
+### `audit.log_not_found`
+
+The log is not where the profile expects it. Look for it in the wallet folder, beside it, and in a
+backup. If you find it, put it back with its older files, and verify again. Otherwise start a new log
+as below.
+
+### `audit.writer_locked`
+
+Another program of this wallet is using the log, usually the agent program with its server. This is
+no sign of damage. Close the program and try again. To look up a payment while the server runs, ask
+`stellar_transaction_status`.
 
 ### `audit.tip_anchor_mismatch` or `audit.tip_anchor_missing`
 

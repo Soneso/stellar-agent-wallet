@@ -2822,6 +2822,7 @@ pub(crate) async fn recover_outcomes_committed(
                 &OperationStatus::new(store, profile),
                 tx_hash,
                 error.code(),
+                None,
             );
             Err(error.with_report(report))
         }
@@ -2923,7 +2924,7 @@ async fn recover_reported(
         let collected = collect_outcomes(&driver, &pair, &runnable, now_ms, committed, &mut budget)
             .await
             .map_err(|error| {
-                let mut report = RecoveryReport::refused(&status, tx_hash, error.code());
+                let mut report = RecoveryReport::refused(&status, tx_hash, error.code(), None);
                 report.requests = budget.used;
                 report.evaluated = budget.completed;
                 report.missing = budget.failure;
@@ -2960,11 +2961,13 @@ async fn recover_reported(
         report.refusal = Some(RecoveryRefusal {
             code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
+            message: None,
         });
     } else if refused {
         report.refusal = Some(RecoveryRefusal {
             code: SubmissionError::RecoveryRetryRefused.code(),
             state_unavailable: false,
+            message: None,
         });
     }
     for attempt in &attempts {
@@ -3101,6 +3104,7 @@ async fn recover_detached(
             report.refusal = Some(RecoveryRefusal {
                 code: SubmissionError::RecoveryRetryRefused.code(),
                 state_unavailable: false,
+                message: None,
             });
         }
         return Ok(report);
@@ -3115,6 +3119,7 @@ async fn recover_detached(
             report.refusal = Some(RecoveryRefusal {
                 code: NEEDS_EVIDENCE_CODE,
                 state_unavailable: false,
+                message: None,
             });
         }
         if let Some(reason) = reason {
@@ -3148,6 +3153,7 @@ async fn recover_detached(
             report.refusal = Some(RecoveryRefusal {
                 code: error.code(),
                 state_unavailable: false,
+                message: None,
             });
             return Err(RecoveryError::EndpointIdentity(error).with_report(report));
         }
@@ -3337,6 +3343,7 @@ async fn recover_detached(
         report.refusal = Some(RecoveryRefusal {
             code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
+            message: None,
         });
     }
     Ok(report)

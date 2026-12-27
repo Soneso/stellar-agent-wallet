@@ -76,11 +76,11 @@ impl WalletServer {
             FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
             NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
             UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
-            While it is open, next_action in recovery says what to do. Wait: ask again after \
-            earliest_retry_ms. RetryRecovery: ask with retry_recovery true. EvidenceRequired: tell \
-            the owner; the setup of the profile can be incomplete. TargetedStatus or none: ask \
-            again later. When reservation.operator_required is true, only the owner can resolve \
-            it: tell them.",
+            While it is open, next_action in recovery says what to do. Wait, TargetedStatus or \
+            none: ask again after earliest_retry_ms, or later when it is missing. RetryRecovery: \
+            ask with retry_recovery true. EvidenceRequired: tell the owner; the setup of the \
+            profile can be incomplete. When reservation.operator_required is true, only the owner \
+            can resolve it: tell them.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_transaction_status(
@@ -407,6 +407,7 @@ mod tests {
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
+            message: None,
         });
         let view = super::status_view(HASH, &outcome(recovery.clone()));
         assert_eq!(view["chain_status"], "UNKNOWN");

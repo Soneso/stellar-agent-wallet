@@ -1391,6 +1391,7 @@ async fn reconcile_stages(
                 &crate::policy_state::OperationStatus::new(window, profile),
                 None,
                 error.code(),
+                None,
             );
             return ReconcilePass::RecoveryFailed {
                 legacy: report.clone(),
@@ -1420,6 +1421,7 @@ async fn reconcile_stages(
                 &crate::policy_state::OperationStatus::new(window, profile),
                 None,
                 error.code(),
+                None,
             )
         }),
     };
@@ -1436,6 +1438,7 @@ async fn reconcile_stages(
                 .refusal
                 .as_ref()
                 .is_some_and(|r| r.state_unavailable),
+            message: None,
         });
     }
     recovery_report.refresh_settlements(
@@ -1448,6 +1451,7 @@ async fn reconcile_stages(
             .get_or_insert(crate::policy_state::RecoveryRefusal {
                 code: error.code(),
                 state_unavailable: false,
+                message: None,
             });
     }
     match (sequences, repaired) {
@@ -2035,14 +2039,19 @@ async fn status_lookup(
                             &status,
                             Some(&hash),
                             error.code(),
+                            None,
                         )
                     });
                     warn_status_recovery_refusal(profile_name, &error);
                 }
             }
         } else if let WriterState::Refused(Some(error)) = &writer.state {
-            recovery_report =
-                crate::policy_state::RecoveryReport::refused(&status, Some(&hash), error.code());
+            recovery_report = crate::policy_state::RecoveryReport::refused(
+                &status,
+                Some(&hash),
+                error.code(),
+                Some(error.message()),
+            );
         }
     }
     // The answer does not depend on the drain, which logs its own refusal.
@@ -2064,6 +2073,7 @@ async fn status_lookup(
             .get_or_insert(crate::policy_state::RecoveryRefusal {
                 code: refused.code(),
                 state_unavailable: false,
+                message: None,
             });
         tracing::warn!(
             profile = %profile_name,

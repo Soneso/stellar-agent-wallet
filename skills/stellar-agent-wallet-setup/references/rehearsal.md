@@ -143,9 +143,9 @@ stellar-agent approve serve --profile rehearsal
 `stellar_sep43_get_address` the first address of the message. If not, stop: you are connected to
 another wallet. Then pay the second account 5 XLM, which goes through, and then
 60 XLM, which waits for the passkey. If the wallet answers `account.unread`, wait five minutes
-and try again. If it answers `UNKNOWN`, the outcome is open: never pay again. Check the same
-payment with `stellar_transaction_status`, and do what `next_action` in its `recovery` says.
-If there is none, check again later.
+and try again. After a payment, `stellar_transaction_status` can answer `UNKNOWN` for up to about
+two minutes. That is normal: ask again after the `earliest_retry_ms` in its `recovery`. While the
+outcome is open, never pay again, and do what `next_action` says.
 
 When both have arrived, ask the owner which of the two they want:
 

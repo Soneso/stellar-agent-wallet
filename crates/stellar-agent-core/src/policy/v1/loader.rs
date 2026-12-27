@@ -18,11 +18,11 @@ use std::path::Path;
 use std::str::FromStr as _;
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{DocumentMut, Item, TableLike, Value};
+use toml_edit::{DocumentMut, Item, Value};
 
 use crate::counterparty::is_valid_ldh_home_domain;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
-use crate::policy::v1::canonical::{OPTIONAL_RULE_KEYS, canonical_bytes};
+use crate::policy::v1::canonical::canonical_bytes;
 use crate::policy::v1::criteria::counterparty_allowlist::{
     ACCEPTED_KINDS, CounterpartyKind, UnlistedBudget, UnlistedMode,
 };
@@ -301,13 +301,7 @@ pub fn load_signed_policy_text(
     validate_policy_keys(&doc)?;
 
     let sig_bytes = decode_hex_sig(&sig_hex, profile_name)?;
-    verify(&d, &sig_bytes, owner_pubkey, profile_name).map_err(|err| match err {
-        PolicyError::OwnerSignatureInvalid { profile, .. } => PolicyError::OwnerSignatureInvalid {
-            profile,
-            rules_with_signed_optional_keys: rules_with_signed_optional_keys(&doc),
-        },
-        other => other,
-    })?;
+    verify(&d, &sig_bytes, owner_pubkey, profile_name)?;
 
     let PolicyBody {
         version,
@@ -418,18 +412,6 @@ fn parse_policy_body(
     })
 }
 
-/// Returns the indexes of the rules that carry `reason`, `ttl_secs`, or
-/// `allow_opaque_signing`, in either rule syntax the canonical form signs.
-fn rules_with_signed_optional_keys(doc: &DocumentMut) -> Vec<usize> {
-    let carries =
-        |rule: &dyn TableLike| OPTIONAL_RULE_KEYS.iter().any(|key| rule.contains_key(key));
-    super::schema::indexed_tables(doc.get("rules"))
-        .into_iter()
-        .filter(|(_, rule)| carries(*rule))
-        .map(|(idx, _)| idx)
-        .collect()
-}
-
 fn reject_scope_profile_mismatch(scope: &ScopeId, profile_name: &str) -> Result<(), PolicyError> {
     let matches_profile = match scope {
         ScopeId::AllProfiles => true,
@@ -478,13 +460,11 @@ fn extract_signature_fields(item: &Item) -> Result<(String, String), PolicyError
 fn decode_hex_sig(hex: &str, profile_name: &str) -> Result<[u8; 64], PolicyError> {
     let bytes = hex_to_bytes(hex).ok_or_else(|| PolicyError::OwnerSignatureInvalid {
         profile: profile_name.to_owned(),
-        rules_with_signed_optional_keys: Vec::new(),
     })?;
     bytes
         .try_into()
         .map_err(|_| PolicyError::OwnerSignatureInvalid {
             profile: profile_name.to_owned(),
-            rules_with_signed_optional_keys: Vec::new(),
         })
 }
 
@@ -3370,18 +3350,6 @@ criteria = []
 decision = "deny"
 "#;
 
-    /// The written body with a `[signature]` over the canonical bytes of
-    /// `signed_body`, which may differ from it.
-    fn with_signature_over(
-        written_body: &str,
-        signed_body: &str,
-        sk: &ed25519_dalek::SigningKey,
-    ) -> String {
-        let signature = make_signed_toml(signed_body, sk, "GABCDE");
-        let table = &signature[signature.find("[signature]").unwrap()..];
-        format!("{written_body}\n{table}")
-    }
-
     /// Writes `toml` and loads it for profile `alice` under `pk`.
     fn load_alice(toml: &str, pk: &[u8; 32]) -> Result<PolicyDocument, PolicyError> {
         load_alice_on(toml, pk, TESTNET_PASSPHRASE)
@@ -3947,106 +3915,6 @@ decision = "deny"
                 );
             }
         }
-    }
-
-    // ── owner-signature remedy ────────────────────────────────────────────────
-
-    /// Four rules; rules 0 and 2 carry `key`, rules 1 and 3 carry nothing.
-    fn body_with_key_on_rules_0_and_2(key: &str) -> String {
-        format!(
-            r#"version = 1
-scope = "profile:alice"
-
-[[rules]]
-match = {{ tool = "stellar_pay", chain = "*" }}
-criteria = []
-decision = "require_approval"
-{key}
-
-[[rules]]
-match = {{ tool = "stellar_balances", chain = "*" }}
-criteria = []
-decision = "allow"
-
-[[rules]]
-match = {{ tool = "stellar_sep43_sign_transaction", chain = "*" }}
-criteria = []
-decision = "require_approval"
-{key}
-
-[[rules]]
-match = {{ tool = "*", chain = "*" }}
-criteria = []
-decision = "deny"
-"#
-        )
-    }
-
-    /// A signature over the rules without the key (the canonical bytes a
-    /// signer that leaves the key out produces) fails verification, and the
-    /// error names the rules that carry the key. Re-signing the body loads.
-    #[test]
-    fn owner_signature_failure_names_the_rules_carrying_each_signed_optional_key() {
-        for key in [
-            "reason = \"bounded review\"",
-            "ttl_secs = 600",
-            "allow_opaque_signing = true",
-        ] {
-            let (sk, pk) = make_keypair();
-            let written = body_with_key_on_rules_0_and_2(key);
-            let without_key = written.replace(&format!("{key}\n"), "");
-            assert_ne!(without_key, written, "{key}: the key must be on the rules");
-            let stale = with_signature_over(&written, &without_key, &sk);
-
-            let err = load_alice(&stale, &pk).expect_err(key);
-            assert!(
-                matches!(
-                    err,
-                    PolicyError::OwnerSignatureInvalid {
-                        ref profile,
-                        ref rules_with_signed_optional_keys,
-                    }
-                        if profile == "alice" && rules_with_signed_optional_keys == &[0, 2]
-                ),
-                "{key}: {err:?}"
-            );
-            assert_eq!(
-                err.to_string(),
-                "owner signature invalid for profile alice; rules 0 and 2 carry `reason`, \
-                 `ttl_secs` or `allow_opaque_signing`, which the policy signature covers; \
-                 the owner reviews the policy and signs it again with `stellar-agent profile sign-policy \
-                 --profile alice --secret-env OWNER_SEED`",
-                "{key}"
-            );
-
-            let resigned = make_signed_toml(&written, &sk, "GABCDE");
-            let loaded = load_alice(&resigned, &pk);
-            assert!(
-                loaded.is_ok(),
-                "{key}: the re-signed policy must load: {:?}",
-                loaded.err()
-            );
-        }
-    }
-
-    /// A verification failure over rules without optional keys keeps the
-    /// plain message.
-    #[test]
-    fn owner_signature_failure_without_signed_optional_keys_keeps_the_plain_message() {
-        let (sk, _pk) = make_keypair();
-        let (_other_sk, other_pk) = make_keypair();
-        let body = body_with_key_on_rules_0_and_2("");
-        let err = load_alice(&make_signed_toml(&body, &sk, "GABCDE"), &other_pk)
-            .expect_err("a wrong owner key must fail verification");
-        assert!(
-            matches!(
-                err,
-                PolicyError::OwnerSignatureInvalid { ref rules_with_signed_optional_keys, .. }
-                    if rules_with_signed_optional_keys.is_empty()
-            ),
-            "{err:?}"
-        );
-        assert_eq!(err.to_string(), "owner signature invalid for profile alice");
     }
 
     #[test]

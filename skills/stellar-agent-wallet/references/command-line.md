@@ -1,6 +1,7 @@
 # The command line without MCP
 
-Read when you have a terminal, but no `stellar_*` tools.
+Read when you have a terminal, but no `stellar_*` tools. If you had them before, use the skill
+`stellar-agent-wallet-setup` first: it finds out why they are gone.
 
 If the owner wants more than one payment, connect the wallet as an MCP server first,
 with the skill `stellar-agent-wallet-setup`. x402, message signing, and anchors have no
