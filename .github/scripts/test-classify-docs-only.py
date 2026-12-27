@@ -15,9 +15,9 @@ SCRIPT = Path(__file__).with_name("classify-docs-only.py")
 BASE_FILES = {
     "README.md": "readme\n",
     "Cargo.toml": "[workspace]\n",
-    "docs/maintainers/building.md": "building\n",
+    "docs/guide.md": "guide\n",
     "changelog.d/README.md": "fragments\n",
-    "skills/stellar-agent-wallet/references/cli-reference.md": "reference\n",
+    "skills/stellar-agent-wallet/references/trading.md": "reference\n",
     "skills/stellar-agent-wallet.zip": "archive\n",
     "crates/core/src/lib.rs": "pub fn f() {}\n",
     ".github/workflows/ci.yml": "name: CI\n",
@@ -32,13 +32,13 @@ CASES = [
     ("unknown path", "next", {"unknown.txt": "edit\n"}, [], "false"),
     ("source deletion", "next", {"crates/core/src/lib.rs": None, "docs/new.md": "new\n"}, [], "false"),
     ("mixed docs and script", "next",
-     {"docs/maintainers/building.md": "edit\n", ".github/scripts/tool.py": "edit\n"}, [], "false"),
+     {"docs/guide.md": "edit\n", ".github/scripts/tool.py": "edit\n"}, [], "false"),
     ("script renamed into source", "next", {},
      [(".github/scripts/tool.py", "crates/core/src/guide.rs")], "false"),
     *((f"Rust input {name}", "next", {f".github/scripts/{name}": "edit\n"}, [], "false")
       for name in ("check-proof-matrix.py", "proof-matrix.toml", "rebuild-vendored-wasm.sh",
                    "classify-docs-only.py", "changed_paths.py", "docs_paths.py", "ci-result.py")),
-    ("docs only", "next", {"docs/maintainers/building.md": "edit\n", "docs/new.md": "new\n"}, [], "true"),
+    ("docs only", "next", {"docs/guide.md": "edit\n", "docs/new.md": "new\n"}, [], "true"),
     ("root README.md only", "next", {"README.md": "edit\n"}, [], "true"),
     ("PR template only", "next", {".github/PULL_REQUEST_TEMPLATE.md": "edit\n"}, [], "true"),
     ("PR template and doc", "next",
@@ -49,7 +49,7 @@ CASES = [
     ("other workflow", "next", {".github/workflows/x.yml": "name: x\n"}, [], "false"),
     ("changelog.d only", "next", {"changelog.d/topic.changed.md": "- Entry.\n"}, [], "true"),
     ("skill reference only", "next",
-     {"skills/stellar-agent-wallet/references/cli-reference.md": "edit\n"}, [], "true"),
+     {"skills/stellar-agent-wallet/references/trading.md": "edit\n"}, [], "true"),
     ("one .rs file", "next", {"docs/new.md": "new\n", "crates/core/src/lib.rs": "pub fn g() {}\n"}, [],
      "false"),
     ("workflow file", "next", {".github/workflows/ci.yml": "name: CI2\n"}, [], "false"),
@@ -60,7 +60,9 @@ CASES = [
     ("source renamed into docs", "next", {}, [("crates/core/src/lib.rs", "docs/lib.md")], "false"),
     ("docs renamed into source", "next", {}, [("README.md", "crates/core/src/guide.rs")], "false"),
     ("nested changelog.d path", "next", {"changelog.d/sub/entry.md": "- Entry.\n"}, [], "false"),
-    ("other skill", "next", {"skills/README.md": "edit\n"}, [], "false"),
+    ("skills overview", "next", {"skills/README.md": "edit\n"}, [], "true"),
+    ("maintainer skill", "next", {".agents/skills/maintaining/SKILL.md": "new\n"}, [], "true"),
+    ("other agent file", "next", {".agents/notes.md": "new\n"}, [], "false"),
 ]
 
 

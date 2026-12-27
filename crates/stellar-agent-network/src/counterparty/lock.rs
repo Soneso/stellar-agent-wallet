@@ -30,8 +30,7 @@ impl CacheLock {
     /// # Errors
     ///
     /// - [`CounterpartyError::WriterLocked`] when another refresh or a key rotation holds the
-    ///   lock, or the file is not empty. See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty-refresh-home_domain-flags)
-    ///   for the way out.
+    ///   lock, or the file is not empty.
     /// - [`CounterpartyError::Io`] when the file cannot be opened, locked, or inspected.
     pub fn acquire(path: &Path) -> Result<Self, CounterpartyError> {
         #[cfg(unix)]

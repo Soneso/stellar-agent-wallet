@@ -29,8 +29,8 @@ anything: the package name and version, the package SHA-256 against `--shasum`,
 and the publisher's ed25519 signature against a trust set. A key-touching toolset
 (`sign-payment`, as `payment-sender` declares) additionally requires an auditor
 attestation from a **separate** auditor trust set. See
-[docs/toolsets.md](../../docs/toolsets.md) for the ordered checks and the
-parse-safety guarantees.
+[docs/toolsets.md](../../docs/toolsets.md) for what the owner prepares, and the
+documentation of the `stellar-agent-toolsets-install` crate for the checks and their limits.
 
 This alpha ships no packaging or signing subcommand. The preimage layouts are
 available as library functions so publisher-side tooling can reproduce the bytes
@@ -92,4 +92,4 @@ stellar-agent toolsets uninstall balance-reporter
 `toolsets run` only runs the capability-enforcement check and reports the tool the
 action routes to; it does not execute the tool. Execution happens through the MCP
 surface (`stellar_toolset_invoke`). See
-[docs/agents.md](../../docs/agents.md) for how an agent drives an installed toolset.
+[docs/toolsets.md](../../docs/toolsets.md#use-it) for how the owner uses an installed toolset.

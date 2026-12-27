@@ -106,6 +106,30 @@ fn help_and_version_print_their_text_and_exit_zero() {
 }
 
 #[test]
+fn smart_account_help_names_the_status_of_smart_accounts() {
+    for command in [
+        &["smart-account"][..],
+        &["sa"],
+        &["credentials"],
+        &["accounts", "deploy-c"],
+    ] {
+        for flag in ["-h", "--help"] {
+            let args = [command, &[flag]].concat();
+            let output = run(&args);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}");
+            assert!(
+                stdout.ends_with(
+                    "\nSmart accounts are experimental, sign on standard testnet only, and will \
+                     be rebuilt.\n"
+                ),
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn usage_diagnostic_marker_is_not_echoed() {
     let marker = "CREDMARKER7";
     for args in [

@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Fails when a gate tool version in docs/maintainers/building.md, a workflow,
-# or a composite action differs from the tool's reference pin. The guide and
-# CI install the same version of each tool, so a local gate run reproduces the
-# CI result.
+# Fails when a gate tool version in a workflow or a composite action differs
+# from the tool's reference pin, so that every job runs the same version.
 #
 # TOOLS gives each tool's reference workflow and exact pin count. Each
 # reference line uses `tool: <tool>@<version>` and may end in a YAML comment.
 # The first reference pin supplies the reference version, and every further
-# reference pin carries it. building.md installs each tool on exactly one
-# `cargo install --locked <tool> --version <version>` line. Every other
+# reference pin carries it. Every other
 # workflow and composite action pins a tool only on `tool: <tool>@<version>`
 # lines, each at the reference version. A line names a tool with a version
 # when it holds `<tool>@`, or the tool name and `--version` or its alias
@@ -21,23 +18,19 @@ shopt -s nullglob
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORKFLOW_DIR="$ROOT/.github/workflows"
 ACTION_DIR="$ROOT/.github/actions"
-BUILDING_DOC="$ROOT/docs/maintainers/building.md"
 
 # Each gate tool, the workflow that holds its reference pins, and their count.
 TOOLS=(cargo-llvm-cov=coverage.yml:2 cargo-machete=ci.yml:1 cargo-deny=ci.yml:1 cargo-nextest=ci.yml:2)
 VERSION_RE='([0-9][0-9A-Za-z.+-]*)'
 FAILED=0
 
-# Sets PINS to the `<line> <version>` pairs of tool `$2` in file `$1`, by the
-# line pattern `$4`. Reports another line that names a version of the tool as
-# outside the `$5` form. `$3` is the syntax of the file.
+# Sets PINS to the `<line> <version>` pairs of tool `$2` in the YAML file `$1`,
+# by the line pattern `$3`. Reports another line that names a version of the
+# tool as outside the `$4` form.
 collect_pins() {
-  local file="$1" tool="$2" syntax="$3" pattern="$4" shape="$5" named stray line
+  local file="$1" tool="$2" pattern="$3" shape="$4" named stray line
   named=$(grep -nE "(^|[^[:alnum:]_-])${tool}([^[:alnum:]_-]|$)" "$file" |
-    grep -E "${tool}@|--vers" || true)
-  if [ "$syntax" = yaml ]; then
-    named=$(printf '%s\n' "$named" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
-  fi
+    grep -E "${tool}@|--vers" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
   stray=$(printf '%s\n' "$named" | grep -E . | grep -vE "^[0-9]+:${pattern}$" |
     cut -d: -f1 || true)
   for line in $stray; do
@@ -45,23 +38,6 @@ collect_pins() {
     FAILED=1
   done
   PINS=$(printf '%s\n' "$named" | sed -nE "s/^([0-9]+):${pattern}$/\1 \2/p")
-}
-
-# Sets PIN_LINE and PIN_VERSION from the one pair in PINS. With none or more
-# than one, reports the expected `$2` `$3` in file `$1` and returns 1.
-single_pin() {
-  local file="$1" shape="$2" noun="$3" count
-  count=$(printf '%s' "$PINS" | awk 'END { print NR }')
-  case "$count" in
-    1)
-      read -r PIN_LINE PIN_VERSION <<<"$PINS"
-      return 0
-      ;;
-    0) echo "error: no '${shape}' ${noun} found in ${file#"$ROOT"/}" >&2 ;;
-    *) echo "error: ${count} '${shape}' ${noun}s found in ${file#"$ROOT"/}, expected one" >&2 ;;
-  esac
-  FAILED=1
-  return 1
 }
 
 # Sets REF_LINE and REF_VERSION from the first pair in PINS when file `$1`
@@ -102,13 +78,11 @@ for entry in "${TOOLS[@]}"; do
   [ "$ref_count" -ne 2 ] || ref_word=two
   pin_re="[[:space:]]*tool: ${tool}@${VERSION_RE}[[:space:]]*(#.*)?"
   pin_shape="tool: ${tool}@<version>"
-  install_re="cargo install --locked ${tool} --version ${VERSION_RE}"
-  install_shape="--locked ${tool} --version <version>"
 
-  # A missing reference pin skips the comparisons only. The guide's line count
-  # and every file's line shapes are still checked.
+  # A missing reference pin skips the comparisons only. Every file's line
+  # shapes are still checked.
   ref_version=""
-  collect_pins "$ref_file" "$tool" yaml "$pin_re" "$pin_shape"
+  collect_pins "$ref_file" "$tool" "$pin_re" "$pin_shape"
   if reference_pins "$ref_file" "$pin_shape" "$ref_count" "$ref_word"; then
     ref_at="${ref_file#"$ROOT"/}:${REF_LINE}"
     ref_version=$REF_VERSION
@@ -119,17 +93,10 @@ for entry in "${TOOLS[@]}"; do
     done < <(printf '%s\n' "$PINS" | sed 1d)
   fi
 
-  collect_pins "$BUILDING_DOC" "$tool" markdown "$install_re" "$install_shape"
-  if single_pin "$BUILDING_DOC" "$install_shape" line &&
-    [ -n "$ref_version" ] && [ "$PIN_VERSION" != "$ref_version" ]; then
-    report_mismatch "$tool" "$ref_at" "$ref_version" \
-      "${BUILDING_DOC#"$ROOT"/}:${PIN_LINE}" "$PIN_VERSION"
-  fi
-
   for file in "$WORKFLOW_DIR"/*.yml "$WORKFLOW_DIR"/*.yaml \
     "$ACTION_DIR"/*/action.yml "$ACTION_DIR"/*/action.yaml; do
     [ "$file" != "$ref_file" ] || continue
-    collect_pins "$file" "$tool" yaml "$pin_re" "$pin_shape"
+    collect_pins "$file" "$tool" "$pin_re" "$pin_shape"
     while read -r line version; do
       if [ -n "$line" ] && [ -n "$ref_version" ] && [ "$version" != "$ref_version" ]; then
         report_mismatch "$tool" "$ref_at" "$ref_version" "${file#"$ROOT"/}:${line}" "$version"
@@ -142,4 +109,4 @@ if [ "$FAILED" -ne 0 ]; then
   exit 1
 fi
 
-echo "gate tool versions match the reference workflow pins in building.md, the workflows, and the actions"
+echo "gate tool versions match the reference workflow pins in the workflows and the actions"

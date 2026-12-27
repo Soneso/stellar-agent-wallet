@@ -32,7 +32,7 @@ PATHS = {
     "nested/deep/build.rs": {"rust"},
     "nested/notbuild.rs": set(),
     "crates/example/src/lib.rs": {"rust"},
-    "docs/maintainers/building.md": {"rust", "docs", "preflight"},
+    "docs/guide.md": {"docs"},
     "README.md": {"docs"},
     "nested/deep/guide.md": {"docs"},
     "changelog.d/entry.changed.md": {"docs", "preflight"},

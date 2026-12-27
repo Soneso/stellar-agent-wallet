@@ -16,4 +16,4 @@ def is_docs_only_path(path):
         return True
     if parts[0] == "changelog.d":
         return len(parts) == 2
-    return parts[:2] == ["skills", "stellar-agent-wallet"] and len(parts) > 2
+    return parts[0] == "skills" or parts[:2] == [".agents", "skills"]

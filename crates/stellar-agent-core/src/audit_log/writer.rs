@@ -73,6 +73,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
+    AUDIT_RECOVERY_GUIDE,
     binding::BindingHistory,
     carriers,
     chain::{
@@ -6151,16 +6152,16 @@ impl std::fmt::Display for PruneStopCause {
             Self::NotTheRotatedArchive => {
                 f.write_str("the file does not end on the handoff this writer appended")
             }
-            Self::MarkerBoundary => f.write_str(
+            Self::MarkerBoundary => write!(
+                f,
                 "the prune marker names neither boundary for the oldest archive; see \
-                 docs/maintainers/audit-log-recovery.md section 11",
+                 {AUDIT_RECOVERY_GUIDE}"
             ),
             Self::Removal(e) => write!(f, "removal: {e}"),
             Self::StartBoundary(e) => write!(
                 f,
                 "chain: the oldest archive does not chain from the authenticated start \
-                 of the retained history ({e}); see \
-                 docs/maintainers/audit-log-recovery.md section 11"
+                 of the retained history ({e}); see {AUDIT_RECOVERY_GUIDE}"
             ),
         }
     }
@@ -6520,9 +6521,7 @@ pub enum WriterError {
     },
 
     /// The retained history does not verify under the audit key.
-    #[error(
-        "audit.history_unverified: the retained audit history does not verify ({}); see the audit log recovery runbook", .0.wire_code()
-    )]
+    #[error("{}; see {AUDIT_RECOVERY_GUIDE}", history_unverified_condition(.0))]
     RetainedHistoryUnverified(super::verify::VerifyError),
 
     /// An I/O error. After an append, the row can be in the file.
@@ -6636,9 +6635,9 @@ pub enum WriterError {
     /// An open reports an interrupted write or rotation this way. A later
     /// acquisition or a retried rotation reports a root sidecar that is missing
     /// or does not verify. Nothing is repaired, because a repair could hide a
-    /// tampered file. The operator must inspect the audit directory, follow
-    /// `docs/maintainers/audit-log-recovery.md` and then open the log again.
-    #[error("audit log integrity violation: {0}")]
+    /// tampered file. The operator must inspect the audit directory and repair the
+    /// log before opening it again.
+    #[error("{INTEGRITY_VIOLATION_LEAD}{0}")]
     IntegrityViolation(#[from] super::verify::VerifyError),
 
     /// The log no longer matches its anchor or the writer that holds it.
@@ -6649,7 +6648,6 @@ pub enum WriterError {
     ///
     /// The operator first finds out why the file changed and then runs
     /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`.
-    /// See `docs/maintainers/audit-log-recovery.md`.
     #[error(
         "audit.tip_anchor_mismatch: {reason}; anchored at {expected_count} entries / \
          {expected_offset} bytes, file is {actual_len} bytes"
@@ -6702,8 +6700,8 @@ pub enum WriterError {
     ///
     /// Either the newest archive does not end on a handoff that names it, or no
     /// free name for the next archive exists. The writer neither chains from an
-    /// unproved row nor replaces a file. See
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// unproved row nor replaces a file. The
+    /// operator moves a file that is no archive of this log out of the directory.
     #[error("audit.rotation_bridge_unusable: {reason} (archive {archive_name})")]
     RotationBridgeUnusable {
         /// The file name of the archive, or of the archive the rotation would
@@ -6741,8 +6739,9 @@ pub enum WriterError {
         reason: &'static str,
     },
 
-    /// The consent evidence files do not match the owner state. Recovery is in
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// The consent evidence files do not match the owner state. No command
+    /// repairs this, because only the last trusted owner entry of the keyring can
+    /// prove which consents were delivered.
     #[error(
         "audit.outbox_evidence_unusable: the consent evidence files do not match the trusted \
          owner state ({reason}); nothing was changed"
@@ -6822,8 +6821,8 @@ pub enum WriterError {
     /// outbox is unchanged.
     ///
     /// `is_operator_row` in `outbox.rs` decides the kinds. A queued row of another
-    /// kind would refuse every later drain. The recovery for such a row on disk is
-    /// in `docs/maintainers/audit-log-recovery.md`.
+    /// kind would refuse every later drain. For such a row on disk, the operator
+    /// acknowledges the loss of the outbox.
     #[error(
         "audit.outbox_unusable: line {line} of the audit outbox can hold only an operator row, \
          and this row is not one; the outbox is left unchanged"
@@ -6884,6 +6883,19 @@ pub enum WriterError {
     },
 }
 
+/// What the message of [`WriterError::IntegrityViolation`] puts before the
+/// verifier's own message.
+const INTEGRITY_VIOLATION_LEAD: &str = "audit log integrity violation: ";
+
+/// The message of [`WriterError::RetainedHistoryUnverified`] without its link to
+/// the recovery page, for a refusal that prints the link itself.
+fn history_unverified_condition(cause: &super::verify::VerifyError) -> String {
+    format!(
+        "audit.history_unverified: the retained audit history does not verify ({})",
+        cause.wire_code()
+    )
+}
+
 /// The recovery that [`WriterError::PartialRotation`] names.
 ///
 /// This writer did not create an existing file. The operator therefore looks at
@@ -6899,11 +6911,19 @@ fn partial_rotation_remedy(create_error: io::ErrorKind) -> &'static str {
 /// Describes a condition of the log for an operator. The text starts with an
 /// `audit.*` sub-code, except that of [`WriterError::IntegrityViolation`].
 ///
+/// The text leaves out the link to [`AUDIT_RECOVERY_GUIDE`], because
+/// [`ValidationError::AuditLogUnusable`] prints it after every detail. The
+/// message of the error itself keeps the link for a caller that shows it alone.
+///
 /// `None` means that the caller must report the error itself. That applies to
 /// an anchor mismatch, a missing anchor, a writer without an anchor store and
 /// the registry conflicts. [`audit_writer_refusal`] covers them all.
+///
+/// [`ValidationError::AuditLogUnusable`]: crate::error::ValidationError::AuditLogUnusable
 #[must_use]
 pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
+    use super::verify::{VerifyError, partial_rotation_condition};
+
     match e {
         WriterError::FileLocked => Some(
             "audit.writer_locked: an active audit writer holds this profile's lock \
@@ -6911,6 +6931,14 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
              this profile, retry the command, then restart the server if needed"
                 .to_owned(),
         ),
+        WriterError::IntegrityViolation(VerifyError::PartialRotation {
+            state,
+            recovery_hint,
+        }) => Some(format!(
+            "{INTEGRITY_VIOLATION_LEAD}{}",
+            partial_rotation_condition(state, recovery_hint)
+        )),
+        WriterError::RetainedHistoryUnverified(cause) => Some(history_unverified_condition(cause)),
         WriterError::RotationBridgeUnusable { .. }
         | WriterError::IntegrityViolation(_)
         | WriterError::CarrierRecoveryRequired { .. }
@@ -6921,7 +6949,6 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
         | WriterError::CarriersBusy
         | WriterError::CarrierBindingIncomplete
         | WriterError::RetiredOutboxChanged { .. }
-        | WriterError::RetainedHistoryUnverified(_)
         | WriterError::OutboxBusy
         | WriterError::OutboxUnusable { .. }
         | WriterError::OutboxEvidenceUnusable { .. }
@@ -7101,19 +7128,15 @@ fn detect_partial_rotation(
                     continue;
                 }
                 if !expected_log_is_regular_file {
-                    let sidecar_name = basename_lossy_path(&entry_path);
-                    let log_name_display = basename_lossy_path(&expected_log);
-                    let recovery = format!(
-                        "orphan sidecar detected — see docs/maintainers/audit-log-recovery.md §2.1. \
-                         Sidecar: {sidecar_name}. Expected log: {log_name_display}.",
-                    );
                     return Err(WriterError::IntegrityViolation(
                         VerifyError::PartialRotation {
                             state: PartialRotationState::OrphanSidecar {
                                 sidecar_path: entry_path,
                                 expected_log_path: expected_log,
                             },
-                            recovery_hint: recovery,
+                            recovery_hint: "if the log file was not moved elsewhere, move the \
+                                            sidecar out of the audit folder"
+                                .to_owned(),
                         },
                     ));
                 }
@@ -7130,18 +7153,13 @@ fn detect_partial_rotation(
             } else {
                 0
             };
-            let tmp_name = basename_lossy_path(&entry_path);
-            let recovery = format!(
-                "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
-                 Tmp file: {tmp_name} ({size_bytes} bytes).",
-            );
             return Err(WriterError::IntegrityViolation(
                 VerifyError::PartialRotation {
                     state: PartialRotationState::MidRename {
                         tmp_path: entry_path,
                         size_bytes,
                     },
-                    recovery_hint: recovery,
+                    recovery_hint: "move the tmp file out of the audit folder".to_owned(),
                 },
             ));
         }
@@ -7196,15 +7214,10 @@ fn is_pruned_sidecar(
 /// when the file cannot be read.
 fn refuse_partial_last_entry(active_file: &File, log_path: &Path) -> Result<(), WriterError> {
     if let Some(state) = detect_partial_last_entry(active_file, log_path)? {
-        let log_name = basename_lossy_path(log_path);
-        let recovery = format!(
-            "truncated entry detected — see docs/maintainers/audit-log-recovery.md §2.3. \
-             Log: {log_name}.",
-        );
         return Err(WriterError::IntegrityViolation(
             super::verify::VerifyError::PartialRotation {
                 state,
-                recovery_hint: recovery,
+                recovery_hint: "cut off the incomplete entry".to_owned(),
             },
         ));
     }
@@ -10183,6 +10196,153 @@ mod tests {
         );
     }
 
+    /// The two stops that leave no proven start of the history, and the refusal
+    /// of such a history, send the operator to the recovery page.
+    #[test]
+    fn a_history_without_a_proven_start_names_the_recovery_page() {
+        assert_eq!(
+            PruneStopCause::MarkerBoundary.to_string(),
+            "the prune marker names neither boundary for the oldest archive; see \
+             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+        );
+        assert_eq!(
+            PruneStopCause::StartBoundary(WriterError::ChainBrokenAtOpen { entry_idx: 1 })
+                .to_string(),
+            "chain: the oldest archive does not chain from the authenticated start of the \
+             retained history (audit log hash chain broken at open: entry 1 does not chain from \
+             the entry before it); see docs/when-something-goes-wrong.md, section \"The log does \
+             not verify\""
+        );
+        assert_eq!(
+            WriterError::RetainedHistoryUnverified(super::super::verify::VerifyError::LogNotFound)
+                .to_string(),
+            "audit.history_unverified: the retained audit history does not verify \
+             (audit.log_not_found); see docs/when-something-goes-wrong.md, section \"The log does \
+             not verify\""
+        );
+    }
+
+    /// The refusal around a detail prints the recovery page, so a detail that
+    /// names a recovery step must not print it too.
+    #[test]
+    fn an_unusable_log_refusal_names_the_recovery_page_once() {
+        // Without bytes, the planted entry is a directory.
+        let refused_open = |name: &str, bytes: Option<&[u8]>| {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join(name);
+            match bytes {
+                Some(bytes) => fs::write(path, bytes).unwrap(),
+                None => fs::create_dir(path).unwrap(),
+            }
+            AuditWriter::open(dir.path().join("audit.jsonl"), None).unwrap_err()
+        };
+        let cases = [
+            (
+                refused_open("audit.jsonl.20260101T000000000.root_hmac", Some(b"tag\n")),
+                "move the sidecar out of the audit folder",
+            ),
+            (
+                refused_open("audit.jsonl.tmp", Some(b"partial")),
+                "move the tmp file out of the audit folder",
+            ),
+            (
+                refused_open("audit.jsonl", Some(b"{\"torn")),
+                "cut off the incomplete entry",
+            ),
+            (
+                refused_open("audit.jsonl.20260101T000000000", None),
+                "choose a regular file and retry",
+            ),
+            (
+                refused_open("audit.jsonl.lock", None),
+                "move it away and run the command again",
+            ),
+            (
+                WriterError::RetainedHistoryUnverified(
+                    super::super::verify::VerifyError::LogNotFound,
+                ),
+                "the retained audit history does not verify (audit.log_not_found)",
+            ),
+            (WriterError::FileLocked, "stop the process using"),
+            (
+                WriterError::PartialRotation {
+                    archive_name: "audit.jsonl.20260101T000000000".into(),
+                    create_error: io::ErrorKind::AlreadyExists,
+                },
+                "first inspect the file at the active path",
+            ),
+            (
+                WriterError::CarrierReplaced {
+                    carrier: Carrier::Writer,
+                },
+                "run `stellar-agent audit bind-carriers`",
+            ),
+            (
+                WriterError::CarrierGenerationChanged {
+                    held: 1,
+                    current: 2,
+                },
+                "retry the operation",
+            ),
+            (
+                WriterError::CarriersUnbound,
+                "run `stellar-agent audit bind-carriers`",
+            ),
+            (WriterError::CarriersBusy, "stop every wallet process"),
+            (
+                WriterError::CarrierBindingIncomplete,
+                "rerun `stellar-agent audit bind-carriers`",
+            ),
+            (
+                WriterError::CarrierRecoveryRequired {
+                    detail: WriterError::CarrierBindingIncomplete.to_string(),
+                },
+                "rerun `stellar-agent audit bind-carriers`",
+            ),
+            (
+                WriterError::RetiredOutboxChanged { generation: 1 },
+                "see `stellar-agent audit acknowledge-outbox-loss`",
+            ),
+            (
+                WriterError::OutboxRowsMissing {
+                    recorded: 2,
+                    found: 1,
+                },
+                "see `stellar-agent audit acknowledge-outbox-loss`",
+            ),
+            (WriterError::AuditKeyReplaced, "open the log again"),
+            (
+                WriterError::AppendUnsettled {
+                    kind: io::ErrorKind::StorageFull,
+                },
+                "fix the cause, then retry",
+            ),
+            (
+                WriterError::UnauthenticatedHandoff { line: 3 },
+                "remove that line, then rerun audit reanchor",
+            ),
+        ];
+        for (error, step) in &cases {
+            let refusal = audit_writer_refusal("fixture", error);
+            assert!(
+                matches!(
+                    refusal,
+                    crate::error::WalletError::Validation(
+                        crate::error::ValidationError::AuditLogUnusable { .. }
+                    )
+                ),
+                "{error:?}: {refusal:?}"
+            );
+            let message = refusal.to_string();
+            assert!(message.contains(step), "{message}");
+            assert_eq!(
+                message.matches(AUDIT_RECOVERY_GUIDE).count(),
+                1,
+                "{message}"
+            );
+        }
+    }
+
     /// A log that was never pruned starts at the zero seed. Its oldest archive
     /// deleted outside the prune leaves the next one starting on a handoff no
     /// marker records, so the prune stalls with every archive kept and
@@ -12173,16 +12333,24 @@ mod tests {
         fs::write(&orphan_sidecar, b"hmac-tag\n").unwrap();
 
         // The corresponding log file is deliberately absent.
-        let result = AuditWriter::open(path.clone(), None);
-        match result {
-            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
+        let error = AuditWriter::open(path.clone(), None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "audit log integrity violation: audit.partial_rotation: orphan sidecar: \
+             audit.jsonl.20260101T000000000.root_hmac exists without matching log file \
+             audit.jsonl.20260101T000000000; if the log file was not moved elsewhere, move the \
+             sidecar out of the audit folder; see docs/when-something-goes-wrong.md, section \
+             \"The log does not verify\""
+        );
+        match error {
+            WriterError::IntegrityViolation(VerifyError::PartialRotation {
                 state:
                     PartialRotationState::OrphanSidecar {
                         sidecar_path,
                         expected_log_path,
                     },
                 ..
-            })) => {
+            }) => {
                 assert_eq!(
                     sidecar_path, orphan_sidecar,
                     "sidecar_path must be the planted orphan sidecar"
@@ -12204,7 +12372,12 @@ mod tests {
         assert_lineage_tmp_refused_with_active(stem, tmp_name, false);
     }
 
-    fn assert_lineage_tmp_refused_with_active(stem: &str, tmp_name: &str, create_active: bool) {
+    /// Returns the message of the refusal.
+    fn assert_lineage_tmp_refused_with_active(
+        stem: &str,
+        tmp_name: &str,
+        create_active: bool,
+    ) -> String {
         use crate::audit_log::verify::{PartialRotationState, VerifyError};
 
         let dir = TempDir::new().unwrap();
@@ -12214,28 +12387,24 @@ mod tests {
         }
         let tmp_path = dir.path().join(tmp_name);
         fs::write(&tmp_path, b"partial data").unwrap();
-        let result = AuditWriter::open(path, None);
-        match result {
-            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
+        let error = AuditWriter::open(path, None).unwrap_err();
+        let message = error.to_string();
+        match error {
+            WriterError::IntegrityViolation(VerifyError::PartialRotation {
                 state:
                     PartialRotationState::MidRename {
                         tmp_path: found,
                         size_bytes,
                     },
                 recovery_hint,
-            })) => {
+            }) => {
                 assert_eq!(found, tmp_path);
                 assert_eq!(size_bytes, 12);
-                assert_eq!(
-                    recovery_hint,
-                    format!(
-                        "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
-                         Tmp file: {tmp_name} (12 bytes)."
-                    )
-                );
+                assert_eq!(recovery_hint, "move the tmp file out of the audit folder");
             }
             other => panic!("{tmp_name} must refuse {stem} with MidRename, got {other:?}"),
         }
+        message
     }
 
     fn assert_unrelated_tmp_allows_append(stem: &str, tmp_name: &str) {
@@ -12348,7 +12517,12 @@ mod tests {
     /// rename.
     #[test]
     fn detect_partial_rotation_mid_rename_tmp_file_detected() {
-        assert_lineage_tmp_refused_with_active("audit.jsonl", "audit.jsonl.tmp", true);
+        assert_eq!(
+            assert_lineage_tmp_refused_with_active("audit.jsonl", "audit.jsonl.tmp", true),
+            "audit log integrity violation: audit.partial_rotation: mid-rename tmp file: \
+             audit.jsonl.tmp (size 12 bytes); move the tmp file out of the audit folder; see \
+             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+        );
     }
 
     /// Partial handoff write: the active log file has a truncated (non-JSON)
@@ -12363,36 +12537,31 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        // Write one complete JSON entry to the log, then append a truncated line.
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer.write_entry(make_entry()).unwrap();
-            drop(writer); // release lock before writing corruption below
-        }
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            // Write an incomplete JSON fragment (missing closing brace/bracket).
-            f.write_all(b"{\"truncated_entry\":true, incomplete...")
-                .unwrap();
-            f.sync_data().unwrap();
-        }
+        // A complete JSON line, then an incomplete one. Fixed bytes keep the size and the
+        // offset in the message fixed, and the check reads the last line only.
+        fs::write(&path, b"{}\n{\"truncated_entry\":true, incomplete...").unwrap();
 
-        let result = AuditWriter::open(path.clone(), None);
-        match result {
-            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
+        let error = AuditWriter::open(path.clone(), None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
+             entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
+             byte 3); cut off the incomplete entry; see docs/when-something-goes-wrong.md, \
+             section \"The log does not verify\""
+        );
+        match error {
+            WriterError::IntegrityViolation(VerifyError::PartialRotation {
                 state:
                     PartialRotationState::PartialHandoffWrite {
                         log_path: detected_path,
-                        file_size_bytes,
                         ..
                     },
                 ..
-            })) => {
+            }) => {
                 assert_eq!(
                     detected_path, path,
                     "detected log_path must match the opened path"
                 );
-                assert!(file_size_bytes > 0, "file_size_bytes must be non-zero");
             }
             other => panic!(
                 "expected WriterError::IntegrityViolation(VerifyError::PartialRotation \
@@ -13807,7 +13976,7 @@ mod tests {
 
         // Roll the file back to empty. The anchor names two entries at a
         // non-zero offset, so this is a truncation, and the operator must get
-        // the code whose runbook covers it rather than a chain-break code that
+        // the code whose repair applies rather than a chain-break code that
         // would send them to the wrong section.
         //
         // Scope: this pins the code the two conditions produce, nothing about

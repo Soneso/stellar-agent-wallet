@@ -12,7 +12,7 @@ A documentation path is one of:
 - ``docs/**/*.md``
 - ``*.md`` at the repository root
 - ``changelog.d/*.md``
-- ``skills/stellar-agent-wallet/**/*.md``
+- ``skills/**/*.md`` and ``.agents/skills/**/*.md``
 - exactly ``.github/PULL_REQUEST_TEMPLATE.md``
 
 The documentation result is true only for a pull request or unforced push into next

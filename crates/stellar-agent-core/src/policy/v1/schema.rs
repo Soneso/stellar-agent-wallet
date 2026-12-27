@@ -13,6 +13,10 @@ use crate::policy::PolicyError;
 
 /// Default bound for the full transaction fee of a contract transfer, in
 /// stroops.
+///
+/// It is about twice the estimated mainnet fee of the most expensive transfer,
+/// one to a contract that has no balance entry yet. Most of that fee is the
+/// rent for the new entry.
 pub const DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS: u32 = 1_000_000;
 
 /// Top-level keys of a version 1 policy. The canonical form excludes

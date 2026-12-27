@@ -34,9 +34,9 @@ ROOT = HERE.parent.parent
 # The live inputs each workflow rule reads besides .github: D5 walks the
 # fixture root itself, D12 reads the Rust sources under crates/.
 RULE_INPUTS = {'D5': (), 'D6': ('Cross.toml',), 'D7': (),
-               'D8': ('docs/maintainers/building.md',),
+               'D8': (),
                'D9': tuple(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / 'crates').glob('*/Cargo.toml'))),
-               'D10': ('docs/maintainers/building.md',), 'D11': (),
+               'D10': (), 'D11': (),
                'D12': ('crates',), 'D13': ()}
 # Violating variants per rule. D1 has eight variants. Three remove forwards:
 # network to core, x402-identity to sep10, and mcp to x402-identity.
@@ -310,7 +310,7 @@ def rule_fixture(m, rule, directory, variant=0):
             else:
                 steps.append({'shell': 'pwsh', 'run': f'$env:{REFUSED.lower()} = "-C debuginfo=0"'})
         elif rule == 'D8':
-            append(root, 'docs/maintainers/building.md', '\ncargo build ' + m.ALL_FEATURES + '\n')
+            c.workflows['release.yml']['jobs']['build']['steps'].append({'run': 'cargo build ' + m.ALL_FEATURES})
         elif rule == 'D9':
             c.workflows['release.yml']['jobs']['build']['steps'].append({'run': 'cargo build --features mainnet-write'})
         elif rule == 'D10':
@@ -1408,8 +1408,6 @@ def case_yaml_workflows(m, tmp, checker):
 
 @unit('composite-actions')
 def case_composite_actions(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('', encoding='utf-8', newline='\n')
     for rule, feature in [('D8', m.ALL_FEATURES), ('D9', '--features ' + m.FEATURE)]:
         c = bare_checker(m, tmp, {'action.yml': {'runs': {'steps': [{'run': 'cargo build ' + feature}]}}})
         getattr(c, rule)()
@@ -2071,15 +2069,11 @@ def case_d7_python_env(m, tmp, checker):
 
 @unit('d8-workflow')
 def case_d8_workflow(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('', encoding='utf-8', newline='\n')
     rejects(bare_checker(m, tmp, {'w.yml': job([{'run': 'cargo build ' + m.ALL_FEATURES}])}), 'D8', 'w.yml')
 
 
 @unit('d8-reader')
 def case_d8_reader(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('', encoding='utf-8', newline='\n')
     path = '.github/scripts/check-workflow-invariants.py'
     text = (ROOT / path).read_text(encoding='utf-8') + '\n# cargo build ' + m.ALL_FEATURES + '\n'
     rejects(bare_checker(m, tmp, scripts={path: text}), 'D8', path)
@@ -2087,8 +2081,6 @@ def case_d8_reader(m, tmp, checker):
 
 @unit('d8-script')
 def case_d8_script(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('', encoding='utf-8', newline='\n')
     rejects(bare_checker(m, tmp, scripts={'.github/scripts/s.sh': 'cargo build ' + m.ALL_FEATURES}),
             'D8', '.github/scripts/s.sh')
 
@@ -2124,20 +2116,6 @@ def case_d9_coverage_allowance(m, tmp, checker):
     for job_name in ('coverage-off', 'coverage'):
         rejects(bare_checker(m, workflows=coverage(job_name)), 'D9',
                 f'coverage.yml:{job_name}: feature activation outside allowed jobs')
-
-
-@unit('d10-documentation')
-def case_d10_documentation(m, tmp, checker):
-    import yaml
-    root = tmp / 'd10-documentation'
-    (root / 'docs/maintainers').mkdir(parents=True)
-    text = (ROOT / 'docs/maintainers/building.md').read_text(encoding='utf-8')
-    line = re.search(r'^FEATURES_EXCEPT_MAINNET_WRITE=[\w,-]+$', text, re.M)[0]
-    (root / 'docs/maintainers/building.md').write_text(text.replace(line, line.rsplit(',', 1)[0], 1), encoding='utf-8', newline='\n')
-    ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
-    c = bare_checker(m, root, {'ci.yml': ci}, packages=live_packages(m))
-    c.D10()
-    assert c.errors == ['D10: documented feature set differs from metadata'], f'd10-documentation: {c.errors}'
 
 
 RELEASE_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
@@ -2318,8 +2296,6 @@ def case_graph_host_context(m, tmp, checker):
 
 @unit('workflow-flag-guards')
 def case_workflow_flag_guards(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True)
-    (tmp / 'docs/maintainers/building.md').write_text('', encoding='utf-8', newline='\n')
     variables = (REFUSED, 'CARGO_ENCODED_' + REFUSED, 'CARGO_BUILD_' + REFUSED, 'CARGO_FEATURE_SAMPLE')
     for workflow in ('release.yml', 'release-rehearsal.yml', 'publish.yml', 'ci.yml'):
         for variable in variables:

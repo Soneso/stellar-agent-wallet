@@ -1,0 +1,91 @@
+# Choose and change rules
+
+Read when the owner chooses limits for a new profile, wants to change them, or allows a
+recipient.
+
+You explain and draft. The owner reads and signs with their own key. For the owner:
+[Rules](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md).
+
+## From the owner's wish to a preset
+
+Take the first word from what the agent pays for, and the end from how long the owner
+leaves it alone: `-day`, `-week`, or `-2weeks`.
+
+| The agent pays for | Preset | Per payment | Most they can lose | Asks above |
+|---|---|---|---|---|
+| Web services, tiny amounts | `api-` | 0.20 to 0.70 USDC | 2, 20, or 50 USDC | no amount, see below |
+| Computing time | `compute-` | 5 to 10 USDC | 20, 120, or 300 USDC | never |
+| Purchases | `shop-` | 50 to 140 USDC | 50, 500, or 1,000 USDC | 25 to 70 USDC |
+| Invoices | `business-` | 200 to 350 USDC | 400, 2,000, or 5,000 USDC | 100 to 175 USDC |
+
+- If the owner is unsure, take the smaller one. A later change needs one signature.
+- Say the loss as a number: "With `api-day`, the agent can waste up to 2 USDC without
+  asking you."
+- **Addresses that are not listed**: only the `api` presets can allow them, in small
+  amounts. Web services with x402 often need this, because each names its own address. What
+  goes beyond the limit per payment or per day for such addresses waits for the owner. The
+  other presets pay only listed recipients.
+- **Total budget**: recommend `yes`. With `no`, the loss can grow week by week.
+- **XLM in place of USDC**: add `--asset XLM`. The wallet then asks for the loss and for a
+  usual payment.
+- No preset lets the agent create accounts, or use MPP, trading, or an anchor.
+
+A preset exists only for a mainnet profile or a rehearsal.
+
+## Change rules later
+
+**Allow a recipient (owner).** This shows the change, asks for the
+owner key, and signs. Tell the owner first that this also starts the total
+budget at zero again, so the agent can spend it once more. Afterwards, they
+restart as in step 5 below. Give them the line of step 4 for the new session first:
+
+```bash
+stellar-agent profile policy add-counterparty --profile main --recipient G...
+```
+
+**Any other change.**
+
+1. You edit `policies/main.toml` in the
+   [wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are).
+   Amounts count in the smallest unit: `"10000000"` is 1 USDC. Change the same number in
+   all four payment rules, so that no way to pay keeps the old limit: `stellar_pay` and
+   `stellar_pay_commit`, where the stricter one wins, and `stellar_x402_create_payment` and
+   `stellar_x402_authenticated_payment`, where each counts for its own tool.
+   [Change a limit](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md#change-a-limit)
+   says which part holds which limit, and how the wallet asks before every payment.
+2. Check the draft. If something is wrong, the answer says what:
+
+   ```bash
+   stellar-agent profile policy-check --profile main < "/full/path/to/policies/main.toml"
+   ```
+
+3. Show the owner each line that you changed, in words and as a difference. The edit makes
+   the old signature invalid, so the agent cannot pay until the owner signs.
+4. Before the owner closes the agent program, give them the commands of this step and this
+   line for the new session:
+
+   ```text
+   Use the skill stellar-agent-wallet-setup and continue with step 5 of "Any other change" in rules.md.
+   ```
+
+   Then they close it, read the file, and sign in their own terminal. First this line alone:
+
+   ```bash
+   printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
+   ```
+
+   ```bash
+   stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+   unset OWNER_KEY
+   ```
+
+   Signing shows no preview. Do not touch the file in between. Every signature starts the
+   total budget at zero again.
+5. The owner starts the agent program again. A server that still runs refuses every payment
+   of a mainnet profile or a rehearsal, and on a normal testnet profile it uses the old rules.
+   If they approve from another device, they also restart the approval page.
+
+   Check: `stellar_balances` answers without an error.
+
+If a payment was refused, do not suggest a higher limit as the first answer. Name the
+payment, and let the owner decide whether it was right to refuse it.

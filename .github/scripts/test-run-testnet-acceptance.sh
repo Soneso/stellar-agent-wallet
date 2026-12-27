@@ -1185,7 +1185,7 @@ if "workflow" in selected:
     assert all(manifest_line in body for _, body in jobs), "secondary manifest in both shares"
     old_names = ["TESTNET_" + "SECONDARY_RPC_URL", "STELLAR_AGENT_TESTNET_" + "SECONDARY_RPC_URL"]
     for path in (".github/workflows/testnet.yml", ".github/scripts/run-testnet-acceptance.sh",
-                 "docs/maintainers/building.md", "crates/stellar-agent-test-support/src/lib.rs",
+                 ".agents/skills/maintaining/references/live-runs.md", "crates/stellar-agent-test-support/src/lib.rs",
                  "crates/stellar-agent-smart-account/tests/smart_account_multicall_testnet_acceptance.rs"):
         assert not any(name in (root / path).read_text() for name in old_names), path
     second = "${{ !cancelled() && needs.config.result == 'success' && (" + guard + ") && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}"

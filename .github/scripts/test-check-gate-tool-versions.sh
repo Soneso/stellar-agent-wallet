@@ -12,7 +12,7 @@
 # fail its intended assertion against the mutant.
 set -euo pipefail
 
-CONTROLS="doc-version workflow-version pin-count reference-count stray-version yaml-comments workflow-yaml action-yml action-yaml"
+CONTROLS="workflow-version reference-count stray-version yaml-comments workflow-yaml action-yml action-yaml"
 
 usage() {
   echo "usage: test-check-gate-tool-versions.sh [--mutations [<control>]]" >&2
@@ -43,7 +43,7 @@ trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exi
 # Writes a fixture with matching pins and a copy of CHECKER to directory `$1`.
 make_fixture() {
   local dir="$1"
-  mkdir -p "$dir/.github/scripts" "$dir/.github/workflows" "$dir/docs/maintainers"
+  mkdir -p "$dir/.github/scripts" "$dir/.github/workflows"
   cp "$CHECKER" "$dir/$SCRIPT_REL"
   cat >"$dir/.github/workflows/ci.yml" <<'EOF'
 jobs:
@@ -91,12 +91,6 @@ jobs:
         with:
           tool: cargo-deny@0.19.9
       - run: cargo deny check
-EOF
-  cat >"$dir/docs/maintainers/building.md" <<'EOF'
-cargo install --locked cargo-llvm-cov --version 0.8.7
-cargo install --locked cargo-machete --version 0.9.2
-cargo install --locked cargo-deny --version 0.19.9
-cargo install --locked cargo-nextest --version 0.9.152
 EOF
 }
 
@@ -159,31 +153,12 @@ fixture_match() {
   expect_pass "$TMP/match"
 }
 
-# A version bumped in building.md but not ci.yml fails, naming the tool.
-fixture_mismatch_doc() {
-  make_fixture "$TMP/mismatch-doc"
-  sed -i.bak 's/cargo-machete --version 0.9.2/cargo-machete --version 0.9.1/' "$TMP/mismatch-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/mismatch-doc" "cargo-machete version mismatch" \
-    ".github/workflows/ci.yml:6 pins 0.9.2" "docs/maintainers/building.md:2 pins 0.9.1"
-}
-
-# A cargo-llvm-cov version bumped in building.md but not coverage.yml fails
-# with exactly one mismatch that names the coverage.yml reference pin first.
-fixture_mismatch_doc_llvm_cov() {
-  make_fixture "$TMP/mismatch-doc-llvm-cov"
-  sed -i.bak 's/cargo-llvm-cov --version 0.8.7/cargo-llvm-cov --version 0.8.6/' \
-    "$TMP/mismatch-doc-llvm-cov/docs/maintainers/building.md"
-  expect_exact_fail "$TMP/mismatch-doc-llvm-cov" "error: cargo-llvm-cov version mismatch:
-  .github/workflows/coverage.yml:6 pins 0.8.7
-  docs/maintainers/building.md:1 pins 0.8.6"
-}
-
-# A version bumped in ci.yml but not building.md fails, naming the tool.
+# A version bumped in ci.yml but not release.yml fails, naming the tool.
 fixture_mismatch_ci() {
   make_fixture "$TMP/mismatch-ci"
   sed -i.bak 's/cargo-deny@0.19.9/cargo-deny@0.19.10/' "$TMP/mismatch-ci/.github/workflows/ci.yml"
   expect_fail "$TMP/mismatch-ci" "cargo-deny version mismatch" \
-    ".github/workflows/ci.yml:11 pins 0.19.10" "docs/maintainers/building.md:3 pins 0.19.9"
+    ".github/workflows/ci.yml:11 pins 0.19.10" ".github/workflows/release.yml:8 pins 0.19.9"
 }
 
 # A version bumped in another workflow alone fails, naming that workflow.
@@ -260,14 +235,7 @@ fixture_missing_coverage() {
 error: .github/workflows/release.yml:10 names cargo-llvm-cov with a version outside the 'tool: cargo-llvm-cov@<version>' form"
 }
 
-# A tool line removed from building.md fails the same way.
-fixture_missing_doc() {
-  make_fixture "$TMP/missing-doc"
-  sed -i.bak '/cargo-llvm-cov --version/d' "$TMP/missing-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/missing-doc" "no '--locked cargo-llvm-cov --version <version>' line found"
-}
-
-# A second pin of the same tool in ci.yml fails, even at the documented version.
+# A second pin of the same tool in ci.yml fails, even at the reference version.
 fixture_duplicate_ci() {
   make_fixture "$TMP/duplicate-ci"
   printf '  extra:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-deny@0.19.9\n' \
@@ -312,62 +280,12 @@ fixture_coverage_single_pin() {
     "error: 1 'tool: cargo-llvm-cov@<version>' pin found in .github/workflows/coverage.yml, expected two"
 }
 
-# A third coverage.yml pin fails, even at the documented version.
+# A third coverage.yml pin fails, even at the reference version.
 fixture_coverage_third_pin() {
   make_fixture "$TMP/coverage-third-pin"
   printf '  coverage-extra:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: cargo-llvm-cov@0.8.7\n' \
     >>"$TMP/coverage-third-pin/.github/workflows/coverage.yml"
   expect_fail "$TMP/coverage-third-pin" "3 'tool: cargo-llvm-cov@<version>' pins found"
-}
-
-# A second install line for the same tool in building.md fails the same way.
-fixture_duplicate_doc() {
-  make_fixture "$TMP/duplicate-doc"
-  printf 'cargo install --locked cargo-machete --version 0.9.2\n' >>"$TMP/duplicate-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/duplicate-doc" "2 '--locked cargo-machete --version <version>' lines found"
-}
-
-# An install line without --locked does not count as the documented pin.
-fixture_unlocked_doc() {
-  make_fixture "$TMP/unlocked-doc"
-  sed -i.bak 's/cargo install --locked cargo-deny/cargo install cargo-deny/' "$TMP/unlocked-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/unlocked-doc" "no '--locked cargo-deny --version <version>' line found" \
-    "docs/maintainers/building.md:3 names cargo-deny with a version outside"
-}
-
-# An install line with its flags in another order fails the same way.
-fixture_flag_order_doc() {
-  make_fixture "$TMP/flag-order-doc"
-  sed -i.bak 's/--locked cargo-deny --version 0.19.9/cargo-deny --version 0.19.9 --locked/' \
-    "$TMP/flag-order-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/flag-order-doc" "no '--locked cargo-deny --version <version>' line found" \
-    "docs/maintainers/building.md:3 names cargo-deny with a version outside"
-}
-
-# An install line with the --vers alias fails the same way.
-fixture_vers_alias_doc() {
-  make_fixture "$TMP/vers-alias-doc"
-  sed -i.bak 's/cargo-deny --version 0.19.9/cargo-deny --vers 0.19.9/' "$TMP/vers-alias-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/vers-alias-doc" "no '--locked cargo-deny --version <version>' line found" \
-    "docs/maintainers/building.md:3 names cargo-deny with a version outside"
-}
-
-# An install line continued onto a second line fails as not found.
-fixture_continuation_doc() {
-  make_fixture "$TMP/continuation-doc"
-  sed -i.bak 's/--locked cargo-deny --version 0.19.9/--locked cargo-deny \\\
-  --version 0.19.9/' "$TMP/continuation-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/continuation-doc" "no '--locked cargo-deny --version <version>' line found"
-}
-
-# A version named in prose next to the install line fails, naming the line.
-fixture_prose_doc() {
-  make_fixture "$TMP/prose-doc"
-  cat >>"$TMP/prose-doc/docs/maintainers/building.md" <<'EOF'
-To test a fix, install `cargo-deny@0.20.0` first.
-EOF
-  expect_fail "$TMP/prose-doc" \
-    "docs/maintainers/building.md:5 names cargo-deny with a version outside the '--locked cargo-deny --version <version>' form"
 }
 
 # A second pin in another line shape in ci.yml fails once, naming the line.
@@ -381,6 +299,15 @@ fixture_stray_ci() {
     cat "$TMP/stray-ci.out" >&2
     exit 1
   fi
+}
+
+# Another line shape fails also in a workflow without reference pins.
+fixture_other_form() {
+  make_fixture "$TMP/other-form"
+  printf '      - run: cargo install --locked cargo-machete --version 0.9.2\n' \
+    >>"$TMP/other-form/.github/workflows/release.yml"
+  expect_fail "$TMP/other-form" \
+    ".github/workflows/release.yml:10 names cargo-machete with a version outside the 'tool: cargo-machete@<version>' form"
 }
 
 # One tool: line for two tools fails for both, as neither has a line of its own.
@@ -417,15 +344,6 @@ fixture_commented_only_ci() {
   expect_fail "$TMP/commented-only-ci" "no 'tool: cargo-deny@<version>' pin found"
 }
 
-# A commented-out install line in building.md fails, as readers of the guide
-# see it.
-fixture_commented_doc() {
-  make_fixture "$TMP/commented-doc"
-  printf '# cargo install --locked cargo-deny --version 0.19.8\n' >>"$TMP/commented-doc/docs/maintainers/building.md"
-  expect_fail "$TMP/commented-doc" \
-    "docs/maintainers/building.md:5 names cargo-deny with a version outside"
-}
-
 # A pin with a trailing YAML comment passes.
 fixture_trailing_comment_ci() {
   make_fixture "$TMP/trailing-comment-ci"
@@ -439,29 +357,24 @@ fixture_other_tool() {
   make_fixture "$TMP/other-tool"
   printf '  wasm:\n    steps:\n      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5\n        with:\n          tool: wasm-cargo-deny@2.0.0\n' \
     >>"$TMP/other-tool/.github/workflows/ci.yml"
-  printf 'cargo install --locked cargo-deny-ext --version 2.0.0\n' >>"$TMP/other-tool/docs/maintainers/building.md"
+  printf '      - run: cargo install --locked cargo-deny-ext --version 2.0.0\n' \
+    >>"$TMP/other-tool/.github/workflows/ci.yml"
   expect_pass "$TMP/other-tool"
 }
 
 # One run reports every problem.
 fixture_all_problems() {
   make_fixture "$TMP/all-problems"
-  sed -i.bak 's/cargo-machete --version 0.9.2/cargo-machete --version 0.9.1/' "$TMP/all-problems/docs/maintainers/building.md"
+  sed -i.bak '21s/0.9.152/0.9.151/' "$TMP/all-problems/.github/workflows/ci.yml"
   sed -i.bak 's/cargo-deny@0.19.9/cargo-deny@0.19.10/' "$TMP/all-problems/.github/workflows/release.yml"
-  expect_fail "$TMP/all-problems" "cargo-machete version mismatch" "cargo-deny version mismatch"
+  expect_fail "$TMP/all-problems" "cargo-nextest version mismatch" "cargo-deny version mismatch"
 }
 
-# Nextest's two CI pins and documented install are part of the registry.
+# Nextest's two CI pins are part of the registry.
 fixture_nextest_missing() {
   make_fixture "$TMP/nextest-missing"
   sed -i.bak '/tool: cargo-nextest/d' "$TMP/nextest-missing/.github/workflows/ci.yml"
   expect_fail "$TMP/nextest-missing" "no 'tool: cargo-nextest@<version>' pin found"
-}
-
-fixture_nextest_mismatch() {
-  make_fixture "$TMP/nextest-mismatch"
-  sed -i.bak 's/cargo-nextest --version 0.9.152/cargo-nextest --version 0.9.151/' "$TMP/nextest-mismatch/docs/maintainers/building.md"
-  expect_fail "$TMP/nextest-mismatch" "cargo-nextest version mismatch"
 }
 
 # Each feature state pins nextest once, at the same version.
@@ -529,20 +442,10 @@ run_fixture() {
 define_control() {
   TO=""
   case "$1" in
-    doc-version)
-      FROM='[ "$PIN_VERSION" != "$ref_version" ]'
-      TO='false'
-      CONTROL_FIXTURES="mismatch-doc"
-      ;;
     workflow-version)
       FROM='[ -n "$line" ] && [ -n "$ref_version" ] && [ "$version" != "$ref_version" ]'
       TO='false'
       CONTROL_FIXTURES="mismatch-release"
-      ;;
-    pin-count)
-      FROM=$'  esac\n  FAILED=1\n'
-      TO=$'  esac\n'
-      CONTROL_FIXTURES="missing-doc duplicate-doc"
       ;;
     reference-count)
       FROM=$'  fi\n  FAILED=1\n'
@@ -551,11 +454,10 @@ define_control() {
       ;;
     stray-version)
       FROM=$'    FAILED=1\n'
-      CONTROL_FIXTURES="prose-doc"
+      CONTROL_FIXTURES="other-form"
       ;;
     yaml-comments)
-      FROM='[ "$syntax" = yaml ]'
-      TO='false'
+      FROM=" | grep -vE '^[0-9]+:[[:space:]]*#'"
       CONTROL_FIXTURES="commented-ci"
       ;;
     workflow-yaml)

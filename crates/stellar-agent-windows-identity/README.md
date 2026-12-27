@@ -1,30 +1,8 @@
 # stellar-agent-windows-identity
 
-Internal support crate for the stellar-agent-wallet.
+Wraps the Windows calls of a Stellar wallet in safe Rust: the identity of the current user, data protection for that user (DPAPI), and private folders. Its functions exist only on Windows.
 
-This small Windows-only helper contains the Win32 FFI required to read the current process token's user account SID and exposes a safe, string-returning API. It isolates that unsafe code from `stellar-agent-core`, which forbids unsafe code. The SID binds approval attestations to the OS user that created them, so an attestation blob minted by one user cannot be replayed by another user on the same machine.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. It is internal to the wallet: other projects should not depend on it, because its API carries no stability promise. It is on crates.io only because published crates of the wallet depend on it.
 
-The crate also wraps DPAPI CurrentUser protect and unprotect calls. Both need
-access to the current user's DPAPI master key. Key-authenticated SSH sessions
-can lack that access; an interactive desktop logon may help.
-The wallet's `headless-env` backend avoids this dependency and requires
-`STELLAR_AGENT_HEADLESS_KEYRING_KEY`.
-The crate also provides entropy-bound DPAPI calls and helpers for owner-only
-directories and file identity.
-
-Protect failures carry a typed numeric Windows code when available. The wallet
-reports them as `auth.keyring_platform_error`, naming `CryptProtectData`.
-The headless keyring keeps unprotect failures detail-free, exposing no reason or
-code to the wallet.
-
-It is published as part of the stellar-agent-wallet workspace to complete the dependency graph on crates.io and is not designed for standalone use.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-windows-identity)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

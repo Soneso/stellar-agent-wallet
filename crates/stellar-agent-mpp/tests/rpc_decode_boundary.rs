@@ -23,8 +23,7 @@
 //! 1229-1236, with `Limits::depth(XDR_DEPTH_LIMIT)` (500, line 37) and no
 //! length bound. A version change can move the raw type's fields or add
 //! decodes to the typed calls, so this test fails until someone reads them
-//! again and updates both this inventory and the boundary description in
-//! `docs/maintainers/mpp.md`.
+//! again and updates this inventory.
 
 #[test]
 fn reconciliation_decode_boundary_requires_pinned_client() {

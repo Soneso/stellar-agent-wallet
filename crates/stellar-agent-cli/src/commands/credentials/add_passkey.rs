@@ -44,8 +44,7 @@
 //!
 //! If no credentials exist for the profile, a warning banner is printed
 //! explaining the RP-ID binding risk. The operator must confirm `[y/N]`
-//! before the ceremony begins. Declining prints a pointer to
-//! `docs/remote-approval.md#making-rp_id-resolve` and exits with code 1.
+//! before the ceremony begins. Declining exits with code 1.
 
 use std::{
     io,
@@ -108,8 +107,7 @@ pub(super) struct AddPasskeyArgs {
     /// domain (e.g. `"wallet.example.com"`).
     ///
     /// WARNING: changing the RP-ID after registration renders existing
-    /// passkeys unusable. Read `docs/remote-approval.md#making-rp_id-resolve`
-    /// before proceeding.
+    /// passkeys unusable.
     #[arg(long = "rp-id", value_name = "DOMAIN", default_value = "localhost")]
     rp_id: String,
 
@@ -119,8 +117,7 @@ pub(super) struct AddPasskeyArgs {
 
     /// Skip the first-registration RP-ID binding warning prompt.
     ///
-    /// DANGER: only set this flag if you understand the RP-ID binding risks
-    /// documented in `docs/remote-approval.md#making-rp_id-resolve`.
+    /// DANGER: only set this flag if you understand the RP-ID binding risks.
     #[arg(long = "accept-rp-id-binding-risk")]
     accept_rp_id_binding_risk: bool,
 }
@@ -577,7 +574,6 @@ fn show_rp_id_binding_warning(rp_id: &str) -> bool {
         println!(
             "  so you can still sign transactions if this passkey is ever lost or inaccessible."
         );
-        println!("  See: docs/remote-approval.md#making-rp_id-resolve for recovery options.");
         println!();
         println!("  Do you have a Delegated-fallback signer, or understand the RP-ID binding");
         print!("  risk and wish to proceed? [y/N]: ");
@@ -591,8 +587,7 @@ fn emit_rp_id_binding_warning_declined() -> i32 {
     emit_error(
         "credentials.rp_id_binding_warning_declined",
         "operator declined the RP-ID binding warning; set up a Delegated-fallback signer first \
-         (stellar-agent accounts add-signer-delegated) — see \
-         docs/remote-approval.md#making-rp_id-resolve"
+         (stellar-agent accounts add-signer-delegated)"
             .to_owned(),
     )
 }

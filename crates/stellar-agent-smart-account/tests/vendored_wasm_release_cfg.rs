@@ -3,8 +3,8 @@
 //! The table, embedded constants, digest constants, allowlists, and public
 //! deployment wrappers have independent file assertions here. CI runs this
 //! target in its ordinary test job and in the release rehearsal's x86_64 Linux
-//! build. Reproduce the optimized probes with the local `cargo test --release`
-//! command in `docs/maintainers/building.md`, under "What the workflow proves".
+//! build. Run this target with `cargo test --release` to reproduce the optimized
+//! probes locally.
 //! Enabled features include those unified through dev-dependencies.
 
 #![allow(

@@ -1,19 +1,8 @@
 # stellar-agent-smart-account
 
-Smart-account orchestration layer for the stellar-agent-wallet.
+Deploys and operates OpenZeppelin smart accounts on Stellar. A smart account is a contract that holds funds and decides by its own rules which signers may do what.
 
-This crate wraps the OpenZeppelin `stellar-accounts` on-chain contract surface into typed off-chain primitives. The wallet uses them for smart-account deployment, context-rule install and auth-digest binding, WebAuthn passkey signers, atomic signer-threshold updates, WASM-hash pinning, verifier migration, active-rule enumeration, multicall, and a configurable upgrade timelock.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. It is experimental, for testnet only, and will be rebuilt: do not build on its API. It refuses writes on mainnet.
 
-It reads chain state and submits transactions through the RPC client and submit path of `stellar-agent-network`. The policy engine is in `stellar-agent-core`; this crate calls it only to gate multicall bundles. The crate does not manage keypairs or the platform keyring.
-
-It is part of the stellar-agent-wallet workspace and backs the smart-account flows of the `stellar-agent` executable, which runs both the CLI and the MCP server. It is not used directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-smart-account)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

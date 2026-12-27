@@ -78,6 +78,11 @@ mod unregister_multicall;
 
 use clap::{Args, Subcommand};
 
+/// The status of smart accounts. The help of `smart-account`, `credentials` and
+/// `accounts deploy-c` ends with it.
+pub(crate) const SMART_ACCOUNT_STATUS: &str =
+    "Smart accounts are experimental, sign on standard testnet only, and will be rebuilt.";
+
 /// Arguments for the `smart-account` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]

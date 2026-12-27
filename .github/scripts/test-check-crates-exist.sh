@@ -191,7 +191,7 @@ expect_usage_error() {
   expect_file "$1" curl.log ""
 }
 
-MISSING_HINT='the publish run halts at this crate until a maintainer uploads it once by hand, see docs/maintainers/releasing.md, section "Publish a new crate for the first time"'
+MISSING_HINT='the publish run halts at this crate until a maintainer uploads it once by hand, see .agents/skills/maintaining/references/release.md, section "A new crate"'
 
 label="every crate exists"
 before=$failures

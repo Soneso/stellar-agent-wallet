@@ -1,8 +1,8 @@
 //! The durable record of a submission, written before the transaction is sent.
 //!
-//! See [submission
-//! recording](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/architecture.md#submission-recording)
-//! for the coordinator, its separate commits and the lock order.
+//! [`WalletSubmissionRecorder`] coordinates the receipt, the audit row and the
+//! window charge. Each commits on its own, so a refusal between them stops the
+//! send and is followed by cleanup.
 //!
 //! # Why the record comes first
 //!

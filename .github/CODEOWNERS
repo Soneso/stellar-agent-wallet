@@ -44,5 +44,6 @@
 /crates/stellar-agent-toolsets/ @christian-rogobete
 /crates/stellar-agent-xdr-limits/ @christian-rogobete
 /skills/ @christian-rogobete
+/.agents/ @christian-rogobete
 /contracts/ @christian-rogobete
 /.claude-plugin/ @christian-rogobete

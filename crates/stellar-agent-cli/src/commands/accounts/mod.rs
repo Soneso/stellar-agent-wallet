@@ -37,6 +37,7 @@ enum AccountsSubcommand {
     /// With the same deployer and the same salt, the address of the new account is always the
     /// same. `--dry-run` shows it without sending anything. The deployment enters the audit log
     /// only when `--profile` names the profile.
+    #[command(after_help = super::smart_account::SMART_ACCOUNT_STATUS)]
     DeployC(Box<deploy_c::DeployCArgs>),
 }
 

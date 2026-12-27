@@ -496,7 +496,7 @@ select_for_path() {
     changelog.d/* | .github/scripts/changelog.py | .github/scripts/test-changelog.py) select_gate changelog ;;
   esac
   case "$path" in
-    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | tests/*.rs | examples/*.rs | docs/maintainers/building.md)
+    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | tests/*.rs | examples/*.rs)
       select_gate feature-discipline
       select_gate self-test:test-check-feature-discipline.py
       select_gate consolidation
@@ -598,8 +598,8 @@ select_for_path() {
 }
 
 # Selects the self-test of check-install-surface.py when a changed path is in
-# the surface scope. The self-test injects violations into copies of the
-# files that check reads, so a change to one of them can break it. The
+# the surface scope. The self-test runs the check on copies of its manifests,
+# and beside a changed page it shows that the check still finds violations. The
 # check's own is_scanned decides, so the scope follows the check's file set.
 plan_surface_self_test() {
   local selects

@@ -4030,7 +4030,7 @@ WRITER_LOCKED_ENVELOPE='{
   "ok": false,
   "error": {
     "code": "audit.chain_key_unavailable",
-    "message": "profile '"'"'mainnet'"'"' cannot be audited: audit.writer_locked: an active audit writer holds this profile'"'"'s lock (for example, a running stellar-agent-mcp server); stop the process using this profile, retry the command, then restart the server if needed; the command refuses to proceed unaudited. See docs/maintainers/audit-log-recovery.md"
+    "message": "profile '"'"'mainnet'"'"' cannot be audited: audit.writer_locked: an active audit writer holds this profile'"'"'s lock (for example, a running stellar-agent-mcp server); stop the process using this profile, retry the command, then restart the server if needed; the command refuses to proceed unaudited. See docs/when-something-goes-wrong.md, section \"The log does not verify\""
   },
   "request_id": "req-writer"
 }'
@@ -5321,26 +5321,11 @@ case_validation_prerequisite_failure() {
   done
 }
 
-# Prints the observation IDs and platforms of the record table of the
-# validation page, as "<id> <platforms>" lines: the rows whose first cell
-# is a backticked ID.
-documented_observations() {
-  # shellcheck disable=SC2016 # The backticks are the Markdown code marks of the table.
-  sed -n 's/^| `\([a-z-]*\)` | \([a-zA-Z]*\) |.*/\1 \2/p' "$DEPLOY/../../docs/maintainers/dedicated-user-validation.md" |
-    sed 's/ macOS$/ macos/; s/ Linux$/ linux/' | sort
-}
-
 case_validation_table_coverage() {
-  local documented declared required platform root
-  documented=$(documented_observations)
+  local declared required platform root
   declared=$(sed -n '/^OBSERVATIONS="/,/"$/p' "$DEPLOY/validation-common.sh" | sed 's/^OBSERVATIONS="//; s/"$//' |
-    awk '{ print $1, $2 }' | sort)
-  required=$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | awk '{ print $1, $2 }' | sort)
-  [ -n "$documented" ] || fail "the record table holds no observation ID"
-  [ "$documented" = "$required" ] || fail "the record table differs from the required observations:
-$documented
-expected:
-$required"
+    awk '{ print $1, $2 }' | LC_ALL=C sort)
+  required=$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | awk '{ print $1, $2 }' | LC_ALL=C sort)
   [ "$declared" = "$required" ] || fail "validation-common.sh differs from the required observations:
 $declared
 expected:

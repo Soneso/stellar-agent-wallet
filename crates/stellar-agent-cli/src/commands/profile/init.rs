@@ -69,7 +69,7 @@ use super::enroll_signer::{
 };
 use super::rotate_attestation_key::write_attestation_key;
 use super::rotate_audit_key::{
-    LOST_AUDIT_KEY_RUNBOOK, RotateRefusal, existing_audit_key, refusal_envelope, write_audit_key,
+    RotateRefusal, existing_audit_key, refusal_envelope, write_audit_key,
 };
 use super::rotate_nonce_key::write_nonce_key;
 use crate::common::network::{EndpointUrlFlag, TargetNetwork};
@@ -102,6 +102,13 @@ const RESERVED_NAME_REMEDY: &str =
 /// that is lost. That error has one code for all its causes, so the detail is
 /// the only way to tell this one.
 const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
+
+/// The remedy for a log that needs a lost audit key. "This section" is the one
+/// that the refusal before it names. It links the repair steps of the setup
+/// skill.
+const LOST_AUDIT_KEY_REMEDY: &str = "The profile is written, but the existing audit log accepts \
+     rows only under its original key. Restore that key and run the same command again, or \
+     follow the repair steps for a lost key that this section links.";
 
 /// The operation that a failed write of the profile file names. It holds no
 /// profile name, because the refusal must not repeat a name that was typed.
@@ -766,14 +773,9 @@ fn audit_key_refusal(refusal: &RotateRefusal) -> Envelope<()> {
         RotateRefusal::Wallet(WalletError::Validation(ValidationError::AuditLogUnusable {
             detail,
             ..
-        })) if detail.starts_with(LOST_AUDIT_KEY_SUB_CODE) => with_remedy(
-            envelope,
-            &format!(
-                "The profile is written, but the existing audit log accepts rows only under its \
-                 original key. Restore that key and run the same command again, or move the log \
-                 aside: {LOST_AUDIT_KEY_RUNBOOK}."
-            ),
-        ),
+        })) if detail.starts_with(LOST_AUDIT_KEY_SUB_CODE) => {
+            with_remedy(envelope, LOST_AUDIT_KEY_REMEDY)
+        }
         _ => envelope,
     }
 }
@@ -1137,8 +1139,8 @@ fn next_steps(
         } else {
             format!(
                 "Create the V1 policy file `policies/{profile_name}.toml` in the wallet's state \
-                 directory, with `version = 1` and `scope = \"profile:{profile_name}\"` (see \
-                 \"Create the V1 policy file\" in the getting-started guide)."
+                 directory, with `version = 2` and `scope = \"profile:{profile_name}\"` (see \
+                 docs/rules.md, section \"Practice on testnet\")."
             )
         });
         if protected {
@@ -2843,8 +2845,8 @@ pub(super) mod tests {
                  2. Run `stellar-agent profile enroll-owner-key --profile plain-table --secret-env \
                  OWNER_SEED` to enroll the policy-file owner key.\n\
                  3. Create the V1 policy file `policies/plain-table.toml` in the wallet's state \
-                 directory, with `version = 1` and `scope = \"profile:plain-table\"` (see \
-                 \"Create the V1 policy file\" in the getting-started guide).\n\
+                 directory, with `version = 2` and `scope = \"profile:plain-table\"` (see \
+                 docs/rules.md, section \"Practice on testnet\").\n\
                  4. Run `stellar-agent profile sign-policy --profile plain-table --secret-env \
                  OWNER_SEED` to sign `policies/plain-table.toml`.",
                 profile_path(dir.path(), "plain-table").display()
@@ -3394,8 +3396,6 @@ pub(super) mod tests {
         ] {
             assert!(steps[2].contains(marker), "{marker}: {}", steps[2]);
         }
-        let testnet = next_steps("alpha", PolicyEngineKind::V1, false, false);
-        assert!(testnet[2].contains("`version = 1`"), "{}", testnet[2]);
     }
 
     /// On both mainnet and testnet, `profile init` names the policy file to
@@ -3590,10 +3590,11 @@ pub(super) mod tests {
                 .unwrap();
         let standard_steps =
             next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false);
-        assert!(
-            standard_steps[2].contains("`version = 1`"),
-            "{}",
-            standard_steps[2]
+        assert_eq!(
+            standard_steps[2],
+            "Create the V1 policy file `policies/p.toml` in the wallet's state directory, with \
+             `version = 2` and `scope = \"profile:p\"` (see docs/rules.md, section \"Practice on \
+             testnet\")."
         );
 
         let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
@@ -4015,11 +4016,11 @@ pub(super) mod tests {
     }
 
     /// A log that takes rows only under a lost key names that key and the
-    /// runbook, and no key is created. With the key back, the same command
+    /// recovery page, and no key is created. With the key back, the same command
     /// finishes.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_lost_audit_key_names_its_restore_and_the_runbook() {
+    async fn a_lost_audit_key_names_its_restore_and_the_recovery_page() {
         let _wallet = TestWallet::new();
         let name = "lost-audit";
         let dir = tempfile::tempdir().unwrap();
@@ -4045,10 +4046,19 @@ pub(super) mod tests {
         );
         assert!(
             out.message().ends_with(
-                ". The profile is written, but the existing audit log accepts rows only under \
-                 its original key. Restore that key and run the same command again, or move the \
-                 log aside: see docs/maintainers/audit-log-recovery.md section 10."
+                " See docs/when-something-goes-wrong.md, section \"The log does not verify\". The \
+                 profile is written, but the existing audit log accepts rows only under its \
+                 original key. Restore that key and run the same command again, or follow the \
+                 repair steps for a lost key that this section links."
             ),
+            "{}",
+            out.message()
+        );
+        assert_eq!(
+            out.message()
+                .matches(stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE)
+                .count(),
+            1,
             "{}",
             out.message()
         );

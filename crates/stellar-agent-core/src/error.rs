@@ -32,6 +32,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::audit_log::AUDIT_RECOVERY_GUIDE;
 use crate::profile::name::{
     ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
     shell_word,
@@ -1407,8 +1408,8 @@ pub enum ValidationError {
          unaudited. A profile whose audit log carries no entry tags mints one with \
          `stellar-agent profile rotate-audit-key {word}`. A log under entry tags takes \
          rows only under its own key: restore that key to its keyring entry, or see \
-         docs/maintainers/audit-log-recovery.md section 10. A stored key that cannot be read or \
-         decoded is refused by the rotation too",
+         {AUDIT_RECOVERY_GUIDE}. A stored key that cannot be read or decoded is refused by the \
+         rotation too",
         word = shell_word(profile)
     )]
     AuditChainKeyUnavailable {
@@ -1489,7 +1490,7 @@ pub enum ValidationError {
     /// remedy.
     #[error(
         "profile '{profile}' cannot be audited: {detail}; the command refuses to proceed \
-         unaudited. See docs/maintainers/audit-log-recovery.md"
+         unaudited. See {AUDIT_RECOVERY_GUIDE}"
     )]
     AuditLogUnusable {
         /// The profile.
@@ -2026,11 +2027,10 @@ fn reanchor_next_step(profile: &str, unfinished_row: Option<u64>) -> String {
             "the last row, which starts at byte {offset}, is not complete, and \
              --acknowledge-rollback refuses such a log — stop the processes that use this log and \
              run this command again, because a running one can still be writing the row. If the \
-             row is still reported, cut the file at the byte that run names, as \
-             docs/maintainers/audit-log-recovery.md section 2.3 describes, then run \
-             `stellar-agent audit verify --profile {} LOG_PATH`, where LOG_PATH is the \
-             `audit_log_path` of the profile; --acknowledge-rollback is needed only if that \
-             refuses the log",
+             row is still reported, keep a copy of the file outside its folder, cut the file at \
+             the byte that run names, then run `stellar-agent audit verify --profile {} LOG_PATH`, \
+             where LOG_PATH is the `audit_log_path` of the profile; --acknowledge-rollback is \
+             needed only if that refuses the log",
             shell_word(profile)
         ),
     }

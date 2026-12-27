@@ -29,7 +29,7 @@ set -euo pipefail
 CRATES_IO_API="https://crates.io/api/v1/crates"
 USER_AGENT="stellar-agent-wallet (https://github.com/Soneso/stellar-agent-wallet)"
 NAME_PATTERN='^[A-Za-z0-9_-]+$'
-GUIDE='docs/maintainers/releasing.md, section "Publish a new crate for the first time"'
+GUIDE='.agents/skills/maintaining/references/release.md, section "A new crate"'
 
 usage() {
   echo "usage: $0 [--warn] [crate ...]" >&2

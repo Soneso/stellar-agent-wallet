@@ -1,38 +1,16 @@
 # stellar-agent-mcp
 
-Model Context Protocol (MCP) stdio server library for the stellar-agent-wallet.
+The MCP server of the Stellar agent wallet, as a library. It offers the wallet to an agent as tools. The owner's policy and approvals govern what the agent can do with them.
 
-`stellar-agent-mcp` exposes the wallet's capabilities as MCP tools over stdio. An MCP client can read balances, send payments, sign payloads, run DeFi and SEP flows, and invoke toolsets through a policy-gated interface. Tools register at link time through the `#[mcp_tool_item(...)]` attribute. At startup the server builds the descriptor map the policy engine consumes from those registrations.
-
-This crate is a library with no executable. The `stellar-agent` executable of the `stellar-agent-cli` crate runs it.
-
-## Install
-
-Install the `stellar-agent-cli` package:
+This crate is a part of the wallet and has no executable. To run the server, install the wallet and start `stellar-agent mcp serve`:
 
 ```
 cargo install --locked stellar-agent-cli@0.2.0-alpha.2
 ```
 
-`--locked` makes cargo build with the `Cargo.lock` published in the crate. The
-version is spelled out because a bare crate name matches stable versions only.
+Give the version, because a bare crate name matches stable versions only.
 
-## Usage
+It is an alpha release: breaking changes are avoided where possible and come with migration notes, but tools and API can still change.
 
-`stellar-agent mcp serve` starts the server process, and so does the executable when it runs under the file name `stellar-agent-mcp`. The server speaks MCP JSON-RPC over stdio to a host such as the Claude Desktop app or another MCP client. For clients configured with `stellar-agent-mcp`, copy the executable:
-
-```
-cp ~/.cargo/bin/stellar-agent ~/.cargo/bin/stellar-agent-mcp
-```
-
-For configuration, the tool catalog, and integration walkthroughs, see the workspace README and the `docs/` directory in the repository.
-
-## Status
-
-Pre-release alpha. APIs and the tool surface may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Setup and first steps: the README of the repository](https://github.com/Soneso/stellar-agent-wallet#readme)
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-mcp)

@@ -1,68 +1,62 @@
 # Verifying releases
 
-`cargo binstall` checks a release download over TLS only, with no signature.
-Each release also publishes a `SHA256SUMS` manifest, a
-[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) keyless
-signature bundle for each archive and for `SHA256SUMS`, and SLSA build
-provenance. Signing requires five archives and the manifest as regular files.
-Before publication, a job without signing credentials verifies all six bundles
-with cosign v3.1.6 against the exact files, workflow identity, issuer, and SHA.
-Missing, duplicate, extra, symlinked, or non-file bundles fail the release.
-Crate publication verifies these six bundles again from the published GitHub
-Release. It verifies SLSA signatures for all five archives with slsa-verifier
-v2.7.1, whose binary must match the pinned SHA-256 before execution.
-Its compile-free `release-evidence` job requires a successful Release run for
-the same tag and commit. The provenance names that run and an attempt no
-later than its latest. The job also checks the tagged Wasm tree offline.
-It refuses drafts and any release asset inventory beyond the five manifest
-archives, `SHA256SUMS`, their six bundles, and the provenance file.
-The checks on this page use them to confirm that an archive is the one this repository's release
-workflow built. The commands name the `.tar.xz` archive; for the Windows
-archive, substitute `.zip`.
+After this page, you know that the archive you downloaded is complete, and that this
+project built it. The checksum finds a broken download. Only the signature shows
+where the archive comes from. `cargo binstall` checks neither.
 
-## Check the SHA256SUMS manifest
+Replace `<version>` and `<target>` with the parts of your file name.
 
-Download `SHA256SUMS` from the same release as the archive. On Linux:
+## Check the checksum
+
+Download `SHA256SUMS` from the same release into the same folder. On Linux:
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
 ```
 
-On macOS:
+On a Mac:
 
 ```bash
 shasum -a 256 --ignore-missing --check SHA256SUMS
 ```
 
-On Windows, the PowerShell steps in
-[Download an archive directly](getting-started.md#download-an-archive-directly)
-compare `Get-FileHash -Algorithm SHA256` with the archive's entry in
-`SHA256SUMS` before they call `Expand-Archive`.
+The line with your file must end with `OK`.
 
-## Verify the cosign signature
+### On Windows
 
-The keyless signature shows that this repository's release workflow signed the
-archive. The certificate identity names that workflow at the release tag, so a
-signature from any other identity fails the check. Read `<commit>` with
-`git rev-parse v<version>^{commit}` in a clone to bind the certificate to that
-commit. The workflow uses `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}` for the
-repository URL, `${GITHUB_REF}` for the tag ref, and `$GITHUB_SHA` for the commit.
-Signing and verification both install cosign v3.1.6. The verification script
-requires a non-empty identity, issuer, and workflow SHA:
+In PowerShell, download the archive, check it, and unpack it:
+
+```powershell
+$release = 'https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.2'
+$archive = 'stellar-agent-0.2.0-alpha.2-x86_64-pc-windows-msvc.zip'
+curl.exe -fLO "$release/$archive"
+curl.exe -fLO "$release/SHA256SUMS"
+(Get-FileHash -Algorithm SHA256 $archive).Hash
+Select-String -SimpleMatch $archive SHA256SUMS
+Expand-Archive $archive -DestinationPath .
+```
+
+Go on only if both lines show the same checksum. Upper and lower case do not matter.
+
+## Check the signature
+
+You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), and
+the file `<archive>.sigstore.json` from the release:
 
 ```bash
 cosign verify-blob \
   --bundle stellar-agent-<version>-<target>.tar.xz.sigstore.json \
   --certificate-identity "https://github.com/Soneso/stellar-agent-wallet/.github/workflows/release.yml@refs/tags/v<version>" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-github-workflow-sha <commit> \
   stellar-agent-<version>-<target>.tar.xz
 ```
 
-## Verify the SLSA provenance
+`Verified OK` means that the release workflow of this repository signed the file.
 
-[slsa-verifier](https://github.com/slsa-framework/slsa-verifier) checks that
-this repository's release workflow built the archive from the tagged commit:
+## Check the source
+
+[slsa-verifier](https://github.com/slsa-framework/slsa-verifier) shows that the
+archive was built from the tagged source code:
 
 ```bash
 slsa-verifier verify-artifact stellar-agent-<version>-<target>.tar.xz \
@@ -71,5 +65,5 @@ slsa-verifier verify-artifact stellar-agent-<version>-<target>.tar.xz \
   --source-tag v<version>
 ```
 
-[Releasing](maintainers/releasing.md#jobs-and-credentials) describes the
-release jobs that build, sign, and attest these files.
+If a check fails, do not run the program. Delete the file, download it again, and
+report it as [SECURITY.md](../SECURITY.md) says if it fails again.
