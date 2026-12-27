@@ -25,7 +25,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -37,7 +37,7 @@ use stellar_agent_core::approval::{
     approval_view_digest, open_with_retry,
 };
 use stellar_agent_core::timefmt;
-use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
+use stellar_agent_loopback_http::brand::{PageIdentity, TRUST_LINE_LOOPBACK};
 
 use crate::ServeState;
 use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_csrf};
@@ -47,7 +47,8 @@ use crate::decision::{
 use crate::presence::session_asset;
 use crate::templates::{
     BLOCKED_MESSAGE, ConsentState, DetailSurface, pending_json_value, render_blocked_page,
-    render_detail_page_with, render_inbox_page, render_not_found_page, with_revocation_control,
+    render_busy_page, render_detail_page_with, render_inbox_page, render_not_found_page,
+    with_revocation_control,
 };
 use crate::web;
 
@@ -122,6 +123,25 @@ pub fn store_busy() -> Response {
         [(header::CONTENT_TYPE, "application/json")],
         json!({"error": "store_busy", "message": STORE_BUSY_MESSAGE, "retriable": true})
             .to_string(),
+    )
+        .into_response()
+}
+
+/// Seconds until the browser loads [`busy_page`] again: the poll interval of the
+/// lists, `POLL_INTERVAL_MS` in `web/app_shared.js`.
+const BUSY_RELOAD_SECONDS: u16 = 2;
+
+/// The `503` page of both approval listeners for a page load that meets a busy
+/// lock. Every other request gets [`store_busy`].
+///
+/// The `Refresh` header names no address, so the browser loads the same one
+/// again. `trust_line` is as for [`render_not_found_page`].
+#[must_use]
+pub fn busy_page(identity: &PageIdentity, trust_line: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::REFRESH, HeaderValue::from(BUSY_RELOAD_SECONDS))],
+        Html(render_busy_page(identity, trust_line)),
     )
         .into_response()
 }
@@ -347,7 +367,9 @@ async fn approval_detail_get(
         DEFAULT_RETRY_BACKOFF,
     ) {
         Ok(s) => s,
-        Err(ApprovalError::WriterLocked) => return store_busy(),
+        Err(ApprovalError::WriterLocked) => {
+            return busy_page(&state.identity, TRUST_LINE_LOOPBACK);
+        }
         Err(e) => {
             tracing::debug!(error = %e, "detail: store open failed");
             return store_unavailable();

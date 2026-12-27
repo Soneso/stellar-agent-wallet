@@ -24,11 +24,14 @@ use stellar_agent_approval_remote::{
     test_helpers::{PinnedLeaf, pinned_leaf},
     tls,
 };
-use stellar_agent_approval_ui::{DecisionContext, PageIdentity, PresenceConfig};
+use stellar_agent_approval_ui::{
+    DecisionContext, PageIdentity, PresenceConfig, presence::test_support::assert_busy_page,
+};
 use stellar_agent_core::approval::{
     ApprovalContext, PendingApproval, PendingApprovalStore, RemoteApprovalAuthority,
     protected_fixtures::{ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
 };
+use stellar_agent_loopback_http::brand::TRUST_LINE_SELF_HOSTED;
 use stellar_agent_test_support::{
     keyring_mock,
     webauthn::{TestAuthenticator, fixture_authenticator},
@@ -2908,6 +2911,18 @@ async fn assert_busy(response: Response, route: &str) {
     );
 }
 
+/// Asserts the busy answer of the session read `path` of the entry `nonce`: the
+/// busy page for a page, and the retriable busy body for data and scripts.
+async fn assert_busy_read(response: Response, path: &str, nonce: &str) {
+    if path == "/inbox" || path.ends_with(nonce) {
+        let (status, headers) = (response.status(), response.headers().clone());
+        let html = response.text().await.unwrap();
+        assert_busy_page(status, &headers, &html, TRUST_LINE_SELF_HOSTED, nonce);
+    } else {
+        assert_busy(response, path).await;
+    }
+}
+
 /// The exclusive policy-state guard of the fixture's window-state entry,
 /// held as a policy-state writer holds it.
 fn policy_writer(f: &Fixture) -> stellar_agent_core::policy::state_lock::WindowStoreLock {
@@ -2938,11 +2953,12 @@ fn session_paths(nonce: &str) -> [String; 9] {
 }
 
 /// While a policy-state writer holds the lock, every route that loads the
-/// policy answers the retriable busy body: login challenge and assertion,
-/// session reads and assets, and consent mutations. No counter, session or
-/// approval changes. After the release, the session reads answer again with
-/// the same cookie. The consent challenge, the consent assertion and the
-/// login assertion then succeed with their same bodies.
+/// policy answers busy: a page load with the busy page, and the login
+/// challenge and assertion, the other session reads, the assets and the consent
+/// mutations with the retriable busy body. No counter, session or approval
+/// changes. After the release, the session reads answer again with the same
+/// cookie. The consent challenge, the consent assertion and the login assertion
+/// then succeed with their same bodies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn signed_origin_routes_answer_busy_beside_a_policy_writer() {
@@ -2991,7 +3007,8 @@ async fn signed_origin_routes_answer_busy_beside_a_policy_writer() {
         )
         .await;
         for path in session_paths(&nonce) {
-            assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+            let response = browser.request("GET", &path).send().await.unwrap();
+            assert_busy_read(response, &path, &nonce).await;
         }
         assert_busy(
             browser
@@ -3219,7 +3236,8 @@ async fn a_rolled_back_policy_answers_busy_then_drops_the_session() {
 
     let writer = policy_writer(&f);
     for path in session_paths(&nonce) {
-        assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+        let response = browser.request("GET", &path).send().await.unwrap();
+        assert_busy_read(response, &path, &nonce).await;
     }
     assert!(has_session(&handle));
     drop(writer);

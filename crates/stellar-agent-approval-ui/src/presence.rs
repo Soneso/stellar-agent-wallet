@@ -49,7 +49,9 @@ use crate::{
         Decision, DecisionContext, Outcome, RequestIdentity, RevocationControl,
         apply_admitted_decision,
     },
-    routes::{SESSION_ACTIVITY_NONCE, authorize_mutation, outcome_to_response, require_session},
+    routes::{
+        SESSION_ACTIVITY_NONCE, authorize_mutation, busy_page, outcome_to_response, require_session,
+    },
     templates::{
         ConsentPageMode, ConsentState, DetailSurface, render_blocked_page, render_not_found_page,
         render_presence_consent_page, with_revocation_control,
@@ -198,7 +200,8 @@ pub trait ConsentSessionGate: Send + Sync + 'static {
     ///
     /// Returns the ready response for a request without a live session. Status
     /// `503` is reserved for a busy policy-state lock, because the caller then
-    /// treats the session as still live.
+    /// treats the session as still live, and a page load answers with
+    /// [`crate::busy_page`] instead of the response.
     #[allow(
         clippy::result_large_err,
         reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection"
@@ -307,6 +310,16 @@ enum Site {
     Loopback,
     /// The signed HTTPS origin, with the identity that its caller captured.
     Signed(ListenerIdentity),
+}
+
+impl Site {
+    /// What a page of this site says about where it comes from.
+    fn trust_line(&self) -> &'static str {
+        match self {
+            Self::Loopback => TRUST_LINE_LOOPBACK,
+            Self::Signed(_) => TRUST_LINE_SELF_HOSTED,
+        }
+    }
 }
 
 pub(crate) struct PresenceState<G: ConsentSessionGate = Mutex<AuthState>> {
@@ -1153,6 +1166,10 @@ async fn detail_get<G: ConsentSessionGate>(
 ) -> Response {
     match state.auth.session(&headers) {
         Ok(session) => detail(&state, &session, &nonce),
+        // The gate reserves this status for a busy lock.
+        Err(busy) if busy.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            busy_page(&state.identity, state.site.trust_line())
+        }
         Err(response) => response,
     }
 }
@@ -1170,7 +1187,8 @@ async fn detail_get<G: ConsentSessionGate>(
 /// nothing of it can be approved or stopped.
 ///
 /// A nonce without an entry answers `404`. A ceremony refuses any nonce but its
-/// own with `approval.presence_changed`.
+/// own with `approval.presence_changed`. While another request holds a lock that
+/// the page needs, it answers [`busy_page`].
 pub(crate) fn detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     session: &G::Session,
@@ -1178,6 +1196,9 @@ pub(crate) fn detail<G: ConsentSessionGate>(
 ) -> Response {
     match render_detail(state, session, nonce) {
         Ok(response) => response,
+        Err(error) if crate::decision::is_policy_busy(&error) => {
+            busy_page(&state.identity, state.site.trust_line())
+        }
         Err(error) => state.error_response(&error),
     }
 }
@@ -1199,10 +1220,7 @@ fn render_detail<G: ConsentSessionGate>(
     // of the page.
     let admission = state.authority.admit()?;
     let key = state.reshow_key(nonce, &admission)?;
-    let trust_line = match state.site {
-        Site::Loopback => TRUST_LINE_LOOPBACK,
-        Site::Signed(_) => TRUST_LINE_SELF_HOSTED,
-    };
+    let trust_line = state.site.trust_line();
     let blocked = || Html(render_blocked_page(&state.identity, trust_line)).into_response();
     let (store, current, stored_intent) = match state.snapshot(nonce, Some(&admission)) {
         // The intent lookup of the inbox refuses a revoked record.

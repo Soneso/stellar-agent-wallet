@@ -368,6 +368,7 @@ pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> Strin
         "Approval not found",
         "Approval nonce must identify a pending approval; return to the inbox and
          select an available request.",
+        BACK_TO_INBOX_LINE,
         identity,
         trust_line,
     )
@@ -379,14 +380,41 @@ pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> Strin
 /// the request. `trust_line` is as for [`render_not_found_page`].
 #[must_use]
 pub(crate) fn render_blocked_page(identity: &PageIdentity, trust_line: &str) -> String {
-    render_undecidable_page("Request blocked", BLOCKED_MESSAGE, identity, trust_line)
+    render_undecidable_page(
+        "Request blocked",
+        BLOCKED_MESSAGE,
+        BACK_TO_INBOX_LINE,
+        identity,
+        trust_line,
+    )
 }
 
-/// The page of a request that takes no decision: one sentence and the way back
-/// to the inbox. `heading` and `lead` are fixed texts, inserted unescaped.
+/// Renders the page that a busy wallet answers instead of the requested one.
+///
+/// It names no way back, because the ceremony of one command has no inbox.
+/// `trust_line` is as for [`render_not_found_page`].
+#[must_use]
+pub(crate) fn render_busy_page(identity: &PageIdentity, trust_line: &str) -> String {
+    render_undecidable_page(
+        "The wallet is busy",
+        "The wallet is busy with another request. This page tries again.",
+        "",
+        identity,
+        trust_line,
+    )
+}
+
+/// The way back of [`render_undecidable_page`] on a surface with an inbox.
+const BACK_TO_INBOX_LINE: &str =
+    r#"      <p class="help"><a class="back" href="/inbox">&larr; Back to inbox</a></p>"#;
+
+/// A page that takes no decision: one sentence and `way_back`, which is empty
+/// or [`BACK_TO_INBOX_LINE`]. `heading`, `lead` and `way_back` are fixed texts,
+/// inserted unescaped.
 fn render_undecidable_page(
     heading: &'static str,
     lead: &'static str,
+    way_back: &'static str,
     identity: &PageIdentity,
     trust_line: &str,
 ) -> String {
@@ -407,7 +435,7 @@ fn render_undecidable_page(
 {card_header}
       <h1>{heading}</h1>
       <p class="lead">{lead}</p>
-      <p class="help"><a class="back" href="/inbox">&larr; Back to inbox</a></p>
+{way_back}
 {trust_line}
     </div>
   </main>
@@ -3150,6 +3178,7 @@ mod tests {
                 "blocked",
                 render_blocked_page(identity, TRUST_LINE_LOOPBACK),
             ),
+            ("busy", render_busy_page(identity, TRUST_LINE_LOOPBACK)),
         ]
     }
 

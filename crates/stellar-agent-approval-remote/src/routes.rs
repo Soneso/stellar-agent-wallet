@@ -29,6 +29,7 @@
 //! - A login or testnet decision that does not verify gets `400` `webauthn_assertion_invalid`.
 //!   At the login, an unknown, removed or unlisted credential therefore looks like a bad signature.
 //! - A lock that stays held through a bounded wait gets a `503`, and the session stays.
+//!   A page load gets [`busy_page`], which loads itself again, and every other request [`store_busy`].
 //!   The inbox page shows a notice instead of its rows while the approval store cannot be read.
 //!
 //! # Locks
@@ -48,8 +49,8 @@ use axum::{
 use serde_json::json;
 
 use stellar_agent_approval_ui::{
-    ConsentState, Decision, RequestIdentity, apply_decision, consent_changed, is_policy_busy,
-    pending_json_value, shown_view_digest, store_busy,
+    ConsentState, Decision, RequestIdentity, apply_decision, busy_page, consent_changed,
+    is_policy_busy, pending_json_value, shown_view_digest, store_busy,
 };
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
@@ -59,6 +60,7 @@ use stellar_agent_core::approval::{
     PendingApprovalView, PresenceApprovalCredential, approval_view_digest, store_busy_or,
 };
 use stellar_agent_core::timefmt;
+use stellar_agent_loopback_http::brand::TRUST_LINE_SELF_HOSTED;
 
 use crate::challenge_store::derive_action_challenge;
 use crate::open_store;
@@ -525,7 +527,7 @@ fn approval_destination(nonce: &str) -> Option<String> {
 /// Serves the link that the command prints: the approval page with a session, else the login page that leads there.
 ///
 /// A one-entry listener answers `404` for any other nonce.
-/// A busy policy lock answers `503`, because the session may still be live.
+/// A busy policy lock answers [`busy_page`], because the session may still be live.
 async fn approval_link_get(
     State(state): State<RemoteServeState>,
     headers: HeaderMap,
@@ -543,7 +545,9 @@ async fn approval_link_get(
     }
     match require_session(&state, &headers) {
         Ok(_) => return axum::response::Redirect::temporary(&destination).into_response(),
-        Err(busy) if busy.status() == StatusCode::SERVICE_UNAVAILABLE => return busy,
+        Err(busy) if busy.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            return busy_page(&state.identity, TRUST_LINE_SELF_HOSTED);
+        }
         Err(_) => {}
     }
     Html(render_login_page(
@@ -888,8 +892,12 @@ fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
 }
 
 async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_session(&state, &headers) {
-        return resp;
+    match require_session(&state, &headers) {
+        Ok(_) => {}
+        Err(busy) if busy.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            return busy_page(&state.identity, TRUST_LINE_SELF_HOSTED);
+        }
+        Err(resp) => return resp,
     }
     let (pending, settled, unavailable) = match take_snapshot(&state.ctx.store_path) {
         SnapshotResult::Ok {
@@ -959,7 +967,9 @@ async fn approval_detail_get(
     };
     let store = match open_store(&state.ctx.store_path) {
         Ok(s) => s,
-        Err(ApprovalError::WriterLocked) => return store_busy(),
+        Err(ApprovalError::WriterLocked) => {
+            return busy_page(&state.identity, TRUST_LINE_SELF_HOSTED);
+        }
         Err(_) => return store_unavailable(),
     };
     let now_ms = match timefmt::now_unix_ms() {
@@ -4397,8 +4407,12 @@ mod tests {
         nonce
     }
 
-    /// The status and the body of the detail page of `nonce`.
-    async fn detail_answer(fx: &Fixture, cookie: &str, nonce: &str) -> (StatusCode, String) {
+    /// The status, the headers and the body of the detail page of `nonce`.
+    async fn detail_answer(
+        fx: &Fixture,
+        cookie: &str,
+        nonce: &str,
+    ) -> (StatusCode, HeaderMap, String) {
         let resp = build_router(fx.state.ctx.decision.clone().unwrap())
             .with_state(fx.state.clone())
             .oneshot(
@@ -4410,7 +4424,37 @@ mod tests {
             )
             .await
             .unwrap();
-        (resp.status(), html_body(resp).await)
+        (resp.status(), resp.headers().clone(), html_body(resp).await)
+    }
+
+    /// The detail page beside a held approval store is the busy page, and the
+    /// same request shows the entry after the release.
+    #[tokio::test]
+    #[serial]
+    async fn the_testnet_detail_page_is_busy_beside_a_held_store() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let fx = fixture("detail-store-busy");
+        let router = build_router(fx.state.ctx.decision.clone().unwrap());
+        let cookie = login(&router, &fx.state, &fx.authenticator).await;
+        let nonce = insert_payment_entry(&fx.state.ctx.store_path);
+
+        let held = PendingApprovalStore::open(fx.state.ctx.store_path.clone()).unwrap();
+        let (status, headers, page) = detail_answer(&fx, &cookie, &nonce).await;
+        stellar_agent_approval_ui::presence::test_support::assert_busy_page(
+            status,
+            &headers,
+            &page,
+            TRUST_LINE_SELF_HOSTED,
+            &nonce,
+        );
+        drop(held);
+
+        let (status, headers, page) = detail_answer(&fx, &cookie, &nonce).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!headers.contains_key(header::REFRESH));
+        assert!(page.contains(&nonce), "{page}");
     }
 
     /// The remote page shows both buttons for an x402 payment and decides it
@@ -4437,7 +4481,7 @@ mod tests {
         };
 
         let nonce = insert_entry(&store_path, entry(5));
-        let (status, page) = detail_answer(&fx, &cookie, &nonce).await;
+        let (status, _, page) = detail_answer(&fx, &cookie, &nonce).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains(r#"id="approve-btn""#), "{page}");
         assert!(page.contains("Approve payment"), "{page}");
@@ -4553,7 +4597,7 @@ mod tests {
                 .unwrap()
                 .attestation_blob_b64
                 .clone();
-            let (_, page) = detail_answer(&fx, &cookie, &nonce).await;
+            let (_, _, page) = detail_answer(&fx, &cookie, &nonce).await;
             if kind == "rule" {
                 let recorded = recorded.unwrap();
                 for answer in [&answer, &again] {
@@ -4600,7 +4644,7 @@ mod tests {
                 let resp = decide(&fx, &cookie, &nonce, shown.as_deref(), "approve", count).await;
                 assert_eq!(body_json(resp).await["status"], "attested", "{case}");
                 fixtures::edit_inbox_row(&store_path, &nonce, edit);
-                let (status, page) = detail_answer(&fx, &cookie, &nonce).await;
+                let (status, _, page) = detail_answer(&fx, &cookie, &nonce).await;
                 assert_eq!(status, StatusCode::OK, "{case}: {page}");
                 assert!(!page.contains(r#"class="attested""#), "{case}: {page}");
                 assert_eq!(
@@ -4612,7 +4656,7 @@ mod tests {
                 if case == "inconsistent" {
                     let undecided = insert_entry(&store_path, payment_entry(10_000_000));
                     fixtures::edit_inbox_row(&store_path, &undecided, edit);
-                    let (_, page) = detail_answer(&fx, &cookie, &undecided).await;
+                    let (_, _, page) = detail_answer(&fx, &cookie, &undecided).await;
                     assert!(
                         page.contains(stellar_agent_approval_ui::INCONSISTENT_NOTICE),
                         "{page}"
@@ -4706,8 +4750,9 @@ mod tests {
             let before = std::fs::read(&fx.state.ctx.store_path).unwrap();
             let router = build_router(fx.state.ctx.decision.clone().unwrap());
             let cookie = login(&router, &fx.state, &fx.authenticator).await;
-            let (answered, page) = detail_answer(&fx, &cookie, &nonce).await;
+            let (answered, headers, page) = detail_answer(&fx, &cookie, &nonce).await;
             assert_eq!(answered, page_status, "{label}: {page}");
+            assert!(!headers.contains_key(header::REFRESH), "{label}");
             let loads = page_status == StatusCode::OK;
             assert!(!page.contains(r#"id="approve-btn""#), "{label}: {page}");
             assert_eq!(

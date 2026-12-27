@@ -6,6 +6,7 @@
 )]
 use super::*;
 use crate::decision::apply_decision;
+use crate::tests::assert_busy_response;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -3100,9 +3101,10 @@ fn policy_writer(
 }
 
 /// The consent page, challenge and assertion load the policy themselves.
-/// While a policy-state writer holds the lock, each answers the retriable
-/// busy body and records nothing. After the writer releases, the page and
-/// the challenge succeed, and a fresh assertion attests.
+/// While a policy-state writer holds the lock, the page is the busy page and
+/// the others answer the retriable busy body; nothing is recorded. After the
+/// writer releases, the page and the challenge succeed, and a fresh assertion
+/// attests.
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
@@ -3116,12 +3118,7 @@ async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
     let response = so
         .send("GET", &format!("/approval/{}", so.nonce()), None)
         .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-        busy
-    );
+    assert_busy_response(response, TRUST_LINE_SELF_HOSTED, so.nonce()).await;
     for (action, body) in [("challenge", &challenge), ("assertion", &assertion)] {
         let (status, refused) = so.post(action, body).await;
         assert_eq!(
@@ -3146,9 +3143,10 @@ async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
     assert_eq!(body["status"], "attested");
 }
 
-/// A request that holds the approval store makes the challenge and the
-/// assertion answer the busy body, and nothing is recorded. The assertion
-/// spent its challenge, so a later one needs a fresh challenge.
+/// A request that holds the approval store makes the page answer the busy
+/// page, and the challenge and the assertion the busy body. Nothing is
+/// recorded. The assertion spent its challenge, so a later one needs a fresh
+/// challenge.
 #[tokio::test]
 #[serial_test::serial]
 async fn consent_routes_answer_busy_beside_a_held_store() {
@@ -3157,6 +3155,10 @@ async fn consent_routes_answer_busy_beside_a_held_store() {
     let challenge = json!({"consent_view_digest": page["consent_view_digest"]});
     let assertion = SignedOrigin::signed(&so.challenge().await, 3);
     let held = PendingApprovalStore::open(so.fixture.store_path()).unwrap();
+    let response = so
+        .send("GET", &format!("/approval/{}", so.nonce()), None)
+        .await;
+    assert_busy_response(response, TRUST_LINE_SELF_HOSTED, so.nonce()).await;
     for (action, body) in [("challenge", &challenge), ("assertion", &assertion)] {
         let (status, refused) = so.post(action, body).await;
         assert_eq!(
@@ -3167,6 +3169,10 @@ async fn consent_routes_answer_busy_beside_a_held_store() {
         assert_eq!(refused, busy_body(), "{action}");
     }
     drop(held);
+    assert_eq!(
+        so.page().await["consent_view_digest"],
+        page["consent_view_digest"]
+    );
     assert!(so.stored().attestation_blob_b64.is_none());
     assert!(so.rows("approval_attested").is_empty());
 
@@ -3480,9 +3486,9 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
 
 /// The detail page of an attested trustline clawback opt-in first loads the
 /// policy for its attestation key. A writer that holds the lock makes it
-/// answer the busy body, and an invalid policy answers unavailable, also
-/// under the writer. The page renders after both and shows the next step, not
-/// the attestation.
+/// answer the busy page, and an invalid policy answers unavailable without a
+/// reload, also under the writer. The page renders after both and shows the
+/// next step, not the attestation.
 #[tokio::test]
 #[serial_test::serial]
 async fn the_reshow_load_answers_busy_and_unavailable_apart() {
@@ -3504,17 +3510,19 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
     let recorded = recorded_blob(&h.fixture, &nonce);
     assert!(!body.to_string().contains(&recorded), "{body}");
     let mut writer = Some(policy_writer(&h.fixture));
-    let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        busy_body()
-    );
+    assert_busy_response(
+        detail(&h.state, &h.session, &nonce),
+        TRUST_LINE_LOOPBACK,
+        &nonce,
+    )
+    .await;
     let path = h.fixture.policy_path();
     let signed = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, "not a policy").unwrap();
     for held in ["held", "released"] {
-        let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
+        let response = detail(&h.state, &h.session, &nonce);
+        assert!(!response.headers().contains_key(header::REFRESH), "{held}");
+        let (status, body) = page_text(response).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{held}: {body}");
         assert!(
             body.contains("approval.presence_policy_unavailable"),

@@ -6,13 +6,47 @@
 //! that landing path. It never chooses the first page itself.
 //!
 //! [`HttpsSessionGate`] is the session gate of tests that drive the
-//! signed-origin consent routes.
+//! signed-origin consent routes. [`assert_busy_page`] checks the page of a busy
+//! wallet on every listener.
 use super::ConsentSessionGate;
 use crate::auth::{AuthState, OpaqueToken, SessionPurpose, SessionState, compute_csrf};
 use crate::operator_enroll::test_support::{HttpReply, island, request};
-use axum::{http::HeaderMap, response::Response};
+use axum::{
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+};
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, sync::Mutex};
+
+/// Asserts that a page load of the entry `nonce` answered the busy page with
+/// `trust_line`: it loads itself again, sets no cookie, links no inbox and
+/// does not repeat the nonce.
+///
+/// # Panics
+///
+/// When the answer is another one.
+pub fn assert_busy_page(
+    status: StatusCode,
+    headers: &HeaderMap,
+    html: &str,
+    trust_line: &str,
+    nonce: &str,
+) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{html}");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    assert_eq!(headers[header::REFRESH], "2");
+    assert!(!headers.contains_key(header::SET_COOKIE));
+    for shown in [
+        "<h1>The wallet is busy</h1>",
+        "The wallet is busy with another request. This page tries again.",
+        trust_line,
+    ] {
+        assert!(html.contains(shown), "{shown}: {html}");
+    }
+    for absent in [nonce, "/inbox", "<script"] {
+        assert!(!html.contains(absent), "{absent}: {html}");
+    }
+}
 
 /// A session gate over one session of a page served over HTTPS.
 /// It applies the loopback listeners' cookie, CSRF and session proof checks.

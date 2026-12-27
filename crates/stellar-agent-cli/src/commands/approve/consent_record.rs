@@ -1359,9 +1359,14 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 503);
-            let body: Value = response.json().await.unwrap();
-            assert_eq!(body["error"], "store_busy", "{body}");
+            let (status, headers) = (response.status(), response.headers().clone());
+            stellar_agent_approval_ui::presence::test_support::assert_busy_page(
+                status,
+                &headers,
+                &response.text().await.unwrap(),
+                stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK,
+                &f.entry.approval_nonce,
+            );
             assert!(f.view().record.consent.is_none());
             drop(held);
             assert!(

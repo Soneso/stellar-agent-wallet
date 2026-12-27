@@ -354,8 +354,8 @@ impl Routes {
 
 /// Another request takes the approval store before the completion opens it
 /// again. The approve that attested the entry, the one that lost the race and
-/// the repeated one answer busy, and so does the stored page: none of them says
-/// that the consent failed. A later load completes the consent.
+/// the repeated one answer busy, and the stored page is the busy page: none of
+/// them says that the consent failed. A later load completes the consent.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_store_held_during_the_completion_answers_busy() {
@@ -378,12 +378,12 @@ async fn a_store_held_during_the_completion_answers_busy() {
         }
         // The page looks the intent up for its own snapshot first.
         h.lookup.hold_at.store(2, Ordering::SeqCst);
-        let (status, body) = page_text(h.send(None, json!({})).await).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-            busy_body()
-        );
+        assert_busy_response(
+            h.send(None, json!({})).await,
+            TRUST_LINE_LOOPBACK,
+            &h.entry.approval_nonce,
+        )
+        .await;
         assert!(h.lookup.held.lock().unwrap().take().is_some());
         assert!(h.recording.calls().is_empty());
 
