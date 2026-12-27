@@ -134,6 +134,95 @@ pub fn parse_approval_credentials(
     Ok(credentials)
 }
 
+/// Reasons an enrollment cannot extend the list.
+#[derive(Debug, thiserror::Error)]
+pub enum EnrollmentError {
+    /// The existing policy or list cannot be parsed.
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    /// The next entry would exceed the policy limit.
+    #[error(
+        "The rules already list {PRESENCE_APPROVAL_CREDENTIALS_MAX} passkeys. Remove an unused entry before enrolling another."
+    )]
+    Full,
+    /// Credential IDs must be unique even across different public keys.
+    #[error("These rules already list this passkey ID. Use a different passkey.")]
+    Duplicate,
+}
+
+/// Appends a confirmed passkey to a copy of the rules, returning the new count
+/// and any fee cap added. With no credential, builds a preview for validation
+/// only. The preview uses a public curve point and must never be saved.
+///
+/// # Errors
+/// Returns an error for malformed protections, a full list, or a duplicate ID.
+pub fn append_approval_credential(
+    document: &mut toml_edit::DocumentMut,
+    chain: crate::profile::caip2::Caip2,
+    credential: Option<&PresenceApprovalCredential>,
+) -> Result<(usize, Option<u32>), EnrollmentError> {
+    use super::schema::{PROTECTIONS_TABLE, protections_table_key};
+    use crate::approval::presence::CREDENTIAL_ID_MIN_BYTES;
+    use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+
+    let key = protections_table_key(document)?.unwrap_or(PROTECTIONS_TABLE);
+    if !document.contains_key(key) {
+        let mut table = toml_edit::Table::new();
+        if !chain.is_mainnet() {
+            table.insert("chain", toml_edit::value(chain.caip2_str()));
+        }
+        document.insert(key, Item::Table(table));
+    }
+    let table = document[key]
+        .as_table_like_mut()
+        .ok_or_else(|| parse_error("the protections entry must be a table"))?;
+    let existing = match parse_approval_credentials(table.get(REQUIREMENT)) {
+        Ok(list) => list,
+        Err(PolicyError::ProtectedMinimumUnmet { .. }) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if existing.len() == PRESENCE_APPROVAL_CREDENTIALS_MAX {
+        return Err(EnrollmentError::Full);
+    }
+    let used = |id: &[u8]| existing.iter().any(|entry| entry.credential_id() == id);
+    let placeholder;
+    let entry = if let Some(credential) = credential {
+        if used(credential.credential_id()) {
+            return Err(EnrollmentError::Duplicate);
+        }
+        credential
+    } else {
+        // Fewer than 16 IDs are taken, so a free repeated byte always exists.
+        let id = (0..=u8::MAX)
+            .map(|byte| [byte; CREDENTIAL_ID_MIN_BYTES])
+            .find(|id| !used(id))
+            .ok_or(EnrollmentError::Full)?;
+        placeholder = PresenceApprovalCredential::from_raw(
+            &id,
+            p256::AffinePoint::GENERATOR
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .map_err(|_| parse_error(DETAIL_INVALID_KEY))?;
+        &placeholder
+    };
+    let fee = super::presets::fill_classic_fee_cap(table);
+    let array = table
+        .entry(REQUIREMENT)
+        .or_insert(toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .ok_or_else(|| parse_error(DETAIL_SHAPE))?;
+    super::presets::insert_array_value(
+        array,
+        None,
+        entry
+            .policy_entry_toml()
+            .parse::<Value>()
+            .map_err(|_| parse_error(DETAIL_SHAPE))?,
+    );
+    Ok((existing.len() + 1, fee))
+}
+
 /// Returns the array in canonical form: sorted by raw ID, with the keys in
 /// [`APPROVAL_CREDENTIAL_KEYS`] order.
 pub(super) fn canonical_approval_credentials(item: &Item) -> Result<Value, PolicyError> {
@@ -189,6 +278,86 @@ mod tests {
         match result {
             Err(PolicyError::PolicyFileParseFailed { detail }) => detail,
             other => panic!("expected a parse failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enrollment_appends_without_reformatting_the_first_entry_or_the_fee() {
+        use crate::profile::caip2::Caip2;
+        let first = authenticator(1, vec![0; 16]);
+        let second = authenticator(2, vec![2; 16]);
+        let third = authenticator(3, vec![3; 16]);
+        let credential =
+            PresenceApprovalCredential::from_raw(third.credential_id(), &third.public_key_sec1())
+                .unwrap();
+        let a = entry(
+            &first.credential_id_b64url(),
+            &first.public_key_sec1_b64url(),
+        );
+        let b = entry(
+            &second.credential_id_b64url(),
+            &second.public_key_sec1_b64url(),
+        );
+        let added = credential.policy_entry_toml();
+        let rules = |line: &str| {
+            format!(
+                "# rules\n[mainnet] # legacy\nclassic_max_fee_per_op_stroops  =  321 # agreed\n{line}\n[signature]\n# keep this too\n"
+            )
+        };
+        for (original, expected, count) in [
+            (
+                format!("approval_credentials = [\n  {a}, # laptop\n]\n"),
+                format!("approval_credentials = [\n  {a}, # laptop\n  {added},\n]\n"),
+                2,
+            ),
+            (
+                format!("approval_credentials = [\n  {a} # laptop\n  ]\n"),
+                format!("approval_credentials = [\n  {a}, # laptop\n  {added}\n  ]\n"),
+                2,
+            ),
+            (
+                format!("approval_credentials = [\n  {a}, # laptop\n    {b}, # phone\n]\n"),
+                format!(
+                    "approval_credentials = [\n  {a}, # laptop\n    {b}, # phone\n    {added},\n]\n"
+                ),
+                3,
+            ),
+            (
+                format!("approval_credentials = [{a}\n]\n"),
+                format!("approval_credentials = [{a},\n{added}\n]\n"),
+                2,
+            ),
+            (
+                format!("approval_credentials = [{a}] # devices\n"),
+                format!("approval_credentials = [{a}, {added}] # devices\n"),
+                2,
+            ),
+            (
+                "approval_credentials = []\n".to_owned(),
+                format!("approval_credentials = [{added}]\n"),
+                1,
+            ),
+            (
+                String::new(),
+                format!("approval_credentials = [{added}]\n"),
+                1,
+            ),
+        ] {
+            let mut document = rules(&original).parse::<DocumentMut>().unwrap();
+            let mut preview = document.clone();
+            append_approval_credential(&mut preview, Caip2::Mainnet, None).unwrap();
+            assert_eq!(
+                parse_approval_credentials(preview["mainnet"].get(REQUIREMENT))
+                    .unwrap()
+                    .len(),
+                count
+            );
+            assert_eq!(
+                append_approval_credential(&mut document, Caip2::Mainnet, Some(&credential))
+                    .unwrap(),
+                (count, None)
+            );
+            assert_eq!(document.to_string(), rules(&expected));
         }
     }
 

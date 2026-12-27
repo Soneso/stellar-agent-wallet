@@ -798,11 +798,7 @@ fn next_steps(
         next.push(format!("Set optional [{table}].cross_check_thresholds."));
     }
     if !has_credentials {
-        next.push(format!(
-            "Enroll an approval credential with stellar-agent approve credential enroll \
-             --profile {} and add its entry to [{table}].approval_credentials.",
-            shell_word(name)
-        ));
+        next.push(super::init::passkey_step(name));
     }
     next.push(sign_policy_command(name));
     if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
@@ -1389,12 +1385,7 @@ fn rewrite_policy(
         table.insert("profile", toml_edit::value(name));
         table.insert("endpoint_host", toml_edit::value(host));
         table.insert("oracle_host", toml_edit::value(oracle_host));
-        if !table.contains_key("classic_max_fee_per_op_stroops") {
-            table.insert(
-                "classic_max_fee_per_op_stroops",
-                toml_edit::value(i64::from(super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS)),
-            );
-        }
+        stellar_agent_core::policy::v1::presets::fill_classic_fee_cap(table);
     }
     table.insert("installation_nonce_sha256", toml_edit::value(digest));
     if !thresholds_added.is_empty()
@@ -1446,7 +1437,9 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use stellar_agent_core::error::ProtectedOracleGap;
-    use stellar_agent_core::policy::v1::presets::summarize;
+    use stellar_agent_core::policy::v1::presets::{
+        PROVISIONING_CLASSIC_FEE_CAP_STROOPS, summarize,
+    };
     use stellar_agent_core::{
         policy::{
             pin::{self, Pin, PinScope},
@@ -2076,8 +2069,8 @@ mod tests {
             "classic_max_fee_per_op_stroops",
             "authorization_ttl_seconds",
             "cross_check_thresholds",
-            "approval_credentials",
             "stellar-agent approve credential enroll --profile operator",
+            "Check all passkey fingerprints",
         ] {
             assert!(next.contains(field));
         }
@@ -4638,10 +4631,7 @@ mod tests {
         let fee = rewritten["mainnet"]["classic_max_fee_per_op_stroops"]
             .as_integer()
             .unwrap();
-        assert_eq!(
-            fee,
-            i64::from(super::super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
-        );
+        assert_eq!(fee, i64::from(PROVISIONING_CLASSIC_FEE_CAP_STROOPS));
         assert_eq!(summary["classic_max_fee_per_op_stroops"], fee);
         assert_eq!(result["spending_summary"], *summary);
         assert_eq!(preview["window_state"], "no_history");
@@ -6020,7 +6010,7 @@ mod tests {
                 .unwrap()
                 .remove("approval_credentials");
             let hints = next_steps("operator", &fixture.profile, &draft, &[]).join("\n");
-            assert!(hints.contains(&format!("[{alias}].approval_credentials")));
+            assert!(hints.contains(&super::super::init::passkey_step("operator")));
             fixture.args.rotate = true;
             for chain in [
                 None,
@@ -6399,19 +6389,8 @@ mod tests {
             let path = loader::default_policy_dir()
                 .unwrap()
                 .join(format!("{name}.toml"));
-            let mut doc: toml_edit::DocumentMut =
-                std::fs::read_to_string(&path).unwrap().parse().unwrap();
-            let mut entries: toml_edit::DocumentMut = format!(
-                "entries = [{}]",
-                exported["policy_entry_toml"].as_str().unwrap()
-            )
-            .parse()
-            .unwrap();
-            doc["protections"]["approval_credentials"] = entries.remove("entries").unwrap();
-            doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(i64::from(
-                super::super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS,
-            ));
-            std::fs::write(&path, doc.to_string()).unwrap();
+            assert_eq!(exported["policy_path"], path.to_str().unwrap());
+            assert_eq!(exported["credential_count"], 1);
             command(&[
                 "profile",
                 "sign-policy",
@@ -7267,20 +7246,17 @@ mod tests {
         let fixture = Fixture::new();
         let present: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
         fixture.sign(&present.to_string());
+        let step = super::super::init::passkey_step("operator");
         let with_creds = fixture.run().unwrap();
         assert!(
-            !with_creds["next"]
-                .to_string()
-                .contains("approval_credentials"),
+            !with_creds["next"].to_string().contains(&step),
             "{with_creds}"
         );
 
         let unconfigured = Fixture::new();
         let without_creds = unconfigured.run().unwrap();
         assert!(
-            without_creds["next"]
-                .to_string()
-                .contains("approval_credentials"),
+            without_creds["next"].to_string().contains(&step),
             "{without_creds}"
         );
 
@@ -7290,10 +7266,7 @@ mod tests {
             .unwrap()
             .remove("approval_credentials");
         let isolated = next_steps("operator", &fixture.profile, &single_missing, &[]);
-        assert!(
-            isolated.iter().any(|h| h.contains("approval_credentials")),
-            "{isolated:?}"
-        );
+        assert!(isolated.contains(&step), "{isolated:?}");
     }
 
     fn alias_doc(raw: &str) -> toml_edit::DocumentMut {

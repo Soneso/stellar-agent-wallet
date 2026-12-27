@@ -74,7 +74,10 @@ administrator rights or a key. The page for the owner is
    ssh -L PORT:localhost:PORT YOUR_USER@SERVER
    ```
 
-6. **Owner.** Copy the rules out. They are those of `api-day`, without a budget for
+   The owner types the browser code at the terminal and saves the fingerprint.
+   The wallet adds the passkey to the installed rules.
+
+6. **Owner.** Copy the updated rules out. They use `api-day` without a budget for
    addresses that are not listed. On Linux:
 
    ```bash
@@ -87,10 +90,9 @@ administrator rights or a key. The page for the owner is
    sudo cat "/Users/stellar-agent/Library/Application Support/Soneso.stellar-agent/policies/mainnet.toml" > rules.toml
    ```
 
-   In `rules.toml`, write the recipients into every `allowlist`, as `["G..."]`, and add the
-   table `[protections]` from
-   [mainnet.md](mainnet.md#6-create-the-passkey-owner-then-add-the-protections-agent) at the
-   end.
+   In `rules.toml`, write the recipients into every `allowlist`, as `["G..."]`. Keep
+   the passkey entry. Compare all fingerprints with the enrollment answers before
+   each signature.
 7. **Owner.** Install and sign:
 
    ```bash

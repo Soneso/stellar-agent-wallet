@@ -14,9 +14,9 @@ use stellar_agent_core::policy::v1::{
     presets::{AuthorityStatus, contract_transfer_fee_report},
     refuse_unmeetable_criteria, validate_unsigned_policy,
 };
-use stellar_agent_core::profile::{loader::default_policy_dir, schema::Profile};
+use stellar_agent_core::profile::schema::Profile;
 
-use super::policy_authoring::is_v2;
+use super::policy_authoring::{installed_path, is_v2};
 use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
@@ -55,7 +55,6 @@ enum Classification {
 /// the certificate pin of that origin.
 pub(in crate::commands) struct BootstrapPolicy {
     pub document: toml_edit::DocumentMut,
-    pub(in crate::commands) table: Option<&'static str>,
     pub(in crate::commands) origin:
         Option<stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin>,
     pub(in crate::commands) pin: Option<[u8; 32]>,
@@ -72,10 +71,11 @@ pub(in crate::commands) struct BootstrapPolicy {
 /// Returns the refusals of [`validate_unsigned_policy`] and of the origin
 /// rules. A protections table on a profile without protections is refused,
 /// because that profile would never enforce it.
-pub(in crate::commands) fn validate_bootstrap_policy(
+pub(super) fn validate_bootstrap_policy(
     body: &str,
     name: &str,
     profile: &Profile,
+    origin_only: bool,
 ) -> Result<BootstrapPolicy, PolicyError> {
     let doc = body
         .parse::<toml_edit::DocumentMut>()
@@ -106,16 +106,19 @@ pub(in crate::commands) fn validate_bootstrap_policy(
     } else {
         (None, None)
     };
+    // An origin query routes a page even for a policy with a session criterion.
+    if !origin_only {
+        refuse_unmeetable_criteria(&doc)?;
+    }
     Ok(BootstrapPolicy {
         document: doc,
-        table: table_key,
         origin,
         pin,
     })
 }
 
 fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
-    match validate_bootstrap_policy(body, name, profile) {
+    match validate_bootstrap_policy(body, name, profile, true) {
         Ok(BootstrapPolicy {
             origin: Some(_), ..
         }) => Classification::SignedOrigin,
@@ -133,21 +136,14 @@ fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
 ///
 /// A missing, unreadable or invalid policy counts as no origin.
 pub(crate) fn has_signed_origin(name: &str, profile: &Profile) -> bool {
-    default_policy_dir()
+    installed_path(name)
         .ok()
-        .and_then(|directory| std::fs::read_to_string(directory.join(format!("{name}.toml"))).ok())
+        .and_then(|path| std::fs::read_to_string(path).ok())
         .is_some_and(|body| classify(&body, name, profile) == Classification::SignedOrigin)
 }
 
 fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
-    let checked = validate_bootstrap_policy(body, &args.profile, profile).and_then(|validated| {
-        // `--origin` only answers where approvals happen. `scripts/deploy/cli-launch`
-        // asks this of the installed policy, which still loads with such a criterion.
-        if !args.origin {
-            refuse_unmeetable_criteria(&validated.document)?;
-        }
-        Ok(validated)
-    });
+    let checked = validate_bootstrap_policy(body, &args.profile, profile, args.origin);
     match checked {
         Err(error) => {
             render_json(&Envelope::<()>::err_raw(
@@ -196,9 +192,8 @@ pub(super) fn run(args: &PolicyCheckArgs) -> i32 {
 /// Checks that the operator may open the approval page on this host.
 ///
 /// Consent goes through one place only. When the policy names an approval
-/// origin, a page on this host is refused. A missing policy passes, because the
-/// first credential is enrolled before the first policy is signed. An invalid
-/// policy is refused, because it does not show which place is right.
+/// origin, a page on this host is refused. A missing policy passes this routing
+/// check. Enrollment requires a readable draft even for the first passkey.
 ///
 /// The text is not verified here. The approval page loads the signed policy and
 /// refuses a local page again when that policy names an origin.
@@ -212,9 +207,8 @@ pub(in crate::commands) fn guard_consent_operator_open(
             PROTECTED_REQUIRED.1,
         ));
     }
-    let path = default_policy_dir()
-        .map_err(|_| Envelope::err_raw(INPUT_UNAVAILABLE.0, INPUT_UNAVAILABLE.1))?
-        .join(format!("{name}.toml"));
+    let path = installed_path(name)
+        .map_err(|_| Envelope::err_raw(INPUT_UNAVAILABLE.0, INPUT_UNAVAILABLE.1))?;
     let body = match std::fs::read_to_string(path) {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -470,7 +464,8 @@ pub(crate) mod tests {
                         classify(&text, "main", &profile),
                         Classification::SignedOrigin
                     );
-                    let validated = validate_bootstrap_policy(&text, "main", &profile).unwrap();
+                    let validated =
+                        validate_bootstrap_policy(&text, "main", &profile, true).unwrap();
                     assert!(validated.origin.is_some());
                     assert!(doc.get("sequence").is_none());
                 } else {
@@ -680,7 +675,8 @@ pub(crate) mod tests {
     ) {
         std::fs::write(fixture.policy_path(), body).unwrap();
         let before = tree(fixture.home());
-        for args in MODES {
+        let private = &MODES[1][..MODES[1].len() - 1];
+        for args in MODES.into_iter().chain([private]) {
             let (exit, envelope) = native(args).await;
             assert_eq!(exit, 1);
             assert_no_marker_in_text(&envelope.to_string(), CREDENTIAL_MARKER);
@@ -734,7 +730,40 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn native_guard_passes_a_missing_installed_body() {
+    async fn enrollment_rejects_both_tables_version_one_and_full_list_before_opening() {
+        use stellar_agent_core::approval::presence::PRESENCE_APPROVAL_CREDENTIALS_MAX;
+        use stellar_agent_test_support::webauthn::TestAuthenticator;
+        let _tty = crate::common::tty::tests::test_tty(true, true);
+        let fixture = ProtectedConsentFixture::new("main");
+        let keys: Vec<_> = (0..PRESENCE_APPROVAL_CREDENTIALS_MAX)
+            .map(|id| TestAuthenticator::from_seed([1; 32], vec![u8::try_from(id).unwrap(); 16]))
+            .collect();
+        let full = fixture.policy_body(2, &keys.iter().collect::<Vec<_>>());
+        for (text, code) in [
+            (
+                format!("{}\n[protections]\n", body(false)),
+                "policy.policy_file_parse_failed",
+            ),
+            (
+                "version = 1\nscope = \"profile:main\"\n".into(),
+                "policy.policy_file_parse_failed",
+            ),
+            (full, "approve.credential_enroll_list_full"),
+        ] {
+            std::fs::write(fixture.policy_path(), &text).unwrap();
+            let (exit, envelope) = native(MODES[1]).await;
+            assert_eq!(exit, 1);
+            assert_eq!(envelope["error"]["code"], code, "{envelope}");
+            assert_eq!(
+                std::fs::read_to_string(fixture.policy_path()).unwrap(),
+                text
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_enrollment_requires_an_installed_body_for_local_open() {
         let _tty = crate::common::tty::tests::test_tty(true, true);
         let fixture = ProtectedConsentFixture::new("main");
         std::fs::rename(
@@ -758,7 +787,7 @@ pub(crate) mod tests {
         assert_eq!(exit, 1);
         assert_eq!(
             envelope["error"]["code"],
-            "approve.credential_enroll_expired"
+            "sign_policy.policy_file_unreadable"
         );
     }
 

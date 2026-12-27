@@ -120,11 +120,8 @@ impl EditCommand for SetLimitArgs {
         })
     }
 
-    fn file_text(raw: &str, mut rendered: String) -> String {
-        if !raw.ends_with('\n') && rendered.ends_with('\n') {
-            rendered.pop();
-        }
-        stellar_agent_core::profile::loader::restore_line_endings(raw, rendered)
+    fn file_text(raw: &str, rendered: String) -> String {
+        super::policy_authoring::preserve_lines(raw, rendered)
     }
 
     fn signed(_: &mut LimitFields, _: String, _: Option<i64>) -> Option<Vec<String>> {

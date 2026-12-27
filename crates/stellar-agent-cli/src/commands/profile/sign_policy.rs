@@ -36,7 +36,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use super::policy_authoring::{
-    Recheck, Start, TOTAL_RESTART, has_total_budget, refuse, render_refusal,
+    Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path, refuse, render_refusal,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -69,7 +69,7 @@ use stellar_agent_core::policy::v1::{
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{ENROLL_OWNER_KEY_HELP_COMMAND, enroll_owner_key_command};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
-use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, default_policy_dir};
+use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 use stellar_agent_core::wallet::MlockRequired;
 // Test builds route seed reads through the trap shim to assert nonce refusals precede secret access.
 #[cfg(test)]
@@ -195,16 +195,13 @@ where
     // the MCP server load. Another path would sign a file that no engine reads.
     let (policy_path, path_source) = match args.file.clone() {
         Some(p) => (p, super::policy_authoring::PolicyPathSource::ExplicitFile),
-        None => match default_policy_dir() {
-            Ok(dir) => (
-                dir.join(format!("{profile_name}.toml")),
+        None => match installed_path(&profile_name) {
+            Ok(path) => (
+                path,
                 super::policy_authoring::PolicyPathSource::ProfileDefault,
             ),
-            Err(e) => {
-                render::render_json(&Envelope::<()>::err_raw(
-                    "sign_policy.policy_dir_unavailable",
-                    format!("the OS policy state directory is unavailable ({e})"),
-                ));
+            Err(error) => {
+                render::render_json(&error);
                 return 1;
             }
         },
@@ -1165,6 +1162,7 @@ pub(super) mod tests {
     use stellar_agent_core::policy::PolicyError;
     use stellar_agent_core::policy::v1::loader::load_signed_policy;
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_core::profile::schema::default_policy_dir;
     use stellar_agent_test_support::keyring_mock;
     use tempfile::TempDir;
 
@@ -1181,7 +1179,7 @@ pub(super) mod tests {
     thread_local! {
         static WATCH_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static REPLACE_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(in crate::commands::profile) static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Runs before a replacement renames its temporary file into place. When

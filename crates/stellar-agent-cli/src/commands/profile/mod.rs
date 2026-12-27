@@ -17,6 +17,7 @@ mod list;
 mod migrate;
 mod owner_seed;
 mod policy_authoring;
+pub(super) use policy_authoring::{EnrollmentChanges, EnrollmentPolicy};
 pub(crate) mod policy_check;
 mod reset_mpp_state;
 mod reset_window_state;
@@ -37,18 +38,6 @@ use crate::common::help;
 /// input. Scripts tell it from `1`, which means that the profile or the input
 /// could not be read.
 pub(super) const INVALID_INPUT_EXIT_CODE: i32 = 65;
-
-/// Classic fee cap per operation that a new mainnet or protected testnet
-/// profile with V1 policy gets.
-///
-/// A classic operation of a protected profile is refused before it is signed or
-/// sent when no cap is stored. The operator changes the value in the profile
-/// file.
-pub(super) const PROVISIONING_CLASSIC_FEE_CAP_STROOPS: u32 = {
-    const CAP: i128 = stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS;
-    const _: () = assert!(CAP >= 0 && CAP <= u32::MAX as i128);
-    CAP as u32
-};
 
 /// Returns the profile name of a command that takes it as `NAME` or
 /// `--profile`.

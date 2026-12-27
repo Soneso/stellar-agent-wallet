@@ -1930,13 +1930,13 @@ async fn loopback_enrollment_transcript_keeps_base_bytes() {
     for (purpose, expected, whole_name) in [
         (
             super::EnrollmentPurpose::RemoteOperator,
-            "68ddf39f3c13ea216d073852207294fecbab34cec6f8417376d567477818bd9e",
-            "5d3222b40a447b52ec626d6ec2c16eb3e490e20c3126ac11afc1cbed14f26da6",
+            "be91a9f14a70c27369b09e3a642caeaf888b13ab909bee92c8366d06e2f11f81",
+            "ce720fdc45419ab7866974133fae58e5d7ae80d651111845e965b515baa9f092",
         ),
         (
             super::EnrollmentPurpose::PresenceApproval,
-            "a65da84f48401b6f3a844e3c7f84d68906379f25ec22cb2ad3bdbfe4a2824054",
-            "389385e8c24c41e13161a0b00916df79b6f417f836762ae5f0bf98fe15662c96",
+            "5f77487832e1083fb1ea35cccdffee427d4cadccb6f8c300ef3ebfab699796fd",
+            "2f0de15ce3895a64db61cb2808747a1216980f7c26277b54d4e8a7913715c911",
         ),
     ] {
         let transcript = loopback_transcript(purpose).await;

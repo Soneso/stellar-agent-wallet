@@ -85,26 +85,16 @@ unset OWNER_KEY
 stellar-agent profile policy add-counterparty --profile rehearsal --recipient G...
 ```
 
-## 5. Create the passkey (owner), then add it (agent)
+## 5. Create the passkey (owner)
 
 ```bash
 stellar-agent approve credential enroll --profile rehearsal
 ```
 
 The owner creates the passkey in the browser, types the code from the page into the terminal
-within five minutes, and gives you the two values that the command prints.
-
-The file `policies/rehearsal.toml` in the
-[wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are)
-already ends with `[protections]` and a line `chain`. Add this below, without a second
-`[protections]`:
-
-```toml
-classic_max_fee_per_op_stroops = 10000
-approval_credentials = [
-    { credential_id_b64url = "...", public_key_sec1_b64url = "..." },
-]
-```
+within five minutes, and saves `credential_fingerprint`. The wallet adds the passkey
+to `policies/rehearsal.toml` and keeps the testnet chain. Ask the owner to compare all
+fingerprints with their enrollment answers before each signature.
 
 Check the file. If something is wrong, the answer says what:
 

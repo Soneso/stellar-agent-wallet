@@ -77,8 +77,8 @@ test("the mainnet page shows the mainnet code and names the owner's signature", 
   assert.equal(challenge.init.headers["x-session-proof"], PROOF);
   assert.equal(posted.init.headers["x-session-proof"], PROOF);
   assert.equal(page.credentialCalls[0].publicKey.rp.id, "localhost");
-  assert.match(page.byId.status.textContent, /\[protections\]\.approval_credentials \(legacy \[mainnet\]\.approval_credentials/);
-  assert.match(page.byId.status.textContent, /signs the policy/);
+  assert.match(page.byId.status.textContent, /the wallet adds the passkey to the rules/);
+  assert.match(page.byId.status.textContent, /only after the owner signs the rules/);
   assert.doesNotMatch(page.byId.status.textContent, /allowed_credentials/);
   assert.equal(page.byId["enroll-btn"].disabled, true);
 });
@@ -164,9 +164,8 @@ for (const [originName, rpId] of [
     assert.equal(statusAfterSuccess,
       `Type the code ${PRESENCE_CODE} at the terminal that started this enrollment. ` +
       "The terminal shows the result; this page does not change. If it reports an error, run the command again. " +
-      "The terminal prints the policy entry only after it accepts the code. The credential approves protected " +
-      "writes only after the owner adds it to [protections].approval_credentials (legacy " +
-      "[mainnet].approval_credentials is also accepted) and signs the policy.");
+      "After the terminal accepts the code, the wallet adds the passkey to the rules. " +
+      "It can approve payments only after the owner signs the rules.");
     assert.equal(page.documentElement.attributes["data-state"], "ok");
 
     btn.listeners.click[0]();

@@ -1,9 +1,7 @@
 //! `approve credential enroll`: creates a passkey that can later approve on a protected profile.
 //!
-//! The command writes nothing. It prints the credential and the entry for `approval_credentials`.
-//! The credential approves only after the owner adds that entry to the policy and signs it with
-//! `profile sign-policy`. The profile must be stored and protected, but it needs no enablement and
-//! no policy yet, because the first policy has to list a credential.
+//! After terminal confirmation the wallet appends the entry to the selected rules.
+//! Only the owner's separate signature makes the passkey effective.
 //!
 //! Without `--origin-from`, a one-shot loopback server registers the passkey for `localhost`. In
 //! private-open mode its bearer URL reaches the browser only through [`private_open`] and is never
@@ -34,11 +32,8 @@ use stellar_agent_approval_ui::operator_enroll::{
 use stellar_agent_core::approval::{PRESENCE_RP_ID, PresenceApprovalCredential};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
-use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
-use stellar_agent_core::policy::v1::refuse_unmeetable_criteria;
 use stellar_agent_core::profile::ResolvedProfileName;
-use stellar_agent_core::profile::name::sign_policy_command;
 
 #[cfg(test)]
 use super::operator::enroll_trace;
@@ -46,6 +41,7 @@ use super::operator::{
     CeremonyLog, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS, EnrollCeremony, EnrollmentEnd as CeremonyEnd,
     ceremony_deadline, confirm_registration, stop_enrollment,
 };
+use crate::commands::profile::{EnrollmentChanges, EnrollmentPolicy};
 use crate::common::help;
 use crate::common::private_open;
 use crate::common::profile_access::load_profile_reconciled;
@@ -53,18 +49,6 @@ use crate::common::render::render_json;
 use crate::common::served_pages::page_identity_for;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
 use crate::common::{display_available, validate_path_component_ascii_safe};
-
-/// Names the table that the policy file uses, or both spellings when there is no file yet.
-fn policy_note(profile: &str, table: Option<&str>) -> String {
-    let target = table.map_or_else(
-        || "[protections].approval_credentials (legacy [mainnet].approval_credentials is also accepted)".to_owned(),
-        |table| format!("[{table}].approval_credentials"),
-    );
-    format!(
-        "Add this approval credential to {target} in the policy file, review the key, then run `{}`. Enrollment alone grants no approval authority.",
-        sign_policy_command(profile)
-    )
-}
 
 const TTY_REQUIRED: (&str, &str) = (
     "approve.credential_enroll_tty_required",
@@ -77,25 +61,23 @@ const PROFILE_REQUIRED: (&str, &str) = (
 );
 const CONFIRMATION_MISMATCH: (&str, &str) = (
     "approve.credential_enroll_confirmation_mismatch",
-    "The confirmation code does not match the browser credential; no policy credential is \
-     exported.",
+    "The confirmation code does not match the browser credential; nothing was written to the rules.",
 );
 const EXPIRED: (&str, &str) = (
     "approve.credential_enroll_expired",
-    "The approval credential enrollment deadline has passed; no policy credential is exported.",
+    "The approval credential enrollment deadline has passed; nothing was written to the rules.",
 );
 const CANCELED: (&str, &str) = (
     "approve.credential_enroll_canceled",
-    "Approval credential enrollment is canceled; no policy credential is exported.",
+    "Approval credential enrollment is canceled; nothing was written to the rules.",
 );
 const UNAVAILABLE: (&str, &str) = (
     "approve.credential_enroll_unavailable",
-    "The approval credential enrollment cannot start or complete; no policy credential is \
-     exported.",
+    "The approval credential enrollment cannot start or complete; nothing was written to the rules.",
 );
 const CODE_EXHAUSTED: (&str, &str) = (
     "approve.credential_enroll_code_exhausted",
-    "The enrollment code attempt limit is exhausted; no policy credential is exported.",
+    "The enrollment code attempt limit is exhausted; nothing was written to the rules.",
 );
 const ORIGIN_MISSING: (&str, &str) = (
     "approve.credential_enroll_origin_missing",
@@ -113,11 +95,11 @@ pub(super) struct CredentialArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum CredentialSubcommand {
-    /// Create a passkey that approves payments of a protected profile.
+    /// Add a passkey to the rules file of the profile or to the file named by --origin-from.
     ///
-    /// You create the passkey in the browser and type the code that the page shows. The command
-    /// prints an entry and stores nothing. Add the entry to `approval_credentials` in the rules
-    /// and sign them with `profile sign-policy`; only then does the passkey approve anything.
+    /// After you type the browser code here, the wallet adds the passkey to the rules.
+    /// Payments that need the edited rules are refused until you check the fingerprints
+    /// and sign with profile sign-policy.
     Enroll(EnrollApprovalCredentialArgs),
 }
 
@@ -130,7 +112,7 @@ struct EnrollApprovalCredentialArgs {
     #[arg(long = "profile", value_name = "NAME", help = help::PROFILE_REQUIRED)]
     profile: String,
 
-    /// Rules file, signed or not, whose approval address serves the page instead of `localhost`.
+    /// Use this file for both the approval address and the new entry, signed or unsigned.
     #[arg(
         long = "origin-from",
         value_name = "PATH",
@@ -210,31 +192,26 @@ where
     if let Some(path) = args.origin_from.clone() {
         return run_signed(args, &path, profile, on_code, interrupt, read_code).await;
     }
-    if args.open_by_operator
-        && let Err(envelope) = crate::commands::profile::policy_check::guard_consent_operator_open(
-            &args.profile,
-            &profile,
-        )
-    {
-        render_json(&envelope);
-        return 1;
-    }
+    let policy = match EnrollmentPolicy::prepare(&args.profile, &profile, None) {
+        Ok((_, checked)) if checked.origin.is_some() => {
+            render_json(&Envelope::<()>::err(&WalletError::Approval(
+                ApprovalFailure::OriginSignedRemote,
+            )));
+            return 1;
+        }
+        Ok((policy, _)) => policy,
+        Err(envelope) => {
+            render_json(&envelope);
+            return 1;
+        }
+    };
     let page_identity = page_identity_for(&profile);
-    let table = stellar_agent_core::profile::loader::default_policy_dir()
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join(format!("{}.toml", args.profile))).ok())
-        .and_then(|body| body.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|body| {
-            stellar_agent_core::policy::v1::schema::protections_table_key(&body)
-                .ok()
-                .flatten()
-        });
     if !args.open_by_operator && !display_available() {
         return report(
             EnrollmentEnd::BrowserRequired,
             &args.profile,
             PRESENCE_RP_ID,
-            table,
+            policy,
         );
     }
     let deadline = match ceremony_deadline(args.timeout_seconds) {
@@ -244,6 +221,7 @@ where
             return 1;
         }
     };
+    print_policy(&policy);
     let handle =
         match start_presence_approval_enroll(args.profile.clone(), args.label, page_identity).await
         {
@@ -270,7 +248,7 @@ where
         read_code,
     )
     .await;
-    report(end, &args.profile, PRESENCE_RP_ID, table)
+    report(end, &args.profile, PRESENCE_RP_ID, policy)
 }
 
 /// Runs the enrollment at the origin that the policy file at `path` names.
@@ -288,7 +266,7 @@ async fn run_signed<Code>(
 where
     Code: Future<Output = io::Result<Option<String>>>,
 {
-    let (origin, pin, table) = match signed_origin_from(path, &args.profile, &profile) {
+    let (origin, pin, policy) = match signed_origin_from(path, &args.profile, &profile) {
         Ok(found) => found,
         Err(envelope) => {
             render_json(&envelope);
@@ -308,6 +286,7 @@ where
             return 1;
         }
     };
+    print_policy(&policy);
     let handle = match start_signed_enrollment(config, on_code).await {
         Ok(handle) => handle,
         Err(error) => {
@@ -327,7 +306,7 @@ where
         read_code,
     )
     .await;
-    report(end, &args.profile, &rp_id, Some(table))
+    report(end, &args.profile, &rp_id, policy)
 }
 
 fn refuse_opener(_url: &str) -> io::Result<()> {
@@ -339,30 +318,16 @@ fn refuse_opener(_url: &str) -> io::Result<()> {
 /// Reads the approval origin and the certificate pin from the policy file at `path`.
 ///
 /// The file passes the checks of an unsigned policy for this profile. No signature is checked: the
-/// file only decides where the page is served and grants nothing.
+/// file determines where to serve the page and where to add the public entry.
 fn signed_origin_from(
     path: &Path,
     profile_name: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
-) -> Result<(ApprovalOrigin, [u8; 32], &'static str), Envelope<()>> {
-    let policy_refusal =
-        |error: &PolicyError| Envelope::<()>::err_raw(error.wire_code(), error.to_string());
-    let body = std::fs::read_to_string(path).map_err(|_| {
-        policy_refusal(&PolicyError::PolicyFileLoadFailed {
-            detail: "the --origin-from file cannot be read".to_owned(),
-        })
-    })?;
-    let checked = crate::commands::profile::policy_check::validate_bootstrap_policy(
-        &body,
-        profile_name,
-        profile,
-    )
-    .map_err(|e| policy_refusal(&e))?;
-    refuse_unmeetable_criteria(&checked.document).map_err(|e| policy_refusal(&e))?;
-    let missing = || Envelope::<()>::err_raw(ORIGIN_MISSING.0, ORIGIN_MISSING.1);
-    match (checked.origin, checked.pin, checked.table) {
-        (Some(origin), Some(pin), Some(table)) => Ok((origin, pin, table)),
-        _ => Err(missing()),
+) -> Result<(ApprovalOrigin, [u8; 32], EnrollmentPolicy), Envelope<()>> {
+    let (policy, checked) = EnrollmentPolicy::prepare(profile_name, profile, Some(path))?;
+    match (checked.origin, checked.pin) {
+        (Some(origin), Some(pin)) => Ok((origin, pin, policy)),
+        _ => Err(Envelope::err_raw(ORIGIN_MISSING.0, ORIGIN_MISSING.1)),
     }
 }
 
@@ -397,7 +362,8 @@ enum EnrollmentEnd {
     Canceled,
     Mismatch,
     CodeExhausted,
-    /// The server failed, or the credential has no policy form.
+    /// The confirmed credential has no valid policy form.
+    InvalidCredential,
     Unavailable,
 }
 
@@ -437,7 +403,9 @@ where
     {
         CeremonyEnd::Confirmed(confirmed) => match confirmed.into_presence_policy_credential() {
             Ok(credential) => EnrollmentEnd::Exported(credential),
-            Err(PresenceCredentialExportError::CredentialInvalid) => EnrollmentEnd::Unavailable,
+            Err(PresenceCredentialExportError::CredentialInvalid) => {
+                EnrollmentEnd::InvalidCredential
+            }
         },
         CeremonyEnd::TimedOut | CeremonyEnd::Expired => EnrollmentEnd::Expired,
         CeremonyEnd::Failed(OperatorEnrollAwaitError::CodeExhausted) => {
@@ -454,7 +422,7 @@ where
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct EnrolledCredential {
     profile: String,
     rp_id: String,
@@ -462,14 +430,24 @@ struct EnrolledCredential {
     public_key_sec1_b64url: String,
     credential_fingerprint: String,
     policy_entry_toml: String,
+    #[serde(flatten)]
+    changes: EnrollmentChanges,
 }
 
 /// Prints the outcome and returns the exit code. `rp_id` is the RP that the credential was
 /// registered for.
-fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -> i32 {
+fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, policy: EnrollmentPolicy) -> i32 {
     match end {
         EnrollmentEnd::Exported(credential) => {
+            let changes = match policy.record(&credential) {
+                Ok(changes) => changes,
+                Err(refusal) => {
+                    render_json(&refusal);
+                    return 1;
+                }
+            };
             render_json(&Envelope::ok(EnrolledCredential {
+                changes,
                 profile: profile.to_owned(),
                 rp_id: rp_id.to_owned(),
                 credential_id_b64url: credential.credential_id_b64url(),
@@ -477,7 +455,6 @@ fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -
                 credential_fingerprint: credential.fingerprint(),
                 policy_entry_toml: credential.policy_entry_toml(),
             }));
-            print_note(&policy_note(profile, table));
             0
         }
         EnrollmentEnd::BrowserRequired => {
@@ -490,6 +467,13 @@ fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -
         EnrollmentEnd::Canceled => refuse(CANCELED),
         EnrollmentEnd::Mismatch => refuse(CONFIRMATION_MISMATCH),
         EnrollmentEnd::CodeExhausted => refuse(CODE_EXHAUSTED),
+        EnrollmentEnd::InvalidCredential => refuse((
+            UNAVAILABLE.0,
+            &format!(
+                "The confirmed credential is invalid. {}",
+                EnrollmentPolicy::NOT_RECORDED
+            ),
+        )),
         EnrollmentEnd::Unavailable => refuse(UNAVAILABLE),
     }
 }
@@ -530,8 +514,15 @@ fn print_startup(profile: &str, open_by_operator: bool) {
     clippy::print_stderr,
     reason = "CLI binary intentional guidance; stdout stays JSON-only"
 )]
-fn print_note(note: &str) {
-    eprintln!("{note}");
+fn print_policy(policy: &EnrollmentPolicy) {
+    use crate::common::render::escape_for_terminal;
+    eprintln!(
+        "After confirmation the wallet adds the passkey to {}.",
+        escape_for_terminal(&policy.path().to_string_lossy())
+    );
+    for step in &policy.next_steps {
+        eprintln!("{}", escape_for_terminal(step));
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +534,7 @@ pub(crate) mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
     use crate::common::test_support::tree;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 
     use clap::Parser;
     use stellar_agent_approval_ui::operator_enroll::test_support::{
@@ -858,13 +850,15 @@ pub(crate) mod tests {
     }
 
     async fn operator_enrollment() {
+        let fixture = ProtectedConsentFixture::new("main");
+        std::fs::write(fixture.policy_path(), fixture.policy_body(2, &[])).unwrap();
         let (end, registrar, _) = case_with_mode(
             Typing::PageCode,
             Duration::from_secs(5),
             crate::common::presence::OpenMode::Operator,
         )
         .await;
-        let (exit, envelope) = rendered(end);
+        let (exit, envelope) = rendered(end, fixture.profile());
         assert_eq!(exit, 0);
         assert_eq!(
             envelope["data"]["credential_id_b64url"],
@@ -885,8 +879,17 @@ pub(crate) mod tests {
             "protected_private_enrollment_exports_without_disclosing_url",
         ) {
             assert!(!stderr.contains("http://") && !stderr.contains("Open this URL"));
-            assert!(stderr.contains("[protections].approval_credentials"));
-            assert!(stderr.contains("legacy [mainnet].approval_credentials"));
+            assert!(
+                stderr
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("policies/private-enroll.toml"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.find("Payments that need").unwrap() < stderr.find("is opening").unwrap()
+            );
             return;
         }
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -908,7 +911,9 @@ pub(crate) mod tests {
             &sandbox.path().join("profiles"),
         )
         .unwrap();
-        let before = tree(sandbox.path());
+        let path = sandbox.path().join("policies/private-enroll.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "version = 2\nscope = \"profile:private-enroll\"\n").unwrap();
         let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
         let data = enroll_profile_with_mode("private-enroll", &mut profile, false, true).await;
         let credential = PresenceApprovalCredential::from_encoded(
@@ -917,7 +922,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
-        assert_eq!(tree(sandbox.path()), before);
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(body.contains("chain = \"stellar:testnet\""));
+        assert!(body.contains(&credential.policy_entry_toml()));
         assert!(mutations.mutations().is_empty());
     }
 
@@ -949,8 +956,8 @@ pub(crate) mod tests {
     }
 
     /// The loopback command output keeps its bytes: both startup notices, the
-    /// operator URL line, the prompt, the export envelope and note, and every
-    /// refusal envelope. The port, the bootstrap token and request IDs are
+    /// operator URL line, the prompt, the enrollment envelope, and every
+    /// refusal envelope. The port, the policy path, bootstrap token and request IDs are
     /// normalized, and the blank lines and test runner lines of stdout are
     /// left out.
     #[tokio::test]
@@ -982,22 +989,14 @@ pub(crate) mod tests {
             stderr = stderr
                 .replace(token, "{token}")
                 .replace(&format!("localhost:{port}"), "localhost:{port}");
-            assert!(
-                stderr.contains(
-                    "Add this approval credential to [protections].approval_credentials (legacy \
-                     [mainnet].approval_credentials is also accepted) in the policy file, review \
-                     the key, then run `stellar-agent profile sign-policy --profile main \
-                     --secret-env OWNER_SEED`. Enrollment alone grants no approval authority."
-                ),
-                "{stderr}"
-            );
+            let path = serde_json::from_str::<serde_json::Value>(stdout[0]).unwrap()["data"]["policy_path"].as_str().unwrap().to_string();
             let transcript = format!(
                 "{}\n--- stderr\n{stderr}",
-                without_request_ids(&stdout.join("\n"))
+                without_request_ids(&stdout.join("\n")).replace(&path, "{policy_path}")
             );
             assert_eq!(
                 hex::encode(Sha256::digest(transcript.as_bytes())),
-                "1235118410e88e4fbc17f14899a4f5d6d484adda2c944b29fb2924d231c36abc",
+                "f803d718df20a7a200e46d12c8bdb4b3cc33555b8371eed093c224961d09f2c2",
                 "transcript:\n{transcript}"
             );
             return;
@@ -1005,6 +1004,7 @@ pub(crate) mod tests {
         print_startup("main", false);
         print_startup("main", true);
         operator_enrollment().await;
+        let fixture = ProtectedConsentFixture::new("main");
         for end in [
             EnrollmentEnd::BrowserRequired,
             EnrollmentEnd::Expired,
@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
             EnrollmentEnd::Mismatch,
             EnrollmentEnd::Unavailable,
         ] {
-            rendered(end);
+            rendered(end, fixture.profile());
         }
     }
 
@@ -1179,9 +1179,13 @@ pub(crate) mod tests {
     }
 
     /// The rendered envelope of `end`, with the exit code.
-    fn rendered(end: EnrollmentEnd) -> (i32, serde_json::Value) {
+    fn rendered(
+        end: EnrollmentEnd,
+        profile: &stellar_agent_core::profile::Profile,
+    ) -> (i32, serde_json::Value) {
         crate::common::render::take_rendered_for_test();
-        let code = report(end, "main", PRESENCE_RP_ID, None);
+        let policy = EnrollmentPolicy::prepare("main", profile, None).unwrap().0;
+        let code = report(end, "main", PRESENCE_RP_ID, policy);
         let mut rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(rendered.len(), 1, "{rendered:?}");
         (code, rendered.remove(0))
@@ -1189,7 +1193,10 @@ pub(crate) mod tests {
 
     /// The rendered export uses the core's policy entry verbatim.
     #[test]
+    #[serial_test::serial]
     fn credential_export_uses_core_policy_entry() {
+        let fixture = ProtectedConsentFixture::new("main");
+        std::fs::write(fixture.policy_path(), fixture.policy_body(2, &[])).unwrap();
         let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
         let credential = PresenceApprovalCredential::from_encoded(
             &authenticator.credential_id_b64url(),
@@ -1197,7 +1204,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let expected = credential.policy_entry_toml();
-        let (exit, envelope) = rendered(EnrollmentEnd::Exported(credential));
+        let (exit, envelope) = rendered(EnrollmentEnd::Exported(credential), fixture.profile());
         assert_eq!(exit, 0);
         assert_eq!(envelope["data"]["policy_entry_toml"], expected);
     }
@@ -1205,12 +1212,11 @@ pub(crate) mod tests {
     /// Only the page's code, typed before the deadline, exports the exact
     /// credential, and the exported entry passes the owner-signed policy
     /// loader. Another code, end of input and the deadline export nothing.
-    /// No run writes under the wallet home or into the keyring, and neither
+    /// Only a confirmed run edits the rules. None edits the keyring. Neither
     /// the envelope nor the startup notice carries the code or a URL.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn credential_enrollment_exports_only_after_matching_code() {
-        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::schema::Profile;
 
         stellar_agent_test_support::keyring_mock::install().unwrap();
@@ -1240,7 +1246,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(home.path().join("policies")).unwrap();
         std::fs::write(
             home.path().join("policies").join("main.toml"),
-            "version = 2\n",
+            "version = 2\nscope = \"profile:main\"\nsequence = 1\n",
         )
         .unwrap();
         let before = tree(home.path());
@@ -1269,7 +1275,7 @@ pub(crate) mod tests {
             (Typing::Nothing, 3, EXPIRED),
         ] {
             let (end, _, code) = case(typing, Duration::from_secs(timeout)).await;
-            let (exit, envelope) = rendered(end);
+            let (exit, envelope) = rendered(end, &profile);
             assert_eq!(exit, 1, "{envelope}");
             assert_eq!(envelope["error"]["code"], expected.0, "{envelope}");
             assert_eq!(envelope["error"]["message"], expected.1, "{envelope}");
@@ -1285,7 +1291,7 @@ pub(crate) mod tests {
         assert_eq!(credential.credential_id(), registrar.credential_id());
         assert_eq!(credential.public_key_sec1(), &registrar.public_key_sec1());
         let fingerprint = credential.fingerprint();
-        let (exit, envelope) = rendered(end);
+        let (exit, envelope) = rendered(end, &profile);
         assert_eq!(exit, 0, "{envelope}");
         let data = &envelope["data"];
         assert_eq!(data["profile"], "main");
@@ -1310,7 +1316,13 @@ pub(crate) mod tests {
             !envelope.to_string().contains("laptop"),
             "the label stays on the page"
         );
-        assert_eq!(tree(home.path()), before);
+        assert_eq!(data["signature_voided"], false);
+        assert_eq!(data["credential_count"], 1);
+        assert_eq!(data["classic_max_fee_per_op_stroops"], 10000);
+        let saved = std::fs::read_to_string(home.path().join("policies/main.toml")).unwrap();
+        assert!(saved.contains("[protections]") && saved.contains(&entry));
+        assert!(saved.contains("classic_max_fee_per_op_stroops = 10000"));
+        assert!(!saved.contains("signature"));
         assert!(coordinates.iter().all(keyring_absent));
         let notice = startup_notice("main");
         assert!(
@@ -1318,31 +1330,16 @@ pub(crate) mod tests {
             "{notice}"
         );
 
-        // The exported entry, added to the policy and signed by the owner,
-        // loads through the verified policy loader.
-        let fixture = ProtectedConsentFixture::new("main");
-        let fixture_entry = format!(
-            "{{ credential_id_b64url = \"{}\", public_key_sec1_b64url = \"{}\" }}",
-            stellar_agent_test_support::webauthn::fixture_authenticator().credential_id_b64url(),
-            stellar_agent_test_support::webauthn::fixture_authenticator().public_key_sec1_b64url()
-        );
-        let body = fixture
-            .policy_body(
-                fixture.sequence() + 1,
-                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
-            )
-            .replace(&fixture_entry, &entry);
-        assert!(body.contains(&entry));
-        fixture.write_signed(&body);
-        let credentials = fixture
-            .current_policy()
-            .protections()
-            .unwrap()
-            .approval_credentials
-            .clone();
-        assert_eq!(credentials.len(), 1);
-        assert_eq!(credentials[0].credential_id(), registrar.credential_id());
-        assert_eq!(credentials[0].fingerprint(), fingerprint);
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+        let signed =
+            stellar_agent_core::approval::protected_fixtures::signed_policy_text(&saved, &owner);
+        stellar_agent_core::policy::v1::loader::load_signed_policy_text(
+            &signed,
+            "main",
+            &owner.verifying_key().to_bytes(),
+            &profile.network_passphrase,
+        )
+        .unwrap();
     }
 
     /// `--profile` is required and the timeout accepts 1 to 600 seconds.
@@ -1384,7 +1381,9 @@ pub(crate) mod tests {
     /// server and exports nothing. A failed shutdown or redirect cleanup is
     /// logged under the credential command's target.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
     async fn credential_enrollment_uses_private_open() {
+        let fixture = ProtectedConsentFixture::new("main");
         let never_typed = || std::future::pending::<io::Result<Option<String>>>();
         let (handle, url, token) = start().await;
         let listener_tasks = handle.listener_tasks();
@@ -1405,7 +1404,7 @@ pub(crate) mod tests {
         assert!(matches!(end, EnrollmentEnd::Canceled), "{end:?}");
         probe.assert_private_handoff(&url, &token);
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
-        let (exit, envelope) = rendered(end);
+        let (exit, envelope) = rendered(end, fixture.profile());
         assert_eq!(exit, 1);
         assert_eq!(envelope["error"]["code"], CANCELED.0);
 
@@ -1429,7 +1428,7 @@ pub(crate) mod tests {
         probe.assert_failed_open_left_nothing(&token);
         assert!(!probe.waited());
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
-        let (exit, envelope) = rendered(end);
+        let (exit, envelope) = rendered(end, fixture.profile());
         assert_eq!(exit, 1);
         assert_eq!(
             envelope["error"]["code"],
@@ -1669,6 +1668,12 @@ pub(crate) mod tests {
             NAME,
             &profile,
             &sandbox.path().join("profiles"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sandbox.path().join("policies")).unwrap();
+        std::fs::write(
+            sandbox.path().join(format!("policies/{NAME}.toml")),
+            format!("version = 2\nscope = \"profile:{NAME}\"\n"),
         )
         .unwrap();
         let mut args = Wrap::try_parse_from(["prog", "--profile", NAME, "--open-by-operator"])

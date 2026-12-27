@@ -64,8 +64,9 @@ wallet approve credential enroll --open-by-operator
 
 `providers.toml` is the file from
 [Enter the providers](getting-started.md#3-enter-the-providers). The rules are those
-of the preset `api-day`, without a budget for unlisted addresses. Copy them to a file
-of your own. On Linux:
+of the preset `api-day`, without a budget for unlisted addresses. Type the browser
+code in the terminal. The wallet adds the passkey to these rules. Save the fingerprint,
+then copy the updated rules to your own file. On Linux:
 
 ```bash
 sudo cat /var/lib/stellar-agent/.local/share/stellar-agent/policies/mainnet.toml > rules.toml
@@ -77,11 +78,10 @@ On a Mac:
 sudo cat "/Users/stellar-agent/Library/Application Support/Soneso.stellar-agent/policies/mainnet.toml" > rules.toml
 ```
 
-In `rules.toml`, write your recipients into every `allowlist`, as `["G..."]`. At the
-end, add the whole block from
-[Create your passkey](getting-started.md#6-create-your-passkey). Run one block at a
-time. Before each signature, check the network, limits, recipients, protections,
-and passkey fingerprints. Type `yes` only if you agree.
+In `rules.toml`, write your recipients into every `allowlist`, as `["G..."]`.
+Keep the passkey entry. Run one block at a time. Before each signature, check the
+network, limits, recipients, and protections. Compare all passkey fingerprints with
+your enrollment answers. Type `yes` only if you agree.
 
 ```bash
 provision policy-install < rules.toml

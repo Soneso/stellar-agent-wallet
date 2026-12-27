@@ -27,7 +27,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         assert_eq!(
             hex::encode(Sha256::digest(OPERATOR_ENROLL_JS)),
-            "4e79b578121c4223e250d28c2710f3225dab2408119ad5d181beec88345db2d5"
+            "dae13a65ad567924eeeaf3d16d9951952dd95e028ce40a41988ed563d8ce3c4e"
         );
     }
 

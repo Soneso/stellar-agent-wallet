@@ -73,6 +73,32 @@ use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 /// 100-stroop minimum base fee.
 pub const PRESET_FEE_PER_OPERATION_STROOPS: i128 = 10_000;
 
+/// Classic fee cap per operation that a new mainnet or protected testnet
+/// profile with V1 policy gets.
+///
+/// A classic operation of a protected profile is refused before it is signed or
+/// sent when no cap is stored. The operator changes the value in the profile
+/// file. Passkey enrollment also sets this cap in rules that lack it.
+pub const PROVISIONING_CLASSIC_FEE_CAP_STROOPS: u32 = {
+    const CAP: i128 = PRESET_FEE_PER_OPERATION_STROOPS;
+    const _: () = assert!(CAP >= 0 && CAP <= u32::MAX as i128);
+    CAP as u32
+};
+
+/// Fills the classic fee cap only when the owner has not set one.
+/// Returns the value written, if any.
+pub fn fill_classic_fee_cap(table: &mut dyn toml_edit::TableLike) -> Option<u32> {
+    const FEE: &str = "classic_max_fee_per_op_stroops";
+    if table.contains_key(FEE) {
+        return None;
+    }
+    table.insert(
+        FEE,
+        toml_edit::value(i64::from(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)),
+    );
+    Some(PROVISIONING_CLASSIC_FEE_CAP_STROOPS)
+}
+
 /// The account and one trustline at the 0.5 XLM base reserve.
 const USDC_RESERVE_STROOPS: i128 = 15_000_000;
 
@@ -1631,23 +1657,44 @@ fn insert_limit(
         .map(|(i, _)| i + 1)
         .last()
         .unwrap_or(criteria.len());
-    let indent = criteria
-        .iter()
-        .filter_map(|v| v.decor().prefix()?.as_str())
-        .find_map(|s| s.rfind('\n').map(|start| &s[start..]));
     let criterion = amount_criterion(kind, &toml_string(asset), i128::from(amount))
         .parse::<Value>()
         .map_err(|e| format!("cannot build {kind}: {e}"))?;
+    insert_array_value(criteria, Some(position), criterion);
+    Ok(())
+}
+
+/// Keep a same-line comment with its entry when adding a value.
+/// A positional insert follows the first indentation in the array. An
+/// append (no position) follows the last entry, even if its indent differs.
+pub(super) fn insert_array_value(
+    array: &mut toml_edit::Array,
+    position: Option<usize>,
+    value: Value,
+) {
+    let append = position.is_none();
+    let position = position.unwrap_or(array.len());
+    let indent = {
+        let mut indents = array
+            .iter()
+            .filter_map(|v| v.decor().prefix()?.as_str())
+            .filter_map(|s| s.rfind('\n').map(|start| &s[start..]));
+        if append {
+            indents.last()
+        } else {
+            indents.next()
+        }
+    };
+    let last = position == array.len();
     // After a comma, TOML stores a same-line comment with the next value
     // or the closing bracket. Without a comma the last value owns both.
-    let last = position == criteria.len();
-    let move_closing = last && !criteria.trailing_comma();
+    let move_closing = last && !array.trailing_comma();
     let gap = if move_closing {
-        criteria.iter().last().and_then(|v| v.decor().suffix())
+        array.iter().last().and_then(|v| v.decor().suffix())
     } else if last {
-        Some(criteria.trailing())
+        Some(array.trailing())
     } else {
-        criteria.get(position).and_then(|v| v.decor().prefix())
+        array.get(position).and_then(|v| v.decor().prefix())
     }
     .and_then(|raw| raw.as_str())
     .unwrap_or_default();
@@ -1655,24 +1702,29 @@ fn insert_limit(
         .find('\n')
         .filter(|&end| gap[..end].contains('#'))
         .map_or(("", gap), |end| gap.split_at(end));
-    let indent = indent.unwrap_or(if comment.is_empty() { " " } else { "\n" });
+    let indent = indent.unwrap_or(if append && array.is_empty() {
+        ""
+    } else if !comment.is_empty() || (append && gap.contains('\n')) {
+        "\n"
+    } else {
+        " "
+    });
     let prefix = format!("{comment}{indent}");
-    let mut inserted = criterion.decorated(prefix, "");
+    let mut inserted = value.decorated(prefix, "");
     if move_closing {
         inserted.decor_mut().set_suffix(rest);
-        if let Some(previous) = criteria.iter_mut().last() {
+        if let Some(previous) = array.iter_mut().last() {
             previous.decor_mut().set_suffix("");
         }
     } else if !comment.is_empty() {
         let rest = rest.to_owned();
-        if let Some(next) = criteria.get_mut(position) {
+        if let Some(next) = array.get_mut(position) {
             next.decor_mut().set_prefix(rest);
         } else {
-            criteria.set_trailing(rest);
+            array.set_trailing(rest);
         }
     }
-    criteria.insert_formatted(position, inserted);
-    Ok(())
+    array.insert_formatted(position, inserted);
 }
 
 fn limit_warnings(rules: &[RuleView<'_>], targets: &[usize], chain: &str) -> Vec<String> {

@@ -4182,10 +4182,10 @@ case "$FORM" in
     private
     terminal
     ! has signed || fail enroll_after_sign
-    [ "$4" != --origin-from-installed ] || has origin_policy || fail no_installed_origin
+    has installed_policy || fail no_installed_policy
     echo "Open this URL in your browser: https://wallet.example/enroll/$MARKER" >&2
     printf '[[credentials]]\nid = "operator-credential"\n'
-    : >"$STATE/enrolled"
+    : >"$STATE/credential_policy"
     ;;
   "cli-launch profile resume")
     configured resume=allow || refuse 65 "run sudo sudo -u stellar-agent ${0%/*}/cli-launch profile resume"
@@ -4239,15 +4239,13 @@ case "$FORM" in
   "provision policy-install")
     private
     digest
-    if has enrolled; then
-      : >"$STATE/credential_policy"
-    else
-      : >"$STATE/origin_policy"
-    fi
+    : >"$STATE/installed_policy"
+    rm -f "$STATE/credential_policy"
     ;;
   "provision profile sign-policy")
     terminal
     private
+    has credential_policy || fail signing_without_credential
     echo "policy-preview/$MARKER" >&2
     : >"$STATE/signed"
     ! has enabled || : >"$STATE/signed_after_enable"
@@ -4524,7 +4522,6 @@ import sys
 root, commit = sys.argv[1], sys.argv[2]
 pairs = {
     "account: enter the second field": ["L"],
-    "then press Enter:": [""],
     "profile-integrity: press Enter": [f"<TOUCH:{root}/state/symlink>", ""],
     "profile-integrity restore: press Enter": [f"<REMOVE:{root}/state/symlink>", ""],
     "acl-refusal: press Enter": [f"<TOUCH:{root}/state/acl>", ""],
@@ -5229,21 +5226,19 @@ call_lines() {
 }
 
 # The trace steps of each phase, in recipe order.
-LOCAL_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers enroll policy-edit policy-install sign-policy enable-mainnet sign-policy-again state check"
-SIGNED_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers remote-config remote-cert remote-key origin-policy-install enroll policy-edit policy-install sign-policy enable-mainnet sign-policy-again state check"
+LOCAL_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers policy-install enroll sign-policy enable-mainnet sign-policy-again state check"
+SIGNED_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers remote-config remote-cert remote-key policy-install enroll sign-policy enable-mainnet sign-policy-again state check"
 
 case_validation_recipe_orders() {
-  local platform root script phase record steps want lock check signs enable installs digest before_digest
+  local platform root script phase record steps want lock check signs enable installs digest
   for platform in $PLATFORMS; do
     root="$WORK/orders-$platform"
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
     echo o >"$root/mode"
     for phase in local signed-origin; do
-      before_digest="stdin${TAB}$(file_sha "$root/policy.toml")"
-      REPLIES=("then press Enter:=<APPEND:$root/policy.toml>|")
+      digest="stdin${TAB}$(file_sha "$root/policy.toml")"
       run_validation "$script" "$root" "$phase" "$phase"
-      unset REPLIES
       record="$root/record-$phase"
       [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC: $(cat "$root/out-$phase")"
       expect_assessment "$record" "provisioning-$phase" ok
@@ -5254,10 +5249,6 @@ case_validation_recipe_orders() {
       want=$LOCAL_STEPS
       [ "$phase" = local ] || want=$SIGNED_STEPS
       [ "$steps" = "$want" ] || fail "$platform $phase trace: $steps"
-      case "$TTY_OUTPUT" in
-        *"Add the exported entry to $root/policy.toml, then press Enter:"*) ;;
-        *) fail "$platform $phase did not pause for the policy edit" ;;
-      esac
       # The lock runs only after the final check, and the second
       # signature follows enablement.
       lock=$(call_lines "$root" "cli-launch${TAB}keychain-lock")
@@ -5268,20 +5259,9 @@ case_validation_recipe_orders() {
       enable=$(call_lines "$root" "provision${TAB}profile${TAB}enable-mainnet")
       [ "$(wc -w <<<"$signs" | tr -d ' ')" -eq 2 ] && [ "${signs%% *}" -lt "$enable" ] &&
         [ "${signs##* }" -gt "$enable" ] || fail "$platform $phase signed at '$signs', enabled at '$enable'"
-      # Each policy-install opens the policy file again: the signed-origin
-      # phase installs it twice, before and after the enrollment.
       installs=$(call_lines "$root" "provision${TAB}policy-install")
-      digest="stdin${TAB}$(file_sha "$root/policy.toml")"
-      [ "$digest" != "$before_digest" ] || fail "the policy edit did not change its bytes"
-      [ "$(grep -cxF "$digest" "$root/calls.log")" -eq 1 ] || fail "$platform $phase did not install the edited policy"
-      if [ "$phase" = local ]; then
-        [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 1 ] || fail "$platform local installed at '$installs'"
-      else
-        [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 2 ] || fail "$platform signed-origin installed at '$installs'"
-        [ "$(grep -cxF "$before_digest" "$root/calls.log")" -eq 1 ] || fail "$platform signed-origin did not install the original policy"
-        [ "${installs%% *}" -lt "$(call_lines "$root" "cli-launch${TAB}approve${TAB}credential${TAB}enroll${TAB}--origin-from-installed")" ] ||
-          fail "$platform signed-origin enrolled before the origin policy"
-      fi
+      [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 1 ] || fail "$platform $phase installed at '$installs'"
+      [ "$(grep -cxF "$digest" "$root/calls.log")" -eq 1 ] || fail "$platform $phase did not install the prepared policy"
     done
   done
 }
@@ -5301,7 +5281,7 @@ case_validation_prerequisite_failure() {
     expect_assessment "$record" provisioning-local failed
     grep -qx 'step enroll-signer: unexpected (exit 1)' "$(entry_file "$record" provisioning-local)" ||
       fail "no unexpected enroll-signer step: $(cat "$(entry_file "$record" provisioning-local)")"
-    for id in bind-signer providers enroll policy-edit sign-policy check; do
+    for id in bind-signer providers policy-install enroll sign-policy check; do
       grep -qx "step $id: blocked" "$(entry_file "$record" provisioning-local)" || fail "step $id is not blocked"
     done
     dependent="keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal

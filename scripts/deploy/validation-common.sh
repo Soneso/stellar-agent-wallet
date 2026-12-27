@@ -17,9 +17,8 @@
 # standard error on the terminal, so prompts and single-use URLs reach the
 # operator and no file. Both policy signatures show the rules and ask for
 # confirmation there. Of the ceremonies, only the two credential enrollments
-# keep their standard output, the exported entry the operator adds to the
-# policy. On macOS the mcp-stdio entry also keeps the standard error of
-# mcp-launch.
+# keep their standard output, which names the passkey. On macOS the
+# mcp-stdio entry also keeps the standard error of mcp-launch.
 #
 # The record holds the arguments of each wrapper call, so the URL of --rpc-url
 # must carry no credential.
@@ -293,14 +292,6 @@ trace_step() {
   printf -v "$(step_variable "$label")" '%s' "$result"
 }
 
-# The pause in which the operator adds the exported credential entry to
-# the policy file, which the next policy-install opens again.
-pause_for_policy() {
-  note "command: pause for the policy edit"
-  ask "Add the exported entry to $POLICY, then press Enter:"
-  STEP_RC=0
-}
-
 # The exit handler attempts a bounded server join and removes the UID fixture.
 # While acl-refusal waits for its restore, it prints the restore command
 # and ends that entry as incomplete.
@@ -483,9 +474,8 @@ observe_keychain_unlock() {
   fi
 }
 
-# provisioning-<phase>: the recipe order of docs/dedicated-user.md, one
-# step after the other, each run only after every earlier step ended as
-# expected.
+# Validation starts with a prepared rules file. Install it once so enrollment
+# updates the copy that both signatures will use.
 observe_provisioning() {
   begin "provisioning-$PHASE"
   if [ "$FRESH" != yes ]; then
@@ -502,17 +492,17 @@ observe_provisioning() {
   trace_step rotate-nonce-key run_wrapper provision profile rotate-nonce-key
   trace_step rotate-attestation-key run_wrapper provision profile rotate-attestation-key
   trace_step providers run_wrapper -i "$PROVIDERS" provision providers
-  if [ "$PHASE" = local ]; then
-    trace_step enroll ceremony keep cli-launch approve credential enroll --open-by-operator
-  else
+  if [ "$PHASE" != local ]; then
     trace_step remote-config run_wrapper provision remote-config --bind "$BIND" --rp-id "$RP_ID"
     trace_step remote-cert run_wrapper -i "$CERT" provision remote-cert
     trace_step remote-key run_wrapper provision remote-key
-    trace_step origin-policy-install run_wrapper -i "$POLICY" provision policy-install
+  fi
+  trace_step policy-install run_wrapper -i "$POLICY" provision policy-install
+  if [ "$PHASE" = local ]; then
+    trace_step enroll ceremony keep cli-launch approve credential enroll --open-by-operator
+  else
     trace_step enroll ceremony keep cli-launch approve credential enroll --origin-from-installed
   fi
-  trace_step policy-edit pause_for_policy
-  trace_step policy-install run_wrapper -i "$POLICY" provision policy-install
   trace_step sign-policy ceremony show provision profile sign-policy
   trace_step enable-mainnet run_wrapper provision profile enable-mainnet
   trace_step sign-policy-again ceremony show provision profile sign-policy

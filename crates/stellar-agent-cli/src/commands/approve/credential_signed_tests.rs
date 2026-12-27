@@ -548,6 +548,7 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     ] {
         let path = setup.write_body(&text);
         let envelope = refused(&setup, setup.args(&path, &[]), code).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         if let Some(detail) = detail {
             assert!(
                 envelope["error"]["message"]
@@ -562,7 +563,7 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     refused(
         &setup,
         setup.args(&missing, &[]),
-        "policy.policy_file_load_failed",
+        "sign_policy.policy_file_unreadable",
     )
     .await;
 }
@@ -739,7 +740,7 @@ async fn origin_from_code_exhaustion_ends_without_export() {
 
 /// Another code, end of input, an interrupt and the deadline export
 /// nothing. The page's code exports exactly the envelope fields and the
-/// registrar's credential. Files and keyring stay unchanged.
+/// registrar's credential. Only the selected draft changes.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn origin_from_exports_only_after_matching_code() {
@@ -773,6 +774,7 @@ async fn origin_from_exports_only_after_matching_code() {
                 .is_none_or(serde_json::Value::is_null)
         );
         assert_eq!(tree(setup.fixture.home()), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), setup.body());
     }
     let run = signed_run(
         &setup,
@@ -791,7 +793,11 @@ async fn origin_from_exports_only_after_matching_code() {
             "credential_id_b64url",
             "public_key_sec1_b64url",
             "credential_fingerprint",
-            "policy_entry_toml"
+            "policy_entry_toml",
+            "policy_path",
+            "credential_count",
+            "signature_voided",
+            "next_steps"
         ]
         .into_iter()
         .collect()
@@ -813,12 +819,19 @@ async fn origin_from_exports_only_after_matching_code() {
     );
     assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
     assert!(!run.rendered[0].to_string().contains("laptop"));
+    assert_eq!(data["policy_path"], path.to_str().unwrap());
+    assert_eq!(data["credential_count"], 1);
+    assert_eq!(data["signature_voided"], false);
+    let steps = data["next_steps"][0].as_str().unwrap();
+    assert!(steps.contains(&format!("--file {}", path.display())));
+    assert!(steps.contains("replace the installed rules") && !steps.contains("Payments"));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(&credential.policy_entry_toml()));
     assert_eq!(tree(setup.fixture.home()), before);
     assert_eq!(keyring.mutations(), [], "no keyring write or deletion");
 }
 
-/// The exported entry, added to a signed-origin policy and signed by the
-/// owner, loads through the verified policy loader with the same
+/// The edited file, signed by the owner, loads with the same
 /// credential and fingerprint.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
@@ -839,20 +852,7 @@ async fn origin_from_export_round_trips_through_the_signed_origin_loader() {
         !entry.contains("label") && !entry.contains("laptop"),
         "{entry}"
     );
-    let fixture_credential = stellar_agent_test_support::webauthn::fixture_authenticator();
-    let fixture_entry = format!(
-        "{{ credential_id_b64url = \"{}\", public_key_sec1_b64url = \"{}\" }}",
-        fixture_credential.credential_id_b64url(),
-        fixture_credential.public_key_sec1_b64url()
-    );
-    let body = policy_body_with_origin(
-        "main",
-        ENDPOINT_HOST,
-        setup.fixture.sequence() + 1,
-        &[&fixture_credential],
-        Some((SIGNED_NONDEFAULT, &setup.leaf.pin)),
-    )
-    .replace(&fixture_entry, entry);
+    let body = std::fs::read_to_string(path).unwrap();
     assert!(body.contains(entry));
     setup.fixture.write_signed(&body);
     let policy = setup.fixture.current_policy();
@@ -1173,7 +1173,7 @@ async fn origin_from_prints_the_code_once_and_logs_it_nowhere() {
 /// shared ceremony loop ends unavailable. The handle's `Debug` output is
 /// checked for the code before the ceremony starts.
 async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedRun {
-    let (origin, pin, _) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
+    let (origin, pin, policy) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -1213,7 +1213,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         );
         assert!(matches!(end, EnrollmentEnd::Unavailable), "{end:?}");
         crate::common::test_support::assert_listeners_stopped(&tasks, 1);
-        (report(end, "main", SIGNED_RP_ID, None), (code, addr))
+        (report(end, "main", SIGNED_RP_ID, policy), (code, addr))
     })
     .await;
     assert_eq!(exit, 1);
@@ -1243,8 +1243,6 @@ fn signed_origin_from_accepts_protections_table_alias() {
     let alias = signed_origin_from(&alias_path, "main", setup.fixture.profile()).unwrap();
 
     assert_eq!((&alias.0, alias.1), (&legacy.0, legacy.1));
-    assert_eq!(alias.2, "protections");
-    assert_eq!(legacy.2, "mainnet");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1253,13 +1251,12 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
     if let Some((_stdout, stderr)) = crate::common::test_support::capture(
         "protected_credential_enrollment_exports_only_confirmed_public_key",
     ) {
-        for alias in ["mainnet", "protections"] {
-            assert_eq!(stderr.matches(&format!("Add this approval credential to [{alias}].approval_credentials in the policy file")).count(), 1, "{stderr}");
-        }
-        assert!(
-            !stderr.contains("legacy [mainnet]"),
-            "an available body must select its table"
+        assert_eq!(
+            stderr.matches("replace the installed rules").count(),
+            2,
+            "{stderr}"
         );
+        assert!(stderr.find("--file").unwrap() < stderr.find("Enrollment code:").unwrap());
         return;
     }
     let _tty = crate::common::tty::tests::test_tty(true, true);
@@ -1294,6 +1291,10 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
         )
         .unwrap();
         assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains(&format!("[{alias}]")));
+        assert!(saved.contains("chain = \"stellar:testnet\""));
+        assert!(saved.contains(&credential.policy_entry_toml()));
         assert_eq!(tree(setup.fixture.home()), before);
         assert!(mutations.mutations().is_empty());
     }

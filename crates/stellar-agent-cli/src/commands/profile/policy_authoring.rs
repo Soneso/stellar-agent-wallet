@@ -1,7 +1,10 @@
 //! Editing, signing, and publishing a profile policy.
 //!
-//! A policy file with a root `signature` key takes the signed path, whatever
-//! the value of that key is. A file without it is a draft. A damaged signature
+//! Enrollment always uses the unsigned writer. It leaves any old signature in
+//! place for the owner to replace with a separate signing command.
+//!
+//! For edits that can sign, a root `signature` key selects the signed path,
+//! whatever its value. A file without it is a draft. A damaged signature
 //! thus never lets a signed policy be edited as a draft.
 //!
 //! # Signed path
@@ -43,12 +46,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
+use stellar_agent_core::approval::PresenceApprovalCredential;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::file_lock::HeldFileLock;
 use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::pin::{self, PinScope, PinState};
 use stellar_agent_core::policy::state_lock::{LOCK_ATTEMPTS, LOCK_RETRY_DELAY};
+use stellar_agent_core::policy::v1::approval_credentials::{
+    EnrollmentError, append_approval_credential,
+};
 use stellar_agent_core::policy::v1::canonical::canonical_bytes;
 use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
 use stellar_agent_core::policy::v1::presets::{
@@ -61,8 +68,9 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::sign_policy_command;
+use stellar_agent_core::profile::name::{shell_word, sign_policy_command};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
+use stellar_agent_core::profile::ownership::{normalized_path, same_path};
 use stellar_agent_core::profile::schema::{
     Profile, default_policy_dir, default_policy_window_state_path_for,
 };
@@ -76,6 +84,7 @@ use stellar_agent_core::policy::v1::verified::{
 };
 
 use super::init::passkey_step;
+use super::policy_check::{BootstrapPolicy, validate_bootstrap_policy};
 use super::sign_policy::{
     OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
     change_owner_hint, prepare_policy, read_owner_pubkey, render_with_signature,
@@ -536,14 +545,7 @@ where
             stellar_agent_network::policy_state::POLICY_STATE_KEY_FIELD,
         )
         .map_err(|e| Envelope::<()>::err(&e))?;
-        let policy_path = default_policy_dir()
-            .map_err(|e| {
-                Envelope::<()>::err_raw(
-                    "sign_policy.policy_dir_unavailable",
-                    format!("the OS policy state directory is unavailable ({e})"),
-                )
-            })?
-            .join(format!("{profile_name}.toml"));
+        let policy_path = installed_path(&profile_name)?;
         let window_path = default_policy_window_state_path_for(&profile_name);
         let raw = read_file(&mut self.read_policy, &policy_path).map_err(raw_refusal)?;
         let document = raw.parse::<DocumentMut>().map_err(|error| {
@@ -781,24 +783,15 @@ where
             Err((code, message)) => return refuse(code, message, None),
         };
         let shown = Some(&shown);
-        let guard = match acquire(path) {
-            Ok(guard) => guard,
-            Err((code, message)) => return refuse(code, message, shown),
-        };
-        if let Err((code, message)) = reread(&mut read_policy, path, &start.raw) {
-            return refuse(code, message, shown);
-        }
-        if let Err(refusal) = recheck_profile(&load_profile, start) {
+        if let Err(refusal) = replace_unsigned(
+            start,
+            &load_profile,
+            &mut read_policy,
+            || Ok((body, ())),
+            write_policy,
+        ) {
             return render_refusal(refusal, shown);
         }
-        if let Err(e) = write_policy(path, body) {
-            return refuse(
-                "sign_policy.policy_file_write_failed",
-                format!("could not write policy file {}: {e}", path.display()),
-                shown,
-            );
-        }
-        drop(guard);
         tracing::info!(
             "{} the draft policy of profile '{}'",
             log,
@@ -814,6 +807,208 @@ pub(super) fn is_v2(document: &DocumentMut) -> bool {
         .get("version")
         .and_then(toml_edit::Item::as_integer)
         == Some(2)
+}
+
+/// The rules file that both policy engines load for this profile.
+pub(super) fn installed_path(profile_name: &str) -> Result<PathBuf, Envelope<()>> {
+    Ok(default_policy_dir()
+        .map_err(|e| {
+            Envelope::<()>::err_raw(
+                "sign_policy.policy_dir_unavailable",
+                format!("the OS policy state directory is unavailable ({e})"),
+            )
+        })?
+        .join(format!("{profile_name}.toml")))
+}
+
+/// Hold the same lock from the second read through the atomic replacement,
+/// including when enrollment leaves a stale signature for the owner to replace.
+fn replace_unsigned<T, B: AsRef<str>>(
+    start: &Start,
+    load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
+    read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
+    prepare: impl FnOnce() -> Result<(B, T), Envelope<()>>,
+    write_policy: impl FnOnce(&Path, &str) -> io::Result<()>,
+) -> Result<T, Envelope<()>> {
+    let path = &start.policy_path;
+    let _guard = acquire(path).map_err(raw_refusal)?;
+    reread(read_policy, path, &start.raw).map_err(raw_refusal)?;
+    recheck_profile(load_profile, start)?;
+    let (body, result) = prepare()?;
+    write_policy(path, body.as_ref()).map_err(|e| {
+        Envelope::err_raw(
+            "sign_policy.policy_file_write_failed",
+            format!("could not write policy file {}: {e}", path.display()),
+        )
+    })?;
+    Ok(result)
+}
+
+/// Restore the original newline convention after TOML rendering.
+pub(super) fn preserve_lines(raw: &str, mut rendered: String) -> String {
+    if !raw.ends_with('\n') && rendered.ends_with('\n') {
+        rendered.pop();
+    }
+    stellar_agent_core::profile::loader::restore_line_endings(raw, rendered)
+}
+
+/// The rules and profile seen before the browser opens.
+pub(in crate::commands) struct EnrollmentPolicy {
+    start: Start,
+    /// The same guidance appears before the ceremony and in its answer.
+    pub(in crate::commands) next_steps: Vec<String>,
+}
+
+/// Public changes made by a confirmed enrollment.
+#[derive(Serialize)]
+pub(in crate::commands) struct EnrollmentChanges {
+    policy_path: String,
+    credential_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    classic_max_fee_per_op_stroops: Option<u32>,
+    signature_voided: bool,
+    next_steps: Vec<String>,
+}
+
+impl EnrollmentPolicy {
+    // The TOML is valid, but rendering it would also change unrelated bytes.
+    const FORMAT_CODE: &str = "approve.credential_enroll_format";
+    const FORMAT_MESSAGE: &str = "Adding a passkey would change other lines of the rules file. \
+        Save the file with one kind of line ending, without a byte order mark, and with the \
+        dotted keys of each table together. Then run the command again.";
+
+    /// Recovery after confirmation when the rules cannot accept the passkey.
+    pub(in crate::commands) const NOT_RECORDED: &str = "The device keeps the passkey. Nothing was \
+        written to the rules, so they do not name the new passkey. You can run the enrollment \
+        command again.";
+
+    /// Check the exact file that will receive the passkey before registration.
+    pub(in crate::commands) fn prepare(
+        name: &str,
+        profile: &Profile,
+        file: Option<&Path>,
+    ) -> Result<(Self, BootstrapPolicy), Envelope<()>> {
+        let installed = installed_path(name)?;
+        let policy_path = file.unwrap_or(&installed).to_owned();
+        let raw = read_file(&mut |path| std::fs::read_to_string(path), &policy_path).map_err(
+            |(code, detail)| {
+                Envelope::err_raw(
+                    code,
+                    format!(
+                        "{detail}. Check the path and permissions. Create rules with profile init \
+                         and a preset."
+                    ),
+                )
+            },
+        )?;
+        let document = raw.parse::<DocumentMut>().map_err(|error| {
+            let error = PolicyError::toml_syntax(&raw, &error);
+            Envelope::err_raw(error.wire_code(), error.to_string())
+        })?;
+        if preserve_lines(&raw, document.to_string()) != raw {
+            return Err(Envelope::err_raw(Self::FORMAT_CODE, Self::FORMAT_MESSAGE));
+        }
+        let sign = sign_policy_command(name);
+        // Atomic replacement acts on the last component itself, even for a link.
+        let resolve = |path: &Path| {
+            normalized_path(path).map_err(|error| {
+                Envelope::err_raw(
+                    "sign_policy.policy_file_unreadable",
+                    format!(
+                        "Cannot resolve {} ({error}). Check the rules path and its permissions.",
+                        path.display()
+                    ),
+                )
+            })
+        };
+        let is_installed = same_path(&policy_path, &installed)
+            || matches!(
+                (resolve(&policy_path)?, resolve(&installed)?),
+                (Some(selected), Some(default)) if same_path(&selected, &default)
+            );
+        let next_steps = if is_installed {
+            vec![format!(
+                "Payments that need these rules are refused until you run `{sign}`."
+            )]
+        } else {
+            let path = shell_word(&policy_path.to_string_lossy());
+            vec![format!(
+                "Run `{sign} --file {path}`, then replace the installed rules with this file."
+            )]
+        };
+        let start = Start {
+            advice: None,
+            profile: profile.clone(),
+            profile_name: name.to_owned(),
+            policy_path,
+            window_path: default_policy_window_state_path_for(name),
+            raw,
+            document,
+        };
+        let policy = Self { start, next_steps };
+        let (_, checked, ..) = policy.edited(None)?;
+        Ok((policy, checked))
+    }
+
+    /// The exact path to show before the browser opens.
+    pub(in crate::commands) fn path(&self) -> &Path {
+        &self.start.policy_path
+    }
+
+    fn edited(
+        &self,
+        credential: Option<&PresenceApprovalCredential>,
+    ) -> Result<(String, BootstrapPolicy, usize, Option<u32>), Envelope<()>> {
+        let start = &self.start;
+        let mut document = start.document.clone();
+        let (count, fee) = append_approval_credential(
+            &mut document,
+            start.profile.protection_requirements().chain(),
+            credential,
+        )
+        .map_err(|error| {
+            let code = match &error {
+                EnrollmentError::Full => "approve.credential_enroll_list_full",
+                EnrollmentError::Duplicate => "approve.credential_enroll_duplicate",
+                EnrollmentError::Policy(error) => error.wire_code(),
+            };
+            Envelope::err_raw(code, error.to_string())
+        })?;
+        let body = preserve_lines(&start.raw, document.to_string());
+        let checked = validate_bootstrap_policy(&body, &start.profile_name, &start.profile, false)
+            .map_err(|error| Envelope::err_raw(error.wire_code(), error.to_string()))?;
+        Ok((body, checked, count, fee))
+    }
+
+    /// Recheck the session and publish only the confirmed credential.
+    pub(in crate::commands) fn record(
+        self,
+        credential: &PresenceApprovalCredential,
+    ) -> Result<EnrollmentChanges, Envelope<()>> {
+        let (count, fee) = replace_unsigned(
+            &self.start,
+            &injected_profile_load,
+            &mut |path| std::fs::read_to_string(path),
+            || {
+                let (body, _, count, fee) = self.edited(Some(credential))?;
+                Ok((body, (count, fee)))
+            },
+            atomic_write_string,
+        )
+        .map_err(|mut refusal| {
+            if let Some(error) = &mut refusal.error {
+                render::push_sentence(&mut error.message, Self::NOT_RECORDED);
+            }
+            refusal
+        })?;
+        Ok(EnrollmentChanges {
+            policy_path: self.start.policy_path.display().to_string(),
+            credential_count: count,
+            classic_max_fee_per_op_stroops: fee,
+            signature_voided: self.start.document.contains_key("signature"),
+            next_steps: self.next_steps,
+        })
+    }
 }
 
 fn signed_checks(start: &Start, enrolled: &[u8; 32]) -> Result<PinState, Envelope<()>> {
@@ -1167,12 +1362,16 @@ pub(super) mod tests {
     use std::rc::Rc;
 
     use serial_test::serial;
+    use stellar_agent_core::approval::protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256,
+    };
     use stellar_agent_core::hex::encode as to_hex;
     use stellar_agent_core::policy::pin::{self, Pin, PinScope};
     use stellar_agent_core::policy::state_lock::WindowStoreLock;
     use stellar_agent_core::policy::v1::signature::sign;
     use stellar_agent_core::profile::schema::{KeyringEntryRef, policy_pin_entry_ref};
     use stellar_agent_test_support::command_text::NAME_TO_QUOTE as NAME;
+    use stellar_agent_test_support::webauthn::fixture_authenticator;
     use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
     use super::super::add_counterparty::{
@@ -2840,8 +3039,7 @@ pub(super) mod tests {
     async fn protected_draft_without_a_passkey_names_it_before_the_signature() {
         const PASSKEY_STEP: &str = "Enroll a real passkey with `stellar-agent approve credential \
              enroll --profile 'it'\\''s mine'` (add --origin-from ORIGIN_FILE for a signed \
-             origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap \
-             (normally 10000) to the policy's protections table before signing.";
+             origin). The wallet adds it to the rules. Check all passkey fingerprints before signing.";
         for listed in [false, true] {
             let entries = if listed { vec![account(7)] } else { Vec::new() };
             let raw = format!(
@@ -3167,6 +3365,251 @@ pub(super) mod tests {
         let mut changed = profile.clone();
         changed.wallet.unlock_ttl_seconds += 1;
         changed
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn enrollment_voids_the_signature_until_the_owner_signs_again() {
+        use stellar_agent_test_support::webauthn::TestAuthenticator;
+        let mut fixture = ProtectedConsentFixture::new("main");
+        let first = TestAuthenticator::from_seed([7; 32], vec![7; 16]);
+        fixture.sign_policy(&[&first]);
+        fixture.pin_policy();
+        let path = fixture.policy_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut profile = fixture.profile().clone();
+        let answer = crate::commands::approve::credential::tests::enroll_profile(
+            "main",
+            &mut profile,
+            false,
+        )
+        .await;
+        assert_eq!(answer["signature_voided"], true);
+        assert_eq!(answer["credential_count"], 2);
+        assert!(answer.get("classic_max_fee_per_op_stroops").is_none());
+        assert!(
+            answer["next_steps"][0]
+                .as_str()
+                .unwrap()
+                .contains("Payments")
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(answer["policy_entry_toml"].as_str().unwrap()));
+        assert_eq!(
+            saved.split_once("[signature]").unwrap().1,
+            before.split_once("[signature]").unwrap().1
+        );
+        assert!(fixture.authority().load_current().is_err());
+        let (status, signed) =
+            super::super::sign_policy::tests::native_sign(&profile, &path, false).await;
+        assert_eq!(status, 0, "{signed}");
+        let policy = fixture.current_policy();
+        let credentials = &policy.protections().unwrap().approval_credentials;
+        assert_eq!(credentials.len(), 2);
+        assert!(
+            credentials
+                .iter()
+                .any(|entry| entry.credential_id() == first.credential_id())
+        );
+        assert!(
+            credentials
+                .iter()
+                .any(|entry| entry.fingerprint() == answer["credential_fingerprint"])
+        );
+    }
+
+    fn enrollment_credential() -> PresenceApprovalCredential {
+        let auth = fixture_authenticator();
+        PresenceApprovalCredential::from_raw(auth.credential_id(), &auth.public_key_sec1()).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn enrollment_preserves_crlf_and_the_last_line() {
+        let fixture = ProtectedConsentFixture::new("main");
+        let path = fixture.policy_path();
+        let raw = fixture
+            .policy_body(2, &[])
+            .trim_end_matches('\n')
+            .replace('\n', "\r\n");
+        std::fs::write(&path, &raw).unwrap();
+        let (policy, _) = EnrollmentPolicy::prepare("main", fixture.profile(), None).unwrap();
+        let credential = enrollment_credential();
+        policy.record(&credential).unwrap();
+        let expected = raw.replace(
+            "approval_credentials = [\r\n]",
+            &format!(
+                "approval_credentials = [{}\r\n]",
+                credential.policy_entry_toml()
+            ),
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn enrollment_refuses_to_reformat_unrelated_lines() {
+        let fixture = ProtectedConsentFixture::new("main");
+        let path = fixture.policy_path();
+        let body = fixture.policy_body(2, &[]);
+        let separated_keys = r#"version = 2
+scope = "profile:main"
+sequence = 2
+
+[[rules]]
+match.tool = "stellar_balances"
+decision = "allow"
+match.chain = "*"
+criteria = []
+"#;
+        for raw in [
+            body.replacen('\n', "\r\n", 1),
+            format!("\u{feff}{body}"),
+            separated_keys.to_owned(),
+        ] {
+            std::fs::write(&path, &raw).unwrap();
+            let error = EnrollmentPolicy::prepare("main", fixture.profile(), None)
+                .err()
+                .unwrap()
+                .error
+                .unwrap();
+            assert_eq!(error.code, "approve.credential_enroll_format");
+            assert_eq!(
+                error.message,
+                "Adding a passkey would change other lines of the rules file. \
+                Save the file with one kind of line ending, without a byte order mark, and with the \
+                dotted keys of each table together. Then run the command again."
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn enrollment_origin_from_recognizes_the_installed_file() {
+        let mut fixture = ProtectedConsentFixture::new("main");
+        fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
+        let installed = fixture.policy_path();
+        let alternate = installed.with_file_name("../policies/main.toml");
+        let copy = installed.with_file_name("other.toml");
+        std::fs::copy(&installed, &copy).unwrap();
+        let steps = |path: &Path| {
+            let (policy, checked) =
+                EnrollmentPolicy::prepare("main", fixture.profile(), Some(path)).unwrap();
+            assert!(checked.origin.is_some());
+            policy.next_steps
+        };
+        let sign = sign_policy_command("main");
+        for path in [&installed, &alternate] {
+            assert_eq!(
+                steps(path),
+                [format!(
+                    "Payments that need these rules are refused until you run `{sign}`."
+                )]
+            );
+        }
+        let file = shell_word(copy.to_str().unwrap());
+        assert_eq!(
+            steps(&copy),
+            [format!(
+                "Run `{sign} --file {file}`, then replace the installed rules with this file."
+            )]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn enrollment_separates_the_lock_error_from_the_recovery_message() {
+        let fixture = ProtectedConsentFixture::new("main");
+        let path = fixture.policy_path();
+        let (policy, _) = EnrollmentPolicy::prepare("main", fixture.profile(), None).unwrap();
+        std::fs::create_dir(path.with_added_extension("authoring.lock")).unwrap();
+        let error = policy
+            .record(&enrollment_credential())
+            .err()
+            .unwrap()
+            .error
+            .unwrap();
+        assert_eq!(error.code, "sign_policy.authoring_lock_io");
+        assert_eq!(
+            error.message,
+            "the policy authoring lock cannot be opened or acquired. \
+            The device keeps the passkey. Nothing was written to the rules, so they do not name \
+            the new passkey. You can run the enrollment command again."
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial]
+    fn enrollment_serializes_a_non_utf8_policy_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, SIGNED_ORIGIN, policy_body_with_origin,
+        };
+        let fixture = ProtectedConsentFixture::new("main");
+        let path = fixture
+            .policy_path()
+            .with_file_name(std::ffi::OsStr::from_bytes(b"rules-\xff.toml"));
+        let body = policy_body_with_origin(
+            "main",
+            ENDPOINT_HOST,
+            2,
+            &[],
+            Some((SIGNED_ORIGIN, &SIGNED_CERT_SPKI_SHA256)),
+        );
+        std::fs::write(&path, body).unwrap();
+        let (policy, _) =
+            EnrollmentPolicy::prepare("main", fixture.profile(), Some(&path)).unwrap();
+        let credential = enrollment_credential();
+        let changes = policy.record(&credential).unwrap();
+        let answer = serde_json::to_value(changes).unwrap();
+        assert_eq!(answer["policy_path"], path.display().to_string());
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains(&credential.policy_entry_toml())
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn enrollment_refuses_changes_lock_duplicate_and_failed_replacement() {
+        let fixture = ProtectedConsentFixture::new("main");
+        let path = fixture.policy_path();
+        let credential = enrollment_credential();
+        let prepare = || {
+            EnrollmentPolicy::prepare("main", fixture.profile(), None)
+                .unwrap()
+                .0
+        };
+        let refused = |policy: EnrollmentPolicy, code: &str| {
+            let before = std::fs::read(&path).unwrap();
+            let error = policy.record(&credential).err().unwrap().error.unwrap();
+            assert_eq!(error.code, code, "{}", error.message);
+            assert!(
+                error.message.contains("device keeps the passkey")
+                    && error.message.contains("again")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        };
+        refused(prepare(), "approve.credential_enroll_duplicate");
+        std::fs::write(&path, fixture.policy_body(2, &[])).unwrap();
+        let guard = acquire(&path).unwrap();
+        refused(prepare(), "sign_policy.authoring_lock_busy");
+        drop(guard);
+        super::super::sign_policy::tests::FAIL_REPLACE.set(true);
+        refused(prepare(), "sign_policy.policy_file_write_failed");
+        let policy = prepare();
+        std::fs::write(
+            &path,
+            format!("# concurrent edit\n{}", fixture.policy_body(2, &[])),
+        )
+        .unwrap();
+        refused(policy, CHANGED_DURING_EDIT);
+        let policy = prepare();
+        loader::save("main", &changed_profile(fixture.profile())).unwrap();
+        refused(policy, CHANGED_DURING_EDIT);
     }
 
     #[tokio::test]

@@ -149,8 +149,6 @@ testnet providers, and change these steps:
   address first, then the second address as the recipient for your test payment.
 - In step 2, skip sending real money. Replace
   `--network mainnet` with `--network testnet --protections mainnet-equivalent`, and add `--asset XLM`.
-- Step 6: the file already ends with the table `[protections]`. Add the lines below its
-  `chain` line, without a second `[protections]`.
 - Step 8: skip it.
 - Approval page: check for `stellar:testnet`.
 
@@ -259,19 +257,13 @@ stellar-agent approve credential enroll --profile main
 ```
 
 Your browser creates the passkey. Type the code from the page into the terminal.
-The command prints an entry with `credential_id_b64url` and
-`public_key_sec1_b64url`.
+The wallet adds the passkey to `policies/main.toml` in the [wallet folder](settings.md#where-the-files-are).
+It adds a fee limit of 10,000 stroops per classic operation if none is set.
+It leaves any other passkeys in place. Save `credential_fingerprint` from the answer.
 
-Open the rules file, `policies/main.toml` in the [wallet folder](settings.md#where-the-files-are).
-Add this at the end, with the two values from the command:
-
-```toml
-[protections]
-classic_max_fee_per_op_stroops = 10000
-approval_credentials = [
-    { credential_id_b64url = "...", public_key_sec1_b64url = "..." },
-]
-```
+Anyone with terminal access can add a passkey. Before each signature, compare the
+number of passkeys and every fingerprint with your enrollment answers. Stop if any
+are unfamiliar. The new passkey can approve payments only after you sign.
 
 ### 7. Sign and switch on
 
