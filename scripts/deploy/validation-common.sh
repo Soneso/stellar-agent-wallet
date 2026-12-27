@@ -15,7 +15,8 @@
 # a file, and records only the command, the exit code, the refusal line, error
 # codes, and signs of a missing command. A ceremony keeps standard input and
 # standard error on the terminal, so prompts and single-use URLs reach the
-# operator and no file. Of the ceremonies, only the two credential enrollments
+# operator and no file. Both policy signatures show the rules and ask for
+# confirmation there. Of the ceremonies, only the two credential enrollments
 # keep their standard output, the exported entry the operator adds to the
 # policy. On macOS the mcp-stdio entry also keeps the standard error of
 # mcp-launch.
@@ -512,9 +513,9 @@ observe_provisioning() {
   fi
   trace_step policy-edit pause_for_policy
   trace_step policy-install run_wrapper -i "$POLICY" provision policy-install
-  trace_step sign-policy run_wrapper provision profile sign-policy
+  trace_step sign-policy ceremony show provision profile sign-policy
   trace_step enable-mainnet run_wrapper provision profile enable-mainnet
-  trace_step sign-policy-again run_wrapper provision profile sign-policy
+  trace_step sign-policy-again ceremony show provision profile sign-policy
   trace_step state run_wrapper cli-launch profile enable-mainnet --state
   trace_step check run_wrapper cli-launch profile enable-mainnet --check
   if [ "$TRACE_BLOCKED" = no ]; then

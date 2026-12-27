@@ -1985,7 +1985,7 @@ pub(crate) fn provision(
             .map(str::to_owned)
             .into();
         let seed = if command == "sign-policy" {
-            args.extend(["--secret-env".into(), OWNER_SEED.into()]);
+            args.extend(["--yes".into(), "--secret-env".into(), OWNER_SEED.into()]);
             Some((OWNER_SEED, secrets.owner.as_str()))
         } else {
             None

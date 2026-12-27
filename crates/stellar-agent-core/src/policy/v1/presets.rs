@@ -67,7 +67,7 @@ use crate::build_info::MAINNET_WRITE;
 use crate::policy::toml_syntax_detail;
 use crate::profile::caip2::Caip2;
 use serde::Serialize;
-use toml_edit::{DocumentMut, InlineTable, Item, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 /// The fee cap of a preset, in stroops per classic operation: 100 times the
 /// 100-stroop minimum base fee.
@@ -2308,6 +2308,7 @@ struct RuleView<'a> {
     tool: &'a str,
     chain: &'a str,
     decision: &'a str,
+    table: &'a Table,
     criteria: Vec<&'a InlineTable>,
 }
 
@@ -2317,6 +2318,17 @@ impl RuleView<'_> {
             .iter()
             .copied()
             .filter(move |c| c.get("kind").and_then(Value::as_str) == Some(kind))
+    }
+
+    fn counterparty_kinds(&self) -> impl Iterator<Item = &str> {
+        self.of_kind("counterparty_allowlist")
+            .flat_map(|c| {
+                c.get("kinds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(Value::as_str)
     }
 
     // The loader defaults an omitted budget asset to native.
@@ -2330,6 +2342,42 @@ impl RuleView<'_> {
                     b.get("asset").and_then(Value::as_str).unwrap_or("native"),
                 )
             })
+    }
+
+    fn signing_details(&self) -> Result<Vec<String>, super::PolicyError> {
+        use super::canonical::{REQUIRED_RULE_KEYS, canonical_item_as_value, strip_value_decor};
+        use super::criteria::counterparty_allowlist::CounterpartyKind;
+
+        let mut details = Vec::new();
+        for (field, item) in self.table {
+            if REQUIRED_RULE_KEYS.contains(&field)
+                || (field == "allow_opaque_signing" && item.as_bool() == Some(false))
+            {
+                continue;
+            }
+            details.push(format!("{field} = {}", canonical_item_as_value(item)?));
+        }
+        for &criterion in &self.criteria {
+            details.push(strip_value_decor(&Value::InlineTable(criterion.clone())).to_string());
+        }
+        if self.decision != "deny" && !PROTECTED_READ_ONLY_TOOLS.contains(&self.tool) {
+            if self.criteria.is_empty() {
+                details.push("no criteria".into());
+            } else if !PROTECTED_CLAIM_TOOLS.contains(&self.tool) {
+                if self.of_kind("asset_allowlist").next().is_none() {
+                    details.push("any asset".into());
+                }
+                // An issuer list checks the asset, regardless of who receives it.
+                if !PROTECTED_TRUSTLINE_TOOLS.contains(&self.tool)
+                    && self
+                        .counterparty_kinds()
+                        .all(|kind| kind == CounterpartyKind::KnownIssuer.tag())
+                {
+                    details.push("any recipient".into());
+                }
+            }
+        }
+        Ok(details)
     }
 }
 
@@ -2350,6 +2398,7 @@ fn read_rules(body: &DocumentMut) -> Vec<RuleView<'_>> {
             RuleView {
                 tool: field("tool"),
                 chain: field("chain"),
+                table: rule,
                 decision: rule.get("decision").and_then(Item::as_str).unwrap_or(""),
                 criteria: rule
                     .get("criteria")
@@ -2492,6 +2541,17 @@ const MODELED_CRITERION_KINDS: &[&str] = &[
 /// as in the engine: a criterion lists a recipient through the one kind the
 /// recipient has.
 const MODELED_COUNTERPARTY_KINDS: [&str; 2] = ["G_ACCOUNT", "C_ACCOUNT"];
+
+fn unmodeled_counterparty_kinds(c: &InlineTable) -> bool {
+    c.get("kinds")
+        .and_then(Value::as_array)
+        .is_some_and(|kinds| {
+            kinds.iter().any(|k| {
+                !k.as_str()
+                    .is_some_and(|k| MODELED_COUNTERPARTY_KINDS.contains(&k))
+            })
+        })
+}
 
 fn is_address(entry: &str) -> bool {
     destination_form(entry).is_some()
@@ -2901,6 +2961,8 @@ fn greedy_reaches(
     let span = |cap: &CapView| cap.secs.map(|secs| secs.saturating_mul(1_000));
     let limit_ms = window.map(|secs| secs.saturating_mul(1_000));
     let mut payments: Vec<(u64, i128)> = Vec::new();
+    // Each counter keeps the first live payment index and the sum from there.
+    let mut live = vec![(0_usize, 0_i128); caps.len()];
     let mut spent: i128 = 0;
     let mut now: u64 = 0;
     let mut stage = (target - reserve).max(0);
@@ -2909,21 +2971,26 @@ fn greedy_reaches(
         let mut amount = (goal - spent).min(amax);
         let mut wait: Option<u64> = None;
         let mut stuck = false;
-        for cap in caps {
+        for (cap, (oldest, sum)) in caps.iter().zip(&mut live) {
             let cap_span = span(cap);
-            let live = payments
-                .iter()
-                .filter(|(t, _)| cap_span.is_none_or(|s| t.saturating_add(s) >= now));
+            if let Some(span) = cap_span {
+                while let Some(&(time, value)) = payments.get(*oldest) {
+                    if time.saturating_add(span) >= now {
+                        break;
+                    }
+                    *sum -= value;
+                    *oldest += 1;
+                }
+            }
             let writers = i128::from(cap.writers.max(1));
             let room = match cap.kind {
                 CapKind::Amount => {
                     // The sum is at most `target`, so it cannot overflow. A
                     // saturated product is at least every limit and leaves no room.
-                    let live_sum = live.clone().map(|(_, a)| a).sum::<i128>();
-                    cap.limit.saturating_sub(writers.saturating_mul(live_sum))
+                    cap.limit.saturating_sub(writers.saturating_mul(*sum))
                 }
                 CapKind::Calls => {
-                    let calls = i128::try_from(live.clone().count()).unwrap_or(i128::MAX);
+                    let calls = i128::try_from(payments.len() - *oldest).unwrap_or(i128::MAX);
                     if writers.saturating_mul(calls) < cap.limit {
                         i128::MAX
                     } else {
@@ -2933,8 +3000,8 @@ fn greedy_reaches(
             };
             amount = amount.min(room.max(0));
             if room <= 0 {
-                match (cap_span, live.map(|(t, _)| *t).min()) {
-                    (Some(s), Some(first)) => {
+                match (cap_span, payments.get(*oldest)) {
+                    (Some(s), Some(&(first, _))) => {
                         let free = first.saturating_add(s).saturating_add(1);
                         wait = Some(wait.map_or(free, |w| w.min(free)));
                     }
@@ -2944,6 +3011,9 @@ fn greedy_reaches(
         }
         if amount > 0 {
             payments.push((now, amount));
+            for (_, sum) in &mut live {
+                *sum += amount;
+            }
             spent += amount;
             if spent == target {
                 let first = payments.first().map_or(now, |(t, _)| *t);
@@ -3220,16 +3290,9 @@ fn tool_view(
             unmodeled.push(kind.to_owned());
         }
     }
-    let unmodeled_kinds = rule.of_kind("counterparty_allowlist").any(|c| {
-        c.get("kinds")
-            .and_then(Value::as_array)
-            .is_some_and(|kinds| {
-                kinds.iter().any(|k| {
-                    !k.as_str()
-                        .is_some_and(|k| MODELED_COUNTERPARTY_KINDS.contains(&k))
-                })
-            })
-    });
+    let unmodeled_kinds = rule
+        .of_kind("counterparty_allowlist")
+        .any(unmodeled_counterparty_kinds);
     if unmodeled_kinds {
         unmodeled.push("counterparty_allowlist.kinds".to_owned());
     }
@@ -3513,6 +3576,68 @@ pub fn summarize_for_profile(
         authority,
         profile.protection_requirements().is_protected(),
     )
+}
+
+/// Lists the scope, any disabled engine, every rule in file order, protections,
+/// and passkeys. Each rule shows its fields except the default false opaque
+/// signing flag, all criteria, and missing asset or recipient restrictions.
+/// Only adjacent rules with identical details, chain, and decision share a heading.
+///
+/// # Errors
+/// Returns the policy error if the scope, engine, rule fields, protections, or passkeys cannot be read.
+pub fn signing_details(body: &DocumentMut) -> Result<Vec<String>, super::PolicyError> {
+    use super::canonical::canonical_item_as_value;
+    use crate::profile::schema::PolicyEngineKind;
+
+    let mut lines = vec![format!(
+        "scope = {}",
+        toml_string(super::loader::scope_text(body)?)
+    )];
+    if super::schema::signed_engine(body)? == PolicyEngineKind::Noop {
+        lines.push("engine = \"noop\": no rule of this file applies".into());
+    }
+    let entries = read_rules(body)
+        .into_iter()
+        .map(|rule| rule.signing_details().map(|details| (rule, details)))
+        .collect::<Result<Vec<_>, _>>()?;
+    for group in entries.chunk_by(|(rule, details), (next, other)| {
+        next.chain == rule.chain && next.decision == rule.decision && other == details
+    }) {
+        let (rule, details) = &group[0];
+        let tools: Vec<_> = group.iter().map(|(r, _)| format!("{:?}", r.tool)).collect();
+        let label = if tools.len() == 1 { "tool" } else { "tools" };
+        lines.push(format!(
+            "{label} {}, chain {:?}, decision {}",
+            tools.join(", "),
+            rule.chain,
+            rule.decision
+        ));
+        lines.extend(details.iter().map(|detail| format!("  {detail}")));
+    }
+    let credentials =
+        if let Some(table) = super::schema::protections_item(body)?.and_then(Item::as_table_like) {
+            let (origin, _) = super::approval_origin::validate_bootstrap(table)?;
+            for (field, item) in table.iter() {
+                match field {
+                    "approval_credentials" | "approval_origin" => continue,
+                    _ => lines.push(format!(
+                        "protections.{field} = {}",
+                        canonical_item_as_value(item)?
+                    )),
+                }
+            }
+            if let Some(origin) = origin {
+                lines.push(format!("protections.approval_origin = {}", origin.as_str()));
+            }
+            super::parse_approval_credentials(table.get("approval_credentials"))?
+        } else {
+            Vec::new()
+        };
+    lines.push(format!("Approval passkeys: {}", credentials.len()));
+    for credential in credentials {
+        lines.push(format!("  {}", credential.fingerprint()));
+    }
+    Ok(lines)
 }
 
 fn summarize_with_protection(
@@ -3820,16 +3945,7 @@ fn summarize_with_protection(
         if rule.of_kind("counterparty_allowlist").next().is_none() {
             recipients.unrestricted_tools.push((*tool).to_owned());
         }
-        for kind in rule
-            .of_kind("counterparty_allowlist")
-            .flat_map(|c| {
-                c.get("kinds")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-            })
-            .filter_map(Value::as_str)
-        {
+        for kind in rule.counterparty_kinds() {
             if !recipients.kinds.iter().any(|k| k == kind) {
                 recipients.kinds.push(kind.to_owned());
             }
@@ -6300,6 +6416,76 @@ mod tests {
         );
         assert_eq!(resequenced.sequence, Some(9));
         assert_eq!(resequenced.authority_status, AuthorityStatus::Verified);
+    }
+
+    #[test]
+    fn signing_details_refuse_unreadable_scope_or_engine() {
+        for fields in [
+            "",
+            "scope = 1",
+            "scope = 'profile:*'\nengine = 'unknown'",
+            "scope = 'profile:*'\n[[rules]]\n[[rules.extra]]",
+        ] {
+            let body = doc(&format!("version = 2\n{fields}"));
+            assert!(
+                matches!(
+                    signing_details(&body),
+                    Err(crate::policy::PolicyError::PolicyFileParseFailed { .. })
+                ),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_details_list_fields_then_criteria_then_missing_restrictions() {
+        let mut body = plain_body(&[]);
+        let cap = per_tx("native", 100);
+        push_rule(
+            &mut body,
+            "stellar_pay",
+            Caip2::Mainnet,
+            std::slice::from_ref(&cap),
+        );
+        let body = body.replace(
+            "allow_opaque_signing = false",
+            "allow_opaque_signing = true",
+        );
+        assert_eq!(
+            signing_details(&doc(&body)).unwrap(),
+            [
+                format!(r#"scope = "profile:{PROFILE}""#),
+                format!(r#"tool "stellar_pay", chain "{MAINNET_CHAIN}", decision allow"#),
+                "  allow_opaque_signing = true".into(),
+                format!("  {cap}"),
+                "  any asset".into(),
+                "  any recipient".into(),
+                "Approval passkeys: 0".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_bounds_when_total_needs_more_than_the_step_limit() {
+        let mut preset = derived("api-day", false, true);
+        preset.per_tx_cap_stroops = parse_amount("0.001").unwrap();
+        preset.total_budget_stroops = Some(parse_amount("1000").unwrap());
+        let summary = summary_of(&listed_body(&preset, &account(7)));
+        let bounds: Vec<_> = summary.limits[0]
+            .bounds
+            .iter()
+            .map(|b| (b.window.as_str(), b.amount.as_deref(), b.reachable))
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                ("1m", Some("0.005"), true),
+                ("1h", Some("0.025"), true),
+                ("1d", Some("0.6"), true),
+                ("1w", Some("2"), true),
+                ("total", Some("1000"), false),
+            ]
+        );
     }
 
     #[test]

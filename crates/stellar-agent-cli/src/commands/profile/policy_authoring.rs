@@ -11,10 +11,10 @@
 //! The preview summarizes the body that the owner is about to sign. Plain lines
 //! right before the prompt describe the change.
 //!
-//! The file, the profile and the pin are compared with the previewed state
+//! The file, profile, enrolled owner, and pin are compared with the previewed state
 //! before the prompt, after it, and before the file is replaced. The owner
 //! therefore signs the body used to compute the preview. The seed comes from a
-//! terminal prompt only. `profile sign-policy --secret-env` serves unattended
+//! terminal prompt only. `profile sign-policy --yes --secret-env` serves unattended
 //! signing.
 //!
 //! A writer reads the file under the authoring lock and holds it until it
@@ -259,7 +259,7 @@ pub(super) fn pin_read_failure(name: &str, error: PolicyError) -> Failure {
 }
 
 /// A signature changes the digest that keys the total budget.
-const TOTAL_RESTART: &str = "The total budget of these rules starts again at zero.";
+pub(super) const TOTAL_RESTART: &str = "The total budget of these rules starts again at zero.";
 
 /// Commands validate their arguments before the first profile read.
 pub(super) trait EditCommand {
@@ -320,11 +320,11 @@ struct Answer<T> {
 ///
 /// Every later comparison is made against these values.
 pub(super) struct Start {
-    advice: Option<&'static str>,
+    pub(super) advice: Option<&'static str>,
     pub(super) profile: Profile,
     pub(super) profile_name: String,
-    policy_path: PathBuf,
-    window_path: PathBuf,
+    pub(super) policy_path: PathBuf,
+    pub(super) window_path: PathBuf,
     pub(super) raw: String,
     pub(super) document: DocumentMut,
 }
@@ -345,12 +345,12 @@ pub(super) async fn run(args: &impl EditCommand) -> i32 {
     .await
 }
 
-fn refuse(code: &str, message: impl Into<String>, shown: Option<&Value>) -> i32 {
+pub(super) fn refuse(code: &str, message: impl Into<String>, shown: Option<&Value>) -> i32 {
     render_refusal(Envelope::<()>::err_raw(code, message), shown)
 }
 
 /// Renders `refusal`, with the preview once one was shown, and returns `1`.
-fn render_refusal(refusal: Envelope<()>, shown: Option<&Value>) -> i32 {
+pub(super) fn render_refusal(refusal: Envelope<()>, shown: Option<&Value>) -> i32 {
     render::render_json(&with_shown_preview(refusal, shown));
     1
 }
@@ -390,7 +390,7 @@ fn recheck_profile(
 
 /// Whether a rule holds a total budget. The use of such a budget is counted per
 /// policy digest, so an edit starts it again at zero.
-fn has_total_budget(document: &DocumentMut) -> bool {
+pub(super) fn has_total_budget(document: &DocumentMut) -> bool {
     document
         .get("rules")
         .and_then(toml_edit::Item::as_array_of_tables)
@@ -620,6 +620,7 @@ where
             start: &start,
             body: &body,
             pin: &pin,
+            enrolled: &enrolled,
             previewed: &first.raw,
         };
         if let Err(refusal) = recheck.revalidate(&load_profile, &mut read_policy) {
@@ -683,13 +684,9 @@ where
             Ok(rendered) => rendered,
             Err((code, message)) => return refuse(code, message, shown),
         };
-        if let Err(refusal) = recheck.publish(
-            &load_profile,
-            &mut read_policy,
-            write_policy,
-            &rendered,
-            &enrolled,
-        ) {
+        if let Err(refusal) =
+            recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered)
+        {
             return render_refusal(refusal, shown);
         }
         drop(guard);
@@ -719,13 +716,7 @@ where
 
     fn verify(&self, start: &Start) -> Result<[u8; 32], Envelope<()>> {
         (self.init_keyring)().map_err(|e| Envelope::<()>::err(&e))?;
-        let enrolled = read_owner_pubkey(&start.profile_name).map_err(|error| {
-            let code = match &error {
-                OwnerReadError::OlderForm(_) => "sign_policy.owner_key_older_form",
-                OwnerReadError::Unavailable(_) => "sign_policy.owner_key_unavailable",
-            };
-            Envelope::<()>::err_raw(code, error.message())
-        })?;
+        let enrolled = read_owner_pubkey(&start.profile_name).map_err(OwnerReadError::refusal)?;
         let passphrase = &start.profile.network_passphrase;
         load_signed_policy_text(&start.raw, &start.profile_name, &enrolled, passphrase).map_err(
             |e| {
@@ -890,34 +881,48 @@ fn reread(
 }
 
 /// The state that a signed edit was previewed with.
-struct Recheck<'r> {
-    start: &'r Start,
+pub(super) struct Recheck<'r> {
+    pub(super) start: &'r Start,
     /// The edited body before a sequence is assigned.
-    body: &'r str,
-    pin: &'r PinState,
+    pub(super) body: &'r str,
+    pub(super) pin: &'r PinState,
+    pub(super) enrolled: &'r [u8; 32],
     /// The exact text that the preview describes and the owner signs.
-    previewed: &'r str,
+    pub(super) previewed: &'r str,
 }
 
 impl Recheck<'_> {
+    fn recheck_owner(
+        &self,
+        load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
+    ) -> Result<(), Envelope<()>> {
+        recheck_profile(load_profile, self.start)?;
+        let owner = read_owner_pubkey(&self.start.profile_name).map_err(OwnerReadError::refusal)?;
+        if owner != *self.enrolled {
+            return Err(changed("enrolled owner"));
+        }
+        Ok(())
+    }
+
     /// Refuses when anything the preview depends on has changed.
     ///
     /// Preparing the body again also catches a changed enablement nonce, which
     /// decides whether the body is accepted. A failed read keeps its own code.
-    fn revalidate(
+    pub(super) fn revalidate(
         &self,
         load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
         read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
     ) -> Result<(), Envelope<()>> {
         let start = self.start;
         reread(read_policy, &start.policy_path, &start.raw).map_err(raw_refusal)?;
-        recheck_profile(load_profile, start)?;
+        self.recheck_owner(load_profile)?;
         let state = read_pin_checked(&start.profile_name, &start.profile, &start.window_path)
             .map_err(raw_refusal)?;
         if state != *self.pin {
             return Err(changed("policy_state"));
         }
-        if prepare(start, self.body).map_err(raw_refusal)?.raw != self.previewed {
+        let prepared = prepare(start, self.body).map_err(raw_refusal)?;
+        if prepared.pin != *self.pin || prepared.raw != self.previewed {
             return Err(changed("policy_state"));
         }
         Ok(())
@@ -939,10 +944,9 @@ impl Recheck<'_> {
         read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
         write_policy: impl FnOnce(&Path, &str) -> io::Result<()>,
         rendered: &str,
-        owner: &[u8; 32],
     ) -> Result<(), Envelope<()>> {
         let start = self.start;
-        recheck_profile(load_profile, start)?;
+        self.recheck_owner(load_profile)?;
         let window = start.window_path.as_path();
         let lock = acquire_publication_lock(window, &start.profile)
             .map_err(|e| raw_refusal(pin_read_failure(&start.profile_name, e)))?;
@@ -966,7 +970,7 @@ impl Recheck<'_> {
                     path,
                     profile: &start.profile,
                     profile_name: &start.profile_name,
-                    owner_pubkey: owner,
+                    owner_pubkey: self.enrolled,
                     owner_source: OwnerKeySource::Keyring,
                     window_path: window,
                 },
@@ -1151,7 +1155,7 @@ fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1187,7 +1191,7 @@ mod tests {
     const SIGN_COMMAND: &str =
         r"stellar-agent profile sign-policy --profile 'it'\''s mine' --secret-env OWNER_SEED";
     const OWNER: [u8; 32] = [0x61; 32];
-    const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
+    pub(in crate::commands::profile) const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
     const TOTAL_BUDGET: &str =
         "{ kind = \"total_budget\", asset = \"native\", max_stroops = \"200000000\" }";
 
@@ -1197,7 +1201,7 @@ mod tests {
             .to_string()
     }
 
-    fn contract(seed: u8) -> String {
+    pub(in crate::commands::profile) fn contract(seed: u8) -> String {
         format!("{}", stellar_strkey::Contract([seed; 32]))
     }
 
@@ -1211,16 +1215,16 @@ mod tests {
         )
     }
 
-    fn owner_seed() -> String {
+    pub(in crate::commands::profile) fn owner_seed() -> String {
         seed_material(OWNER).0
     }
 
-    fn owner_public() -> [u8; 32] {
+    pub(in crate::commands::profile) fn owner_public() -> [u8; 32] {
         seed_material(OWNER).1
     }
 
     /// A version 2 body of `name` with `rules`, each from [`rule`].
-    fn body_of(name: &str, rules: &[String]) -> String {
+    pub(in crate::commands::profile) fn body_of(name: &str, rules: &[String]) -> String {
         format!(
             "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n{}",
             rules.concat()
@@ -1228,14 +1232,14 @@ mod tests {
     }
 
     /// One rule of a version 2 body with `criteria`.
-    fn rule(tool: &str, decision: &str, criteria: &str) -> String {
+    pub(in crate::commands::profile) fn rule(tool: &str, decision: &str, criteria: &str) -> String {
         format!(
             "\n[[rules]]\nmatch = {{ tool = \"{tool}\", chain = \"*\" }}\ncriteria = \
              [{criteria}]\ndecision = \"{decision}\"\n"
         )
     }
 
-    fn allowlist(kinds: &str, entries: &[String]) -> String {
+    pub(in crate::commands::profile) fn allowlist(kinds: &str, entries: &[String]) -> String {
         format!(
             "{{ kind = \"counterparty_allowlist\", kinds = [{kinds}], allowlist = {entries:?} }}"
         )
@@ -1295,16 +1299,20 @@ mod tests {
             .unwrap();
     }
 
-    struct Fixture {
+    pub(in crate::commands::profile) struct Fixture {
         _home: StellarAgentHomeGuard,
         dir: stellar_agent_test_support::sandbox::StateSandbox,
-        profile: Profile,
-        path: PathBuf,
-        window: PathBuf,
+        pub(in crate::commands::profile) profile: Profile,
+        pub(in crate::commands::profile) path: PathBuf,
+        pub(in crate::commands::profile) window: PathBuf,
     }
 
     impl Fixture {
-        fn with(profile: impl FnOnce() -> Profile, raw: &str, enroll: bool) -> Self {
+        pub(in crate::commands::profile) fn with(
+            profile: impl FnOnce() -> Profile,
+            raw: &str,
+            enroll: bool,
+        ) -> Self {
             keyring_mock::install().unwrap();
             let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             assert!(
@@ -1345,15 +1353,20 @@ mod tests {
             Self::with(|| profile_for(NAME), &signed(raw), true)
         }
 
-        fn contents(&self) -> String {
+        pub(in crate::commands::profile) fn contents(&self) -> String {
             std::fs::read_to_string(&self.path).unwrap()
         }
 
-        fn digest(&self) -> [u8; 32] {
+        pub(in crate::commands::profile) fn digest(&self) -> [u8; 32] {
             digest(&canonical_bytes(&self.contents()).unwrap())
         }
 
-        fn pin(&self, sequence: i64, at: [u8; 32], owner: [u8; 32]) {
+        pub(in crate::commands::profile) fn pin(
+            &self,
+            sequence: i64,
+            at: [u8; 32],
+            owner: [u8; 32],
+        ) {
             write_pin(&self.profile, &self.window, sequence, at, owner);
         }
 
@@ -1366,10 +1379,10 @@ mod tests {
 
     /// Bytes shared between the stderr seam and the other seams.
     #[derive(Clone, Default)]
-    struct Buffer(Rc<RefCell<Vec<u8>>>);
+    pub(in crate::commands::profile) struct Buffer(Rc<RefCell<Vec<u8>>>);
 
     impl Buffer {
-        fn text(&self) -> String {
+        pub(in crate::commands::profile) fn text(&self) -> String {
             String::from_utf8(self.0.borrow().clone()).unwrap()
         }
 
@@ -1384,8 +1397,9 @@ mod tests {
 
     /// A stderr seam: records into a [`Buffer`], fails from its n-th write or
     /// flush, and runs `hook` on its first write.
-    struct TestStderr {
-        buffer: Buffer,
+    #[derive(Default)]
+    pub(in crate::commands::profile) struct TestStderr {
+        pub(in crate::commands::profile) buffer: Buffer,
         writes: usize,
         flushes: usize,
         fail_from: Option<usize>,
@@ -3192,6 +3206,33 @@ mod tests {
         assert_eq!(fixture.contents(), before);
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn owner_change_during_prompt_refuses_both_edits() {
+        for set_limit in [false, true] {
+            let fixture = Fixture::signed(&body_with_total_budget());
+            fixture.pin(1, fixture.digest(), owner_public());
+            let before = fixture.contents();
+            let pin = || read_pin_without_creating(&fixture.window, &fixture.profile).unwrap();
+            let pinned = pin();
+            let mut seams = Seams::new(&fixture).write_panics();
+            seams.read_seed = Box::new(|| {
+                enroll_owner_pubkey(NAME, &seed_material([0x62; 32]).1);
+                Ok(Zeroizing::new(owner_seed()))
+            });
+            seams.before_sign = Box::new(|| panic!("a changed owner must not reach the signer"));
+            let outcome = if set_limit {
+                drive(&limit_args(NAME, "total", "25").unwrap(), seams).await
+            } else {
+                drive(&args(&account(7)), seams).await
+            };
+            outcome.refused(CHANGED_DURING_EDIT);
+            assert_eq!(outcome.message(), "enrolled owner: changed during edit");
+            assert_eq!(fixture.contents(), before);
+            assert_eq!(pin(), pinned);
+        }
+    }
+
     /// A profile saved while the signer runs refuses at the reload that
     /// precedes the replacement.
     #[tokio::test]
@@ -3801,7 +3842,7 @@ mod tests {
     /// The text before the test module, so test-only shims count as
     /// production text too.
     fn before_tests(source: &str) -> &str {
-        source.split("\nmod tests {").next().unwrap()
+        source.split("mod tests {").next().unwrap()
     }
 
     const EDIT_SOURCES: &[(&str, &str)] = &[

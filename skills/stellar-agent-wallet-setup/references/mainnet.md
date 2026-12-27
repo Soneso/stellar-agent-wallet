@@ -145,14 +145,21 @@ Go on when the answer has `valid: true`.
 
 ## 7. Sign and switch on (owner)
 
-Signing shows no preview. Ask the owner to read the limits, the recipients, and the two
-values of the passkey in the file first. Do not touch the file from here on. The first
-line of step 4 comes first, alone. Then:
+Ask the owner to check the network, limits, recipients, protections, and passkey
+fingerprints in each preview before typing `yes`. Do not touch the file from here on.
+Run one block at a time. If they cancel, they run `unset OWNER_KEY` and stop.
+The first line of step 4 comes first, alone. Then:
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enable-protections --profile main
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```

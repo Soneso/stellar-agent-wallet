@@ -386,16 +386,23 @@ impl IsolatedHome {
 
     /// `profile sign-policy` with `owner`'s secret.
     pub fn sign_policy(&self, profile: &str, owner: &Keypair) {
-        self.run_ok(
+        let run = self.run(
             &[
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 profile,
                 "--secret-env",
                 OWNER_SECRET_ENV,
             ],
             &[(OWNER_SECRET_ENV, owner.secret())],
+        );
+        assert_eq!(run.code, 0, "{} stderr={}", run.envelope, run.stderr);
+        assert!(run.stderr.contains("Spending summary"), "{}", run.stderr);
+        assert_eq!(
+            serde_json::from_str::<Value>(&run.stdout).unwrap()["data"]["signed"],
+            true
         );
     }
 

@@ -136,10 +136,14 @@ stellar-agent profile resume main
 The old key stays in the keyring of your system, so send no more money to the old
 address. Delete its entry in the keyring app when you no longer need the key.
 
-**Owner key.** You need the old and the new one:
+**Owner key.** You need the old and the new one. Check the rules in the preview
+before you type `yes`.
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env NEW_KEY --previous-owner-secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enroll-owner-key --profile main --secret-env NEW_KEY --force
 stellar-agent profile bind-signer --profile main --owner-secret-env NEW_KEY
 unset NEW_KEY OWNER_KEY

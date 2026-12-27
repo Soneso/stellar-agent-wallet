@@ -8970,6 +8970,7 @@ pub(crate) mod tests {
                     body.remove("mainnet").unwrap();
                     std::fs::write(&path, body.to_string()).unwrap();
                     let signed = sign_policy::run(&sign_policy::SignPolicyArgs {
+                        yes: true,
                         previous_owner_secret_env: None,
                         profile: Some(fixture.name.to_owned()),
                         secret_env: OWNER_VAR.to_owned(),

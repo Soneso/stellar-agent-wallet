@@ -89,7 +89,13 @@ memos, and the minimum balance by hand.
    Use the skill stellar-agent-wallet-setup and continue with step 5 of "Any other change" in rules.md.
    ```
 
-   Then they close it, read the file, and sign in their own terminal. First this line alone:
+   They close it and sign in their terminal. Before `yes`, have them check the network,
+   scope, limits, recipients, protections, passkey fingerprints, and each rule's
+   decision. `require_approval` always asks. `allow` pays within limits but asks
+   above the `approval_above` amount, if set. `any recipient` means no list limits
+   who gets the money. `any asset` means no asset allowlist. Other assets may be unlimited.
+
+   They clear the variable even if they cancel. First this line alone:
 
    ```bash
    printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
@@ -97,11 +103,13 @@ memos, and the minimum balance by hand.
 
    ```bash
    stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+   ```
+
+   ```bash
    unset OWNER_KEY
    ```
 
-   Signing shows no preview. Do not touch the file in between. Every signature starts the
-   total budget at zero again.
+   Do not touch the file in between. Every signature starts the total budget at zero again.
 5. The owner starts the agent program again. A server that still runs refuses every payment
    of a mainnet profile or a rehearsal, and on a normal testnet profile it uses the old rules.
    If they approve from another device, they also restart the approval page.

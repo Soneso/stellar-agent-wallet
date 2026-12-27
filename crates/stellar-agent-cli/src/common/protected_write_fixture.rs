@@ -787,6 +787,7 @@ impl ProtectedWriteFixture {
         std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
         std::fs::write(&policy_path, document).unwrap();
         let sign = sign_policy::SignPolicyArgs {
+            yes: true,
             previous_owner_secret_env: None,
             profile: profile.clone(),
             secret_env: OWNER_VAR.to_owned(),

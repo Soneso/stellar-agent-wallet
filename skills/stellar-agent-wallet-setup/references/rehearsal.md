@@ -114,12 +114,19 @@ stellar-agent profile policy-check --profile rehearsal < "/full/path/to/policies
 
 ## 6. Sign and switch on (owner)
 
-The line with `printf` from step 4 comes first, alone. Then:
+The line with `printf` from step 4 comes first, alone. Before each `yes`, check the
+rules in the preview. Then:
 
 ```bash
 stellar-agent profile sign-policy --profile rehearsal --secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enable-protections --profile rehearsal
 stellar-agent profile sign-policy --profile rehearsal --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 stellar-agent profile enable-protections --profile rehearsal --check
 ```

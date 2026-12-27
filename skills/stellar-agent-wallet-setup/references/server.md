@@ -96,8 +96,14 @@ administrator rights or a key. The page for the owner is
    ```bash
    provision policy-install < rules.toml
    provision profile sign-policy
+   ```
+
+   ```bash
    provision profile enable-mainnet
    provision profile sign-policy
+   ```
+
+   ```bash
    wallet profile enable-mainnet --check
    ```
 

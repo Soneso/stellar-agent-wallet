@@ -6415,6 +6415,7 @@ mod tests {
             command(&[
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 name,
                 "--secret-env",
@@ -6425,6 +6426,7 @@ mod tests {
             command(&[
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 name,
                 "--secret-env",

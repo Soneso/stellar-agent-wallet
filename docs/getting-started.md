@@ -276,12 +276,21 @@ approval_credentials = [
 ### 7. Sign and switch on
 
 **Owner.** Signing makes the rules valid. Switching on ties them to this computer,
-which changes them, so you sign twice. Type the owner key as in step 4, then:
+which changes them, so you sign twice. Each time, check the network, limits,
+recipients, protections, and passkey fingerprints before typing `yes`. Run one block
+at a time. If you cancel, run `unset OWNER_KEY` and stop. Type the owner key as in
+step 4, then:
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 stellar-agent profile enable-protections --profile main
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```

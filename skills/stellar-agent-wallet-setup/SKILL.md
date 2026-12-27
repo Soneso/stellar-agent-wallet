@@ -120,7 +120,7 @@ account, create another one as in the block of step 2, and print only its `accou
      mkdir -p "$RULES"
      cp /full/path/to/assets/practice.toml "$RULES/practice.toml"
      stellar-agent profile enroll-owner-key --profile practice --secret-env OWNER_KEY
-     stellar-agent profile sign-policy --profile practice --secret-env OWNER_KEY
+     stellar-agent profile sign-policy --profile practice --secret-env OWNER_KEY --yes
      echo "Paying account: $(printf '%s' "$PAYER" | field account_id)"
      echo "Second account: $(printf '%s' "$OWNER" | field account_id)"
      echo "Owner key: not kept. The keyring holds only its public half."

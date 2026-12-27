@@ -594,8 +594,8 @@ fn run_profile_startup_advisory(
 
 /// Whether `command` skips the startup advisory.
 ///
-/// `profile init`, `profile enable-protections` and `profile policy` show a preview before their
-/// first write, and `profile delete` asks for a confirmation. The advisory can append an audit row
+/// Profile creation, signing, enablement, and policy edits show a preview before writing.
+/// Profile deletion asks for confirmation. The advisory can append an audit row
 /// and write to stderr, so it would come before that preview or question.
 /// `accounts generate-key` and `toolsets pack` must never touch a profile, even through
 /// the environment.
@@ -608,6 +608,7 @@ fn defers_startup_advisory(command: &Commands) -> bool {
                 if matches!(
                     args.subcommand,
                     commands::profile::ProfileSubcommand::Init(_)
+                        | commands::profile::ProfileSubcommand::SignPolicy(_)
                         | commands::profile::ProfileSubcommand::Delete(_)
                         | commands::profile::ProfileSubcommand::EnableProtections(_)
                         | commands::profile::ProfileSubcommand::Policy(_)

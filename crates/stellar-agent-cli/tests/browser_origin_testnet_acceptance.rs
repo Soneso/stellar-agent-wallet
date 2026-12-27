@@ -2596,6 +2596,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 let sign_args: Vec<String> = [
                     "profile",
                     "sign-policy",
+                    "--yes",
                     "--profile",
                     profile_name,
                     "--secret-env",

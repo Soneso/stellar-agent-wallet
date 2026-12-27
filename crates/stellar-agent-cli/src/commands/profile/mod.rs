@@ -153,6 +153,9 @@ pub(crate) enum ProfileSubcommand {
     EnrollRpcCredential(enroll_rpc_credential::EnrollRpcCredentialArgs),
     /// Sign the rules of a profile with the owner key.
     ///
+    /// Review the rules shown on stderr and type yes to sign. Without a terminal on stdin and
+    /// stderr, pass `--yes` to skip the question. The preview still appears.
+    ///
     /// Changed rules count only once they are signed, so run this after every change to the rules
     /// file. The command refuses rules that the wallet could not use and a key that is not the
     /// enrolled owner. Once a protected profile has used the new rules, it no longer accepts an

@@ -4246,7 +4246,9 @@ case "$FORM" in
     fi
     ;;
   "provision profile sign-policy")
+    terminal
     private
+    echo "policy-preview/$MARKER" >&2
     : >"$STATE/signed"
     ! has enabled || : >"$STATE/signed_after_enable"
     ;;
@@ -5710,6 +5712,10 @@ case_validation_sensitive_output_never_saved() {
     for phase in local signed-origin; do
       run_validation "$script" "$root" "$phase" "$phase"
       [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC"
+      case "$TTY_OUTPUT" in
+        *"policy-preview/$MARKER"*"policy-preview/$MARKER"*) ;;
+        *) fail "validate-$platform.sh $phase did not show both policy previews" ;;
+      esac
       # The single-use URLs of the ceremonies reach the terminal and no file.
       case "$TTY_OUTPUT" in
         *"approve/$MARKER"*) ;;

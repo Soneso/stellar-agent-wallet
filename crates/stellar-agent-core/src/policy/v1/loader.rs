@@ -402,7 +402,7 @@ fn parse_policy_body(
     if let Some(table) = super::schema::protections_item(doc)?.and_then(Item::as_table_like) {
         super::approval_origin::parse_fields(table)?;
     }
-    let scope = extract_scope(doc)?;
+    let scope = parse_scope_string(scope_text(doc)?)?;
     reject_scope_profile_mismatch(&scope, profile_name)?;
     let rules = extract_rules(doc, network_passphrase, version)?;
     Ok(PolicyBody {
@@ -513,14 +513,12 @@ fn extract_version(doc: &DocumentMut) -> Result<u32, PolicyError> {
     Ok(version)
 }
 
-fn extract_scope(doc: &DocumentMut) -> Result<ScopeId, PolicyError> {
-    let s = doc.get("scope").and_then(|i| i.as_str()).ok_or_else(|| {
-        PolicyError::PolicyFileParseFailed {
+pub(super) fn scope_text(doc: &DocumentMut) -> Result<&str, PolicyError> {
+    doc.get("scope")
+        .and_then(|i| i.as_str())
+        .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: "`scope` must be a string".into(),
-        }
-    })?;
-
-    parse_scope_string(s)
+        })
 }
 
 /// Parses a scope: `profile:<name>`, `profile:<name>,project:<id>`, or

@@ -79,13 +79,21 @@ sudo cat "/Users/stellar-agent/Library/Application Support/Soneso.stellar-agent/
 
 In `rules.toml`, write your recipients into every `allowlist`, as `["G..."]`. At the
 end, add the whole block from
-[Create your passkey](getting-started.md#6-create-your-passkey). Then:
+[Create your passkey](getting-started.md#6-create-your-passkey). Run one block at a
+time. Before each signature, check the network, limits, recipients, protections,
+and passkey fingerprints. Type `yes` only if you agree.
 
 ```bash
 provision policy-install < rules.toml
 provision profile sign-policy
+```
+
+```bash
 provision profile enable-mainnet
 provision profile sign-policy
+```
+
+```bash
 wallet profile enable-mainnet --check
 ```
 

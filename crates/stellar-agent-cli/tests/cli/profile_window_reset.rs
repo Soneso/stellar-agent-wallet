@@ -870,6 +870,7 @@ fn owner_seed_engine_ceremony_output_excludes_secrets() {
             .args([
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 NAME,
                 "--secret-env",

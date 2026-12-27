@@ -143,9 +143,19 @@ To fix the memo for an exchange, add this line to all four rules:
 { kind = "memo_binding", bindings = [{ destination = "G...", kind = "id", value = "123456" }] },
 ```
 
-To sign a draft or a hand edit, close the agent program and read the file.
-`sign-policy` shows no preview. Enter the owner key in your terminal, then sign
-and restart as above.
+Close the agent before signing a draft or edit. Enter the owner key in your
+terminal. Check the profile, network, file, scope, limits, full addresses,
+protections, passkey fingerprints, and decisions. Escapes like `\u{43e}` show
+non-ASCII characters. `require_approval` always asks. `allow` pays within limits
+but asks above the `approval_above` amount, if set. `any recipient` means no list
+limits who gets the money. `any asset` means no asset allowlist. Other assets may
+have no limit.
+
+Type `yes` only if the preview matches. Any other answer cancels signing.
+Clear the variable even if you cancel. Restart the agent after signing.
+
+Scripts without a terminal on stdin and stderr need `--yes`. It skips the question
+and keeps the preview on stderr. The JSON answer stays on stdout.
 
 ```bash
 printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
@@ -153,6 +163,9 @@ printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
 
 ```bash
 stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 ```
 
@@ -184,6 +197,9 @@ you above 10 XLM. Type the owner key as in [Change a limit](#change-a-limit), th
 ```bash
 stellar-agent profile enroll-owner-key --profile practice --secret-env OWNER_KEY
 stellar-agent profile sign-policy --profile practice --secret-env OWNER_KEY
+```
+
+```bash
 unset OWNER_KEY
 ```
 
