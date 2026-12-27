@@ -58,6 +58,8 @@ struct EnrollOwnerKeyData {
     owner_address: String,
     keyring_service: String,
     keyring_account: String,
+    /// What the keyring entry holds: the public key, never the secret key.
+    keyring_contents: KeyPurpose,
     /// Whether an earlier entry was replaced.
     ///
     /// The earlier value is not decoded or reported. Older versions stored the
@@ -215,6 +217,7 @@ where
         owner_address,
         keyring_service: owner_coord.service,
         keyring_account: owner_coord.account,
+        keyring_contents: KeyPurpose::OwnerPublicKey,
         replaced: existing_present,
     }));
     0
@@ -515,7 +518,7 @@ mod tests {
             reason = "test-only env mutation; #[serial] prevents concurrent access"
         )]
         fn set(var: String, value: &str) -> Self {
-            // SAFETY: serialised by #[serial]; no concurrent env access.
+            // SAFETY: serialized by #[serial]; no concurrent env access.
             unsafe {
                 std::env::set_var(&var, value);
             }
@@ -525,7 +528,7 @@ mod tests {
     impl Drop for EnvGuard {
         #[allow(unsafe_code, reason = "test-only env cleanup")]
         fn drop(&mut self) {
-            // SAFETY: same as set(); serialised by #[serial].
+            // SAFETY: same as set(); serialized by #[serial].
             unsafe {
                 std::env::remove_var(&self.var);
             }
@@ -566,6 +569,7 @@ mod tests {
             let profile = profile_for_posture(profile_name, posture);
             let coord = KeyringEntryRef::default_owner_key(profile_name);
 
+            render::take_rendered_for_test();
             let code = run_with_dependencies(
                 &args(profile_name, &var, None, false),
                 move |_n| Ok(profile.clone()),
@@ -573,6 +577,11 @@ mod tests {
             )
             .await;
             assert_eq!(code, 0, "enroll must succeed on a clean owner coordinate");
+            let answer = render::take_rendered_for_test().remove(0);
+            assert_eq!(
+                answer["data"]["keyring_contents"], "owner_public_key",
+                "{answer}"
+            );
 
             // The stored value is the PUBLIC key's G-strkey, which the engine
             // decodes and no 32-byte symmetric loader accepts.

@@ -391,8 +391,6 @@ mod tests {
         PendingApprovalStore::open(path.to_path_buf()).unwrap()
     }
 
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
-
     // ── gc_evicts_expired_only (store-layer test) ─────────────────────────────
 
     #[test]

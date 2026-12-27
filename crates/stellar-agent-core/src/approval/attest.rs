@@ -161,7 +161,8 @@ pub struct ToolsetGrantRequest<'a> {
 /// - `approval.not_found`: no pending approval exists for `nonce`.
 /// - `approval.clock_error`: the system clock cannot be read.
 /// - `approval.expired`: the entry or its recovery binding has expired.
-/// - `approval.already_attested`: the entry is already attested.
+/// - `approval.already_attested`: the entry is already attested. A consumed entry
+///   keeps its attestation, so it can get this answer too.
 /// - `approval.user_mismatch`: the caller's identity is not authorized for the
 ///   entry.
 pub fn load_and_validate_entry(
@@ -1343,7 +1344,10 @@ pub(super) fn rejected_error() -> WalletError {
     })
 }
 
-pub(super) fn consumed_error() -> WalletError {
+/// The refusal of an entry whose approval was already spent. It does not say
+/// that the submission succeeded.
+#[must_use]
+pub fn consumed_error() -> WalletError {
     WalletError::Approval(ApprovalFailure::Consumed {
         detail: "this pending approval was already spent on a \
                  submission and cannot be attested"

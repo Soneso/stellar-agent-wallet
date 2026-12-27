@@ -596,11 +596,11 @@ fn approve_list_table_separates_pending_and_resolved_on_stdout() {
         "tombstones must not precede Resolved heading: {stdout:?}"
     );
     assert!(
-        after.contains(&consumed_nonce) && after.contains("spent (PaymentSimulated)"),
+        after.contains(&consumed_nonce) && after.contains("spent (payment)"),
         "Consumed tombstone row must follow Resolved heading: {stdout:?}"
     );
     assert!(
-        after.contains(&rejected_nonce) && after.contains("rejected (PaymentSimulated)"),
+        after.contains(&rejected_nonce) && after.contains("rejected (payment)"),
         "Rejected tombstone row must follow Resolved heading: {stdout:?}"
     );
 }

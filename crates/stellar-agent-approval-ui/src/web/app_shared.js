@@ -166,6 +166,7 @@ var stellarAgentApproval = (function () {
 
   var KIND_LABELS = {
     payment: "PAYMENT",
+    x402_payment: "X402 PAYMENT",
     trustline: "TRUSTLINE",
     claim: "CLAIM",
     mpp_charge: "CHARGE",
@@ -235,11 +236,11 @@ var stellarAgentApproval = (function () {
       case "trustline_clawback_opt_in":
         return "Clawback opt-in for " + s.code;
       case "inconsistent":
-        return "Inconsistent " + s.original_kind_name;
+        return "Inconsistent " + s.original_kind_text;
       case "rejected":
-        return "Rejected " + s.original_kind_name;
+        return "Rejected " + s.original_kind_text;
       case "consumed":
-        return "Spent " + s.original_kind_name;
+        return "Spent " + s.original_kind_text;
       default:
         return String(view.kind_name || "Approval") + " request";
     }
@@ -249,10 +250,7 @@ var stellarAgentApproval = (function () {
     var s = view.summary || {};
     switch (s.kind) {
       case "trustline":
-        var limit = s.limit_stroops == null ? "unlimited"
-          : s.limit_stroops === "0" ? "0 stroops (remove)"
-          : s.limit_stroops + " stroops";
-        return "limit " + limit + " for " + s.holder + " · memo " + memoText(s.memo);
+        return "limit " + s.limit_text + " for " + s.holder + " · memo " + memoText(s.memo);
       case "payment":
         return "to " + s.to + (s.dest_asset
           ? " · destination receives at least " + amountText(s.dest_amount_stroops, s.dest_asset) : "") +
@@ -265,6 +263,8 @@ var stellarAgentApproval = (function () {
         // Authority and target are separate bound fields; without a separator
         // they would read as one value.
         return s.authority + " " + MIDDOT + " " + s.target + " " + MIDDOT + " " + s.currency;
+      case "x402_payment":
+        return "to " + s.payee + " " + MIDDOT + " asset " + s.asset;
       case "rule_proposal":
         return s.smart_account_redacted + " " + MIDDOT + " " + s.chain_id;
       case "sign_with_passkey":
@@ -361,6 +361,7 @@ var stellarAgentApproval = (function () {
     var base = muxedBase(view);
     meta.className = "ap-meta" + (kindName === "toolset_first_invoke_gate" ? " toolset-gate"
       : kindName === "trustline_clawback_opt_in" ? " clawback-opt-in"
+      : kindName === "x402_payment" ? " x402-payment"
       : base ? " muxed" : "");
     meta.textContent = metaText(view);
     main.appendChild(meta);

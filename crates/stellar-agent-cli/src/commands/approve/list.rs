@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use stellar_agent_core::amount::amount_with_stroops;
 use stellar_agent_core::approval::view::format_trustline_limit;
-use stellar_agent_core::approval::{ApprovalSummaryView, PendingApprovalView};
+use stellar_agent_core::approval::{ApprovalKind, ApprovalSummaryView, PendingApprovalView};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::name::shell_word;
@@ -147,7 +147,15 @@ fn print_error(err: &WalletError, format: OutputFormat) {
 /// `now_ms` must be the time of the snapshot, or the row can contradict `view.expired`.
 fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
     let nonce = escape_for_terminal(&view.approval_nonce);
-    let kind = escape_for_terminal(view.kind_name);
+    // Inconsistent entries name the original kind in words, spent entries use the label of the
+    // pages. All others keep the kind name of the JSON output.
+    let kind = escape_for_terminal(match &view.summary {
+        ApprovalSummaryView::Inconsistent {
+            original_kind_name, ..
+        } => ApprovalKind::shown_name(original_kind_name),
+        ApprovalSummaryView::Consumed { .. } => "Spent",
+        _ => view.kind_name,
+    });
     let summary = escape_for_terminal(&render_summary_line(view));
     let expiry = if view.expired {
         "(expired)".to_owned()
@@ -227,7 +235,10 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } => format!("claim {balance_id_strkey}, memo {}", memo.display()),
         ApprovalSummaryView::Inconsistent {
             original_kind_name, ..
-        } => format!("inconsistent {original_kind_name}: cannot be approved"),
+        } => format!(
+            "inconsistent {}: cannot be approved",
+            ApprovalKind::shown_name(original_kind_name)
+        ),
         ApprovalSummaryView::SignWithPasskey {
             smart_account_redacted,
             rp_id,
@@ -268,8 +279,17 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } => format!(
             "authorize {amount} base units {currency} from {payer_redacted} to {recipient_redacted}"
         ),
+        ApprovalSummaryView::X402Payment {
+            payee,
+            amount,
+            asset,
+            ..
+        } => format!("x402 payment of {amount} base units of {asset} to {payee}"),
         ApprovalSummaryView::Rejected { original_kind_name } => {
-            format!("rejected ({original_kind_name})")
+            format!(
+                "rejected ({})",
+                ApprovalKind::shown_name(original_kind_name)
+            )
         }
         // The digest of an x402 payment is no transaction hash.
         ApprovalSummaryView::Consumed {
@@ -277,7 +297,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             tx_hash_redacted,
             outcome,
         } if original_kind_name == "X402Payment" => format!(
-            "spent ({original_kind_name}), payment digest {tx_hash_redacted}, outcome {outcome}"
+            "spent ({}), payment digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
         ),
         // Written before the install sends anything, so there is no transaction hash.
         ApprovalSummaryView::Consumed {
@@ -285,7 +306,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             tx_hash_redacted,
             outcome,
         } if original_kind_name == "RuleProposalSimulated" => format!(
-            "spent ({original_kind_name}), proposal digest {tx_hash_redacted}, outcome {outcome}"
+            "spent ({}), proposal digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
         ),
         // An MPP tombstone holds the subject digest of the approval, written
         // before the charge is signed.
@@ -294,13 +316,17 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             tx_hash_redacted,
             outcome,
         } if original_kind_name == "MppChargeSimulated" => format!(
-            "spent ({original_kind_name}), charge digest {tx_hash_redacted}, outcome {outcome}"
+            "spent ({}), charge digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
         ),
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
             outcome,
-        } => format!("spent ({original_kind_name}) on {tx_hash_redacted}, outcome {outcome}"),
+        } => format!(
+            "spent ({}) on {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
+        ),
         _ => format!("({} entry)", view.kind_name),
     }
 }
@@ -329,6 +355,8 @@ mod tests {
     const SOURCE_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
     const DEST_G: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
     const USDC_ISSUER_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    /// A lifetime that a row shows as `expires in 1m00s`.
+    const ONE_MINUTE_MS: u64 = 60_000;
 
     use serial_test::serial;
     use stellar_agent_core::approval::{
@@ -376,8 +404,6 @@ mod tests {
     fn format_expires_in_saturates_on_already_past_reference() {
         assert_eq!(format_expires_in(1_000, 5_000), "0s");
     }
-
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
 
     // ── run(): JSON shape, empty + populated ─────────────────────────────────
 
@@ -636,7 +662,7 @@ mod tests {
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (PaymentSimulated)  (expired)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
@@ -707,10 +733,10 @@ mod tests {
         );
         let (before, after) = both.split_once("\n\nResolved\n").unwrap();
         assert!(before.contains("PaymentSimulated"), "{before}");
-        assert!(!before.contains("spent (PaymentSimulated)"), "{before}");
-        assert!(!before.contains("rejected (PaymentSimulated)"), "{before}");
-        assert!(after.contains("spent (PaymentSimulated)"), "{after}");
-        assert!(after.contains("rejected (PaymentSimulated)"), "{after}");
+        assert!(!before.contains("spent (payment)"), "{before}");
+        assert!(!before.contains("rejected (payment)"), "{before}");
+        assert!(after.contains("spent (payment)"), "{after}");
+        assert!(after.contains("rejected (payment)"), "{after}");
 
         let resolved_only = render_table(
             &ListData {
@@ -836,19 +862,19 @@ mod tests {
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  spent (PaymentSimulated) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
-            live_consumed.approval_nonce, "Consumed"
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (payment) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
+            live_consumed.approval_nonce, "Spent"
         );
         let expected_expired_consumed = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  spent (PaymentSimulated) on {expired_tx_redacted}, outcome confirmed  (expired)",
-            expired_consumed.approval_nonce, "Consumed"
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (payment) on {expired_tx_redacted}, outcome confirmed  (expired)",
+            expired_consumed.approval_nonce, "Spent"
         );
         let expected_live_rejected = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (PaymentSimulated)  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (payment)  (expires in 1m00s)",
             live_rejected.approval_nonce, "Rejected"
         );
         let expected_expired_rejected = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (PaymentSimulated)  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (payment)  (expired)",
             expired_rejected.approval_nonce, "Rejected"
         );
 
@@ -1205,7 +1231,29 @@ mod tests {
         let (view, redacted) = consumed_view(entry);
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (X402Payment), payment digest {redacted}, outcome confirmed")
+            format!("spent (x402 payment), payment digest {redacted}, outcome confirmed")
+        );
+    }
+
+    /// An open x402 row shows the amount and both addresses in full.
+    #[test]
+    fn an_open_x402_row_shows_its_terms() {
+        let entry = fixtures::x402_pending_on_chain(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            fixtures::sc_contract(4),
+            fixtures::sc_contract(5),
+            ONE_MINUTE_MS,
+        );
+        let now_ms = entry.created_at_unix_ms;
+        let view = PendingApprovalView::from_entry(&entry, now_ms);
+        assert_eq!(
+            render_pending_row(&view, now_ms),
+            format!(
+                "{}  {:<KIND_COLUMN_WIDTH$}  x402 payment of 10 base units of \
+                 CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3 to \
+                 CACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQLC2U  (expires in 1m00s)",
+                entry.approval_nonce, "X402Payment"
+            )
         );
     }
 
@@ -1238,7 +1286,7 @@ mod tests {
         let (view, redacted) = consumed_view(entry);
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (RuleProposalSimulated), proposal digest {redacted}, outcome confirmed")
+            format!("spent (rule proposal), proposal digest {redacted}, outcome confirmed")
         );
     }
 
@@ -1248,8 +1296,48 @@ mod tests {
         let (view, redacted) = consumed_view(stellar_agent_core::approval::fixtures::mpp_pending());
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (MppChargeSimulated), charge digest {redacted}, outcome confirmed")
+            format!("spent (charge), charge digest {redacted}, outcome confirmed")
         );
+    }
+
+    /// A closed or inconsistent row names the kind in words, and an open row
+    /// keeps the stored name in its column.
+    #[test]
+    fn closed_rows_name_the_kind_in_words() {
+        let dir = TempDir::new().unwrap();
+        let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
+        store.insert(make_payment_entry(DEFAULT_TTL_MS), 0).unwrap();
+        let mut view = store.snapshot(0).remove(0);
+        assert!(render_pending_row(&view, 0).contains("  PaymentSimulated  "));
+        for (name, shown) in fixtures::SHOWN_KIND_NAMES {
+            let shown = if shown.contains('\u{1b}') {
+                r"<b>\u{202e}\u{1b}[2K"
+            } else {
+                shown
+            };
+            let original_kind_name = name.to_owned();
+            view.summary = ApprovalSummaryView::Inconsistent {
+                original_kind_name: original_kind_name.clone(),
+                reason: String::new(),
+            };
+            let row = render_pending_row(&view, 0);
+            let cells = format!(
+                "  {shown:<KIND_COLUMN_WIDTH$}  inconsistent {shown}: cannot be approved  "
+            );
+            assert!(row.contains(&cells), "{row}");
+            view.summary = ApprovalSummaryView::Rejected {
+                original_kind_name: original_kind_name.clone(),
+            };
+            let row = render_pending_row(&view, 0);
+            assert!(row.contains(&format!("  rejected ({shown})  ")), "{row}");
+            view.summary = ApprovalSummaryView::Consumed {
+                original_kind_name,
+                tx_hash_redacted: "abab".to_owned(),
+                outcome: "unknown".to_owned(),
+            };
+            let row = render_pending_row(&view, 0);
+            assert!(row.contains(&format!("  spent ({shown})")), "{row}");
+        }
     }
 
     /// Every other consumed approval keeps the transaction wording.
@@ -1258,7 +1346,7 @@ mod tests {
         let (view, redacted) = consumed_view(make_payment_entry(DEFAULT_TTL_MS));
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (PaymentSimulated) on {redacted}, outcome confirmed")
+            format!("spent (payment) on {redacted}, outcome confirmed")
         );
     }
     #[test]
@@ -1319,7 +1407,7 @@ mod tests {
             0,
             10,
             stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
-            60_000,
+            ONE_MINUTE_MS,
         )
         .unwrap();
         let dir = tempfile::TempDir::new().unwrap();
@@ -1386,7 +1474,7 @@ mod tests {
             .collect()
     }
 
-    /// The digests of [`rendered_list_outputs`] as the base tree renders them.
+    /// The pinned digests of [`rendered_list_outputs`].
     const BASE_LIST_OUTPUTS: &[&str] = &[
         "d478e438e02bc230cddb4098a03441e4b29535ba173ea233f0ac16a11363a942",
         "981c0a6fb81527d3d8f8367cd0d169843dd32957e57ac557ed950b96196f6a77",
