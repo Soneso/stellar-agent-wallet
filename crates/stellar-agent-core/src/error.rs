@@ -171,13 +171,10 @@ pub enum WalletError {
     /// can have used the window since. The code is the one the gate gives for the
     /// same reason.
     ///
-    /// `Display` leaves out the structured reason, which can hold account
-    /// identifiers. A surface that shows the reason must redact it first.
-    #[error(
-        "this operation was denied by operator policy ({}){}",
-        reason.wire_code(),
-        reason.retry_hint()
-    )]
+    /// `Display` shows [`DenyReason::explanation`](crate::policy::DenyReason::explanation).
+    /// It escapes text from outside the wallet and shortens addresses, except in
+    /// a limit and in a diagnosis, which show them in full.
+    #[error("this operation was denied by operator policy: {}", reason.explanation())]
     PolicyDenied {
         /// The refusal of the criterion.
         reason: Box<crate::policy::DenyReason>,
@@ -1778,9 +1775,14 @@ pub enum ValidationError {
     )]
     BusinessIdInvalid,
 
-    /// The business ID already names an operation with another content.
+    /// The wallet cannot match the business ID to this request.
+    ///
+    /// The text claims no difference and sends the caller to the status first: an
+    /// operation under this ID can be an unsettled payment, and a new ID could pay
+    /// it twice.
     #[error(
-        "business_id names a retained operation with another intent; choose another business_id"
+        "business_id cannot be matched to this request; check the status of the operation under \
+         this business_id before you use another business_id"
     )]
     OperationBusinessIdConflict,
 
@@ -2020,12 +2022,14 @@ fn explicit_fee_above_cap_text(argument: &str, cap: u32, bound: FeeBound) -> Str
 /// path of the log, so `LOG_PATH` stands for it, as in `audit verify --help`.
 fn reanchor_next_step(profile: &str, unfinished_row: Option<u64>) -> String {
     match unfinished_row {
-        None => "this accepts the current log as authoritative and cannot be undone — \
-                 re-run with --acknowledge-rollback once you have established why the log changed"
+        None => "this accepts the current log as authoritative and cannot be undone: \
+                 re-run with --acknowledge-rollback once you have established why the log changed. \
+                 The proposal describes the log as it is now; the repair adds its own entries, may \
+                 append queued ones, and reports the resulting anchor"
             .to_owned(),
         Some(offset) => format!(
             "the last row, which starts at byte {offset}, is not complete, and \
-             --acknowledge-rollback refuses such a log — stop the processes that use this log and \
+             --acknowledge-rollback refuses such a log: stop the processes that use this log and \
              run this command again, because a running one can still be writing the row. If the \
              row is still reported, keep a copy of the file outside its folder, cut the file at \
              the byte that run names, then run `stellar-agent audit verify --profile {} LOG_PATH`, \
@@ -5581,33 +5585,52 @@ mod tests {
 
     /// `WalletError::PolicyDenied` reports the wire code of the denial it
     /// carries across sampled denial families, so a refused reservation reads
-    /// as the gate's own refusal on the envelope.
+    /// as the gate's own refusal on the envelope. Its text gives the reason in
+    /// words, and the wait where the reason has one.
     #[test]
-    fn wallet_error_policy_denied_code_is_the_reasons_wire_code() {
+    fn wallet_error_policy_denied_reports_the_code_and_the_words_of_its_reason() {
         use crate::policy::DenyReason;
 
         let reasons = [
-            DenyReason::RateLimitExceeded {
-                window: "1m".to_owned(),
-                max_calls: 5,
-                calls_in_window: 5,
-            },
-            DenyReason::PerPeriodCapExceeded {
-                asset: "native".to_owned(),
-                window: "1d".to_owned(),
-                max_stroops: 100,
-                attempted_stroops: 40,
-                period_used_stroops: 70,
-            },
-            DenyReason::NoMatchingRule,
+            (
+                DenyReason::RateLimitExceeded {
+                    window: "1m".to_owned(),
+                    max_calls: 5,
+                    calls_in_window: 5,
+                },
+                "the limit of calls is reached: 5 counted in the last 1m, 5 allowed",
+            ),
+            (
+                DenyReason::PerPeriodCapExceeded {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 100,
+                    attempted_stroops: 40,
+                    period_used_stroops: 70,
+                },
+                "0.000007 XLM is used and 0.000004 XLM more would pass the limit of 0.00001 XLM \
+                 per 1d",
+            ),
+            (
+                DenyReason::AccountCoveragePending {
+                    retry_after_seconds: 310,
+                },
+                "the wallet has no usable reading of the account balance; repeat the operation \
+                 after about 310 seconds",
+            ),
+            (DenyReason::NoMatchingRule, "no rule allows this operation"),
         ];
-        for reason in reasons {
+        for (reason, words) in reasons {
             let expected = reason.wire_code();
             let err = WalletError::PolicyDenied {
                 reason: Box::new(reason),
             };
             assert_eq!(err.code(), expected, "{err}");
             assert_eq!(err.category(), ErrorCategory::Policy);
+            assert_eq!(
+                err.to_string(),
+                format!("this operation was denied by operator policy: {words}")
+            );
         }
     }
 

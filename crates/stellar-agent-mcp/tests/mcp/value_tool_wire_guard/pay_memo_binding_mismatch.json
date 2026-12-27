@@ -2,7 +2,7 @@
   "ok": false,
   "error": {
     "code": "policy.deny.memo_binding_mismatch",
-    "message": "policy denied this operation: {\"MemoBindingMismatch\":{\"kind\":\"id\"}}"
+    "message": "policy denied this operation: this recipient needs the id memo that the rules name"
   },
   "request_id": "REQUEST_ID"
 }

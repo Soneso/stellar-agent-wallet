@@ -2438,11 +2438,9 @@ async fn assert_conflicts(run: &ClassicRun, changes: &[(&str, Value)], stage: &s
             "{:?} {stage} {field}: {refused}",
             run.tool
         );
-        assert!(
-            refused["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("choose another business_id")
+        assert_eq!(
+            refused["error"]["message"],
+            "business_id cannot be matched to this request; check the status of the operation under this business_id before you use another business_id"
         );
         assert_eq!(run.control.count("sendTransaction"), 0, "{:?}", run.tool);
     }

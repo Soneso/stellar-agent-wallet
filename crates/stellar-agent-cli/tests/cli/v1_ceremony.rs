@@ -35,7 +35,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore as _};
 use serde_json::Value;
+use stellar_agent_core::policy::v1::criteria::state_store::POLICY_NOW_ENV;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, PolicyEngineKind, Profile};
+use stellar_agent_network::clock::AUTHORIZATION_NOW_ENV;
 use zeroize::Zeroizing;
 
 /// The variable the signer enrollment reads its secret from. Set only on the
@@ -60,7 +62,8 @@ const REMOVED_ENV: &[&str] = &[
     "STELLAR_AGENT_ORACLE_PROVIDER_URL",
     "STELLAR_AGENT_MCP_SIGNER_DEFAULT",
     "STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE",
-    "STELLAR_AGENT_TEST_POLICY_NOW_MS",
+    POLICY_NOW_ENV,
+    AUTHORIZATION_NOW_ENV,
     "STELLAR_AGENT_TEST_COUNT_SIGNS",
     SIGNER_SECRET_ENV,
     OWNER_SECRET_ENV,

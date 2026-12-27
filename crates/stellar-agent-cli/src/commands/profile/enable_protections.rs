@@ -181,7 +181,9 @@ struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// Set only for a `total_budget_usage` check that could not report the use.
+    /// The code of the policy error behind the row, or of the reason why
+    /// `total_budget_usage` could not report the use. An ordinary failed
+    /// requirement has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
 }
@@ -211,6 +213,15 @@ fn policy_failure(error: &PolicyError) -> String {
         text
     } else {
         format!("{}: {text}", error.wire_code())
+    }
+}
+
+/// [`policy_failure`] for a row of `--check` other than `pin`. The text of an
+/// absent pin names this very command, so such a row refers to the row `pin`.
+fn policy_failure_beside_pin(error: &PolicyError) -> String {
+    match error {
+        PolicyError::PinAbsent => format!("{}: see the row \"pin\"", error.wire_code()),
+        _ => policy_failure(error),
     }
 }
 
@@ -518,9 +529,10 @@ pub(super) fn execute(
         name,
         profile_dir,
     );
+    let key_scope_passed = findings.is_empty();
     record(
         "key_scope",
-        if findings.is_empty() {
+        if key_scope_passed {
             Ok(())
         } else {
             Err(findings
@@ -548,7 +560,13 @@ pub(super) fn execute(
     });
     if args.check {
         let spending_summary = inspected_summary(&inspection, profile);
-        checks.extend(inspection_checks(&inspection, name, profile, profile_dir));
+        checks.extend(inspection_checks(
+            &inspection,
+            name,
+            profile,
+            profile_dir,
+            key_scope_passed,
+        ));
         checks.push(oracle_check(name, profile, profile_dir));
         let (total_budget_usage, usage_check) = total_budget_usage(window, profile, &inspection);
         checks.push(usage_check);
@@ -815,17 +833,25 @@ fn refuse_absent_pin(
     }
     Err((
         PolicyError::PinAbsent.wire_code(),
-        format!(
-            "the installation holds an enablement nonce but no policy pin, and no wallet \
-             command establishes the pin of an enabled installation; remove the keyring entry \
-             with service '{}' and account '{}' with the platform keyring tool, rerun \
-             `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet), and sign the rebound \
-             policy; nothing was written",
-            nonce.service,
-            nonce.account,
-            shell_word(name)
-        ),
+        absent_pin_detail(name, nonce),
     ))
+}
+
+/// Explains how to recover an enabled installation without a policy pin.
+///
+/// The text tells the operator to remove the entry `nonce`. The caller must
+/// know that this entry belongs to the profile `name`.
+fn absent_pin_detail(name: &str, nonce: &KeyringEntryRef) -> String {
+    format!(
+        "the installation holds an enablement nonce but no policy pin, and no wallet \
+         command establishes the pin of an enabled installation; remove the keyring entry \
+         with service '{}' and account '{}' with the platform keyring tool, rerun \
+         `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet), and \
+         sign the rebound policy; nothing was written",
+        nonce.service,
+        nonce.account,
+        shell_word(name)
+    )
 }
 
 /// The sequence that `sign-policy` will find pinned after this ceremony.
@@ -957,16 +983,25 @@ fn ensure_policy_pin(
     .map_err(error)
 }
 
+/// The advice for an absent pin while the window key can be that of another
+/// installation.
+const PIN_AFTER_KEY_SCOPE: &str = "the wallet finds no policy pin under the configured window \
+     key; correct the failed row \"key_scope\" first, then run this check again";
+
 /// The checks that follow from the inspection of the installed policy.
 ///
 /// The minimum requirements are evaluated even when the policy does not verify,
 /// so the operator sees every problem in one run. `inspection` is `Err` when
 /// the owner key is unusable.
+///
+/// Without `key_scope_passed` the window key can be that of another
+/// installation. No row then tells the operator to remove its nonce.
 fn inspection_checks(
     inspection: &Result<PolicyInspection, String>,
     name: &str,
     profile: &Profile,
     profile_dir: &Path,
+    key_scope_passed: bool,
 ) -> Vec<Check> {
     let check = |item: &str, status, detail: Option<String>| Check {
         item: item.into(),
@@ -974,18 +1009,23 @@ fn inspection_checks(
         detail,
         code: None,
     };
+    let policy_check = |item: &str, error: &PolicyError, detail: String| Check {
+        code: Some(error.wire_code()),
+        ..check(item, Status::Failed, Some(detail))
+    };
     let not_loaded = || Some("the verified policy did not load".to_owned());
     let mut checks = Vec::new();
     let (verified, pin, document) = match inspection {
         Ok(inspection) => (
-            inspection.verified.as_ref().map_err(policy_failure),
+            inspection.verified.as_ref().ok(),
             inspection.pin.as_ref(),
             inspection.document.as_ref(),
         ),
-        Err(detail) => (Err(detail.clone()), None, None),
+        Err(_) => (None, None, None),
     };
-    checks.push(match &verified {
-        Ok(_) => check("verified_policy", Status::Passed, None),
+    checks.push(match inspection.as_ref().map(|found| &found.verified) {
+        Ok(Ok(_)) => check("verified_policy", Status::Passed, None),
+        Ok(Err(error)) => policy_check("verified_policy", error, policy_failure_beside_pin(error)),
         Err(detail) => check("verified_policy", Status::Failed, Some(detail.clone())),
     });
     let pin_failure = match inspection {
@@ -1002,40 +1042,56 @@ fn inspection_checks(
                     | PolicyError::SequenceFork),
                 ),
             ..
-        }) => Some(policy_failure(error)),
+        }) => Some(error),
         _ => None,
     };
     checks.push(match (pin, pin_failure) {
-        (Some(PinState::Present(pin)), Some(failure)) => check(
+        (Some(PinState::Present(pin)), Some(error)) => policy_check(
             "pin",
-            Status::Failed,
-            Some(format!("{failure}; pinned sequence {}", pin.sequence())),
+            error,
+            format!(
+                "{}; pinned sequence {}",
+                policy_failure(error),
+                pin.sequence()
+            ),
         ),
         (Some(PinState::Absent), failure) => {
             match stellar_agent_core::policy::pin::entry_present(
                 &profile.policy_window_state_key_id,
             ) {
-                Ok(true) => check(
+                Ok(true) => policy_check(
                     "pin",
-                    Status::Failed,
-                    Some(format!(
+                    &PolicyError::PinAbsent,
+                    format!(
                         "{}: {}",
                         PolicyError::PinAbsent.wire_code(),
                         missing_pin_lock_detail(name)
-                    )),
+                    ),
                 ),
                 Ok(false) => match failure {
-                    Some(failure) => check("pin", Status::Failed, Some(failure)),
+                    Some(error @ PolicyError::PinAbsent) => {
+                        let detail = if key_scope_passed {
+                            absent_pin_detail(
+                                name,
+                                &protections_enablement_entry_ref(
+                                    &profile.policy_window_state_key_id,
+                                ),
+                            )
+                        } else {
+                            PIN_AFTER_KEY_SCOPE.to_owned()
+                        };
+                        policy_check("pin", error, format!("{}: {detail}", error.wire_code()))
+                    }
+                    Some(error) => policy_check("pin", error, policy_failure(error)),
                     None => check("pin", Status::Passed, Some("absent (first use)".into())),
                 },
-                Err(error) => check(
-                    "pin",
-                    Status::Failed,
-                    Some(policy_failure(&PolicyError::from(error))),
-                ),
+                Err(error) => {
+                    let error = PolicyError::from(error);
+                    policy_check("pin", &error, policy_failure(&error))
+                }
             }
         }
-        (None, Some(failure)) => check("pin", Status::Failed, Some(failure)),
+        (None, Some(error)) => policy_check("pin", error, policy_failure(error)),
         (Some(PinState::Present(pin)), None) => check(
             "pin",
             Status::Passed,
@@ -1047,8 +1103,8 @@ fn inspection_checks(
             Some("the verified load stopped before the pin comparison".into()),
         ),
     });
-    checks.push(match &verified {
-        Ok(verified) => match verify_enablement(
+    checks.push(match verified {
+        Some(verified) => match verify_enablement(
             verified,
             name,
             ProfileNameSource::Flag,
@@ -1059,7 +1115,7 @@ fn inspection_checks(
             Ok(_) => check("enablement", Status::Passed, None),
             Err(error) => check("enablement", Status::Failed, Some(error.to_string())),
         },
-        Err(_) => check("enablement", Status::NotEvaluated, not_loaded()),
+        None => check("enablement", Status::NotEvaluated, not_loaded()),
     });
     match document {
         Some(document) => {
@@ -1099,11 +1155,7 @@ fn inspection_checks(
             .iter_mut()
             .find(|row| row.item == "approval_credentials")
     {
-        *row = check(
-            "approval_credentials",
-            Status::Failed,
-            Some(policy_failure(error)),
-        );
+        *row = policy_check("approval_credentials", error, policy_failure(error));
     }
     checks
 }
@@ -1157,7 +1209,13 @@ fn total_budget_usage(
         Ok(PolicyInspection {
             verified: Err(error),
             ..
-        }) => return unavailable(Some(error.wire_code()), error.to_string(), false),
+        }) => {
+            return unavailable(
+                Some(error.wire_code()),
+                policy_failure_beside_pin(error),
+                false,
+            );
+        }
         _ => return unavailable(None, "the verified policy did not load".into(), false),
     };
     let digest = verified.digest();
@@ -1170,7 +1228,15 @@ fn total_budget_usage(
                 WindowStoreError::TotalEpochStale,
             ));
         }
-        _ => return refused(TotalUsageError::Policy(PolicyError::PinAbsent)),
+        // Before the first use of signed rules nothing is lost.
+        _ => {
+            let error = PolicyError::PinAbsent;
+            return unavailable(
+                Some(error.wire_code()),
+                policy_failure_beside_pin(&error),
+                false,
+            );
+        }
     }
     let Some(bounds) = total_bounds(document, &profile.network_passphrase) else {
         return refused(TotalUsageError::Policy(
@@ -1895,18 +1961,38 @@ mod tests {
             .get_password()
             .ok()
     }
-    /// The `(status, detail)` of one reported check.
-    fn check_of(output: &serde_json::Value, item: &str) -> (String, Option<String>) {
-        let check = output["checks"]
+    fn check_row<'a>(output: &'a serde_json::Value, item: &str) -> &'a serde_json::Value {
+        output["checks"]
             .as_array()
             .unwrap()
             .iter()
             .find(|check| check["item"] == item)
-            .unwrap_or_else(|| panic!("no check {item}: {output}"));
+            .unwrap_or_else(|| panic!("no check {item}: {output}"))
+    }
+
+    /// The `(status, detail)` of one reported check.
+    fn check_of(output: &serde_json::Value, item: &str) -> (String, Option<String>) {
+        let check = check_row(output, item);
         (
             check["status"].as_str().unwrap().to_owned(),
             check["detail"].as_str().map(str::to_owned),
         )
+    }
+
+    /// What [`check_of`] gives for a row that an absent pin leaves with `status`.
+    /// The row `pin` has the advice.
+    fn see_pin_row(status: &str) -> (String, Option<String>) {
+        (
+            status.to_owned(),
+            Some("policy.pin_absent: see the row \"pin\"".to_owned()),
+        )
+    }
+
+    /// The `code` of one reported check, or `None` when the row leaves it out.
+    fn check_code<'a>(output: &'a serde_json::Value, item: &str) -> Option<&'a str> {
+        check_row(output, item)
+            .get("code")
+            .map(|code| code.as_str().unwrap())
     }
 
     #[test]
@@ -1928,6 +2014,7 @@ mod tests {
                 .contains("requirement=rule_ttl, rule=Some(0)")
         );
         assert_eq!(check_of(&output, "rule_ttl").0, "failed");
+        assert_eq!(check_code(&output, "rule_ttl"), None);
         assert_eq!(check_of(&output, "pin").0, "not_evaluated");
         assert_eq!(check_of(&output, "enablement").0, "not_evaluated");
         assert_eq!(fixture.pin(), PinState::Absent);
@@ -2029,17 +2116,36 @@ mod tests {
             let listing = fixture.listing();
             let output = fixture.run().unwrap();
             assert_eq!(output["valid"], present, "{output}");
-            let expected_pin = if present {
-                "sequence 1"
+            let (expected_pin, expected_policy) = if present {
+                ("sequence 1".to_owned(), ("passed".to_owned(), None))
             } else {
-                "policy.pin_absent"
+                let nonce = fixture.nonce_ref();
+                let remedy = format!(
+                    "policy.pin_absent: the installation holds an enablement nonce but no policy \
+                     pin, and no wallet command establishes the pin of an enabled installation; \
+                     remove the keyring entry with service '{}' and account '{}' with the \
+                     platform keyring tool, rerun `stellar-agent profile enable-protections \
+                     --profile operator` (alias enable-mainnet), and sign the rebound policy; \
+                     nothing was written",
+                    nonce.service, nonce.account
+                );
+                (remedy, see_pin_row("failed"))
             };
+            assert_eq!(check_of(&output, "verified_policy"), expected_policy);
+            assert_eq!(
+                check_code(&output, "verified_policy"),
+                (!present).then_some("policy.pin_absent")
+            );
             assert_eq!(
                 check_of(&output, "pin"),
                 (
                     if present { "passed" } else { "failed" }.to_owned(),
-                    Some(expected_pin.to_owned())
+                    Some(expected_pin)
                 )
+            );
+            assert_eq!(
+                check_code(&output, "pin"),
+                (!present).then_some("policy.pin_absent")
             );
             assert_eq!(std::fs::read(fixture.path()).unwrap(), file);
             assert_eq!(get(&fixture.nonce_ref()), nonce);
@@ -2319,6 +2425,47 @@ mod tests {
         }
     }
 
+    /// An overridden window key can name the nonce of another installation, so
+    /// `--check` asks for the right key first and says nothing about deletion.
+    #[test]
+    #[serial]
+    fn check_with_an_overridden_window_key_never_advises_to_remove_a_nonce() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fixture = Fixture::new();
+        fixture.run().unwrap();
+        fixture.sign_rewritten_and_verify(2);
+        fixture.profile.policy_window_state_key_id =
+            KeyringEntryRef::default_policy_window_state_key("other");
+        put(&fixture.nonce_ref(), "nonce of another installation");
+        fixture.args.check = true;
+        let output = fixture.run().unwrap();
+        assert_eq!(check_of(&output, "key_scope").0, "failed", "{output}");
+        assert_eq!(
+            check_of(&output, "pin"),
+            (
+                "failed".to_owned(),
+                Some(
+                    "policy.pin_absent: the wallet finds no policy pin under the configured \
+                     window key; correct the failed row \"key_scope\" first, then run this check \
+                     again"
+                        .to_owned()
+                )
+            )
+        );
+        assert_eq!(check_code(&output, "pin"), Some("policy.pin_absent"));
+        assert_eq!(check_of(&output, "verified_policy"), see_pin_row("failed"));
+        assert_eq!(
+            check_code(&output, "verified_policy"),
+            Some("policy.pin_absent")
+        );
+        let text = output.to_string();
+        for word in ["remove", "delete", &fixture.nonce_ref().account] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
+
     #[test]
     #[serial]
     fn check_reports_a_missing_lock_for_a_present_pin_with_or_without_a_nonce() {
@@ -2362,6 +2509,12 @@ mod tests {
             assert_eq!(output["valid"], false);
             let (status, detail) = check_of(&output, "pin");
             assert_eq!(status, "failed", "nonce present: {nonce_present}");
+            assert_eq!(check_code(&output, "pin"), Some("policy.pin_absent"));
+            assert_eq!(check_of(&output, "verified_policy"), see_pin_row("failed"));
+            assert_eq!(
+                check_code(&output, "verified_policy"),
+                Some("policy.pin_absent")
+            );
             let detail = detail.unwrap();
             assert_eq!(detail, format!("{code}: {remedy}"));
             assert!(detail.contains("policy-state lock file of profile 'operator' is missing"));
@@ -2377,6 +2530,39 @@ mod tests {
             );
             assert_eq!(fixture.listing(), listing);
         }
+    }
+
+    /// A state lock that is held or cannot be opened stops the load before the
+    /// pin is read. Both rows then carry the code of the lock.
+    #[test]
+    #[serial]
+    fn check_reports_the_code_of_a_busy_or_unusable_state_lock() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::policy::state_lock::window_lock_path;
+        let mut fixture = Fixture::new();
+        fixture.run().unwrap();
+        fixture.sign_rewritten_and_verify(2);
+        fixture.args.check = true;
+        let window_key = &fixture.profile.policy_window_state_key_id;
+        let assert_code = |code: &str| {
+            let output = fixture.run().unwrap();
+            for item in ["verified_policy", "pin"] {
+                assert_eq!(check_of(&output, item).0, "failed", "{item}: {output}");
+                assert_eq!(check_code(&output, item), Some(code), "{item}: {output}");
+            }
+        };
+
+        let held = WindowStoreLock::acquire_for(&fixture.window, window_key).unwrap();
+        assert_code("policy.state_lock_busy");
+        drop(held);
+
+        // A directory in its place cannot be opened as the lock file.
+        let lock = window_lock_path(&fixture.window, window_key);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_code("policy.state_lock_io");
     }
 
     #[test]
@@ -2416,6 +2602,7 @@ mod tests {
             assert_eq!(output["valid"], false);
             let (status, detail) = check_of(&output, "pin");
             assert_eq!(status, "failed", "nonce present: {nonce_present}");
+            assert_eq!(check_code(&output, "pin"), Some("policy.pin_unusable"));
             let detail = detail.unwrap();
             assert!(detail.starts_with("policy.pin_unusable:"), "{detail}");
             assert!(!detail.contains("absent (first use)"));
@@ -2934,6 +3121,11 @@ mod tests {
                 ),
                 "{empty}"
             );
+            assert_eq!(
+                check_code(&output, "approval_credentials"),
+                Some("policy.protected_minimum_unmet"),
+                "{empty}"
+            );
             let (status, detail) = check_of(&output, "verified_policy");
             assert_eq!(status, "failed", "{empty}");
             assert!(
@@ -3223,16 +3415,26 @@ mod tests {
             check_of(&output, "verified_policy"),
             (
                 "failed".to_owned(),
-                Some("policy.sequence_rollback".to_owned())
+                Some(PolicyError::SequenceRollback.to_string())
             )
         );
         assert_eq!(
             check_of(&output, "pin"),
             (
                 "failed".to_owned(),
-                Some("policy.sequence_rollback; pinned sequence 9".to_owned())
+                Some(format!(
+                    "{}; pinned sequence 9",
+                    PolicyError::SequenceRollback
+                ))
             )
         );
+        for item in ["verified_policy", "pin"] {
+            assert_eq!(
+                check_code(&output, item),
+                Some("policy.sequence_rollback"),
+                "{item}"
+            );
+        }
         assert_eq!(check_of(&output, "fee_cap"), ("passed".to_owned(), None));
     }
     #[test]
@@ -3850,7 +4052,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
+        let mut fixture = Fixture::new();
         let coordinate = KeyringEntryRef::default_owner_key("operator");
         keyring_mock::inject_no_logon_session(&coordinate.service, &coordinate.account).unwrap();
         let (code, detail) = fixture.run().unwrap_err();
@@ -3859,6 +4061,20 @@ mod tests {
             detail.starts_with("owner_key: owner key unreadable ("),
             "{detail}"
         );
+
+        keyring_mock::inject_no_logon_session(&coordinate.service, &coordinate.account).unwrap();
+        fixture.args.check = true;
+        let output = fixture.run().unwrap();
+        let (status, detail) = check_of(&output, "verified_policy");
+        assert_eq!(status, "failed");
+        assert!(
+            detail
+                .as_deref()
+                .unwrap()
+                .starts_with("owner key unreadable ("),
+            "{detail:?}"
+        );
+        assert_eq!(check_code(&output, "verified_policy"), None);
     }
     fn version_policy(
         header_and_version: &str,
@@ -4239,7 +4455,7 @@ mod tests {
         fixture.args.check = true;
         let expected = [
             r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"item":"verified_policy","status":"passed"},{"detail":"sequence 1","item":"pin","status":"passed"},{"item":"enablement","status":"passed"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":true},"request_id":"fixed-id"}"#,
-            r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"detail":"policy.sequence_rollback","item":"verified_policy","status":"failed"},{"detail":"policy.sequence_rollback; pinned sequence 9","item":"pin","status":"failed"},{"detail":"the verified policy did not load","item":"enablement","status":"not_evaluated"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":false},"request_id":"fixed-id"}"#,
+            r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"code":"policy.sequence_rollback","detail":"policy.sequence_rollback: this rules file is older than the last one that this wallet accepted, or it is a version 1 file without a sequence number. Put the newest signed file back. If it is lost, check every limit and recipient in this file, then sign it as version 2","item":"verified_policy","status":"failed"},{"code":"policy.sequence_rollback","detail":"policy.sequence_rollback: this rules file is older than the last one that this wallet accepted, or it is a version 1 file without a sequence number. Put the newest signed file back. If it is lost, check every limit and recipient in this file, then sign it as version 2; pinned sequence 9","item":"pin","status":"failed"},{"detail":"the verified policy did not load","item":"enablement","status":"not_evaluated"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":false},"request_id":"fixed-id"}"#,
         ];
         for (failed, expected) in [false, true].into_iter().zip(expected) {
             if failed {
@@ -4276,10 +4492,11 @@ mod tests {
                     "status": "not_evaluated",
                     "code": if failed { "policy.sequence_rollback" } else { "policy.total_epoch_stale" },
                     "detail": if failed {
-                        "policy.sequence_rollback"
+                        PolicyError::SequenceRollback.to_string()
                     } else {
                         "policy.total_epoch_stale: the total-budget debit was sized under a policy \
                          other than the pinned one"
+                            .to_owned()
                     },
                 })
             );

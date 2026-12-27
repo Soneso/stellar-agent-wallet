@@ -17,6 +17,7 @@ use stellar_agent_core::policy::{DenyReason, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::protected::decision::{ProtectedDecision, ProtectedRefusal};
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
 
 use super::WindowStoreError;
 use super::store::ChainScope;
@@ -63,12 +64,18 @@ pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreE
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
+/// Seconds added to the shown wait of `AccountCoveragePending`: one ledger for
+/// the next close, and one for the age of the provider's answer.
+const COVERAGE_RETRY_CUSHION_SECONDS: u64 = 2 * ESTIMATED_LEDGER_CLOSE_SECONDS as u64;
+
 /// The native exposure a balance floor counts at the balance read's observation.
 ///
 /// A file without the native coverage marker, or an observation below an
 /// admissible floor, may miss an obligation and refuses. The refusal is
 /// `AccountCoveragePending`, which asks the caller to repeat the operation, only
-/// when the marker's own close-time floor is the sole cause.
+/// when the marker's own close-time floor is the sole cause. Its wait is an
+/// estimate: the clock of the host and the close times can differ, and the
+/// repeat can still be refused for another reason.
 pub(super) fn floor_reserved(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
@@ -91,7 +98,11 @@ pub(super) fn floor_reserved(
         (true, None, reserved) => reserved,
         (true, Some(floor), Ok(_)) if floor == marker_floor => {
             Err(WindowStoreError::PolicyDenied {
-                reason: Box::new(DenyReason::AccountCoveragePending),
+                reason: Box::new(DenyReason::AccountCoveragePending {
+                    // `unmet_close_time` holds only a floor above the close time.
+                    retry_after_seconds: (floor - observation.close_time_floor_ms).div_ceil(1_000)
+                        + COVERAGE_RETRY_CUSHION_SECONDS,
+                }),
             })
         }
         _ => Err(unread()),

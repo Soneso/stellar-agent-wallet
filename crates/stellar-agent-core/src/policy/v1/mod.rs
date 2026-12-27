@@ -3127,6 +3127,15 @@ mod tests {
             ),
             "inner[2] must deny with RateLimitExceeded(calls_in_window=2, max_calls=2), got {result:?}"
         );
+        // No call is recorded, so the count holds only the earlier inner calls.
+        let Decision::Deny(reason) = result else {
+            unreachable!("asserted above")
+        };
+        assert_eq!(
+            reason.explanation(),
+            "the inner call with index 2 is refused: the limit of calls is reached: 2 counted in \
+             the last 1m, 2 allowed"
+        );
     }
 
     /// evaluate_bundle: rate_limit at cap boundary (recorded=4, max=5) does NOT

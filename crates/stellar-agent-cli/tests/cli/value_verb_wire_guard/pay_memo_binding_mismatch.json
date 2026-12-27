@@ -1,1 +1,1 @@
-{"ok":false,"error":{"code":"policy.deny.memo_binding_mismatch","message":"pay operation denied by operator policy"},"request_id":"REQUEST_ID"}
+{"ok":false,"error":{"code":"policy.deny.memo_binding_mismatch","message":"pay operation denied by operator policy: this recipient needs the id memo that the rules name"},"request_id":"REQUEST_ID"}

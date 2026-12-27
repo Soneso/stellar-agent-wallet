@@ -760,7 +760,10 @@ impl wiremock::Respond for RpcErrorAnswer {
 pub fn operational_result(rpc_method: &str) -> Option<serde_json::Value> {
     match rpc_method {
         "getHealth" => Some(health_result("healthy")),
-        "getLedgers" => Some(ledgers_result(0)),
+        "getLedgers" => Some(ledgers_result(
+            stellar_agent_core::timefmt::now_unix_ms().expect("test clock") / 1_000,
+            0,
+        )),
         _ => None,
     }
 }
@@ -782,17 +785,16 @@ pub fn health_result(status: &str) -> serde_json::Value {
 }
 
 /// A `getLedgers` answer whose latest ledger [`OPERATIONAL_LATEST_LEDGER`]
-/// closed `age_secs` seconds before the call.
+/// closed `age_secs` seconds before `now_secs`.
 #[allow(
     dead_code,
     reason = "shared across integration-test binaries; unused in some"
 )]
 #[must_use]
-pub fn ledgers_result(age_secs: u64) -> serde_json::Value {
-    let now = stellar_agent_core::timefmt::now_unix_ms().expect("test clock") / 1000;
+pub fn ledgers_result(now_secs: u64, age_secs: u64) -> serde_json::Value {
     serde_json::json!({
         "latestLedger": OPERATIONAL_LATEST_LEDGER,
-        "latestLedgerCloseTime": (now - age_secs).to_string(),
+        "latestLedgerCloseTime": (now_secs - age_secs).to_string(),
         "oldestLedger": 1,
         "oldestLedgerCloseTime": 1,
         "cursor": OPERATIONAL_LATEST_LEDGER.to_string(),

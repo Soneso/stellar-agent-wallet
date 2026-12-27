@@ -4384,6 +4384,45 @@ pub(super) mod tests {
         assert_eq!(stored(&coordinate).as_deref(), Some("the enrolled seed"));
     }
 
+    /// `init` does not report a key of before, so it does not look for one
+    /// when an identity record of an earlier profile names it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn init_looks_for_no_previous_signer_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _wallet = TestWallet::new();
+        let (secret, _) = signer(5);
+        let (previous_secret, previous_address) = signer(6);
+        let previous = KeyringEntryRef::new(
+            KeyringEntryRef::default_signer("made-again").service,
+            previous_address.clone(),
+        );
+        write_keyring_string(&previous, &previous_secret).unwrap();
+        let record = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            stellar_strkey::ed25519::PublicKey::from_string(&previous_address)
+                .unwrap()
+                .0,
+            "made-again",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        write_keyring_string(
+            &signer_identity_entry_ref(&previous),
+            &record.render().unwrap(),
+        )
+        .unwrap();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let _hooks =
+            keyring_mock::count_reads(&previous.service, &previous.account, reads.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let seams = Seams {
+            read_hidden: typed(&secret),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&args("made-again"), dir.path(), seams).await;
+        assert_eq!(out.code, 0, "{}", out.envelope);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
     /// A signer reference that changed after the write refuses the enrollment,
     /// so no seed goes to a coordinate this run did not build.
     #[tokio::test]

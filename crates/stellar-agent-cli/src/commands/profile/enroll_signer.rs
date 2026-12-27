@@ -182,6 +182,11 @@ pub(super) struct EnrollSignerData {
     /// not be parsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_address: Option<String>,
+    /// The address that the identity record named before this run, when it is
+    /// another one and the keyring holds an entry under it. The entry was found
+    /// there, but it was not checked that it holds the key of that address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_key_kept: Option<String>,
     /// Whether this run replaced the placeholder in the profile file.
     account_populated: bool,
     identity_keyring_account: String,
@@ -512,6 +517,34 @@ fn stored_identity(
     Ok(identity)
 }
 
+/// The address in `identity`, the record of before this run, when it is not
+/// `address` and the keyring holds an entry under it.
+///
+/// Only `enroll-signer` looks, because `init` does not report the result. A
+/// failed look gives `None`: the answer is a hint and must not stop the
+/// enrollment.
+fn kept_previous_key(
+    target: &EnrollmentTarget<'_>,
+    identity: Option<Result<SignerIdentityRecord, SignerIdentityRecordError>>,
+    address: &str,
+) -> Option<String> {
+    if target.tool != ENROLL_SIGNER_TOOL {
+        return None;
+    }
+    let previous = identity?.ok()?.public_key_strkey();
+    if previous == address {
+        return None;
+    }
+    let previous_ref = KeyringEntryRef::new(target.signer_ref.service.clone(), previous);
+    let (_, present) = probe_keyring_entry(
+        &previous_ref,
+        |existing| drop(Zeroizing::new(existing)),
+        |detail| tracing::debug!("enroll-signer: entry of the previous key: {detail}"),
+    )
+    .ok()?;
+    present.then_some(previous_ref.account)
+}
+
 /// Writes the pin, the seed and the identity record, with their audit rows.
 ///
 /// Open the keyring store first. This function does not compare the address
@@ -552,7 +585,7 @@ where
         public_key,
         address,
     } = signer;
-    stored_identity(target)?;
+    let identity = stored_identity(target)?;
     let account_populated = signer_ref.is_signer_placeholder();
 
     let entry_ref = KeyringEntryRef::new(signer_ref.service.clone(), address.clone());
@@ -598,6 +631,8 @@ where
     } else {
         None
     };
+
+    let previous_key_kept = kept_previous_key(target, identity, &address);
 
     // The pin comes before the seed. A second run after a failed keyring write
     // then finds the address and writes the seed again.
@@ -689,6 +724,7 @@ where
         keyring_account: entry_ref.account,
         replaced: existing_present,
         previous_address,
+        previous_key_kept,
         account_populated,
         identity_keyring_account: identity_ref.account,
         next_steps: if profile.protection_requirements().is_protected() {
@@ -2406,6 +2442,134 @@ mod tests {
             "enrolled-identity"
         );
         assert_eq!(stored_identity(), Some(agent_record_of(&derived_g)));
+    }
+
+    /// The payment key of before a change, and the one that replaces it.
+    const OLD_SEED: [u8; 32] = [0x43; 32];
+    const NEW_SEED: [u8; 32] = [0x44; 32];
+
+    /// Runs an enrollment of [`NEW_SEED`] against the installed store, with its
+    /// address as the pin, and returns the `data` of the answer.
+    async fn enrolled_data(force: bool) -> serde_json::Value {
+        let (secret, address) = seed_material(NEW_SEED);
+        let var = unique_var("PREVIOUS");
+        let _env = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_with_signer_account(&address);
+        let mut output = Vec::new();
+        let code = run_with_dependencies(
+            &args(&var, None, force),
+            |_| Ok(profile.clone()),
+            raw_ref_of(&profile),
+            pin_signer_must_not_be_called,
+            || Ok(()),
+            |name| std::env::var(name),
+            write_keyring_string,
+            &mut output,
+        )
+        .await;
+        let json = render::single_json_document(&output);
+        assert_eq!(code, 0, "{json}");
+        assert_eq!(stored_identity(), Some(agent_record_of(&address)));
+        assert!(
+            read_keyring_string(&profile.mcp_signer_default)
+                .unwrap()
+                .is_some_and(|stored| stored == secret),
+            "the new seed is stored"
+        );
+        json["data"].clone()
+    }
+
+    /// The owner changed the pin to a new address, so the enrollment writes a
+    /// new entry. The answer names the old address, whose entry stays.
+    #[tokio::test]
+    #[serial]
+    async fn an_enrollment_names_the_previous_key_that_stays() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (old_secret, old_address) = seed_material(OLD_SEED);
+        for force in [true, false] {
+            keyring_mock::install().unwrap();
+            let old_ref = KeyringEntryRef::new(SIGNER_SERVICE, old_address.clone());
+            write_keyring_string(&old_ref, &old_secret).unwrap();
+            write_keyring_string(&identity_ref(), &agent_record_of(&old_address)).unwrap();
+            let data = enrolled_data(force).await;
+            assert_eq!(data["previous_key_kept"], old_address, "{force}: {data}");
+            assert_eq!(data["replaced"], false, "{force}");
+            assert!(data.get("previous_address").is_none(), "{force}: {data}");
+            assert!(
+                read_keyring_string(&old_ref)
+                    .unwrap()
+                    .is_some_and(|stored| stored == old_secret),
+                "{force}: the old entry stays readable"
+            );
+        }
+    }
+
+    /// Without an entry to name, the field is left out and the enrollment
+    /// finishes: the old entry cannot be read, is missing, or the record does
+    /// not parse. A failed look logs no address.
+    #[test]
+    #[serial]
+    fn an_enrollment_without_a_readable_previous_entry_names_none() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (old_secret, old_address) = seed_material(OLD_SEED);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for case in ["unreadable", "missing", "malformed record"] {
+            keyring_mock::install().unwrap();
+            let old_ref = KeyringEntryRef::new(SIGNER_SERVICE, old_address.clone());
+            if case != "missing" {
+                write_keyring_string(&old_ref, &old_secret).unwrap();
+            }
+            let record = if case == "malformed record" {
+                "no record".to_owned()
+            } else {
+                agent_record_of(&old_address)
+            };
+            write_keyring_string(&identity_ref(), &record).unwrap();
+            if case == "unreadable" {
+                keyring_mock::inject_no_logon_session(&old_ref.service, &old_ref.account).unwrap();
+            }
+            let mut data = serde_json::Value::Null;
+            let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+                data = runtime.block_on(enrolled_data(true));
+            });
+            assert!(data.get("previous_key_kept").is_none(), "{case}: {data}");
+            assert_eq!(
+                logs.contains("entry of the previous key: existence probe failed"),
+                case == "unreadable",
+                "{case}: {logs}"
+            );
+            assert!(!logs.contains(&old_address), "{case}: {logs}");
+        }
+    }
+
+    /// An enrollment of the address that the record names reads its entry only
+    /// as the new one: once for the presence and once for the old address.
+    #[tokio::test]
+    #[serial]
+    async fn an_enrollment_of_the_same_address_looks_for_no_previous_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let (secret, address) = seed_material(NEW_SEED);
+        let entry = KeyringEntryRef::new(SIGNER_SERVICE, address.clone());
+        write_keyring_string(&entry, &secret).unwrap();
+        write_keyring_string(&identity_ref(), &agent_record_of(&address)).unwrap();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let _hooks =
+            keyring_mock::count_reads(&entry.service, &entry.account, reads.clone()).unwrap();
+        let data = enrolled_data(true).await;
+        assert!(data.get("previous_key_kept").is_none(), "{data}");
+        // The third read is the one of `enrolled_data` itself.
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

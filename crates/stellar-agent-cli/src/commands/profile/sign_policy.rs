@@ -52,7 +52,7 @@ use stellar_agent_core::policy::v1::{
     refuse_unmeetable_criteria, validate_policy_keys, validate_unsigned_policy,
 };
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::enroll_owner_key_command;
+use stellar_agent_core::profile::name::{ENROLL_OWNER_KEY_HELP_COMMAND, enroll_owner_key_command};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, default_policy_dir};
 use stellar_agent_core::wallet::MlockRequired;
@@ -267,10 +267,9 @@ where
                     "the seed in '{}' derives to owner key {derived_address} (fingerprint {derived_fingerprint}), \
                      but the profile's enrolled owner key has fingerprint {enrolled_fingerprint}; \
                      a policy signed with this seed would be rejected by the engine. Supply the \
-                     enrolled owner's seed, or enroll the owner public key again with \
-                     `{} --force`. No file was written.",
+                     enrolled owner's seed. No file was written. {}",
                     args.secret_env,
-                    enroll_owner_key_command(&profile_name)
+                    change_owner_hint()
                 ),
             ));
             return 1;
@@ -720,6 +719,15 @@ pub(super) fn read_owner_pubkey(profile_name: &str) -> Result<[u8; 32], OwnerRea
             enroll_owner_key_command(profile_name)
         )),
     })
+}
+
+/// Where the owner reads how to change the owner key, for the refusal of a
+/// seed that is not the enrolled owner's.
+///
+/// The refusal does not offer an enrollment: the seed can be an old one that
+/// was taken by mistake.
+pub(super) fn change_owner_hint() -> String {
+    format!("To change the owner, see \"{ENROLL_OWNER_KEY_HELP_COMMAND}\".")
 }
 
 /// Why the owner signing failed.
@@ -2610,13 +2618,18 @@ pub(super) mod tests {
         let stored = stellar_agent_core::profile::owner_key::encode_owner_public_key(&bytes);
         let output = owner_refusal(&stored, false).await;
         assert_eq!(output["error"]["code"], "sign_policy.owner_key_mismatch");
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(
+                "Supply the enrolled owner's seed. No file was written. To change the owner, see \
+                 \"stellar-agent profile enroll-owner-key --help\"."
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("--force"), "{message}");
         let rendered = output.to_string();
         let (_, derived, address) = seed_material([0x55; 32]);
         assert!(rendered.contains(&owner_key_fingerprint(&bytes)));
-        assert!(
-            rendered.contains(&format!("again with `{ENROLL_AGAIN}`. No file")),
-            "{rendered}"
-        );
         assert!(rendered.contains(&owner_key_fingerprint(&derived)));
         assert!(rendered.contains(&address));
         assert!(!rendered.contains(&stored));

@@ -11,7 +11,10 @@
 //! [`McpToolRegistration`], not from the protocol-level tool type of the MCP
 //! library.
 
-use crate::{approval::ApprovalError, profile::schema::Profile};
+use crate::{
+    approval::ApprovalError,
+    profile::{name::ENROLL_OWNER_KEY_HELP_COMMAND, schema::Profile},
+};
 
 /// Startup advisories for verified policy tool coverage.
 pub mod advisory;
@@ -33,6 +36,7 @@ pub mod state_lock;
 pub mod transaction_effects;
 
 pub use v1::criteria::state_store::policy_now_ms;
+mod explanation;
 mod snapshot;
 pub use snapshot::{PolicyEvaluationInputs, PolicyEvaluationSnapshot};
 
@@ -277,9 +281,9 @@ pub enum Decision {
 /// # Redaction
 ///
 /// [`Self::CounterpartyDenied`], [`Self::Sep10SessionMissing`], and
-/// [`Self::Sep45SessionMissing`] carry whole account identifiers. A caller
-/// redacts them before the reason leaves the process; the MCP server keeps
-/// the first and last five characters.
+/// [`Self::Sep45SessionMissing`] carry whole account identifiers, also in
+/// their serialized form. [`Self::explanation`] shortens them to the first and
+/// last five characters, so a client gets that text.
 ///
 /// # Examples
 ///
@@ -535,14 +539,10 @@ pub enum DenyReason {
     /// and the call is refused.
     ///
     /// The `contract_id` field carries the C-strkey of the contract account
-    /// whose session is missing.
-    ///
-    /// The `dispatch_gate` formatter (`redact_deny_reason` in
-    /// `stellar-agent-mcp/src/tools/common.rs`) redacts this field to
-    /// first-5-last-5 before it crosses the MCP wire boundary.
+    /// whose session is missing. [`Self::explanation`] shortens it.
     Sep45SessionMissing {
         /// The C-strkey of the contract account whose SEP-45 session was not
-        /// found or has expired. Redacted at the MCP dispatch-gate boundary.
+        /// found or has expired.
         contract_id: String,
     },
 
@@ -599,19 +599,33 @@ pub enum DenyReason {
     /// The floor check has no usable account observation, reservation sum, or
     /// balance.
     AccountUnread,
-    /// The account observation is too old for the accounting window, only
-    /// because its close-time floor precedes the start of the window's native
-    /// coverage plus 300 seconds.
-    ///
-    /// Code and serialized form are those of [`Self::AccountUnread`], and
-    /// [`Self::retry_hint`] tells the client to repeat the operation.
-    #[serde(rename = "AccountUnread")]
-    AccountCoveragePending,
     /// The account observation is older than the floor admits.
     AccountStale {
         /// The observation age in milliseconds.
         age_ms: u64,
     },
+    /// The account observation is too old for the accounting window, only
+    /// because its close-time floor precedes the start of the window's native
+    /// coverage plus 300 seconds.
+    ///
+    /// Code and serialized form are those of [`Self::AccountUnread`], so the
+    /// serialized form leaves the seconds out. [`Self::retry_hint`] tells the
+    /// client to repeat the operation.
+    // Serde takes an `untagged` variant only at the end of the enum.
+    #[serde(untagged, serialize_with = "serialize_as_account_unread")]
+    AccountCoveragePending {
+        /// The estimated wait in seconds until an observation is new enough.
+        retry_after_seconds: u64,
+    },
+}
+
+/// Gives [`DenyReason::AccountCoveragePending`] the serialized form of
+/// [`DenyReason::AccountUnread`].
+fn serialize_as_account_unread<S: serde::Serializer>(
+    _retry_after_seconds: &u64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&DenyReason::AccountUnread, serializer)
 }
 
 /// The bound of an unlisted-recipient budget a call exceeds.
@@ -686,7 +700,7 @@ impl DenyReason {
             }
             Self::MemoBindingMismatch { .. } => "memo_binding_mismatch",
             Self::AccountFloorRefused { .. } => "account.floor_refused",
-            Self::AccountUnread | Self::AccountCoveragePending => "account.unread",
+            Self::AccountUnread | Self::AccountCoveragePending { .. } => "account.unread",
             Self::AccountStale { .. } => "account.stale",
         }
     }
@@ -743,7 +757,7 @@ impl DenyReason {
             }
             Self::MemoBindingMismatch { .. } => "policy.deny.memo_binding_mismatch",
             Self::AccountFloorRefused { .. } => "account.floor_refused",
-            Self::AccountUnread | Self::AccountCoveragePending => "account.unread",
+            Self::AccountUnread | Self::AccountCoveragePending { .. } => "account.unread",
             Self::AccountStale { .. } => "account.stale",
         }
     }
@@ -752,10 +766,12 @@ impl DenyReason {
     /// operation, or an empty string for every reason other than
     /// [`Self::AccountCoveragePending`].
     #[must_use]
-    pub fn retry_hint(&self) -> &'static str {
+    pub fn retry_hint(&self) -> String {
         match self {
-            Self::AccountCoveragePending => "; the operation can be repeated after 300 seconds",
-            _ => "",
+            Self::AccountCoveragePending {
+                retry_after_seconds,
+            } => format!("; repeat the operation after about {retry_after_seconds} seconds"),
+            _ => String::new(),
         }
     }
 }
@@ -910,23 +926,50 @@ pub enum PolicyError {
         expected: &'static str,
     },
     /// The policy predates the installation's pin.
-    #[error("policy.sequence_rollback")]
+    #[error(
+        "policy.sequence_rollback: this rules file is older than the last one that this wallet \
+         accepted, or it is a version 1 file without a sequence number. Put the newest signed file \
+         back. If it is lost, check every limit and recipient in this file, then sign it as \
+         version 2"
+    )]
     SequenceRollback,
     /// Equal sequences name different bodies or owners.
-    #[error("policy.sequence_fork")]
+    #[error(
+        "policy.sequence_fork: this rules file has the same sequence number as the last one that \
+         this wallet accepted, but other content or another owner. Put the accepted file back, or \
+         check this one and sign it again"
+    )]
     SequenceFork,
     /// An enabled installation has no policy pin, or a compare-only load
     /// finds a pin entry in the keyring without its policy-state lock file.
     /// That pin exists: a [`v1::verified::PinMode::Advance`] load in an
     /// existing window-state directory recreates the lock file and compares
     /// the pin.
-    #[error("policy.pin_absent")]
+    ///
+    /// The remedy depends on which record is missing, so the text names the
+    /// command that finds out. It refuses a profile without protections, so the
+    /// text names it for a protected one only. That command itself, and a caller
+    /// that knows the state, give their own text.
+    #[error(
+        "policy.pin_absent: the wallet has no usable record of the rules file that it accepted \
+         last, although this profile has used signed rules before. The record or its lock file was \
+         lost. For a protected profile, \"stellar-agent profile enable-protections --profile \
+         NAME --check\" says which one and what to do"
+    )]
     PinAbsent,
     /// A new owner has no statement from the pinned owner.
-    #[error("policy.owner_rotation_required")]
+    #[error(
+        "policy.owner_rotation_required: another owner key signed this rules file, and it holds no \
+         confirmation by the previous owner. \"{ENROLL_OWNER_KEY_HELP_COMMAND}\" describes how to \
+         change the owner"
+    )]
     OwnerRotationRequired,
     /// The rotation statement does not authorize this owner and body.
-    #[error("policy.owner_rotation_invalid")]
+    #[error(
+        "policy.owner_rotation_invalid: the confirmation by the previous owner does not verify for \
+         this rules file and this owner key. \"{ENROLL_OWNER_KEY_HELP_COMMAND}\" describes how to \
+         change the owner"
+    )]
     OwnerRotationInvalid,
     /// The window-state lock remained held through the retry window.
     #[error("policy.state_lock_busy")]
@@ -1821,6 +1864,48 @@ mod tests {
         );
     }
 
+    /// The five errors that compare a rules file with the accepted one say what
+    /// happened after their code, and what to do where that is known.
+    #[test]
+    fn accepted_file_errors_say_what_happened_and_what_to_do() {
+        for (error, text) in [
+            (
+                PolicyError::SequenceRollback,
+                "policy.sequence_rollback: this rules file is older than the last one that this \
+                 wallet accepted, or it is a version 1 file without a sequence number. Put the \
+                 newest signed file back. If it is lost, check every limit and recipient in this \
+                 file, then sign it as version 2",
+            ),
+            (
+                PolicyError::SequenceFork,
+                "policy.sequence_fork: this rules file has the same sequence number as the last \
+                 one that this wallet accepted, but other content or another owner. Put the \
+                 accepted file back, or check this one and sign it again",
+            ),
+            (
+                PolicyError::PinAbsent,
+                "policy.pin_absent: the wallet has no usable record of the rules file that it \
+                 accepted last, although this profile has used signed rules before. The record or \
+                 its lock file was lost. For a protected profile, \"stellar-agent profile \
+                 enable-protections --profile NAME --check\" says which one and what to do",
+            ),
+            (
+                PolicyError::OwnerRotationRequired,
+                "policy.owner_rotation_required: another owner key signed this rules file, and it \
+                 holds no confirmation by the previous owner. \"stellar-agent profile \
+                 enroll-owner-key --help\" describes how to change the owner",
+            ),
+            (
+                PolicyError::OwnerRotationInvalid,
+                "policy.owner_rotation_invalid: the confirmation by the previous owner does not \
+                 verify for this rules file and this owner key. \"stellar-agent profile \
+                 enroll-owner-key --help\" describes how to change the owner",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
     fn representative_policy_errors(detail: &str, profile: &str) -> Vec<PolicyError> {
         // Variant-change reminder: fails to compile when a PolicyError variant
         // is added or removed so the fixture vector below can be updated in
@@ -2104,131 +2189,163 @@ mod tests {
         assert_eq!(ToolValueKind::default(), ToolValueKind::ReadOnly);
     }
 
-    /// Every policy `DenyReason` variant's full wire code is its `code()`
-    /// under the `policy.deny.` prefix, and every account variant's wire code
-    /// is its `code()` unprefixed, so a surface that reports a denial through a
-    /// typed error names it exactly as the gate does.
-    ///
-    /// The list is the closed variant inventory: a new variant that is not
-    /// added here leaves its `wire_code()` unchecked, so the list is what
-    /// keeps the two tables from drifting apart.
-    #[test]
-    fn deny_reason_wire_codes_match_variant_namespaces() {
-        let all = [
+    /// An account address, for the words of a denial or an approval.
+    pub(super) const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+
+    /// A contract address, for the words of a denial or an approval.
+    pub(super) const CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
+    /// One value of each `DenyReason` variant, the closed inventory that the
+    /// tests of its codes and its words share.
+    pub(super) fn every_deny_reason() -> Vec<DenyReason> {
+        let native = || "native".to_owned();
+        let reasons = vec![
             DenyReason::AssetNotAllowlisted,
-            DenyReason::ApprovalAboveExceeded {
-                asset: "native".into(),
-                max_stroops: 1,
-                attempted_stroops: 2,
-            },
             DenyReason::PerTxCapExceeded {
-                asset: "native".into(),
-                max_stroops: 1,
-                attempted_stroops: 2,
+                asset: native(),
+                max_stroops: 1_000_000_000,
+                attempted_stroops: 1_500_000_000,
+            },
+            DenyReason::PerTxCapOverflow {
+                asset: native(),
+                max_stroops: 1_000_000_000,
+            },
+            DenyReason::ApprovalAboveExceeded {
+                asset: native(),
+                max_stroops: 100_000_000,
+                attempted_stroops: 200_000_000,
+            },
+            DenyReason::ApprovalAboveOverflow {
+                asset: native(),
+                max_stroops: 100_000_000,
             },
             DenyReason::PerPeriodCapExceeded {
-                asset: "native".into(),
+                asset: native(),
                 window: "1d".into(),
-                max_stroops: 1,
-                attempted_stroops: 2,
-                period_used_stroops: 0,
+                max_stroops: 2_000_000_000,
+                attempted_stroops: 710_000_000,
+                period_used_stroops: 1_300_000_000,
+            },
+            DenyReason::PerPeriodCapOverflow {
+                asset: native(),
+                window: "1d".into(),
+                max_stroops: 2_000_000_000,
+            },
+            DenyReason::UnlistedBudgetExceeded {
+                asset: native(),
+                bound: UnlistedBound::PerTx,
+                max_stroops: 500_000_000,
+                attempted_stroops: 710_000_000,
+            },
+            DenyReason::UnlistedBudgetOverflow {
+                asset: native(),
+                bound: UnlistedBound::PerTx,
+                max_stroops: 500_000_000,
+            },
+            DenyReason::TotalBudgetExhausted {
+                asset: native(),
+                max_stroops: 5_000_000_000,
+                remaining_stroops: 200_000_000,
             },
             DenyReason::RateLimitExceeded {
-                window: "1m".into(),
-                max_calls: 1,
-                calls_in_window: 1,
+                window: "1h".into(),
+                max_calls: 5,
+                calls_in_window: 5,
             },
             DenyReason::CounterpartyDenied {
-                kind: "ADDRESS".into(),
-                value: "GAAA".into(),
+                kind: "G_ACCOUNT".into(),
+                value: ACCOUNT.into(),
+            },
+            DenyReason::CounterpartyKindUnsupported {
+                kind: "SEP10_IDENTITY".into(),
+            },
+            DenyReason::MemoBindingMismatch {
+                kind: "text".into(),
             },
             DenyReason::MinimumReserveBreached {
-                reserve_required_stroops: 1,
-                balance_stroops: 0,
+                reserve_required_stroops: 35_000_000,
+                balance_stroops: 100_000_000,
             },
+            DenyReason::AccountFloorRefused {
+                min_stroops: 1_000_000_000,
+                balance_after_stroops: 995_000_000,
+            },
+            DenyReason::AccountUnread,
+            DenyReason::AccountCoveragePending {
+                retry_after_seconds: 310,
+            },
+            DenyReason::AccountStale { age_ms: 120_001 },
             DenyReason::OwnerSignatureStale {
                 rotated_at: "2026-04-29T00:00:00Z".into(),
             },
             DenyReason::NoMatchingRule,
             DenyReason::ExplicitRuleDeny,
-            DenyReason::CounterpartyKindUnsupported {
-                kind: "HOME_DOMAIN".into(),
-            },
             DenyReason::EvaluationError {
-                detail: "detail".into(),
+                detail: "the state is unreadable".into(),
             },
             DenyReason::UnsizableValueEffect {
-                detail: "detail".into(),
-            },
-            DenyReason::InnerInvocationCountCapExceeded {
-                max: 1,
-                attempted: 2,
-            },
-            DenyReason::BundleAggregateCapExceeded {
-                asset: None,
-                max: 1,
-                sum: 2,
-            },
-            DenyReason::BundleContainsGenericKind { inner_index: 0 },
-            DenyReason::BundleDenied {
-                inner_index: 0,
-                deny_reason: Box::new(DenyReason::NoMatchingRule),
-            },
-            DenyReason::QuorumNotSatisfied {
-                groups_short_by: vec!["ops".into()],
-                combinator: "And".into(),
+                detail: "the call has no amount".into(),
             },
             DenyReason::HomeDomainNotResolved {
                 home_domain: "example.com".into(),
             },
             DenyReason::Sep10SessionMissing {
-                account_id: "GAAA".into(),
+                account_id: ACCOUNT.into(),
             },
             DenyReason::Sep45SessionMissing {
-                contract_id: "CAAA".into(),
+                contract_id: CONTRACT.into(),
             },
-            DenyReason::TotalBudgetExhausted {
-                asset: "native".into(),
-                max_stroops: 1,
-                remaining_stroops: 0,
+            DenyReason::InnerInvocationCountCapExceeded {
+                max: 3,
+                attempted: 5,
             },
-            DenyReason::UnlistedBudgetExceeded {
-                asset: "native".into(),
-                bound: UnlistedBound::PerPeriod,
-                max_stroops: 1,
-                attempted_stroops: 2,
+            DenyReason::BundleAggregateCapExceeded {
+                asset: Some(native()),
+                max: 1_000_000_000,
+                sum: 1_500_000_000,
             },
-            DenyReason::MemoBindingMismatch { kind: "id".into() },
+            DenyReason::BundleContainsGenericKind { inner_index: 2 },
+            DenyReason::BundleDenied {
+                inner_index: 2,
+                deny_reason: Box::new(DenyReason::NoMatchingRule),
+            },
+            DenyReason::QuorumNotSatisfied {
+                groups_short_by: vec!["a".into(), "b".into()],
+                combinator: "And".into(),
+            },
         ];
-        let account = [
-            DenyReason::AccountFloorRefused {
-                min_stroops: 1,
-                balance_after_stroops: 0,
-            },
-            DenyReason::AccountUnread,
-            DenyReason::AccountCoveragePending,
-            DenyReason::AccountStale { age_ms: 120_001 },
-        ];
-
         assert_eq!(
-            all.len() + account.len(),
-            28,
+            reasons
+                .iter()
+                .map(std::mem::discriminant)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            32,
             "the inventory must name every DenyReason variant"
         );
-        for reason in &all {
-            assert_eq!(
-                reason.wire_code(),
-                format!("policy.deny.{}", reason.code()),
-                "wire_code must be the prefixed code for {reason:?}"
-            );
-        }
-        for reason in &account {
-            assert!(reason.code().starts_with("account."), "{reason:?}");
-            assert_eq!(
-                reason.wire_code(),
-                reason.code(),
-                "an account wire code is its code for {reason:?}"
-            );
+        reasons
+    }
+
+    /// Every policy `DenyReason` variant's full wire code is its `code()`
+    /// under the `policy.deny.` prefix, and every account variant's wire code
+    /// is its `code()` unprefixed, so a surface that reports a denial through a
+    /// typed error names it exactly as the gate does.
+    #[test]
+    fn deny_reason_wire_codes_match_variant_namespaces() {
+        for reason in every_deny_reason() {
+            let expected = if matches!(
+                reason,
+                DenyReason::AccountFloorRefused { .. }
+                    | DenyReason::AccountUnread
+                    | DenyReason::AccountCoveragePending { .. }
+                    | DenyReason::AccountStale { .. }
+            ) {
+                assert!(reason.code().starts_with("account."), "{reason:?}");
+                reason.code().to_owned()
+            } else {
+                format!("policy.deny.{}", reason.code())
+            };
+            assert_eq!(reason.wire_code(), expected, "{reason:?}");
         }
     }
 

@@ -1,1 +1,1 @@
-{"ok":false,"error":{"code":"policy.deny.unlisted_budget_exceeded","message":"pay operation denied by operator policy"},"request_id":"REQUEST_ID"}
+{"ok":false,"error":{"code":"policy.deny.unlisted_budget_exceeded","message":"pay operation denied by operator policy: 1 XLM is above the limit of 0.5 XLM per transaction for recipients that are not listed"},"request_id":"REQUEST_ID"}

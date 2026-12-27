@@ -9,7 +9,8 @@
 //!
 //! The installed body must first verify against the enrolled owner key.
 //! Otherwise the new signature would approve an edit that the owner never saw.
-//! The preview summarizes the body that the owner is about to sign.
+//! The preview summarizes the body that the owner is about to sign. Plain lines
+//! right before the prompt name the new recipient and the rules that change.
 //!
 //! The file, the profile and the pin are compared with the previewed state
 //! before the prompt, after it, and before the file is replaced. The owner
@@ -58,7 +59,7 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::{enroll_owner_key_command, sign_policy_command};
+use stellar_agent_core::profile::name::sign_policy_command;
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{
     Profile, default_policy_dir, default_policy_window_state_path_for,
@@ -75,14 +76,15 @@ use super::init::passkey_step;
 use super::policy_authoring::{acquire, pin_read_failure, read_pin_checked};
 use super::sign_policy::{
     OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
-    prepare_policy, read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
+    change_owner_hint, prepare_policy, read_owner_pubkey, render_with_signature,
+    sign_with_seed_text, write_failure,
 };
 use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::render;
-use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
+use crate::common::spending_preview::{SpendingPreview, with_shown_preview, write_preview_text};
 use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
 const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
@@ -532,6 +534,16 @@ where
         if let Err(refusal) = recheck.revalidate(&load_profile, &mut read_policy) {
             return render_refusal(refusal, shown);
         }
+        let restarts_total_budget = has_total_budget(document);
+        let addition = addition_text(
+            &args.recipient,
+            &start.profile_name,
+            &edited,
+            restarts_total_budget,
+        );
+        if let Err((code, message)) = write_preview_text(stderr, &addition) {
+            return refuse(code, message, shown);
+        }
         let unread = |cause: &str| {
             refuse(
                 PROMPT_REQUIRED,
@@ -563,7 +575,7 @@ where
         let (body, derived, signature, body_digest) = match signed {
             Ok(signed) => signed,
             Err(error) => {
-                let (code, message) = sign_failure(error, &enrolled, &start.profile_name);
+                let (code, message) = sign_failure(error, &enrolled);
                 return refuse(code, message, shown);
             }
         };
@@ -597,7 +609,7 @@ where
         );
         let summary = summarize_for_profile(document, &start.profile, AuthorityStatus::Verified);
         let mut warnings = first.warnings;
-        if has_total_budget(document) {
+        if restarts_total_budget {
             warnings
                 .push("The changed policy digest starts a new total_budget allocation.".to_owned());
         }
@@ -967,6 +979,52 @@ fn preview(
     Ok(shown)
 }
 
+/// What the owner is about to sign, in plain lines for the terminal.
+///
+/// The rules and tools come from `edited`, like the body that is signed. The
+/// rule numbers are those of the JSON preview.
+fn addition_text(
+    recipient: &str,
+    profile_name: &str,
+    edited: &RecipientAddition,
+    restarts_total_budget: bool,
+) -> String {
+    let mut lines = vec![format!(
+        "You add {recipient} as a recipient to the rules of profile {profile_name}:"
+    )];
+    // The scope also holds target rules without an address allowlist, which do
+    // not change.
+    let changed = edited
+        .scope
+        .iter()
+        .filter(|scope| edited.updated_rules.contains(&scope.rule));
+    lines.extend(changed.map(|scope| {
+        let tools = if scope.wildcard {
+            "every tool that reaches this rule".to_owned()
+        } else {
+            scope.tools.join(", ")
+        };
+        format!("  rule {}: {tools}", scope.rule)
+    }));
+    lines.extend(
+        edited
+            .ungated_tools
+            .iter()
+            .map(|tool| format!("  {tool}: its first matching rule has no address allowlist")),
+    );
+    lines.extend(
+        edited
+            .denied_tools
+            .iter()
+            .map(|tool| format!("  {tool}: the rules deny this tool")),
+    );
+    if restarts_total_budget {
+        lines.push("The total budget of these rules starts again at zero.".to_owned());
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
 /// Lists what makes the draft effective, in order. The edit leaves the
 /// protections table alone, so the draft as read answers for the edited one too.
 ///
@@ -1086,7 +1144,7 @@ fn verified_rendering(
     Ok(rendered)
 }
 
-fn sign_failure(error: PromptSignError, enrolled: &[u8; 32], profile_name: &str) -> Failure {
+fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
     match error {
         PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),
         PromptSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
@@ -1100,11 +1158,10 @@ fn sign_failure(error: PromptSignError, enrolled: &[u8; 32], profile_name: &str)
                 format!(
                     "the entered seed derives to owner key {derived_address} (fingerprint {}), \
                      but the profile's enrolled owner key has fingerprint {}. Enter the enrolled \
-                     owner's seed, or enroll the owner public key again with `{} --force`. \
-                     The policy file is unchanged.",
+                     owner's seed. The policy file is unchanged. {}",
                     owner_key_fingerprint(&derived),
                     owner_key_fingerprint(enrolled),
-                    enroll_owner_key_command(profile_name)
+                    change_owner_hint()
                 ),
             )
         }
@@ -1146,6 +1203,8 @@ mod tests {
         r"stellar-agent profile sign-policy --profile 'it'\''s mine' --secret-env OWNER_SEED";
     const OWNER: [u8; 32] = [0x61; 32];
     const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
+    const TOTAL_BUDGET: &str =
+        "{ kind = \"total_budget\", asset = \"native\", max_stroops = \"200000000\" }";
 
     fn account(seed: u8) -> String {
         stellar_strkey::ed25519::PublicKey([seed; 32])
@@ -1175,18 +1234,37 @@ mod tests {
         seed_material(OWNER).1
     }
 
+    /// A version 2 body of `name` with `rules`, each from [`rule`].
+    fn body_of(name: &str, rules: &[String]) -> String {
+        format!(
+            "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n{}",
+            rules.concat()
+        )
+    }
+
+    /// One rule of a version 2 body with `criteria`.
+    fn rule(tool: &str, decision: &str, criteria: &str) -> String {
+        format!(
+            "\n[[rules]]\nmatch = {{ tool = \"{tool}\", chain = \"*\" }}\ncriteria = \
+             [{criteria}]\ndecision = \"{decision}\"\n"
+        )
+    }
+
+    fn allowlist(kinds: &str, entries: &[String]) -> String {
+        format!(
+            "{{ kind = \"counterparty_allowlist\", kinds = [{kinds}], allowlist = {entries:?} }}"
+        )
+    }
+
     /// A version 2 body of `name` with one rule for `tool` and one list.
     fn rule_body(name: &str, tool: &str, kinds: &str, entries: &[String]) -> String {
-        let entries = entries
-            .iter()
-            .map(|entry| format!("{entry:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n\n[[rules]]\nmatch = {{ tool \
-             = \"{tool}\", chain = \"*\" }}\ncriteria = [{{ kind = \"counterparty_allowlist\", \
-             kinds = [{kinds}], allowlist = [{entries}] }}]\ndecision = \"allow\"\n"
-        )
+        body_of(name, &[rule(tool, "allow", &allowlist(kinds, entries))])
+    }
+
+    /// The standard body with a total budget in its rule.
+    fn body_with_total_budget() -> String {
+        let criteria = format!("{}, {TOTAL_BUDGET}", allowlist(BOTH_KINDS, &[]));
+        body_of(NAME, &[rule("stellar_pay", "allow", &criteria)])
     }
 
     /// The standard body: a `stellar_pay` rule with an empty G and C list.
@@ -1319,12 +1397,14 @@ mod tests {
         }
     }
 
-    /// A stderr seam: records into a [`Buffer`], fails from its n-th write,
-    /// and runs `hook` on its first write.
+    /// A stderr seam: records into a [`Buffer`], fails from its n-th write or
+    /// flush, and runs `hook` on its first write.
     struct TestStderr {
         buffer: Buffer,
         writes: usize,
+        flushes: usize,
         fail_from: Option<usize>,
+        fail_flush_from: Option<usize>,
         hook: Option<Box<dyn FnOnce()>>,
     }
 
@@ -1342,6 +1422,10 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.fail_flush_from.is_some_and(|n| self.flushes >= n) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush refused"));
+            }
             Ok(())
         }
     }
@@ -1361,6 +1445,7 @@ mod tests {
         write_policy: WriteSeam,
         stderr: Option<Box<dyn Write>>,
         fail_from: Option<usize>,
+        fail_flush_from: Option<usize>,
         hook: Option<Box<dyn FnOnce()>>,
         buffer: Buffer,
     }
@@ -1378,6 +1463,7 @@ mod tests {
                 write_policy: Box::new(atomic_write_string),
                 stderr: None,
                 fail_from: None,
+                fail_flush_from: None,
                 hook: None,
                 buffer: Buffer::default(),
             }
@@ -1470,6 +1556,7 @@ mod tests {
             write_policy,
             stderr,
             fail_from,
+            fail_flush_from,
             hook,
             buffer,
         } = seams;
@@ -1477,7 +1564,9 @@ mod tests {
             Box::new(TestStderr {
                 buffer: buffer.clone(),
                 writes: 0,
+                flushes: 0,
                 fail_from,
+                fail_flush_from,
                 hook,
             })
         });
@@ -1692,10 +1781,9 @@ mod tests {
         drop(fixture);
 
         let differing = format!(
-            "{}\n[[rules]]\nmatch = {{ tool = \"stellar_pay_commit\", chain = \"*\" }}\ncriteria \
-             = [{{ kind = \"counterparty_allowlist\", kinds = [{BOTH_KINDS}], allowlist = [] }}]\n\
-             decision = \"allow\"\n",
-            body_listing(&[account(5)])
+            "{}{}",
+            body_listing(&[account(5)]),
+            rule("stellar_pay_commit", "allow", &allowlist(BOTH_KINDS, &[]))
         );
         let fixture = Fixture::draft(&differing);
         let outcome = drive(&args(&account(7)), Seams::new(&fixture).write_panics()).await;
@@ -3001,6 +3089,7 @@ mod tests {
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused(CHANGED_DURING_EDIT);
         assert_eq!(outcome.message(), "policy_file: changed during edit");
+        assert!(!outcome.stderr.contains("You add "), "{}", outcome.stderr);
         assert_eq!(fixture.contents(), other);
     }
 
@@ -3050,8 +3139,119 @@ mod tests {
         outcome.succeeded();
         let mut lines = outcome.stderr.split_inclusive('\n');
         lines.next();
-        assert_eq!(lines.next(), Some("Policy owner seed (hidden): "));
-        assert_eq!(lines.next(), None);
+        assert_eq!(
+            lines.collect::<String>(),
+            format!(
+                "You add {} as a recipient to the rules of profile {NAME}:\n  \
+                 rule 0: stellar_pay\n  \
+                 stellar_pay_commit: the rules deny this tool\n  \
+                 stellar_create_account: the rules deny this tool\n  \
+                 stellar_create_account_commit: the rules deny this tool\n  \
+                 stellar_x402_create_payment: the rules deny this tool\n  \
+                 stellar_x402_authenticated_payment: the rules deny this tool\n\
+                 Policy owner seed (hidden): ",
+                account(7)
+            )
+        );
+    }
+
+    /// The lines name each changed rule under its own number, also one whose
+    /// address and domain list the change splits in two. A target rule without
+    /// an address list is left out. The tools that no address list covers and
+    /// those that the rules deny have their own lines.
+    #[tokio::test]
+    #[serial]
+    async fn addition_text_names_changed_rules_open_tools_and_the_total_budget() {
+        let with_domains = allowlist(&format!("{BOTH_KINDS}, \"HOME_DOMAIN\""), &[]);
+        let raw = body_of(
+            NAME,
+            &[
+                rule("stellar_create_account", "allow", TOTAL_BUDGET),
+                rule("stellar_x402_create_payment", "deny", ""),
+                rule("stellar_pay", "allow", &with_domains),
+                rule("*", "allow", &allowlist(BOTH_KINDS, &[])),
+            ],
+        );
+        let fixture = Fixture::signed(&raw);
+        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        outcome.succeeded();
+        assert_eq!(outcome.preview()["edit_scope"][0]["rule"], 0);
+        assert_eq!(outcome.data()["updated_rules"], serde_json::json!([2, 3]));
+        assert_eq!(outcome.data()["split_rules"], serde_json::json!([2]));
+        let signed: toml::Table = toml::from_str(&fixture.contents()).unwrap();
+        let expected: toml::Table = toml::from_str(&format!(
+            "criteria = [{}, {}]",
+            allowlist("\"HOME_DOMAIN\"", &[]),
+            allowlist(BOTH_KINDS, &[account(7)])
+        ))
+        .unwrap();
+        assert_eq!(signed["rules"][2]["criteria"], expected["criteria"]);
+        let (_, text) = outcome.stderr.split_once('\n').unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "You add {} as a recipient to the rules of profile {NAME}:\n  \
+                 rule 2: stellar_pay\n  \
+                 rule 3: every tool that reaches this rule\n  \
+                 stellar_create_account: its first matching rule has no address allowlist\n  \
+                 stellar_x402_create_payment: the rules deny this tool\n\
+                 The total budget of these rules starts again at zero.\n{SEED_PROMPT}",
+                account(7)
+            )
+        );
+    }
+
+    /// Without an open or denied tool, a wildcard, and a total budget, only
+    /// the recipient and the rules stand there.
+    #[tokio::test]
+    #[serial]
+    async fn addition_text_leaves_out_what_does_not_apply() {
+        let rules: Vec<String> = PROTECTED_VALUE_OUT_TOOLS
+            .iter()
+            .map(|tool| rule(tool, "allow", &allowlist(BOTH_KINDS, &[])))
+            .collect();
+        let fixture = Fixture::signed(&body_of(NAME, &rules));
+        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        outcome.succeeded();
+        let changed: String = PROTECTED_VALUE_OUT_TOOLS
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| format!("  rule {index}: {tool}\n"))
+            .collect();
+        let (_, text) = outcome.stderr.split_once('\n').unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "You add {} as a recipient to the rules of profile {NAME}:\n{changed}{SEED_PROMPT}",
+                account(7)
+            )
+        );
+    }
+
+    /// Lines that the owner may not have seen stop the command before the
+    /// prompt, and the refusal repeats the JSON preview.
+    #[tokio::test]
+    #[serial]
+    async fn unwritable_addition_text_refuses_before_the_prompt() {
+        for (fail_from, fail_flush_from, cause) in [
+            (Some(2), None, "stderr refused"),
+            (None, Some(2), "flush refused"),
+        ] {
+            let fixture = Fixture::signed(&body());
+            let before = fixture.contents();
+            let mut seams = Seams::new(&fixture).seed_panics().write_panics();
+            seams.fail_from = fail_from;
+            seams.fail_flush_from = fail_flush_from;
+            let outcome = drive(&args(&account(7)), seams).await;
+            outcome.refused("profile.spending_preview_unwritable");
+            assert!(outcome.message().contains(cause), "{}", outcome.message());
+            assert_eq!(
+                outcome.envelope["error"]["details"]["preview"],
+                outcome.preview()
+            );
+            assert!(!outcome.stderr.contains(SEED_PROMPT));
+            assert_eq!(fixture.contents(), before);
+        }
     }
 
     #[tokio::test]
@@ -3076,9 +3276,10 @@ mod tests {
     async fn prompt_write_failure_reads_nothing() {
         let fixture = Fixture::signed(&body());
         let mut seams = Seams::new(&fixture).seed_panics().write_panics();
-        seams.fail_from = Some(2);
+        seams.fail_from = Some(3);
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused(PROMPT_REQUIRED);
+        assert!(outcome.stderr.contains("You add "), "{}", outcome.stderr);
     }
 
     #[tokio::test]
@@ -3135,14 +3336,14 @@ mod tests {
             message.contains(&owner_key_fingerprint(&owner_public())),
             "{message}"
         );
-        // The only `--secret-env` is the one of the command that enrolls the key again.
         assert!(
             message.ends_with(
-                r"again with `stellar-agent profile enroll-owner-key --profile 'it'\''s mine' --secret-env OWNER_SEED --force`. The policy file is unchanged."
+                "Enter the enrolled owner's seed. The policy file is unchanged. To change the \
+                 owner, see \"stellar-agent profile enroll-owner-key --help\"."
             ),
             "{message}"
         );
-        assert_eq!(message.matches("--secret-env").count(), 1, "{message}");
+        assert!(!message.contains("--force"), "{message}");
         assert!(!message.contains(&seed_material([0x62; 32]).0), "{message}");
     }
 
@@ -3347,12 +3548,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn resign_warns_new_allocation() {
-        let raw = body().replace(
-            "allowlist = [] }]",
-            "allowlist = [] }, { kind = \"total_budget\", asset = \"native\", max_stroops = \
-             \"200000000\" }]",
-        );
-        let fixture = Fixture::signed(&raw);
+        let fixture = Fixture::signed(&body_with_total_budget());
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
         assert_eq!(
@@ -3368,12 +3564,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn draft_with_total_budget_warns_nothing() {
-        let raw = body().replace(
-            "allowlist = [] }]",
-            "allowlist = [] }, { kind = \"total_budget\", asset = \"native\", max_stroops = \
-             \"200000000\" }]",
-        );
-        let fixture = Fixture::draft(&raw);
+        let fixture = Fixture::draft(&body_with_total_budget());
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
         assert_eq!(outcome.data()["signed"], false);

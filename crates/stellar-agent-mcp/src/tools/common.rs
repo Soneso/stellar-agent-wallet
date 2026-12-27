@@ -2057,7 +2057,7 @@ pub(crate) fn build_tool_registry()
 }
 
 /// Renders a policy denial under the reason's own code. The message carries the
-/// redacted reason. A denial of the window reservation renders here too, so one
+/// reason in words. A denial of the window reservation renders here too, so one
 /// refusal reads the same at every step of a call.
 pub(super) fn policy_denial_error_result(reason: &DenyReason) -> rmcp::model::CallToolResult {
     envelope_error_result(&policy_denial_envelope(reason))
@@ -2068,30 +2068,7 @@ pub(super) fn policy_denial_envelope(reason: &DenyReason) -> stellar_agent_core:
 }
 
 pub(super) fn policy_denial_message(reason: &DenyReason) -> String {
-    let redacted = redact_deny_reason(reason);
-    let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| reason.code().to_owned());
-    format!(
-        "policy denied this operation: {detail}{}",
-        reason.retry_hint()
-    )
-}
-
-/// Redacts the addresses that a denial names, before it reaches the client. A
-/// new variant with an address must be added here.
-pub(super) fn redact_deny_reason(reason: &DenyReason) -> DenyReason {
-    match reason {
-        DenyReason::CounterpartyDenied { kind, value } => DenyReason::CounterpartyDenied {
-            kind: kind.clone(),
-            value: redact_account_id_value(value),
-        },
-        DenyReason::Sep10SessionMissing { account_id } => DenyReason::Sep10SessionMissing {
-            account_id: redact_account_id_value(account_id),
-        },
-        DenyReason::Sep45SessionMissing { contract_id } => DenyReason::Sep45SessionMissing {
-            contract_id: redact_account_id_value(contract_id),
-        },
-        other => other.clone(),
-    }
+    format!("policy denied this operation: {}", reason.explanation())
 }
 
 /// Formats `"{prefix}: {err}"` with RPC URLs cut to their authority, because a
@@ -6328,6 +6305,10 @@ pub(crate) mod tests {
         ] {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            // The marker and the close time are one instant.
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = (case == "missing-coverage")
+                .then(|| stellar_agent_network::clock::set_now_ms_for_test(now_ms));
             let f = Fixture::new(case).await;
             let server = floor_delegate_server(&f);
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
@@ -6357,8 +6338,7 @@ pub(crate) mod tests {
                             assert!(f.window_exists(), "{tools:?}");
                             assert_eq!(
                                 wire["error"]["message"],
-                                "policy denied this operation: \"AccountUnread\"; \
-                                 the operation can be repeated after 300 seconds",
+                                "policy denied this operation: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds",
                                 "{tools:?}"
                             );
                         }
@@ -9185,75 +9165,6 @@ pub(crate) mod tests {
         assert_eq!(
             code, "policy.engine_required",
             "engine Err must map to policy.engine_required"
-        );
-    }
-
-    // ── redact_deny_reason unit tests ─────────────────────────────────────────
-
-    #[test]
-    fn redact_deny_reason_counterparty_denied_redacts_value() {
-        let full = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        let reason = DenyReason::CounterpartyDenied {
-            kind: "ADDRESS".into(),
-            value: full.to_owned(),
-        };
-        let redacted = redact_deny_reason(&reason);
-        match redacted {
-            DenyReason::CounterpartyDenied { value, .. } => {
-                assert_eq!(value, "GAQAA...QSTVY", "first-5...last-5 form expected");
-                assert!(!value.contains(full), "full strkey must not appear");
-            }
-            other => panic!("expected CounterpartyDenied, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn redact_deny_reason_session_missing_variants_redact_strkeys() {
-        let account_id = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        let contract_id = "CAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-
-        let sep10 = redact_deny_reason(&DenyReason::Sep10SessionMissing {
-            account_id: account_id.to_owned(),
-        });
-        match sep10 {
-            DenyReason::Sep10SessionMissing { account_id: value } => {
-                assert_eq!(value, "GAQAA...QSTVY");
-                assert!(!value.contains(account_id));
-            }
-            other => panic!("expected Sep10SessionMissing, got {other:?}"),
-        }
-
-        let sep45 = redact_deny_reason(&DenyReason::Sep45SessionMissing {
-            contract_id: contract_id.to_owned(),
-        });
-        match sep45 {
-            DenyReason::Sep45SessionMissing { contract_id: value } => {
-                assert_eq!(value, "CAQAA...QSTVY");
-                assert!(!value.contains(contract_id));
-            }
-            other => panic!("expected Sep45SessionMissing, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn redact_deny_reason_per_tx_cap_passes_through_unchanged() {
-        let reason = DenyReason::PerTxCapExceeded {
-            asset: "XLM".into(),
-            max_stroops: 100,
-            attempted_stroops: 200,
-        };
-        // Clone to compare; PerTxCapExceeded has no account-ID fields.
-        let redacted = redact_deny_reason(&reason);
-        assert!(
-            matches!(
-                redacted,
-                DenyReason::PerTxCapExceeded {
-                    max_stroops: 100,
-                    attempted_stroops: 200,
-                    ..
-                }
-            ),
-            "non-counterparty variants must pass through: {redacted:?}"
         );
     }
 
@@ -19032,11 +18943,10 @@ pub(crate) mod tests {
                 committed["error"]["code"], "policy.deny.minimum_reserve_breached",
                 "{committed}"
             );
-            let message = committed["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains("\"reserve_required_stroops\":\"15000000\"")
-                    && message.contains("\"balance_stroops\":\"12000000\""),
-                "{message}"
+            assert_eq!(
+                committed["error"]["message"],
+                "policy denied this operation: the account holds 1.2 XLM and must keep 1.5 XLM, \
+                 so this operation would take too much"
             );
             assert_eq!(sends, 0);
         }
@@ -19093,13 +19003,10 @@ pub(crate) mod tests {
                     .await,
             );
             assert_eq!(result["error"]["code"], "account.floor_refused", "{result}");
-            let message = result["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains(&format!(
-                    "\"balance_after_stroops\":\"{}\"",
-                    BALANCE - 10 - 100
-                )),
-                "{message}"
+            assert_eq!(
+                result["error"]["message"],
+                "policy denied this operation: after reservations, this operation, and the fee, \
+                 9999.999989 XLM would be available, below the floor of 10000 XLM"
             );
             assert_eq!(control.count("sendTransaction"), 0);
             drop((f, primary, oracle));

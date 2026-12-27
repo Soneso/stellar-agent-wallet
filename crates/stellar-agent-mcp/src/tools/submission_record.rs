@@ -187,7 +187,7 @@ impl WalletServer {
 }
 
 /// The tool that settles a submission of unknown outcome.
-const RECONCILE_TOOL: &str = "stellar_transaction_status";
+pub(super) const RECONCILE_TOOL: &str = "stellar_transaction_status";
 
 pub(super) struct CommitRecord<'a> {
     pub(super) profile: &'a Profile,
@@ -908,7 +908,7 @@ mod tests {
   "ok": false,
   "error": {
     "code": "policy.deny.evaluation_error",
-    "message": "policy denied this operation: {\"EvaluationError\":{\"detail\":\"guard refusal\"}}"
+    "message": "policy denied this operation: guard refusal"
   },
   "request_id": "REQUEST_ID"
 }"#
@@ -1292,10 +1292,7 @@ mod tests {
         assert_eq!(code, "policy.deny.per_period_cap_exceeded");
         assert_eq!(
             message,
-            format!(
-                "policy denied this operation: {}",
-                serde_json::to_string(&per_period_denial()).unwrap()
-            ),
+            "policy denied this operation: 0.00006 XLM is used and 0.00006 XLM more would pass the limit of 0.0001 XLM per 1d",
             "the message is the one the dispatch gate produces for this reason"
         );
     }
@@ -1990,6 +1987,32 @@ mod tests {
         assert_eq!(attempts[0]["pre_exposure_ledger"], 2000, "{state}");
     }
 
+    /// Asserts what the answer to a commit says about the next step. A fresh
+    /// send of the envelope `sent` names its hash and the wait for its own time
+    /// limit, 120 seconds and the recovery margin after the commit. A replay,
+    /// `None`, has no such field.
+    fn assert_next_step(answer: &serde_json::Value, sent: Option<&str>) {
+        let data = &answer["data"];
+        let Some(sent) = sent else {
+            assert!(data.get("next_step").is_none(), "{answer}");
+            return;
+        };
+        let hash = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+            sent,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        );
+        assert_eq!(data["tx_hash"], hash, "{answer}");
+        assert_eq!(
+            data["next_step"],
+            format!(
+                "The first provider reports success for transaction {hash}. Do not send it again. \
+                 The second provider has not confirmed it yet, so its status can be UNKNOWN. Check \
+                 it in about 126 seconds with stellar_transaction_status."
+            ),
+            "{answer}"
+        );
+    }
+
     /// Protected testnet runs the guarded body in both builds: the write is
     /// signed under a testnet authorization and sent once.
     #[tokio::test]
@@ -2113,6 +2136,7 @@ mod tests {
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_commits_a_payment_once_on_either_way() {
+        use crate::tools::common::tests::FrozenInstant;
         use crate::tools::toolsets::StellarToolsetInvokeArgs;
         use stellar_agent_core::approval::{AttestationBinding, process_uid_for_attestation};
         use stellar_agent_core::profile::caip2::Caip2;
@@ -2125,6 +2149,8 @@ mod tests {
             ("testnet-toolset", Some(true)),
             ("testnet-floor", None),
         ] {
+            let prepared_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let clock = FrozenInstant::at(prepared_ms);
             let (mut server, fixture, rpc, envelope, _) = protected_testnet_server(
                 name,
                 &[
@@ -2178,7 +2204,7 @@ mod tests {
                     prepared["error"]["message"]
                         .as_str()
                         .unwrap()
-                        .ends_with("the operation can be repeated after 300 seconds"),
+                        .ends_with("; repeat the operation after about 310 seconds"),
                     "{prepared}"
                 );
                 let state =
@@ -2231,6 +2257,9 @@ mod tests {
                 Some(grants),
             )
             .unwrap();
+            // The commit rebuilds the envelope with a time limit 30 seconds after
+            // the presented one.
+            clock.set(prepared_ms + 30_000);
             for (index, toolset) in [toolset_first, !toolset_first].into_iter().enumerate() {
                 let answer = if toolset {
                     toolset_commit().await
@@ -2247,10 +2276,10 @@ mod tests {
                     "{answer}"
                 );
                 assert_pre_exposure_ledger(&server);
-                assert_eq!(
-                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
-                    1
-                );
+                let requests = stellar_agent_test_support::rpc_requests(&rpc).await;
+                let sent: Vec<_> = stellar_agent_test_support::sent_envelopes(&requests).collect();
+                assert_eq!(sent.len(), 1);
+                assert_next_step(&answer, (index == 0).then_some(sent[0]));
             }
         }
     }
@@ -2548,6 +2577,7 @@ mod tests {
                 let requests = rpc_requests(&rpc).await;
                 let sent: Vec<_> = sent_envelopes(&requests).collect();
                 assert_eq!(sent.len(), 1, "{context}");
+                assert_next_step(&answer, Some(sent[0]));
                 assert_sent_as_approved(
                     sent[0],
                     &case,
@@ -2559,6 +2589,7 @@ mod tests {
 
                 let repeat = value(&call_direct(&server, &commit, args).await);
                 assert_eq!(repeat["data"]["status"], "replayed", "{context}: {repeat}");
+                assert_next_step(&repeat, None);
                 assert_eq!(
                     sent_envelopes(&rpc_requests(&rpc).await).count(),
                     1,

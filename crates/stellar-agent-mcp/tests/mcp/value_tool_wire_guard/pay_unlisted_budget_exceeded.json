@@ -2,7 +2,7 @@
   "ok": false,
   "error": {
     "code": "policy.deny.unlisted_budget_exceeded",
-    "message": "policy denied this operation: {\"UnlistedBudgetExceeded\":{\"asset\":\"native\",\"bound\":\"per_tx\",\"max_stroops\":\"5000000\",\"attempted_stroops\":\"10000000\"}}"
+    "message": "policy denied this operation: 1 XLM is above the limit of 0.5 XLM per transaction for recipients that are not listed"
   },
   "request_id": "REQUEST_ID"
 }

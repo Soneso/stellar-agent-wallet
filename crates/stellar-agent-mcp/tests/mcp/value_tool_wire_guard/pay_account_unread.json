@@ -2,7 +2,7 @@
   "ok": false,
   "error": {
     "code": "account.unread",
-    "message": "policy denied this operation: \"AccountUnread\"; the operation can be repeated after 300 seconds"
+    "message": "policy denied this operation: the wallet has no usable reading of the account balance; repeat the operation after about 340 seconds"
   },
   "request_id": "REQUEST_ID"
 }

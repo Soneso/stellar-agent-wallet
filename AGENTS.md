@@ -31,7 +31,7 @@ A normal build of `stellar-agent` opens the real wallet of your user account. To
 - Add no `unsafe` code. In library code, `unwrap`, `expect`, and `panic` need a comment that proves they cannot fail.
 - The CLI and the MCP server share their logic. Put a fix in the shared crate, so that both get it.
 - Update the pages under `docs/` when a command, a tool, or a setting changes.
-- Write no `$1` or `$ARGUMENTS` in a `SKILL.md`, not even in a code block: Claude Code replaces them with the words of the call. After a change below `skills/`, run `.github/scripts/package-skill.sh`.
+- Write no `$1` or `$ARGUMENTS` in a `SKILL.md`, not even in a code block: Claude Code replaces them with the words of the call. After a change below `skills/`, run `.github/scripts/package-skill.sh --check-source`. A release rebuilds the archives.
 - A test asserts the correct behavior. If it passes only with a wrong result, fix the code, not the test.
 - Where a specification publishes test vectors, test against them.
 - A new dependency has a permissive license and its latest stable version, and the code uses it.

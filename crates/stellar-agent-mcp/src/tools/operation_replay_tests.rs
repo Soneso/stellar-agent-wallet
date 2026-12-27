@@ -1434,7 +1434,7 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             let message = match (tool, slot) {
                 (Tool::Pay, _) => CLOSED_PAYMENT,
                 (_, SlotKind::X402) => {
-                    "business_id names a retained operation with another intent; choose another business_id"
+                    "business_id cannot be matched to this request; check the status of the operation under this business_id before you use another business_id"
                 }
                 (Tool::Claim, _) => {
                     "An operation with this business_id is already closed. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."

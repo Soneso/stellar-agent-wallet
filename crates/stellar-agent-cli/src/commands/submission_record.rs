@@ -346,13 +346,12 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
 /// The gate, the protected authority and the submit path share this code and
 /// base message.
 pub(crate) fn denial_envelope(reason: &DenyReason, verb: &str) -> Envelope<()> {
-    let end = match reason {
-        DenyReason::EvaluationError { detail } => format!(": {detail}"),
-        reason => reason.retry_hint().to_owned(),
-    };
     Envelope::err_raw(
         reason.wire_code(),
-        format!("{verb} operation denied by operator policy{end}"),
+        format!(
+            "{verb} operation denied by operator policy: {}",
+            reason.explanation()
+        ),
     )
 }
 
@@ -1169,7 +1168,10 @@ mod tests {
         let envelope = error_envelope(&err, SIGNED_XDR, "pay");
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "policy.deny.per_period_cap_exceeded");
-        assert_eq!(rendered.message, "pay operation denied by operator policy");
+        assert_eq!(
+            rendered.message,
+            "pay operation denied by operator policy: 0.00006 XLM is used and 0.00006 XLM more would pass the limit of 0.0001 XLM per 1d"
+        );
         assert!(
             rendered.details.is_none(),
             "nothing was sent, so there is no transaction to reconcile"
@@ -1205,7 +1207,7 @@ mod tests {
         assert_eq!(rendered.code, "policy.deny.rate_limit_exceeded");
         assert_eq!(
             rendered.message,
-            "claim operation denied by operator policy"
+            "claim operation denied by operator policy: the limit of calls is reached: 1 counted in the last 1m, 1 allowed"
         );
     }
 
@@ -1233,7 +1235,7 @@ mod tests {
         );
         assert_eq!(
             rendered.message,
-            "trustline operation denied by operator policy"
+            "trustline operation denied by operator policy: 0.00006 XLM is used and 0.00006 XLM more would pass the limit of 0.0001 XLM per 1d"
         );
     }
 
@@ -1259,7 +1261,7 @@ mod tests {
         );
         assert_eq!(
             rendered.message,
-            "trade operation denied by operator policy"
+            "trade operation denied by operator policy: 0.00006 XLM is used and 0.00006 XLM more would pass the limit of 0.0001 XLM per 1d"
         );
         assert!(rendered.details.is_none());
     }
@@ -1268,15 +1270,16 @@ mod tests {
     #[test]
     fn a_defi_denial_shows_the_retry_hint() {
         let error = stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied {
-            reason: Box::new(DenyReason::AccountCoveragePending),
+            reason: Box::new(DenyReason::AccountCoveragePending {
+                retry_after_seconds: 310,
+            }),
         };
         let envelope = defi_submit_error_envelope(&error, "trade", "dex.submit_failed");
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "account.unread");
         assert_eq!(
             rendered.message,
-            "trade operation denied by operator policy; the operation can be repeated after 300 \
-             seconds"
+            "trade operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds"
         );
     }
 

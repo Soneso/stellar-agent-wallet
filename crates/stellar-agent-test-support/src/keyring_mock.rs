@@ -200,6 +200,29 @@ pub fn hook_reads(hooks: Vec<ReadHook>) -> Result<DefaultStoreGuard, keyring_cor
     })))
 }
 
+/// Counts the secret reads of the entry at `service` and `account` in `count`.
+///
+/// The returned guard decides which new entries count: those created while it
+/// lives. Reads through such an entry still count after the guard drops. Reads
+/// of the test itself count too.
+///
+/// # Errors
+///
+/// Fails as [`hook_reads`] does.
+pub fn count_reads(
+    service: &str,
+    account: &str,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<DefaultStoreGuard, keyring_core::Error> {
+    hook_reads(vec![ReadHook::new(
+        service,
+        account,
+        Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    )])
+}
+
 struct HookedStore {
     inner: Arc<keyring_core::CredentialStore>,
     hooks: Vec<ReadHook>,

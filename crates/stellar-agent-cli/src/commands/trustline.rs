@@ -3627,8 +3627,12 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_unread_denial_renders_the_trustline_policy_envelope_on_mainnet() {
+            // The marker and the close time are one instant.
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = crate::test_rpc::PinnedClock::new(now_ms);
             let fixture = Spec::new("mainnet-trustline-floor-unread-wire")
                 .primary(ledger(true, 0).entries_at_readiness_ledger())
                 .oracle(ledger(true, 0))
@@ -3649,7 +3653,7 @@ pub(crate) mod tests {
             assert_eq!(code, 1, "{raw}");
             assert_eq!(
                 crate::test_rpc::normalize_request_id(&raw),
-                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy; the operation can be repeated after 300 seconds\"},\"request_id\":\"REQUEST_ID\"}\n"
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds\"},\"request_id\":\"REQUEST_ID\"}\n"
             );
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),

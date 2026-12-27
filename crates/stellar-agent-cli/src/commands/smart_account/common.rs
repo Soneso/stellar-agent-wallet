@@ -1103,6 +1103,14 @@ mod tests {
         for wrapped in [wrap_sa_error(&sent), build_sa_error_envelope(&sent)] {
             let reply = Envelope::err(&wrapped).error.expect("policy refusal");
             assert!(reply.message.contains("expiration ledger 456"));
+            assert!(
+                reply.message.starts_with(
+                    "this operation was denied by operator policy: 0.00006 XLM is used and \
+                     0.00006 XLM more would pass the limit of 0.0001 XLM per 1d"
+                ),
+                "{}",
+                reply.message
+            );
             assert_eq!(
                 reply.details.expect("signed request")["signature_expiration_ledger"],
                 456

@@ -2,7 +2,7 @@
   "ok": false,
   "error": {
     "code": "account.stale",
-    "message": "policy denied this operation: {\"AccountStale\":{\"age_ms\":120001}}"
+    "message": "policy denied this operation: the reading of the account balance is 121 seconds old, which is too old"
   },
   "request_id": "REQUEST_ID"
 }

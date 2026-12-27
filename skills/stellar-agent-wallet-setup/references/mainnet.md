@@ -194,7 +194,8 @@ another wallet. Then pay the smallest useful
 amount to the owner's own address, with the skill `stellar-agent-wallet`. Check that `stellar_transaction_status` says
 `SUCCESS`.
 
-If the wallet answers `account.unread`, wait five minutes and try again. If it answers
+If the wallet answers `account.unread`, wait as long as the message says, or five minutes
+if it names no time, and try again. If it answers
 `network.witness_unavailable`, the second provider does not answer: check step 3.
 
 Then send the message on the emergency stop from step 6 of

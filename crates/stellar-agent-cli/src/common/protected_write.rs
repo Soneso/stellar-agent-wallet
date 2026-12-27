@@ -679,7 +679,7 @@ where
         let envelope = policy_denial_envelope(&failure.error, verb).unwrap_or(failure.envelope);
         render_protected_refusal(envelope, stage)
     })?;
-    emit_observation_guidance(resolved, &result.tx_hash);
+    emit_observation_guidance(resolved, &result.tx_hash, unsigned_xdr);
     Ok(ProtectedSubmitted {
         signed_xdr,
         result,
@@ -687,14 +687,16 @@ where
     })
 }
 
-/// Prints on stderr how to follow the submitted transaction `tx_hash`.
+/// Prints on stderr how to follow the submitted transaction `tx_hash`, whose
+/// envelope is `submitted_xdr`.
 ///
 /// The transaction is sent, so a stderr that cannot be written changes neither
 /// the result nor the exit code.
-fn emit_observation_guidance(resolved: &ResolvedProfileName, tx_hash: &str) {
-    let line = format!(
-        "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with `{}`.",
-        status_command(resolved, tx_hash)
+fn emit_observation_guidance(resolved: &ResolvedProfileName, tx_hash: &str, submitted_xdr: &str) {
+    let line = stellar_agent_network::submission_flow::sent_transaction_guidance(
+        tx_hash,
+        submitted_xdr,
+        &format!("`{}`", status_command(resolved, tx_hash)),
     );
     record_observation_guidance(&line);
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -944,7 +946,7 @@ mod tests {
         }
         let probe = std::io::stderr().write_all(b"x").unwrap_err();
         assert_eq!(probe.kind(), std::io::ErrorKind::BrokenPipe);
-        emit_observation_guidance(&ResolvedProfileName::from_flag("operator"), "ab");
+        emit_observation_guidance(&ResolvedProfileName::from_flag("operator"), "ab", "");
     }
 
     /// The guidance names a profile that the option or the variable named, and
@@ -965,15 +967,16 @@ mod tests {
                 name: name.to_owned(),
                 source,
             };
-            emit_observation_guidance(&resolved, "ab");
+            // Text without a time limit gives no number.
+            emit_observation_guidance(&resolved, "ab", "");
             let guidance =
                 OBSERVATION_GUIDANCE.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()));
             assert_eq!(
                 guidance,
                 [format!(
-                    "Primary endpoint reported SUCCESS for ab. The protected receipt remains \
-                     unresolved until checked recovery. Inspect it with `stellar-agent tx status \
-                     ab{named}`."
+                    "The first provider reports success for transaction ab. Do not send it again. \
+                     The second provider has not confirmed it yet, so its status can be UNKNOWN. \
+                     Check it later with `stellar-agent tx status ab{named}`."
                 )]
             );
         }
@@ -1323,8 +1326,8 @@ mod tests {
         assert_eq!(code, "policy.deny.explicit_rule_deny");
         assert_eq!(
             message,
-            "pay operation denied by operator policy. The signature was withheld and nothing \
-             was sent."
+            "pay operation denied by operator policy: a rule forbids this operation. The signature \
+             was withheld and nothing was sent."
         );
     }
 

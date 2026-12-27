@@ -1206,13 +1206,14 @@ fn show_preview(
     }
     writeln!(stderr, "Stop every MCP server and command using this profile before continuing. This command cannot stop them.").map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     let is_signer = |entry: &KeyringEntryRef| record.is_signer(entry);
+    let signer_recorded = record.inventory.entries.iter().any(is_signer);
     if preview.entries.iter().any(is_signer) {
         writeln!(
             stderr,
             "The signer seed is gone after deletion unless you hold a backup."
         )
         .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
-    } else if record.inventory.entries.iter().any(is_signer) {
+    } else if signer_recorded {
         let advice = if resume {
             "An earlier interrupted run may have removed it, or it is in another store. A resumed deletion stays with the recorded backend.".to_owned()
         } else if backend == KeyringBackend::Platform {
@@ -1238,6 +1239,13 @@ fn show_preview(
             stderr,
             "The {} keyring backend does not hold the signer key. Deletion searches only this backend and leaves keys elsewhere behind.\n{advice}",
             backend.label()
+        )
+        .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
+    }
+    if record.signer.is_some() {
+        writeln!(
+            stderr,
+            "A payment key that you replaced earlier with enroll-signer stays in the keyring under its own address. This command does not find it."
         )
         .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     }

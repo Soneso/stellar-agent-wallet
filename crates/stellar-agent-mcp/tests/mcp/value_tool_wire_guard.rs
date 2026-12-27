@@ -266,17 +266,16 @@ async fn classic_server(
 const LEDGER_AGE_SECONDS: u64 = 30;
 
 /// Answers `getLedgers` with a latest ledger that closed
-/// [`LEDGER_AGE_SECONDS`] before the answer.
+/// [`LEDGER_AGE_SECONDS`] before the answer, on the clock that a test can fix.
 struct AgedLedgers;
 
 impl Respond for AgedLedgers {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        ResponseTemplate::new(200).set_body_json(json!({
-            "jsonrpc": "2.0",
-            "id": body["id"],
-            "result": crate::common::ledgers_result(LEDGER_AGE_SECONDS),
-        }))
+        let now_secs = stellar_agent_network::clock::now_ms().unwrap() / 1_000;
+        let result = crate::common::ledgers_result(now_secs, LEDGER_AGE_SECONDS);
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
     }
 }
 
@@ -889,10 +888,13 @@ async fn check_pay_refusal(refusal: PayRefusal) {
     let window_before = std::fs::read(&window_path).ok();
     signer_reads.store(0, Ordering::SeqCst);
 
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let _obs_clock = refusal
-        .stale_observation()
-        .then(|| stellar_agent_network::clock::set_now_ms_for_test(now));
+    // The marker of the unread case and the close time are whole seconds apart.
+    let now = host_seconds() * 1_000;
+    let _obs_clock = matches!(
+        refusal,
+        PayRefusal::AccountUnread | PayRefusal::AccountStale
+    )
+    .then(|| stellar_agent_network::clock::set_now_ms_for_test(now));
     let _policy_clock = refusal.stale_observation().then(|| {
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
             now + STALE_OBSERVATION_AGE_MS,

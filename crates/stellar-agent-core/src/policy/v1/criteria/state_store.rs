@@ -1377,6 +1377,11 @@ pub fn set_policy_clock_error_for_test() -> PolicyClockErrorGuard {
     }
 }
 
+/// The variable that fixes [`policy_now_ms`] in a child process, in Unix
+/// milliseconds.
+#[cfg(any(test, feature = "test-helpers"))]
+pub const POLICY_NOW_ENV: &str = "STELLAR_AGENT_TEST_POLICY_NOW_MS";
+
 /// Samples the policy evaluation instant in Unix milliseconds.
 ///
 /// A caller samples once per evaluation and passes the instant to every
@@ -1384,12 +1389,13 @@ pub fn set_policy_clock_error_for_test() -> PolicyClockErrorGuard {
 /// cannot observe two instants.
 ///
 /// A build with the test helpers first consults the test overrides of this
-/// module, then the variable `STELLAR_AGENT_TEST_POLICY_NOW_MS`.
+/// module, then the variable `POLICY_NOW_ENV`.
 ///
 /// # Errors
 ///
 /// Returns [`WalletLifecycleError::ClockError`] when the system clock is before
-/// the Unix epoch or its milliseconds do not fit `u64`.
+/// the Unix epoch or its milliseconds do not fit `u64`, and when that variable
+/// holds anything else than Unix milliseconds.
 pub fn policy_now_ms() -> Result<u64, WalletLifecycleError> {
     #[cfg(any(test, feature = "test-helpers"))]
     {
@@ -1402,9 +1408,10 @@ pub fn policy_now_ms() -> Result<u64, WalletLifecycleError> {
         if let Some(now) = QUERY_TIME.get() {
             return Ok(now);
         }
-        if let Ok(raw) = std::env::var("STELLAR_AGENT_TEST_POLICY_NOW_MS")
-            && let Ok(now) = raw.parse::<u64>()
-        {
+        if let Some(now) = crate::timefmt::test_clock::variable_ms(
+            POLICY_NOW_ENV,
+            std::env::var_os(POLICY_NOW_ENV).as_deref(),
+        )? {
             return Ok(now);
         }
     }
