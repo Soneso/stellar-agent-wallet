@@ -94,7 +94,7 @@ pub use web::APP_SHARED_JS;
 
 // `stellar-agent-approval-remote` also shares these session checks and answers.
 pub use auth::{CSRF_HEADER_NAME, OpaqueToken, compute_csrf, session_cookie_value, verify_csrf};
-pub use routes::{STORE_BUSY_MESSAGE, outcome_to_response, store_busy};
+pub use routes::{STORE_BUSY_MESSAGE, busy_page, outcome_to_response, store_busy};
 
 use auth::{AuthState, SessionPurpose};
 

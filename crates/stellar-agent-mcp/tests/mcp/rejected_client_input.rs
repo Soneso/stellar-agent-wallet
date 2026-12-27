@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rmcp::model::ErrorCode;
 use serde_json::{Value, json};
 use stellar_agent_core::observability::{FormatChoice, SubscriberConfig, subscriber_for_tests};
 use stellar_agent_core::profile::schema::Profile;
@@ -25,6 +26,7 @@ use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mcp::transport::{BoundedTransport, SessionStartError, serve_on};
 use stellar_agent_test_support::CaptureWriter;
 use stellar_agent_test_support::log_capture::inert_dispatcher;
+use stellar_agent_test_support::signed_envelope::account_id_for_seed;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader, ReadBuf};
 
 use super::protocol_revisions::{request_meta, unsupported_version};
@@ -610,6 +612,56 @@ async fn a_rejected_argument_stays_out_of_the_tool_result() {
             )
         );
         assert!(!response.to_string().contains(MARKER), "{response}");
+    }
+}
+
+/// A starting balance that does not parse names the field, the code and the
+/// reason, without the value. A number keeps the fixed text.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_starting_balance_names_the_field_and_the_reason() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    for tool in ["stellar_create_account", "stellar_create_account_commit"] {
+        let answer = async |balance: Value| {
+            let arguments = json!({
+                "chain_id": "stellar:testnet",
+                "source": account_id_for_seed([1; 32]),
+                "destination": account_id_for_seed([2; 32]),
+                "starting_balance": balance,
+            });
+            tool_response(tool, arguments).await
+        };
+        for (balance, code, reason) in [
+            (
+                "2",
+                "validation.amount_units_required",
+                "amount must be a decimal number, a space and the asset code (e.g. '100 XLM')",
+            ),
+            (
+                MARKER,
+                "validation.amount_malformed",
+                "the amount could not be parsed as a valid amount",
+            ),
+        ] {
+            let response = answer(balance.into()).await;
+            let error = &response["error"];
+            assert_eq!(error["code"], ErrorCode::INVALID_PARAMS.0, "{response}");
+            assert_eq!(
+                error["message"],
+                format!("starting_balance: {code}: {reason}")
+            );
+            assert_eq!(error["data"], json!({ "code": code }));
+            assert!(!response.to_string().contains(MARKER), "{response}");
+        }
+        let response = answer(json!(2)).await;
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            format!(
+                "{tool}: the arguments have a missing field or a field of the wrong type or value"
+            ),
+            "{response}"
+        );
     }
 }
 

@@ -44,12 +44,14 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_core::timefmt;
+use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
 
 use crate::auth::{
     AuthState, OpaqueToken, SESSION_ABSOLUTE_TIMEOUT, SESSION_IDLE_TIMEOUT, SessionClock,
     SessionPurpose, compute_csrf,
 };
 use crate::decision::DecisionContext;
+use crate::presence::test_support::assert_busy_page;
 use crate::{PageIdentity, ServeConfig, ServeStartError, ServeState, build_router, start_serve};
 
 /// A pair with one connection whose request never ends, so it outlives every
@@ -2405,7 +2407,7 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
     let cookie = h.bootstrap().await;
     let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
 
-    let _holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    let holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
 
     // /pending.json: a data endpoint — busy surfaces as 503.
     let pending_req = Request::builder()
@@ -2418,15 +2420,11 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
     assert_eq!(pending_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(pending_resp).await["error"], "store_busy");
 
-    // /approval/{nonce}: its own store open also surfaces 503 when locked.
-    let detail_req = Request::builder()
-        .uri(format!("/approval/{nonce}"))
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let detail_resp = h.router().oneshot(detail_req).await.unwrap();
-    assert_eq!(detail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // /approval/{nonce}: a page that needs the entry, so it says that the
+    // wallet is busy and loads itself again.
+    let detail_path = format!("/approval/{nonce}");
+    let detail = || h.router().oneshot(cookie_get(&detail_path, &cookie));
+    assert_busy_response(detail().await.unwrap(), TRUST_LINE_LOOPBACK, &nonce).await;
 
     // /inbox: a page, not a data endpoint. It still renders, says that the
     // list cannot be read, and does not claim that nothing waits.
@@ -2448,6 +2446,19 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
         )),
         "{html}"
     );
+    drop(holder);
+
+    let shown = detail().await.unwrap();
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert!(!shown.headers().contains_key(header::REFRESH));
+    assert!(body_text(shown).await.contains(&nonce));
+
+    // An ended session stops the reloads, also beside a held store.
+    let _holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    h.clock.advance(SESSION_IDLE_TIMEOUT);
+    let ended = detail().await.unwrap();
+    assert_eq!(ended.status(), StatusCode::NOT_FOUND);
+    assert!(!ended.headers().contains_key(header::REFRESH));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2747,6 +2758,7 @@ async fn get_endpoints_report_unavailable_on_corrupt_store_file() {
         .unwrap();
     let detail_resp = h.router().oneshot(detail_req).await.unwrap();
     assert_eq!(detail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!detail_resp.headers().contains_key(header::REFRESH));
     assert_eq!(body_json(detail_resp).await["error"], "store_unavailable");
 }
 
@@ -2835,6 +2847,16 @@ fn cookie_get(path: &str, cookie: &str) -> Request<Body> {
         .header(header::COOKIE, cookie)
         .body(Body::empty())
         .unwrap()
+}
+
+/// [`assert_busy_page`] for a response of a router.
+pub(crate) async fn assert_busy_response(
+    resp: axum::response::Response,
+    trust_line: &str,
+    nonce: &str,
+) {
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    assert_busy_page(status, &headers, &body_text(resp).await, trust_line, nonce);
 }
 
 async fn body_text(resp: axum::response::Response) -> String {
