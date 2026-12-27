@@ -53,7 +53,8 @@ pub struct StellarCreateAccountArgs {
 
     // The least amount is two base reserves.
     /// XLM that the new account receives, with its unit. At least `1 XLM`.
-    pub starting_balance: McpAmountArgument,
+    #[schemars(with = "McpAmountArgument")]
+    pub starting_balance: String,
 
     #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
@@ -81,7 +82,8 @@ pub struct StellarCreateAccountCommitArgs {
     pub destination: String,
 
     #[doc = help::as_in_preparation!()]
-    pub starting_balance: McpAmountArgument,
+    #[schemars(with = "McpAmountArgument")]
+    pub starting_balance: String,
 
     #[doc = help::nonce!()]
     #[serde(default)]
@@ -102,6 +104,21 @@ pub struct StellarCreateAccountCommitArgs {
     #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
+}
+
+/// Parses the `starting_balance` of both tools. The caller checks the minimum.
+///
+/// # Errors
+///
+/// `invalid_params` with the code and the reason of the refusal, which never
+/// repeat `raw`.
+fn parse_starting_balance(raw: &str) -> Result<StellarAmount, rmcp::ErrorData> {
+    StellarAmount::parse_with_unit(raw).map_err(|error| {
+        rmcp::ErrorData::invalid_params(
+            format!("starting_balance: {}: {error}", error.code()),
+            Some(json!({ "code": error.code() })),
+        )
+    })
 }
 
 impl WalletServer {
@@ -254,10 +271,11 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// JSON-RPC errors for a chain other than the profile's and an invalid
-    /// address. Tool errors for a policy denial, a balance below two base
-    /// reserves, a source that cannot cover balance and fee, a failed account
-    /// read, an unreadable clock (`wallet.clock_error`) and a failed nonce mint.
+    /// JSON-RPC errors for a chain other than the profile's, an invalid address
+    /// and a starting balance that does not parse. Tool errors for a policy
+    /// denial, a balance below two base reserves, a source that cannot cover
+    /// balance and fee, a failed account read, an unreadable clock
+    /// (`wallet.clock_error`) and a failed nonce mint.
     #[mcp_tool_item(
         name = "stellar_create_account",
         destructive_hint = false,
@@ -287,7 +305,7 @@ impl WalletServer {
         }
         validate_g_strkey(&args.source, "source")?;
         validate_plain_account(&args.destination, "destination")?;
-        let starting_balance = *args.starting_balance.as_stellar_amount();
+        let starting_balance = parse_starting_balance(&args.starting_balance)?;
         if let Err(error) = check_starting_balance(starting_balance) {
             return Ok(ledger_err_result(&error));
         }
@@ -458,10 +476,11 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// JSON-RPC errors for a chain other than the profile's and an invalid
-    /// address. Tool errors for a policy or approval refusal, an envelope that
-    /// differs from the rebuild (`simulation.divergence`), a signer other than
-    /// the source and a failed submission. A nonce refusal has the code of
+    /// JSON-RPC errors for a chain other than the profile's, an invalid address
+    /// and a starting balance that does not parse. Tool errors for a policy or
+    /// approval refusal, an envelope that differs from the rebuild
+    /// (`simulation.divergence`), a signer other than the source and a failed
+    /// submission. A nonce refusal has the code of
     /// [`stellar_agent_nonce::NonceError::wire_code`].
     #[mcp_tool_item(
         name = "stellar_create_account_commit",
@@ -495,7 +514,7 @@ impl WalletServer {
             nonce: args.nonce.as_deref(),
             expires_at_unix_ms: args.expires_at_unix_ms,
         };
-        let balance = *args.starting_balance.as_stellar_amount();
+        let balance = parse_starting_balance(&args.starting_balance)?;
         let entry = match self.commit_route(
             COMMIT_TOOL,
             guard.as_ref(),
