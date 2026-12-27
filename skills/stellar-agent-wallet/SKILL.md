@@ -132,7 +132,9 @@ the owner has lifted the stop.
 
 If the owner tells you to stop everything, run
 `stellar-agent profile halt NAME --reason "owner asked"` for each profile in
-`stellar-agent profile list`. Without a terminal, give them the command. A payment that is
+`stellar-agent profile list`. For a separate system user, use
+`sudo -n -u stellar-agent /usr/local/libexec/stellar-agent/cli-launch profile halt`
+instead. Without a terminal, give them the command. A payment that is
 already on its way still arrives.
 
 ### Nobody knows whether it was paid

@@ -15,6 +15,8 @@ check of the rules. Each command stands there twice, because `stellar agent` sta
 {
   "permissions": {
     "deny": [
+      "Bash(stellar-agent accounts generate-key *)",
+      "Bash(stellar agent accounts generate-key *)",
       "Bash(stellar-agent approve *)",
       "Bash(stellar agent approve *)",
       "Bash(stellar-agent profile resume *)",

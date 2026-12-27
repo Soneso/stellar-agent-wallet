@@ -28,7 +28,7 @@ You see: your agent reports an error code and a message:
 | Code | What it means, and what you do |
 |---|---|
 | `policy.deny.no_matching_rule`, `policy.deny.counterparty_denied`, or another code with `policy.deny` | The rules did their work: the end of the code names the reason. [Change the rule](rules.md#change-a-limit), or leave the payment. |
-| `profile.halted` | The emergency stop is on. [Lift it](daily-use.md#stop-everything). |
+| `profile.halted` | The emergency stop is on. [Lift it](daily-use.md#stop-everything) or follow the [separate system user instructions](dedicated-user.md#every-day). |
 | `policy.approval_required` | The payment waits for you. [Approve it](daily-use.md#approve-a-payment). |
 | `network.witness_unavailable` | The second provider did not answer or is not set up, or the rules have no entry for this asset. The message then names the entry: add it under [`cross_check_thresholds`](settings.md#protections-in-the-rules-file), and sign. |
 | `approval.presence_policy_busy` | The wallet was busy with another command. If the payment still waits for you, approve it again. If not, let the agent try again. |
@@ -84,6 +84,9 @@ Your agent must not search the keyring itself. Commands such as
 
 You see: `audit verify` ends with an error, or a command refuses with a code that
 starts with `audit.`.
+
+For a profile, `audit.log_not_found` means the file is missing at the path the
+profile names in `audit_log_path`.
 
 A restored backup or a full disk can explain it. If nothing does, somebody may have
 changed the log: stop the profile, and compare the payments of the account in a public

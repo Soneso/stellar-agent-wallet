@@ -4,7 +4,7 @@
 //! Without `--profile` only the hash chain is checked, from the oldest rotated file to the active
 //! one. The chain has no key, so a person who rewrote the whole file passes.
 //!
-//! With `--profile` the command also checks:
+//! With `--profile` the path defaults to the configured log. The command also checks:
 //!
 //! - The audit binding. A log path or key that differs from the recorded one refuses with
 //!   `audit.log_binding_changed`.
@@ -25,7 +25,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::{
     audit_log::{
-        BindingCheck, BindingHistory, WriterError,
+        AUDIT_RECOVERY_GUIDE, BindingCheck, BindingHistory, WriterError,
         health::AuditWriterHealth,
         outbox::inspect_outbox,
         tip_anchor::{TipAnchor, normalize_path_lexically},
@@ -51,11 +51,12 @@ use stellar_agent_core::audit_log::outbox::effective_parent;
 
 #[derive(Debug, Args)]
 pub(super) struct VerifyArgs {
-    /// File to check. `profile show` prints it as `audit_log_path`.
-    #[arg(value_name = "LOG_PATH")]
-    log_path: PathBuf,
+    /// File to check instead of the profile log. Without --profile, check only the chain.
+    #[arg(value_name = "LOG_PATH", required_unless_present = "profile")]
+    log_path: Option<PathBuf>,
 
-    /// Profile whose key checks the signatures. `STELLAR_AGENT_PROFILE` is not read.
+    /// Check this profile's log and signatures. Verification never selects a profile from
+    /// STELLAR_AGENT_PROFILE or the default. A copy skips the anchor and queue commitment.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
@@ -126,17 +127,6 @@ impl AuditAnchorStatus {
 
 /// Runs `audit verify` and returns the exit code.
 pub(super) async fn run(args: &VerifyArgs) -> i32 {
-    // Another user who owns the directory could replace the log or its sidecars. Windows has no
-    // owner id to compare.
-    #[cfg(unix)]
-    if let Err(e) = check_parent_owner(&args.log_path) {
-        let wallet_err = stellar_agent_core::WalletError::Internal(
-            stellar_agent_core::error::InternalError::InvariantViolated { detail: e },
-        );
-        print_error(&Envelope::err(&wallet_err), args.output);
-        return 1;
-    }
-
     match verify_to_result(args) {
         Ok(result) => print_success(
             &mut std::io::stdout(),
@@ -173,8 +163,55 @@ impl From<WalletError> for VerifyFailure {
 
 /// [`run`] without the output, for the tests.
 fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailure> {
-    let inputs = resolve_profile_inputs(args.profile.as_deref(), &args.log_path)?;
-    verify_resolved(&args.log_path, inputs)
+    let loaded = args
+        .profile
+        .as_deref()
+        .map(|name| {
+            super::load_profile!(
+                name,
+                "stellar_agent::commands::audit::verify",
+                "profile access refused for audit verify"
+            )
+            .map(|profile| (name, profile))
+        })
+        .transpose()?;
+    let path = args
+        .log_path
+        .as_deref()
+        .or_else(|| loaded.as_ref().map(|(_, p)| p.audit_log_path.as_path()))
+        .ok_or_else(|| VerifyFailure::Raw {
+            code: "validation.usage_error",
+            message: "supply LOG_PATH or --profile NAME".to_owned(),
+        })?;
+    #[cfg(unix)]
+    check_parent_owner(path).map_err(|detail| {
+        WalletError::Internal(
+            stellar_agent_core::error::InternalError::InvariantViolated { detail },
+        )
+    })?;
+    let inputs = if let Some((name, ref profile)) = loaded {
+        init_platform_keyring_store()?;
+        resolve_profile_inputs_with_profile(profile, name, path)?
+    } else {
+        ResolvedVerifyInputs::chain_only()
+    };
+    match (verify_resolved(path, inputs), &args.log_path, &args.profile) {
+        (
+            Err(VerifyFailure::Wallet(
+                error @ WalletError::Validation(
+                    stellar_agent_core::ValidationError::AuditLogNotFound,
+                ),
+            )),
+            None,
+            Some(name),
+        ) => Err(VerifyFailure::Raw {
+            code: error.code(),
+            message: format!(
+                "the audit log of profile '{name}' does not exist; see {AUDIT_RECOVERY_GUIDE}"
+            ),
+        }),
+        (result, _, _) => result,
+    }
 }
 
 /// Checks the log against the resolved inputs.
@@ -302,13 +339,9 @@ struct ResolvedVerifyInputs {
     missing_anchor_binding: Option<BindingHistory>,
 }
 
-/// Reads from the profile what the check needs. Without `profile_name` only the chain is checked.
-fn resolve_profile_inputs(
-    profile_name: Option<&str>,
-    log_path: &std::path::Path,
-) -> Result<ResolvedVerifyInputs, WalletError> {
-    let Some(profile_name) = profile_name else {
-        return Ok(ResolvedVerifyInputs {
+impl ResolvedVerifyInputs {
+    fn chain_only() -> Self {
+        Self {
             outbox_check: None,
             hmac_key: None,
             anchor: None,
@@ -316,19 +349,10 @@ fn resolve_profile_inputs(
                 "no --profile supplied; the tip anchor is held per profile".to_owned(),
             ),
             missing_anchor_binding: None,
-        });
-    };
-    let profile = super::load_profile!(
-        profile_name,
-        "stellar_agent::commands::audit::verify",
-        "profile access refused for audit verify"
-    )?;
-    init_platform_keyring_store()?;
-    resolve_profile_inputs_with_profile(&profile, profile_name, log_path)
+        }
+    }
 }
 
-/// [`resolve_profile_inputs`] for a loaded profile.
-///
 /// The binding is read first and never written. A difference refuses, and so does a failed read.
 fn resolve_profile_inputs_with_profile(
     profile: &Profile,
@@ -462,8 +486,7 @@ mod tests {
 
     #[test]
     fn no_profile_inputs_skip_hmac_and_anchor() {
-        let inputs = resolve_profile_inputs(None, std::path::Path::new("audit.jsonl"))
-            .expect("no profile is needed for hash-chain verification");
+        let inputs = ResolvedVerifyInputs::chain_only();
         assert!(inputs.hmac_key.is_none());
         assert!(inputs.anchor.is_none());
         assert_eq!(
@@ -508,7 +531,7 @@ mod tests {
         make_writer_and_entries(path.clone(), 3, None);
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -522,7 +545,7 @@ mod tests {
         let path = dir.path().join("nonexistent.jsonl");
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -537,7 +560,7 @@ mod tests {
         std::fs::File::create(&path).unwrap();
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -987,7 +1010,7 @@ mod tests {
         make_writer_and_entries(path.clone(), 2, None);
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -1025,6 +1048,7 @@ mod tests {
         let resolved = resolve_profile_inputs_with_profile(&profile, "anchor-scope", &other_log)
             .expect("a mismatched path is reported, not refused");
         assert!(resolved.anchor.is_none());
+        assert!(resolved.outbox_check.is_none());
         let reason = resolved
             .anchor_skip_reason
             .expect("a skipped check must say why");
@@ -1085,7 +1109,8 @@ mod tests {
     /// written under that key, so every file carries a verifying chain-root
     /// sidecar, with no tip anchor stored.
     fn keyed_unanchored_profile(name: &str, dir: &std::path::Path, entries: usize) -> Profile {
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = dir.join("audit.jsonl");
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1195,11 +1220,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let profile = binding_profile("verify-quickstart", dir.path());
 
-        let plain = verify_resolved(
-            &profile.audit_log_path,
-            resolve_profile_inputs(None, &profile.audit_log_path).expect("no profile"),
-        )
-        .expect("the chain walk passes");
+        let plain = verify_resolved(&profile.audit_log_path, ResolvedVerifyInputs::chain_only())
+            .expect("the chain walk passes");
         assert_eq!(plain.entries_verified, 1);
         assert_eq!(plain.anchor.status, "not_checked");
 
@@ -1215,7 +1237,8 @@ mod tests {
     fn binding_profile(name: &str, dir: &std::path::Path) -> Profile {
         let path = dir.join("audit.jsonl");
         make_writer_and_entries(path.clone(), 1, None);
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = path;
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1350,6 +1373,55 @@ mod tests {
         );
     }
 
+    fn saved_profile_args(home: &std::path::Path, name: &str, profile: &Profile) -> VerifyArgs {
+        stellar_agent_core::profile::loader::save_new_to_dir(name, profile, &home.join("profiles"))
+            .unwrap();
+        VerifyArgs {
+            log_path: None,
+            profile: Some(name.into()),
+            output: OutputFormat::DEFAULT,
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn profile_log_missing_names_the_profile() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let name = "missing-log";
+        let profile = binding_profile(name, home.path());
+        std::fs::remove_file(&profile.audit_log_path).unwrap();
+        let args = saved_profile_args(home.path(), name, &profile);
+        let error = verify_to_result(&args).unwrap_err();
+        assert!(
+            matches!(&error, VerifyFailure::Raw {code: "audit.log_not_found", message} if message.contains(name) && message.contains("does not exist") && message.ends_with(AUDIT_RECOVERY_GUIDE)),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn derived_log_refuses_a_foreign_parent_before_keyring_access() {
+        use std::os::unix::fs::MetadataExt as _;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        if std::fs::metadata("/").unwrap().uid() == home.path().metadata().unwrap().uid() {
+            return;
+        }
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let name = "foreign-parent";
+        let profile = Profile::builder_testnet_named(name, name, "acct", "n", "a")
+            .audit_log_path(PathBuf::from("/audit.jsonl"))
+            .build();
+        let args = saved_profile_args(home.path(), name, &profile);
+        let error = verify_to_result(&args).unwrap_err();
+        assert!(
+            matches!(&error, VerifyFailure::Wallet(e) if e.message().contains("audit.path_owner_mismatch")),
+            "{error:?}"
+        );
+    }
+
     /// `audit verify --profile` reports both entry-tag fields on a log whose
     /// tags are in force, and a chained row without a tag past the boundary
     /// fails with `audit.entry_tag_invalid`.
@@ -1362,7 +1434,8 @@ mod tests {
         keyring_mock::install().expect("mock keyring store");
         let dir = TempDir::new().unwrap();
         let name = "verify-entry-tags";
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = dir.path().join("audit.jsonl");
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1390,7 +1463,15 @@ mod tests {
                 .expect("append");
         }
 
-        let result = verify_profile_log(&profile, name).expect("the tagged log verifies");
+        let mut args = saved_profile_args(storage_sandbox.path(), name, &profile);
+        let result = verify_to_result(&args).expect("the tagged log verifies");
+        assert_eq!(result.anchor.status, "verified");
+        assert_eq!(result.outbox_pending, Some(0));
+        args.log_path = Some(profile.audit_log_path.clone());
+        assert_eq!(
+            serde_json::to_value(verify_to_result(&args).unwrap()).unwrap(),
+            serde_json::to_value(&result).unwrap()
+        );
         let json = serde_json::to_value(&result).expect("serialize");
         assert_eq!(json["entry_tags_verified"], true);
         assert_eq!(json["entry_tags_boundary"]["file"], "audit.jsonl");
@@ -1477,7 +1558,7 @@ mod tests {
         append_to_outbox(&path, b"{\"ts\":\"torn");
 
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1505,7 +1586,7 @@ mod tests {
         append_to_outbox(&path, b"not an audit entry\n");
 
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1526,7 +1607,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         make_writer_and_entries(path.clone(), 1, None);
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1556,7 +1637,7 @@ mod tests {
             ),
         );
         let args = || VerifyArgs {
-            log_path: path.clone(),
+            log_path: Some(path.clone()),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -1617,13 +1698,15 @@ mod tests {
                 )
                 .unwrap();
         }
+        let args = saved_profile_args(storage_sandbox.path(), name, &profile);
+        assert_eq!(verify_to_result(&args).unwrap().outbox_pending, Some(2));
         let bytes = std::fs::read_to_string(outbox.path()).unwrap();
         std::fs::write(
             outbox.path(),
             bytes.split_inclusive('\n').skip(1).collect::<String>(),
         )
         .unwrap();
-        let error = verify_profile_log(&profile, name).unwrap_err();
+        let error = verify_to_result(&args).unwrap_err();
         assert!(
             matches!(error, VerifyFailure::Wallet(ref e) if e.code() == "audit.outbox_rows_missing" && e.message().starts_with("audit.outbox_rows_missing")),
             "{error:?}"
@@ -1768,7 +1851,7 @@ mod tests {
         queue_consent(&path, "lost");
         std::fs::remove_file(stellar_agent_core::audit_log::outbox_path(&path)).unwrap();
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1790,7 +1873,7 @@ mod tests {
         let (code, logs) = capture_absent_profile_refusal(|home| {
             write_malformed_default_profile(home);
             let args = VerifyArgs {
-                log_path: home.join("audit.jsonl"),
+                log_path: Some(home.join("audit.jsonl")),
                 profile: Some(ABSENT_PROFILE_MARKER.to_owned()),
                 output: OutputFormat::DEFAULT,
             };

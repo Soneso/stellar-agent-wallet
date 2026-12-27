@@ -145,7 +145,9 @@ confirms what the first one says, and your passkey for approvals. Not everything
 To rehearse with play money, write `rehearsal` in place of `main` in every step, use
 testnet providers, and change these steps:
 
-- Step 2: send no money, because Friendbot has funded the payment key. Replace
+- After step 1, run `stellar-agent friendbot --account G...` twice. Use the payment
+  address first, then the second address as the recipient for your test payment.
+- In step 2, skip sending real money. Replace
   `--network mainnet` with `--network testnet --protections mainnet-equivalent`, and add `--asset XLM`.
 - Step 6: the file already ends with the table `[protections]`. Add the lines below its
   `chain` line, without a second `[protections]`.
@@ -160,12 +162,16 @@ testnet providers, and change these steps:
   An RPC endpoint is the server through which the wallet reads and sends. The
   Stellar documentation
   [lists providers](https://developers.stellar.org/docs/data/apis/rpc/providers).
-- Two keys that are not the same: a payment key and an owner key. To create
-  them, run the command from [step 2 above](#2-create-a-test-account) twice: a key pair
-  works on every network, and the test money stays on testnet. Use fresh keys, not your test keys.
+- Two fresh keys, a payment key and an owner key for signing the rules. Run this
+  twice in your own private terminal. The wallet saves neither key.
 
-Store both secret keys in your password manager. Never give the owner key to an
-agent.
+  ```bash
+  stellar-agent accounts generate-key
+  ```
+
+Save each secret in your password manager as soon as it appears. Label the keys
+so you can tell them apart. Never give the owner key to an agent or reuse test keys
+on mainnet.
 
 ### 2. Create the profile
 
@@ -238,7 +244,7 @@ with `Remove-Item Env:OWNER_KEY`.
 ### 5. Allow recipients
 
 **Owner.** The list of recipients is empty at first. Add each address that the
-agent may pay:
+agent may pay. On mainnet, choose recipients whose accounts are already open.
 
 ```bash
 stellar-agent profile policy add-counterparty --profile main --recipient G...

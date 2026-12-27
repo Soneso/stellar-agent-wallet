@@ -194,3 +194,37 @@ fn audit_verify_bare_filename_uses_current_directory() -> Result<(), Box<dyn std
 
     Ok(())
 }
+
+#[test]
+fn verify_requires_a_path_or_explicit_profile() -> Result<(), Box<dyn std::error::Error>> {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
+        env!("CARGO_BIN_EXE_stellar-agent"),
+        home.path(),
+    )?;
+    command
+        .args(["audit", "verify"])
+        .env("STELLAR_AGENT_PROFILE", "missing");
+    let usage = command.output()?;
+    assert!(!usage.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&usage.stdout)?;
+    assert_eq!(json["error"]["code"], "validation.usage_error");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("log_path")),
+        "{json}"
+    );
+    let path = home.path().join("audit.jsonl");
+    write_log(&path)?;
+    let explicit = super::tx_receipt_clear_integration::command(
+        home.path(),
+        &["audit", "verify", "--profile", "missing"],
+    )
+    .output()?;
+    let refusal: serde_json::Value = serde_json::from_slice(&explicit.stdout)?;
+    assert_eq!(refusal["error"]["code"], "validation.profile_not_found");
+    let checked = command.arg(path).output()?;
+    assert!(checked.status.success());
+    Ok(())
+}

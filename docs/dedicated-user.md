@@ -108,14 +108,21 @@ consent of the account to hold it, and then send USDC.
 | What you want | Command |
 |---|---|
 | Unlock the keyring after each restart of the computer | `wallet keychain-unlock` |
+| Lock the keys before leaving your computer | `wallet keychain-lock` |
 | Approve one payment, with the id from your agent | `wallet approve --id ID --open-by-operator` |
 | Check the log | `wallet audit verify` |
-| Stop the wallet | Close the agent program, then `wallet keychain-lock` |
+| Stop immediately, even with a locked keyring | `wallet profile halt` |
+| Resume as administrator | `sudo sudo -u stellar-agent /usr/local/libexec/stellar-agent/cli-launch profile resume` |
+| List waiting requests | `wallet approve list` |
+| Show the signed rules | `wallet profile enable-mainnet --check` |
+| Keep the approval page open | `wallet approve serve --open-by-operator` |
 
-Open the printed address in your browser. The list of all waiting payments,
-`approve serve`, does not start while the agent is connected, so approve by id. The
-[emergency stop](daily-use.md#stop-everything) has no command in this setup;
-locking the keyring takes its place.
+Open the printed address in your browser. The page works alongside the agent.
+Before restarting the agent server, press Ctrl+C in the terminal running
+`wallet approve serve`.
+
+To resume, use your computer password when prompted. After a restart, run
+`wallet keychain-unlock` first because resuming writes to the audit log.
 
 To change the rules, close the agent program. Copy the rules to `rules.toml` again, as
 in step 2, because the file has changed since. Change it, then run

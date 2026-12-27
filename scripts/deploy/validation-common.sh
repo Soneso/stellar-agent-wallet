@@ -36,7 +36,7 @@ installed-ownership both both
 acl-refusal both both
 argument-refusal both both
 ownership-eligibility-refusal both both
-process-refusal both both
+approval-list-beside-server both both
 keychain-unlock both both
 keychain-lock both both
 file-denial both both
@@ -428,14 +428,26 @@ observe_installed_ownership() {
   esac
 }
 
-# argument-refusal: a caller --profile refuses with 64 and the fixed reason.
+# A caller's --profile must be refused with 64. Sudo must reject a SUDO_UID
+# assignment, and the wrapper must refuse resume with an exported SUDO_UID.
 observe_argument_refusal() {
   begin argument-refusal
   run_wrapper cli-launch profile show --profile other
-  if step_is 64 "the form is not one of the listed forms"; then
+  if ! step_is 64 "the form is not one of the listed forms"; then
+    assess failed "expected exit 64 with the refusal of an unlisted form"
+    return 0
+  fi
+  local status=0 output
+  note "command: $SUDO -n SUDO_UID=0 -u $ACCOUNT $PREFIX/cli-launch profile resume"
+  output=$("$SUDO" -n SUDO_UID=0 -u "$ACCOUNT" "$PREFIX/cli-launch" profile resume </dev/null 2>&1) || status=$?
+  note "sudo output: $output"
+  note "exit: $status"
+  note "export SUDO_UID=0 for the next command"
+  SUDO_UID=0 run_wrapper cli-launch profile resume
+  if [ "$status" -eq 1 ] && step_is 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume"; then
     assess ok
   else
-    assess failed "expected exit 64 with the refusal of an unlisted form"
+    assess failed "expected sudo and the wrapper to refuse a caller-supplied SUDO_UID"
   fi
 }
 
@@ -691,27 +703,18 @@ observe_ownership_eligibility() {
   fi
 }
 
-# process-refusal: the serve form refuses while an MCP server runs. With the
-# wrapper's own pattern, pgrep must report the held server, and no remaining
-# match after the server ends.
-observe_process_refusal() {
-  local pattern found refused after
-  begin process-refusal
+# Confirm the server is present during the listing and gone after the join.
+observe_approval_list_beside_server() {
+  local pattern found listing after
+  begin approval-list-beside-server
   require_provisioned || return 0
   pattern="^$(regex_escape "$PREFIX")/bin/stellar-agent-mcp( |\$)"
   start_server /dev/null /dev/null
   sleep "$SETTLE_SECONDS"
   found=$(account_processes "$pattern")
   note "server processes while held: ${found:-none}"
-  if [ "$PHASE" = local ]; then
-    run_wrapper cli-launch approve serve --open-by-operator
-  else
-    run_wrapper cli-launch approve serve --remote --confirm-remote-exposure
-  fi
-  refused=no
-  if step_is 66 "the wallet MCP server is running"; then
-    refused=yes
-  fi
+  run_wrapper cli-launch approve list
+  listing=$STEP_RC
   join_server
   note "server end: $SERVER_END"
   after=$(account_processes "$pattern")
@@ -720,10 +723,10 @@ observe_process_refusal() {
     assess failed "the server did not end after its input closed"
   elif [ -z "$found" ]; then
     assess incomplete "pgrep found no server while it was held"
-  elif [ "$refused" = yes ] && [ -z "$after" ]; then
+  elif [ "$listing" -eq 0 ] && [ -z "$after" ]; then
     assess ok
   else
-    assess failed "the serve form did not refuse with 66, or a server remained"
+    assess failed "approve list failed, or a server remained"
   fi
 }
 

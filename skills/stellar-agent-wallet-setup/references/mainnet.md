@@ -19,7 +19,7 @@ steps with play money.
   password manager:
 
   ```bash
-  stellar-agent accounts create --generate --fund-with-friendbot
+  stellar-agent accounts generate-key
   ```
 
   A key is valid on every network. Never run it for the owner here: the answer shows the
@@ -111,7 +111,7 @@ stellar-agent profile policy add-counterparty --profile main --recipient G...
 ```
 
 The owner compares the whole address with one that they got from the recipient, not from
-you. Add an address of their own for the test payment.
+you. For the test payment, add an account of their own that is already open on mainnet.
 
 ## 6. Create the passkey (owner), then add the protections (agent)
 

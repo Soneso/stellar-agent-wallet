@@ -694,8 +694,7 @@ mod tests {
         for step in [
             "stop the processes that use this log and run this command again",
             "keep a copy of the file outside its folder, cut the file at the byte that run names, \
-             then run `stellar-agent audit verify --profile reanchor-report-unfinished LOG_PATH`, \
-             where LOG_PATH is the `audit_log_path` of the profile; --acknowledge-rollback is \
+             then run `stellar-agent audit verify --profile reanchor-report-unfinished`; --acknowledge-rollback is \
              needed only if that refuses the log",
         ] {
             assert!(unfinished.contains(step), "{step}: {unfinished}");

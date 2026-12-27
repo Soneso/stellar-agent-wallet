@@ -1077,7 +1077,8 @@ fn every_cli_write_has_a_protected_profile_path() {
             | "smart-account register-multicall"
             | "smart-account unregister-multicall" => continue,
             // Server launch, unprofiled funding and recovery.
-            "mcp"
+            "accounts generate-key"
+            | "mcp"
             | "mcp serve"
             | "toolsets run"
             | "toolsets pack" // Uses a separate publisher key and no profile.

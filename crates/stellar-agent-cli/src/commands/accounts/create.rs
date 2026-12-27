@@ -321,6 +321,15 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
             secret: None,
         });
     }
+    let (g_strkey, secret) = generate_key();
+    Ok(NewAccount {
+        g_strkey,
+        secret: Some(secret),
+    })
+}
+
+/// Encodes a fresh signing seed and its public address for the two account commands.
+pub(super) fn generate_key() -> (String, Zeroizing<String>) {
     let mut generated_seed = Zeroizing::new([0u8; 32]);
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut *generated_seed);
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&generated_seed);
@@ -339,10 +348,7 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     zeroize::Zeroize::zeroize(&mut private_key.0);
     drop(signing_key);
 
-    Ok(NewAccount {
-        g_strkey,
-        secret: Some(s_strkey),
-    })
+    (g_strkey, s_strkey)
 }
 
 /// Refuses a protected profile before the faucet is called.

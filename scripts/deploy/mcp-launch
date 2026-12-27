@@ -21,17 +21,19 @@ PREFIX='@PREFIX@'
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment, so no variable of the caller
-# reaches the checks or the wallet.
+# runs itself again with only sudo's caller id. Keep that id local so no
+# native command inherits it.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
   case "$exported" in
-    PWD | SHLVL | _) ;;
-    *) exec "$ENV_TOOL" -i /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
+    PWD | SHLVL | _ | SUDO_UID) ;;
+    *) exec "$ENV_TOOL" -i ${SUDO_UID+"SUDO_UID=$SUDO_UID"} /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
   esac
 done
-unset exported
+# shellcheck disable=SC2034 # Only cli-launch checks who invoked sudo.
+CALLER_UID=${SUDO_UID-}
+unset exported SUDO_UID
 export -n PWD SHLVL
 unset OLDPWD
 set -euo pipefail
@@ -50,7 +52,6 @@ GETFACL='@GETFACL@'
   CLI="$PREFIX/bin/stellar-agent"
   MCP="$PREFIX/bin/stellar-agent-mcp"
   CLI_PATTERN='^@PREFIX_RE@/bin/stellar-agent( |$)'
-  MCP_PATTERN='^@PREFIX_RE@/bin/stellar-agent-mcp( |$)'
   PROFILE_FILE="$DATA_ROOT/profiles/$PROFILE.toml"
   POLICY_FILE="$DATA_ROOT/policies/$PROFILE.toml"
   RUN_DIR="$ACCOUNT_HOME/run"

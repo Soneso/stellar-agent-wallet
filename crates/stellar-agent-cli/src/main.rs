@@ -92,7 +92,7 @@ enum Commands {
     /// Check and repair the audit log, the wallet's record of its actions.
     Audit(commands::audit::AuditArgs),
 
-    /// Create Stellar accounts and smart accounts.
+    /// Generate a key, create a Stellar account, or deploy a smart account.
     Accounts(commands::accounts::AccountsArgs),
 
     /// Show the XLM and asset balances of an account.
@@ -538,6 +538,10 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
 fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<String> {
     for argument in command.get_arguments() {
         if reported == argument.to_string()
+            || (argument.is_positional()
+                && argument.get_value_names().is_some_and(
+                    |names| matches!(names, [name] if reported == format!("<{name}>")),
+                ))
             || argument
                 .get_long()
                 .is_some_and(|long| reported == format!("--{long}"))
@@ -593,9 +597,11 @@ fn run_profile_startup_advisory(
 /// `profile init`, `profile enable-protections` and `profile policy` show a preview before their
 /// first write, and `profile delete` asks for a confirmation. The advisory can append an audit row
 /// and write to stderr, so it would come before that preview or question.
-/// `toolsets pack` must never touch a profile, even through the environment.
+/// `accounts generate-key` and `toolsets pack` must never touch a profile, even through
+/// the environment.
 fn defers_startup_advisory(command: &Commands) -> bool {
-    matches!(command, Commands::Toolsets(args) if args.packs_offline())
+    matches!(command, Commands::Accounts(args) if args.generates_key_offline())
+        || matches!(command, Commands::Toolsets(args) if args.packs_offline())
         || matches!(
             command,
             Commands::Profile(args)

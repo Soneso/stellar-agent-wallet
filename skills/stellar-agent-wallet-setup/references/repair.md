@@ -61,11 +61,10 @@ only shows one.
 2. **Copy first.** Copy the whole `audit` folder of the
    [wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are)
    to a place outside it. Change nothing before that, and keep the copy.
-3. **Read the code.** Take the full path from `audit_log_path` in
-   `stellar-agent profile show main`, because the last check does not run with a relative path:
+3. **Read the code.** Check the configured log by profile name.
 
    ```bash
-   stellar-agent audit verify /full/path/to/audit/main.jsonl --profile main --output table
+   stellar-agent audit verify --profile main --output table
    ```
 
    With `audit.chain_key_unavailable` or `internal.unexpected_state`, the code that counts is
@@ -82,9 +81,9 @@ only shows one.
 
 ### `audit.log_not_found`
 
-The log is not where the profile expects it. Look for it in the wallet folder, beside it, and in a
-backup. If you find it, put it back with its older files, and verify again. Otherwise start a new log
-as below.
+Check `audit_log_path` in `stellar-agent profile show main`. If the log is missing there,
+look in the wallet folder, beside it, and in a backup. If you find it, put it back with its
+older files, and verify again. Otherwise start a new log as below.
 
 ### `audit.writer_locked`
 
