@@ -37,9 +37,12 @@ stellar-agent profile init --profile main --network mainnet --rpc-url https://rp
 ```
 
 The owner sees questions for the budget for addresses that are not listed (only with an
-`api` preset), for a total budget, and then for the payment key. A preview of the rules
-follows. Explain the lines with
-[Read the preview](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md#read-the-preview).
+`api` preset), for a total budget, and then for the payment key.
+
+Go through the [preview](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/rules.md#read-the-preview)
+with the owner. Review the limits, the notes, `tolerated_loss`, and `Recommended balance R`.
+A limit of `none` means there is no such limit. Explain each difference between tools.
+
 The command ends with a list of next steps. The sections below cover them, so stay with this page.
 
 Then the owner sends the XLM that the line "Recommended balance" names from their usual

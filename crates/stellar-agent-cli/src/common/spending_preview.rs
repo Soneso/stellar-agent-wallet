@@ -4,7 +4,8 @@
 //! be written stops the command. A shown preview is kept, so a later refusal can
 //! repeat it at `error.details.preview`.
 //!
-//! The preview goes to stderr as one JSON line, or as a flattened table:
+//! The preview goes to stderr as one JSON line, or as a summary table.
+//! The table prints an asset in full when rules differ:
 //!
 //! ```text
 //! phase: before_write
@@ -19,31 +20,37 @@ use std::io::Write;
 
 use serde_json::{Map, Value};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::policy::v1::presets::{PresetPlan, SpendingSummary};
+use stellar_agent_core::policy::v1::presets::{
+    Agreed, AssetLimits, PresetPlan, SpendingSummary, X402_TOOLS,
+};
 
 use super::render;
 
 const SPENDING_PREVIEW_UNWRITABLE: &str = "profile.spending_preview_unwritable";
 
-/// The order of the table lines for [`SpendingSummary`]. A key that is missing
-/// here is printed after these.
-const SUMMARY_KEYS: [&str; 16] = [
-    "authority_status",
-    "policy_version",
-    "sequence",
-    "limits",
-    "unlisted_exhaustion",
-    "rate_limits",
-    "auxiliary_rate_limits",
+/// Identify the rules before showing their limits.
+const RULE_KEYS: [&str; 3] = ["authority_status", "policy_version", "sequence"];
+
+/// Show planned fees even when a draft has no effective cap.
+const FEE_KEYS: [&str; 4] = [
     "classic_max_fee_per_op_stroops",
     "fee_cap_status",
     "max_fee_per_classic_operation_xlm",
     "contract_transfer_fee_cap",
-    "balance_floor_xlm",
-    "balance_floors",
-    "recipients",
-    "tools",
-    "notes",
+];
+
+/// Each period has its window in the path, so only its amount needs a line.
+const PERIOD_CAPS: &str = "period_caps";
+
+/// Only agreed limits can stand in for the individual payment rules.
+const LIMIT_KEYS: [&str; 7] = [
+    "approval_above",
+    "per_tx_cap",
+    PERIOD_CAPS,
+    "total_budget",
+    "unlisted_mode",
+    "unlisted_per_tx_cap",
+    "unlisted_period_cap",
 ];
 
 /// The order of the table lines for [`PresetPlan`].
@@ -69,7 +76,7 @@ const PLAN_KEYS: [&str; 17] = [
 
 /// The fields that can name an array element in a table path. The first one
 /// that holds a string wins.
-const ELEMENT_NAMES: [&str; 3] = ["tool", "recipient", "asset"];
+const ELEMENT_NAMES: [&str; 2] = ["tool", "recipient"];
 
 /// Adds the preview to a refusal, once one was shown.
 #[must_use]
@@ -163,7 +170,7 @@ impl<'a> SpendingPreview<'a> {
         }
         let value = Value::Object(value);
         let text = match format {
-            OutputFormat::Table => table(&value),
+            OutputFormat::Table => table(summary, &value),
             _ => {
                 let json = serde_json::to_string(&value).map_err(|e| unwritable(&e))?;
                 format!("{}\n", render::escape_json_format_characters(&json))
@@ -175,14 +182,14 @@ impl<'a> SpendingPreview<'a> {
     }
 }
 
-fn table(preview: &Value) -> String {
+fn table(summary: Option<&SpendingSummary>, preview: &Value) -> String {
     let mut lines = vec!["phase: before_write".to_owned()];
     lines.push("Spending summary".to_owned());
-    flatten_top(
-        preview.get("spending_summary").unwrap_or(&Value::Null),
-        &SUMMARY_KEYS,
-        &mut lines,
-    );
+    if let Some(summary) = summary {
+        summary_lines(summary, &preview["spending_summary"], &mut lines);
+    } else {
+        lines.push(leaf(&Value::Null));
+    }
     if let Some(plan) = preview.get("plan") {
         lines.push("Plan".to_owned());
         let asset = plan.get("asset").and_then(Value::as_str).unwrap_or("");
@@ -207,14 +214,91 @@ fn table(preview: &Value) -> String {
     text
 }
 
-fn flatten_top(value: &Value, order: &[&'static str], lines: &mut Vec<String>) {
-    if value.is_object() {
-        for (key, child) in ordered(value, order) {
-            flatten(key, child, lines);
-        }
-    } else {
-        lines.push(leaf(value));
+fn needs_tool_details(asset: &AssetLimits) -> bool {
+    asset.counted_under_several_identifiers
+        || matches!(asset.per_tx_cap, Agreed::PerTool)
+        || matches!(asset.largest_payment, Agreed::PerTool)
+        || matches!(asset.unlisted_largest_payment, Agreed::PerTool)
+        || matches!(asset.total_budget, Agreed::PerTool)
+        || matches!(asset.approval_above, Agreed::PerTool)
+        || matches!(asset.unlisted_mode, Agreed::PerTool)
+        || matches!(asset.unlisted_per_tx_cap, Agreed::PerTool)
+        || matches!(asset.unlisted_period_cap, Agreed::PerTool)
+        || asset
+            .period_caps
+            .iter()
+            .any(|cap| matches!(cap.amount, Agreed::PerTool))
+        || asset.counters.iter().any(|counter| {
+            matches!(counter.limit, Agreed::PerTool) || matches!(counter.writers, Agreed::PerTool)
+        })
+        || asset
+            .bounds
+            .iter()
+            .chain(&asset.unlisted_bounds)
+            .any(|bound| bound.summed_over_counters || matches!(bound.amount, Agreed::PerTool))
+        || asset
+            .tools
+            .iter()
+            .any(|tool| !tool.unmodeled_criteria.is_empty())
+        || asset.tools.windows(2).any(|pair| {
+            pair[0].decision != pair[1].decision
+                || pair[0].denies_every_call != pair[1].denies_every_call
+        })
+}
+
+fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<String>) {
+    for key in RULE_KEYS {
+        flatten(key, &value[key], lines);
     }
+    if summary.limits.is_empty() {
+        flatten("limits", &value["limits"], lines);
+    }
+    for (index, asset) in summary.limits.iter().enumerate() {
+        let path = format!("limits[{}]", asset.asset);
+        let entry = &value["limits"][index];
+        if needs_tool_details(asset) {
+            flatten(&path, entry, lines);
+            continue;
+        }
+        for key in LIMIT_KEYS {
+            let field = format!("{path}.{key}");
+            if key == PERIOD_CAPS && !asset.period_caps.is_empty() {
+                for (i, cap) in asset.period_caps.iter().enumerate() {
+                    flatten(
+                        &format!("{field}[{}].amount", cap.window),
+                        &entry[key][i]["amount"],
+                        lines,
+                    );
+                }
+            } else {
+                flatten(&field, &entry[key], lines);
+            }
+        }
+        if matches!(summary.unlisted_exhaustion, Agreed::PerTool) {
+            for (i, tool) in asset.tools.iter().enumerate() {
+                flatten(
+                    &format!("{path}.tools[{}].unlisted_exhaustion", tool.tool),
+                    &entry["tools"][i]["unlisted_exhaustion"],
+                    lines,
+                );
+            }
+        }
+    }
+    flatten("unlisted_exhaustion", &value["unlisted_exhaustion"], lines);
+    flatten("balance_floor_xlm", &value["balance_floor_xlm"], lines);
+    // The agreed floor omits tools with no floor.
+    if matches!(summary.balance_floor_xlm, Agreed::PerTool)
+        || summary.balance_floors.iter().any(|floor| {
+            (floor.floor_xlm.is_some() || !X402_TOOLS.contains(&floor.tool.as_str()))
+                && floor.floor_xlm.as_deref() != summary.balance_floor_xlm.as_deref()
+        })
+    {
+        flatten("balance_floors", &value["balance_floors"], lines);
+    }
+    for key in FEE_KEYS {
+        flatten(key, &value[key], lines);
+    }
+    flatten("notes", &value["notes"], lines);
 }
 
 fn ordered<'v>(value: &'v Value, order: &[&'static str]) -> Vec<(&'v str, &'v Value)> {
@@ -286,6 +370,17 @@ fn leaf(value: &Value) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_short_preview(text: &str) {
+    // About 50 lines cover a preset. Leave some room while fitting on one screen.
+    const MAX_PRESET_TABLE_LINES: usize = 60;
+    assert!(text.lines().count() <= MAX_PRESET_TABLE_LINES, "{text}");
+    assert!(
+        text.contains("].per_tx_cap: ") && text.contains("\nRecommended balance R: "),
+        "{text}"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -296,159 +391,389 @@ mod tests {
     use super::*;
     use crate::common::render::FailingWriter;
     use stellar_agent_core::policy::v1::presets::{
-        AuthorityStatus, DerivedSpending, PresetAsset, PresetInput, derive, find_preset, plan,
-        policy_body, summarize,
+        Archetype, AuthorityStatus, DerivedSpending, PRESETS, PresetAsset, PresetInput, derive,
+        find_preset, plan, policy_body, summarize,
     };
     use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
+    use stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER;
 
-    const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-
-    fn derived(name: &str, unlisted_budget: bool) -> DerivedSpending {
-        derive(&PresetInput {
-            preset: find_preset(name).unwrap(),
-            asset: PresetAsset::Usdc {
-                issuer: ISSUER.to_owned(),
-            },
-            tolerated_loss_stroops: None,
-            typical_payment_stroops: None,
-            unlisted_budget,
-            total_budget: true,
-        })
-        .unwrap()
-    }
-
-    fn summary_and_plan(name: &str, unlisted_budget: bool) -> (SpendingSummary, PresetPlan) {
-        let derived = derived(name, unlisted_budget);
-        let body = policy_body("agent", Caip2::Mainnet, &derived)
-            .parse()
-            .unwrap();
-        (
-            summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft),
-            plan(&derived),
-        )
-    }
-
-    /// The leaves of `value`, counted as the table prints them: an empty
-    /// array or object is one leaf.
-    fn leaves(value: &Value) -> usize {
-        match value {
-            Value::Object(map) if !map.is_empty() => map.values().map(leaves).sum(),
-            Value::Array(items) if !items.is_empty() => items.iter().map(leaves).sum(),
-            _ => 1,
+    fn usdc() -> PresetAsset {
+        PresetAsset::Usdc {
+            issuer: USDC_MAINNET_ISSUER.to_owned(),
         }
     }
 
-    fn shown(format: OutputFormat, plan: Option<&PresetPlan>) -> (String, Value) {
-        let (summary, _) = summary_and_plan("api-day", true);
+    fn derived(
+        name: &str,
+        asset: PresetAsset,
+        unlisted_budget: bool,
+        total_budget: bool,
+    ) -> (toml_edit::DocumentMut, DerivedSpending) {
+        let preset = find_preset(name).unwrap();
+        let native = asset == PresetAsset::Native;
+        let spending = derive(&PresetInput {
+            preset,
+            asset,
+            tolerated_loss_stroops: native.then_some(preset.tolerated_loss_stroops),
+            typical_payment_stroops: native.then_some(preset.typical_payment_stroops),
+            unlisted_budget,
+            total_budget,
+        })
+        .unwrap();
+        let body = policy_body("agent", Caip2::Mainnet, &spending)
+            .parse()
+            .unwrap();
+        (body, spending)
+    }
+
+    fn summary_and_plan(
+        name: &str,
+        asset: PresetAsset,
+        unlisted_budget: bool,
+        total_budget: bool,
+    ) -> (SpendingSummary, PresetPlan) {
+        let (body, spending) = derived(name, asset, unlisted_budget, total_budget);
+        (
+            summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft),
+            plan(&spending),
+        )
+    }
+
+    fn shown(
+        format: OutputFormat,
+        summary: &SpendingSummary,
+        plan: Option<&PresetPlan>,
+    ) -> (String, Value) {
         let mut out = Vec::new();
         let mut preview = SpendingPreview::new(&mut out);
-        preview.show(Some(&summary), plan, format).unwrap();
+        preview.show(Some(summary), plan, format).unwrap();
         let value = preview.shown().unwrap().clone();
         (String::from_utf8(out).unwrap(), value)
     }
 
-    /// The table states every leaf the JSON line states, at its path, with
-    /// the summary's keys in declaration order and the three plan balances
-    /// as labeled lines.
     #[test]
-    fn human_and_json_summaries_agree() {
-        let (summary, plan) = summary_and_plan("api-day", true);
-        let (json, value) = shown(OutputFormat::Json, Some(&plan));
-        assert_eq!(json.lines().count(), 1);
-        let parsed: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, value);
-        assert_eq!(parsed["phase"], "before_write");
-        assert_eq!(
-            parsed["spending_summary"],
-            serde_json::to_value(&summary).unwrap()
-        );
-        assert_eq!(parsed["plan"], serde_json::to_value(&plan).unwrap());
-
-        let (table, table_value) = shown(OutputFormat::Table, Some(&plan));
-        assert_eq!(table_value, value);
-        let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines[0], "phase: before_write");
-        assert_eq!(lines[1], "Spending summary");
-        let plan_header = lines.iter().position(|l| *l == "Plan").unwrap();
-        assert_eq!(
-            lines.len(),
-            3 + leaves(&parsed["spending_summary"]) + leaves(&parsed["plan"]),
-            "{table}"
-        );
-
-        // The summary's top-level keys follow the declaration order.
-        let mut tops: Vec<&str> = Vec::new();
-        for line in &lines[2..plan_header] {
-            let top = line.split(['.', '[', ':']).next().unwrap();
-            if tops.last() != Some(&top) {
-                tops.push(top);
+    fn both_formats_keep_the_full_preview() {
+        let (summary, plan) = summary_and_plan("api-day", usdc(), true, false);
+        let expected =
+            serde_json::json!({"phase":"before_write","spending_summary":summary,"plan":plan});
+        for format in [OutputFormat::Table, OutputFormat::Json] {
+            let (text, kept) = shown(format, &summary, Some(&plan));
+            assert_eq!(kept, expected);
+            if matches!(format, OutputFormat::Json) {
+                assert_eq!(text.lines().count(), 1);
+                assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
             }
         }
-        assert_eq!(tops, SUMMARY_KEYS);
+    }
 
-        let asset = format!("USDC:{ISSUER}");
-        for expected in [
-            "authority_status: draft".to_owned(),
-            "contract_transfer_fee_cap.configured_stroops: 1000000".to_owned(),
-            "contract_transfer_fee_cap.effective_stroops: none".to_owned(),
-            "contract_transfer_fee_cap.status: requires_signature".to_owned(),
-            "policy_version: 2".to_owned(),
-            format!("limits[{asset}].per_tx_cap: 0.2"),
-            format!("limits[{asset}].unlisted_mode: budget"),
-            format!("limits[{asset}].unlisted_period_cap.window: 1d"),
-            format!("limits[{asset}].unlisted_period_cap.amount: 0.5"),
-            format!("limits[{asset}].period_caps[1d].amount: 2"),
-            format!("limits[{asset}].tools[stellar_pay].unlisted_period_cap.amount: 0.5"),
-            format!("limits[{asset}].tools[stellar_pay].bounds[total].reachable: yes"),
-            format!("limits[{asset}].tools[stellar_pay].recipients: none"),
-            format!("limits[{asset}].counters[0].identifier: {asset}"),
-            "rate_limits.shared_across_tools: yes".to_owned(),
-            "balance_floor_xlm: 1.7".to_owned(),
-            "recipients.listed: none".to_owned(),
-            "notes[0]: Caps use rolling windows: 1d covers the last 86,400 seconds and 1w the \
-             last 604,800 seconds."
-                .to_owned(),
-        ] {
-            assert!(
-                lines[2..plan_header].contains(&expected.as_str()),
-                "{expected}\n{table}"
-            );
+    #[test]
+    fn presets_fit_one_screen_with_limits_notes_and_plan() {
+        for preset in PRESETS {
+            for (asset, total) in [
+                (usdc(), false),
+                (usdc(), true),
+                (PresetAsset::Native, false),
+                (PresetAsset::Native, true),
+            ] {
+                let unlisted = preset.archetype == Archetype::Api;
+                let (summary, plan) = summary_and_plan(preset.name, asset, unlisted, total);
+                let (text, _) = shown(OutputFormat::Table, &summary, Some(&plan));
+                assert_short_preview(&text);
+                let limits = &summary.limits[0];
+                let path = format!("limits[{}]", limits.asset);
+                let mut expected = vec![
+                    "phase: before_write".to_owned(),
+                    "Spending summary".to_owned(),
+                    "authority_status: draft".to_owned(),
+                    "policy_version: 2".to_owned(),
+                    "sequence: 1".to_owned(),
+                    format!(
+                        "{path}.approval_above: {}",
+                        limits.approval_above.as_deref().unwrap_or("none")
+                    ),
+                    format!(
+                        "{path}.per_tx_cap: {}",
+                        limits.per_tx_cap.uniform().unwrap()
+                    ),
+                ];
+                for cap in &limits.period_caps {
+                    expected.push(format!(
+                        "{path}.period_caps[{}].amount: {}",
+                        cap.window,
+                        cap.amount.uniform().unwrap()
+                    ));
+                }
+                expected.extend([
+                    format!(
+                        "{path}.total_budget: {}",
+                        limits.total_budget.as_deref().unwrap_or("none")
+                    ),
+                    format!(
+                        "{path}.unlisted_mode: {}",
+                        limits.unlisted_mode.uniform().unwrap()
+                    ),
+                    format!(
+                        "{path}.unlisted_per_tx_cap: {}",
+                        limits.unlisted_per_tx_cap.as_deref().unwrap_or("none")
+                    ),
+                ]);
+                if unlisted {
+                    let cap = limits.unlisted_period_cap.uniform().unwrap();
+                    expected.push(format!("{path}.unlisted_period_cap.amount: {}", cap.amount));
+                    expected.push(format!("{path}.unlisted_period_cap.window: {}", cap.window));
+                } else {
+                    expected.push(format!("{path}.unlisted_period_cap: none"));
+                }
+                expected.extend([
+                    format!(
+                        "unlisted_exhaustion: {}",
+                        summary.unlisted_exhaustion.uniform().unwrap_or(&"none")
+                    ),
+                    format!("balance_floor_xlm: {}", plan.balance_floor_xlm),
+                    "classic_max_fee_per_op_stroops: 10000".to_owned(),
+                    "fee_cap_status: planned".to_owned(),
+                    "max_fee_per_classic_operation_xlm: 0.001".to_owned(),
+                    "contract_transfer_fee_cap.configured_stroops: 1000000".to_owned(),
+                    "contract_transfer_fee_cap.effective_stroops: none".to_owned(),
+                    "contract_transfer_fee_cap.status: requires_signature".to_owned(),
+                ]);
+                for (i, note) in summary.notes.iter().enumerate() {
+                    expected.push(format!("notes[{i}]: {note}"));
+                }
+                expected.extend([
+                    "Plan".to_owned(),
+                    format!("preset: {}", plan.preset),
+                    format!("asset: {}", plan.asset),
+                    format!("tolerated_loss: {}", plan.tolerated_loss),
+                    format!("unattended_days: {}", plan.unattended_days),
+                    format!("typical_payment: {}", plan.typical_payment),
+                    format!("even_daily_spend: {}", plan.even_daily_spend),
+                    format!("expected_spend_fit: {}", plan.expected_spend_fit),
+                ]);
+                if plan.typical_use.is_empty() {
+                    expected.push("typical_use: none".to_owned());
+                }
+                for (i, usage) in plan.typical_use.iter().enumerate() {
+                    expected.push(format!("typical_use[{i}]: {usage}"));
+                }
+                expected.extend([
+                    format!(
+                        "Operating balance: {} {}",
+                        plan.operating_balance, plan.asset
+                    ),
+                    format!("protocol_minimum_xlm: {}", plan.protocol_minimum_xlm),
+                    format!("Floor M: {} XLM", plan.balance_floor_xlm),
+                    format!(
+                        "Recommended balance R: {} XLM",
+                        plan.recommended_balance_xlm
+                    ),
+                    format!(
+                        "recommended_funding_xlm: {}",
+                        plan.recommended_funding_xlm.as_deref().unwrap_or("none")
+                    ),
+                    format!("fee_allowance_xlm: {}", plan.fee_allowance_xlm),
+                    format!("worst_case_asset: {}", plan.worst_case_asset),
+                    format!("funding_condition: {}", plan.funding_condition),
+                ]);
+                for (i, assumption) in plan.assumptions.iter().enumerate() {
+                    expected.push(format!("assumptions[{i}]: {assumption}"));
+                }
+                assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+            }
         }
+    }
 
-        let plan_lines = &lines[plan_header + 1..];
-        assert_eq!(plan_lines[0], "preset: api-day");
-        for expected in [
-            format!("Operating balance: {} USDC", plan.operating_balance),
-            format!("Floor M: {} XLM", plan.balance_floor_xlm),
-            format!(
-                "Recommended balance R: {} XLM",
-                plan.recommended_balance_xlm
-            ),
-            "recommended_funding_xlm: none".to_owned(),
-            "assumptions[0]: Burst factor 2: the 1d cap is at most twice the even daily spend."
-                .to_owned(),
+    #[test]
+    fn absent_limits_are_explicit() {
+        let (summary, _) = summary_and_plan("api-day", usdc(), false, false);
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        for line in [
+            "approval_above: none",
+            "total_budget: none",
+            "unlisted_mode: deny",
+            "unlisted_per_tx_cap: none",
+            "unlisted_period_cap: none",
         ] {
-            assert!(
-                plan_lines.contains(&expected.as_str()),
-                "{expected}\n{table}"
-            );
+            assert!(text.contains(&format!("].{line}\n")), "{text}");
         }
-        assert_eq!(
-            (
-                plan.balance_floor_xlm.as_str(),
-                plan.recommended_balance_xlm.as_str()
-            ),
-            ("1.7", "2")
+        let empty = summarize(
+            &toml_edit::DocumentMut::new(),
+            MAINNET_PASSPHRASE,
+            AuthorityStatus::Draft,
         );
-        for key in [
-            "operating_balance",
-            "balance_floor_xlm",
-            "recommended_balance_xlm",
-        ] {
+        assert!(
+            shown(OutputFormat::Table, &empty, None)
+                .0
+                .contains("\nlimits: none\n")
+        );
+    }
+
+    fn assert_tool_limits(summary: &SpendingSummary) -> String {
+        let limits = &summary.limits[0];
+        let (text, _) = shown(OutputFormat::Table, summary, None);
+        for tool in &limits.tools {
+            let path = format!("limits[{}].tools[{}]", limits.asset, tool.tool);
             assert!(
-                !plan_lines.iter().any(|l| l.starts_with(&format!("{key}:"))),
-                "{key}\n{table}"
+                text.contains(&format!(
+                    "{path}.per_tx_cap: {}\n",
+                    tool.per_tx_cap.as_ref().unwrap()
+                )),
+                "{text}"
             );
+            assert!(
+                text.contains(&format!("{path}.decision: {}\n", tool.decision)),
+                "{text}"
+            );
+        }
+        for id in &limits.identifiers {
+            assert!(text.contains(&format!(".identifier: {id}\n")));
+        }
+        text
+    }
+
+    #[test]
+    fn different_payment_caps_show_all_tools() {
+        let (mut body, _) = derived("api-day", usdc(), false, false);
+        let cap = body["rules"][0]["criteria"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c.as_inline_table().unwrap()["kind"].as_str() == Some("per_tx_cap"))
+            .unwrap();
+        cap.as_inline_table_mut().unwrap()["max_stroops"] = "1000000".into();
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        assert_eq!(summary.limits[0].per_tx_cap, Agreed::PerTool);
+        assert_tool_limits(&summary);
+    }
+
+    #[test]
+    fn multiple_identifiers_show_all_tools() {
+        use stellar_agent_core::asset_id::CanonicalAsset;
+
+        let (mut body, _) = derived("api-day", usdc(), false, false);
+        let classic = format!("USDC:{USDC_MAINNET_ISSUER}");
+        let contract = CanonicalAsset::parse_threshold_key(&classic)
+            .unwrap()
+            .sac_contract_id(MAINNET_PASSPHRASE)
+            .unwrap();
+        // Shared rate counters would couple the two groups of period caps.
+        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+            rule["criteria"].as_array_mut().unwrap().retain(|c| {
+                matches!(
+                    c.as_inline_table().unwrap()["kind"].as_str(),
+                    Some("per_tx_cap" | "per_period_cap")
+                )
+            });
+        }
+        let first = body["rules"][0]["criteria"].as_array_mut().unwrap();
+        for cap in first.iter_mut() {
+            cap.as_inline_table_mut().unwrap()["asset"] = contract.clone().into();
+        }
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        let limits = &summary.limits[0];
+        assert!(limits.counted_under_several_identifiers);
+        assert!(limits.bounds.iter().any(|b| b.summed_over_counters));
+        let text = assert_tool_limits(&summary);
+        assert!(text.contains(".bounds[1d].summed_over_counters: yes"));
+    }
+
+    #[test]
+    fn denied_calls_show_all_tools() {
+        let (mut summary, _) = summary_and_plan("api-day", usdc(), false, false);
+        // Isolate this flag from differences in the computed bounds.
+        summary.limits[0].tools[0].denies_every_call = true;
+        let text = assert_tool_limits(&summary);
+        assert!(text.contains(".tools[stellar_pay].denies_every_call: yes"));
+    }
+
+    #[test]
+    fn unmodeled_criteria_show_all_tools() {
+        let (body, _) = derived("api-day", usdc(), true, false);
+        let edited = body.to_string().replace("C_ACCOUNT", "KNOWN_ISSUER");
+        let summary = summarize(
+            &edited.parse().unwrap(),
+            MAINNET_PASSPHRASE,
+            AuthorityStatus::Draft,
+        );
+        let text = assert_tool_limits(&summary);
+        assert!(text.contains(".unmodeled_criteria[0]: counterparty_allowlist.kinds"));
+    }
+
+    #[test]
+    fn different_decisions_show_all_tools() {
+        let (mut body, _) = derived("api-day", usdc(), false, false);
+        body["rules"][0]["decision"] = toml_edit::value("require_approval");
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        assert_tool_limits(&summary);
+    }
+
+    #[test]
+    fn missing_floor_is_visible_beside_the_agreed_floor() {
+        let (mut body, _) = derived("api-day", usdc(), false, false);
+        body["rules"][0]["criteria"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c.as_inline_table().unwrap()["kind"].as_str() != Some("balance_floor"));
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        assert!(
+            text.contains("balance_floors[stellar_pay].floor_xlm: none\n"),
+            "{text}"
+        );
+        assert!(text.contains("balance_floors[stellar_pay_commit].floor_xlm: 1.7\n"));
+    }
+
+    #[test]
+    fn lower_payment_and_x402_floors_are_visible() {
+        for tool in ["stellar_pay", X402_TOOLS[0]] {
+            let (mut body, _) = derived("api-day", usdc(), false, false);
+            let rules = body["rules"].as_array_of_tables_mut().unwrap();
+            let rule = rules
+                .iter_mut()
+                .find(|r| r["match"]["tool"].as_str() == Some(tool))
+                .unwrap();
+            let criteria = rule["criteria"].as_array_mut().unwrap();
+            criteria
+                .retain(|c| c.as_inline_table().unwrap()["kind"].as_str() != Some("balance_floor"));
+            criteria.push(
+                r#"{ kind = "balance_floor", min_stroops = "10000000" }"#
+                    .parse::<toml_edit::Value>()
+                    .unwrap(),
+            );
+            let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+            let (text, _) = shown(OutputFormat::Table, &summary, None);
+            assert!(
+                text.contains(&format!("balance_floors[{tool}].floor_xlm: 1\n")),
+                "{text}"
+            );
+            assert!(text.contains("balance_floors[stellar_pay_commit].floor_xlm: 1.7\n"));
+        }
+    }
+
+    #[test]
+    fn exhaustion_can_differ_across_uniform_assets() {
+        let (mut body, _) = derived("api-day", usdc(), true, false);
+        let (native, _) = derived("api-day", PresetAsset::Native, false, false);
+        body["rules"][0] = native["rules"][0].clone();
+        body["rules"][0]["criteria"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| {
+                c.as_inline_table().unwrap()["kind"].as_str() != Some("counterparty_allowlist")
+            });
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        assert_eq!(summary.unlisted_exhaustion, Agreed::PerTool);
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        for asset in &summary.limits {
+            for tool in &asset.tools {
+                assert!(
+                    text.contains(&format!(
+                        "limits[{}].tools[{}].unlisted_exhaustion: {}\n",
+                        asset.asset, tool.tool, tool.unlisted_exhaustion
+                    )),
+                    "{text}"
+                );
+            }
         }
     }
 
@@ -456,7 +781,8 @@ mod tests {
     /// reads as `null` and `none`.
     #[test]
     fn preview_without_plan_or_summary() {
-        let (json, value) = shown(OutputFormat::Json, None);
+        let (summary, _) = summary_and_plan("api-day", usdc(), true, false);
+        let (json, value) = shown(OutputFormat::Json, &summary, None);
         assert!(value.get("plan").is_none());
         assert!(!json.contains("\"plan\""));
         let mut out = Vec::new();
@@ -476,7 +802,7 @@ mod tests {
     /// nothing.
     #[test]
     fn preview_write_failure_is_reported() {
-        let (summary, plan) = summary_and_plan("api-day", false);
+        let (summary, plan) = summary_and_plan("api-day", usdc(), false, true);
         for format in [OutputFormat::Json, OutputFormat::Table] {
             for writer in [FailingWriter::Write, FailingWriter::Flush] {
                 let mut out = writer;
@@ -500,7 +826,7 @@ mod tests {
     /// extra pair joins the JSON line only.
     #[test]
     fn show_keeps_its_output() {
-        let (summary, plan) = summary_and_plan("api-day", false);
+        let (summary, plan) = summary_and_plan("api-day", usdc(), false, true);
         let expected = format!(
             "{}\n",
             render::escape_json_format_characters(
@@ -540,13 +866,9 @@ mod tests {
     /// Every table line is printable ASCII, whatever the values hold.
     #[test]
     fn table_lines_are_sanitized() {
-        let preview = serde_json::json!({
-            "phase": "before_write",
-            "spending_summary": {"notes": ["a\u{1b}[2Jb\u{202e}c"]},
-        });
-        assert_eq!(
-            table(&preview),
-            "phase: before_write\nSpending summary\nnotes[0]: a[2Jbc\n"
-        );
+        let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
+        summary.notes = vec!["a\u{1b}[2Jb\u{202e}c".to_owned()];
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        assert!(text.ends_with("notes[0]: a[2Jbc\n"), "{text}");
     }
 }
