@@ -41,7 +41,7 @@ impl DurableConsents {
                 .map_err(stellar_agent_network::operation_entry::operation_refusal)?
                 .ok_or_else(|| {
                     WalletError::Approval(stellar_agent_core::ApprovalFailure::NotFound {
-                        detail: "no durable approval record for that nonce".to_owned(),
+                        detail: "no durable approval record for that approval ID".to_owned(),
                     })
                 })?
                 .record;

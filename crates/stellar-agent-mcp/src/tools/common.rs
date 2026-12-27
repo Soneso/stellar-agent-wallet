@@ -2128,7 +2128,7 @@ pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) ->
     )
 }
 
-const NONCE_PLACEHOLDER: &str = "<nonce>";
+const NONCE_PLACEHOLDER: &str = "<APPROVAL_ID>";
 
 /// The one refusal of an approval that is missing or does not verify. `sends`
 /// names the fields to send.

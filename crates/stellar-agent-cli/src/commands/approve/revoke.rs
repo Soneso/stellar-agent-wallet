@@ -26,7 +26,7 @@ use crate::common::resolve_profile_name;
 
 #[derive(Debug, Args)]
 pub(crate) struct RevokeArgs {
-    #[arg(long, value_name = "NONCE", allow_hyphen_values = true, help = help::APPROVAL_ID)]
+    #[arg(long, value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
     pub(crate) id: String,
     #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
@@ -195,7 +195,12 @@ impl RevocationCalls for &DurableRevocations {
         ApprovalStatus::new(&self.store, &self.profile)
             .find_by_nonce(nonce)
             .map_err(|error| store_failure(&error))?
-            .ok_or_else(|| failure("approval.not_found", "No durable approval has that nonce."))
+            .ok_or_else(|| {
+                failure(
+                    "approval.not_found",
+                    "No durable approval has that approval ID.",
+                )
+            })
     }
 
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure> {

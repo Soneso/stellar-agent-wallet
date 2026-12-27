@@ -634,7 +634,7 @@ struct WireAuthorizationShape;
 impl std::fmt::Display for WireAuthorizationShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "an authorization carries neither exactly an approval nonce with its expiry \
+            "an authorization carries neither exactly an approval ID with its expiry \
              nor exactly a policy authority",
         )
     }
@@ -7164,7 +7164,7 @@ pub(crate) mod tests {
                 P::PolicyDigest,
             ),
             (
-                "approval nonce",
+                "approval ID",
                 ConsumeExpect {
                     authority: MintAuthority::Approval {
                         nonce: "other".to_owned(),

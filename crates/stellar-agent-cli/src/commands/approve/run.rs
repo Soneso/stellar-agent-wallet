@@ -76,9 +76,7 @@ pub(crate) struct RunArgs {
     /// Print the address of the approval page instead of opening it; protected profiles only.
     #[arg(long, conflicts_with = "yes")]
     pub(crate) open_by_operator: bool,
-    /// Id of the approval, as the payment command or the agent reported it. Required, except
-    /// with a subcommand.
-    #[arg(long = "id", value_name = "NONCE", allow_hyphen_values = true)]
+    #[arg(long = "id", value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVE_ID)]
     pub(crate) id: Option<String>,
 
     #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
@@ -152,7 +150,7 @@ struct PresenceData {
 fn missing_id_refusal() -> WalletError {
     WalletError::Validation(ValidationError::ConfigInvalid {
         component: "approve",
-        reason: "--id <NONCE> is required for `stellar-agent approve`".to_owned(),
+        reason: "--id <APPROVAL_ID> is required for `stellar-agent approve`".to_owned(),
     })
 }
 
@@ -548,7 +546,7 @@ pub(crate) fn durable_approval(
         .map_err(operation_refusal)?
         .ok_or_else(|| {
             WalletError::Approval(ApprovalFailure::NotFound {
-                detail: "no durable approval record for that nonce".to_owned(),
+                detail: "no durable approval record for that approval ID".to_owned(),
             })
         })?;
     validate_durable_approval(&view, entry, context, intent)?;
@@ -1421,7 +1419,7 @@ pub(super) fn write_summary(
     let summary = format!(
         "\nPending approval\n\
          \n\
-         {indent}Approval nonce:    {nonce}\n\
+         {indent}Approval ID:       {nonce}\n\
          {body}\n\
          {indent}Created at:        {created}\n\
          {indent}Expires at:        {expires}\n",
@@ -2947,8 +2945,8 @@ pub(crate) mod tests {
     /// The pinned digests of [`rendered_summary_outputs`]. A change of the
     /// summary changes its digest here, so it is never unintended.
     const BASE_SUMMARY_OUTPUTS: &[&str] = &[
-        "cfc50dd4a6b644082932381fc35cdb1c0dcdb39c82a11f8f6a17661f64d33655",
-        "622bccf2ba6a6725e8f305014a3285a4cf2845d9069dbba7aa55a027c04c92e1",
+        "ce20870b61b8018446bba00da3d1c1326536c3f8fb3453889d23685fd9b79594",
+        "6ba75409402e276ac8831d86c9eb023f7f806fce44363428cd5f27eec9514b13",
     ];
 
     #[test]
@@ -3792,8 +3790,8 @@ pub(crate) mod tests {
             "must render the header: {s}"
         );
         assert!(
-            s.contains(&format!("Approval nonce:    {}", entry.approval_nonce)),
-            "must render the approval nonce: {s}"
+            s.contains(&format!("Approval ID:       {}", entry.approval_nonce)),
+            "must render the approval ID: {s}"
         );
         // Every payment field keeps its 2-space indent through the multi-line
         // `format!` continuation (the `\n\` must not strip it).
@@ -5375,7 +5373,7 @@ pub(crate) mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         let expected = format!(
-            "  Approval nonce:    {}\n  \
+            "  Approval ID:       {}\n  \
              To:                {DEST_G}\n  \
              Amount:            2.5 XLM (25000000 stroops)\n  \
              Asset:             XLM\n  \
@@ -5763,7 +5761,7 @@ pub(crate) mod tests {
         assert_eq!(err.code(), "validation.config_invalid");
         assert!(
             err.to_string()
-                .contains("--id <NONCE> is required for `stellar-agent approve`"),
+                .contains("--id <APPROVAL_ID> is required for `stellar-agent approve`"),
             "{err}"
         );
     }

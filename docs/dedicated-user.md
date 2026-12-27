@@ -109,7 +109,7 @@ consent of the account to hold it, and then send USDC.
 |---|---|
 | Unlock the keyring after each restart of the computer | `wallet keychain-unlock` |
 | Lock the keys before leaving your computer | `wallet keychain-lock` |
-| Approve one payment, with the id from your agent | `wallet approve --id ID --open-by-operator` |
+| Approve one payment, with the approval ID from your agent | `wallet approve --id APPROVAL_ID --open-by-operator` |
 | Check the log | `wallet audit verify` |
 | Stop immediately, even with a locked keyring | `wallet profile halt` |
 | Resume as administrator | `sudo sudo -u stellar-agent /usr/local/libexec/stellar-agent/cli-launch profile resume` |

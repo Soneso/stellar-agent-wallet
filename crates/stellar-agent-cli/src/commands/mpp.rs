@@ -143,8 +143,8 @@ struct MppAuthorizeArgs {
     /// link.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["input_stdin", "approval_id"])]
     input_file: Option<PathBuf>,
-    /// Finish the authorization that you approved under this id; no other input is needed.
-    #[arg(long, value_name = "ID", allow_hyphen_values = true, conflicts_with_all = ["input_stdin", "input_file"])]
+    /// Finish the authorization that you approved under this approval ID; no other input is needed.
+    #[arg(long, value_name = "APPROVAL_ID", allow_hyphen_values = true, conflicts_with_all = ["input_stdin", "input_file"])]
     approval_id: Option<String>,
 }
 
@@ -1319,7 +1319,7 @@ pub(in crate::commands) mod tests {
         let nonce = "-AbCdEfGhIjKlMnOpQrStU";
         let parsed =
             Harness::try_parse_from(["mpp", "charge", "authorize", "--approval-id", nonce])
-                .expect("hyphen-prefixed approval id parses");
+                .expect("hyphen-prefixed approval ID parses");
         let MppCommand::Charge(charge) = parsed.mpp.command else {
             unreachable!("expected charge");
         };
@@ -1333,7 +1333,7 @@ pub(in crate::commands) mod tests {
             "--approval-id",
             "--input-stdin",
         ])
-        .expect("the next token is the approval id");
+        .expect("the next token is the approval ID");
         let MppCommand::Charge(charge) = parsed.mpp.command else {
             unreachable!("expected charge");
         };

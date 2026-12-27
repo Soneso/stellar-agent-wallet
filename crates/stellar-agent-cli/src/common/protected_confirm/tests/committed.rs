@@ -239,7 +239,7 @@ async fn committed_check_binds_the_request_and_operation() {
     assert!(
         error
             .to_string()
-            .contains("no durable approval record for that nonce"),
+            .contains("no durable approval record for that approval ID"),
         "{error}"
     );
 }

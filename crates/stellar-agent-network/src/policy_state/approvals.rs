@@ -936,7 +936,7 @@ impl<'a> ApprovalRecorder<'a> {
                     return Ok(existing.view(session.now));
                 }
                 return Err(unexpected(
-                    "the approval nonce or operation already names another record",
+                    "the approval ID or operation already names another record",
                 ));
             }
             if serialized_len(session.original) >= FILE_THRESHOLD {

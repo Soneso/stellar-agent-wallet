@@ -125,7 +125,7 @@ administrator rights or a key. The page for the owner is
 
 - Show waiting requests with `wallet approve list` and rules with
   `wallet profile enable-mainnet --check`.
-- The owner can run `wallet approve --id ID --open-by-operator` for one request or keep
+- The owner can run `wallet approve --id APPROVAL_ID --open-by-operator` for one request or keep
   `wallet approve serve --open-by-operator` open alongside the agent. They open the printed
   address through the tunnel from step 5 with the new port. Close the page process before
   restarting the agent server.

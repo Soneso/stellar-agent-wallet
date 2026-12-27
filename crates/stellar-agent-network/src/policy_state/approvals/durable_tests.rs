@@ -690,7 +690,7 @@ fn durable_witness_state_matrix() {
         None,
         at,
         "approval.not_found",
-        "no durable approval record for that nonce",
+        "no durable approval record for that approval ID",
     );
     refused(
         &fx,

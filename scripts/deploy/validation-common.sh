@@ -793,7 +793,7 @@ observe_file_denial() {
 # Asks for the pending approval that the maintainer's MCP client created
 # and sets APPROVAL_ID when it matches the wrapper's id grammar.
 ask_approval_id() {
-  ask "Create a pending Mainnet payment with a new business_id through the MCP client, then enter its approval id:"
+  ask "Create a pending Mainnet payment with a new business_id through the MCP client, then enter its approval ID:"
   if [[ "$ANSWER" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
     APPROVAL_ID=$ANSWER
   fi
@@ -809,10 +809,10 @@ observe_approval_uid() {
   begin approval-uid
   require_provisioned || return 0
   if [ -z "$APPROVAL_ID" ]; then
-    assess incomplete "no pending approval id was entered"
+    assess incomplete "no pending approval ID was entered"
     return 0
   fi
-  note "approval id: $APPROVAL_ID (operator-entered)"
+  note "approval ID: $APPROVAL_ID (operator-entered)"
   relative=${DATA_ROOT#"$HOME_DIR"/}
   UID_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/stellar-agent-uid.XXXXXX")
   (umask 077 && mkdir -p "$UID_FIXTURE/$relative/profiles" "$UID_FIXTURE/$relative/approvals")
@@ -906,10 +906,10 @@ observe_approval_commit() {
   begin approval-commit
   require_provisioned || return 0
   if [ -z "$APPROVAL_ID" ]; then
-    assess incomplete "no pending approval id was entered"
+    assess incomplete "no pending approval ID was entered"
     return 0
   fi
-  note "approval id: $APPROVAL_ID (operator-entered)"
+  note "approval ID: $APPROVAL_ID (operator-entered)"
   if [ "$PHASE" = local ]; then
     ceremony show cli-launch approve --id "$APPROVAL_ID" --open-by-operator
   else

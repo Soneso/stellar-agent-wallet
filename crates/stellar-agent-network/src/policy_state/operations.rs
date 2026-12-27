@@ -1908,7 +1908,7 @@ fn authority_of(
         },
         MintAuthority::Approval { nonce, .. } => {
             if nonce.len() > APPROVAL_NONCE_MAX {
-                return Err(invalid("an approval nonce exceeds its allowance"));
+                return Err(invalid("an approval ID exceeds its allowance"));
             }
             OperationAuthority::Approval {
                 approval_record_id: record.approval_record_id,
@@ -2530,7 +2530,7 @@ fn validate_record(record: &WireOperation) -> Result<(), WindowStoreError> {
     if let Some(OperationAuthority::Approval { approval_nonce, .. }) = &record.authority
         && approval_nonce.len() > APPROVAL_NONCE_MAX
     {
-        return bad("holds an approval nonce above its allowance");
+        return bad("holds an approval ID above its allowance");
     }
     if record.attempts.len() > MAX_ATTEMPTS {
         return bad("holds more attempts than it may make");

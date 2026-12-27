@@ -59,7 +59,7 @@ MPP works only on a testnet profile without protections.
 1. Call `stellar_mpp_charge_prepare` with the challenge of the service. Keep
    `authorization_id`, because every later step needs it.
 2. If the answer holds `approval_id`, wait for the owner.
-3. Call `stellar_mpp_charge_commit`. It takes no approval id. Its `expires_at_unix_ms`
+3. Call `stellar_mpp_charge_commit`. It takes no approval ID. Its `expires_at_unix_ms`
    is `nonce_expires_at_unix_ms` of the preparation, not `expires_at_unix`.
 4. Send the credential once, with the request that the challenge was for.
 5. Store the receipt with `stellar_mpp_record_receipt`. Then give its `reference` to

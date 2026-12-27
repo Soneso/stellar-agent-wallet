@@ -1778,7 +1778,7 @@ mod tests {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(
-            body.contains("Approval nonce must identify a pending approval"),
+            body.contains("Approval ID must identify a pending approval"),
             "{body}"
         );
         assert!(body.contains(r#"href="/inbox""#), "{body}");

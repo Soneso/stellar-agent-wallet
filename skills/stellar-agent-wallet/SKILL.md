@@ -86,7 +86,7 @@ holds `approval`, wait for the owner. Then repeat the same call with
 ### The payment waits for approval
 
 Tell the owner what waits: amount, asset, the whole recipient address, memo, and the
-approval id, which is `approval_nonce`. Then tell them where to answer, with the
+approval ID, which is `approval_nonce`. Then tell them where to answer, with the
 profile name from `approval`:
 
 ```bash
@@ -98,7 +98,7 @@ or reject it. If the page is already open, the payment is in its list. They copy
 nothing back to you. If they approve from their phone or on a server, they know their
 own way to the page.
 
-Then wait. Call `stellar_approval_status` with the approval id as `approval_id` once
+Then wait. Call `stellar_approval_status` with the approval ID as `approval_id` once
 the owner says that they have answered, or at most once a minute. Commit only when
 `data.state` is `attested` and `data.verification.valid` is `true`. On a protected
 profile, commit at once, because an approved payment must run within 15

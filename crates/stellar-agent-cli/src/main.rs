@@ -169,7 +169,7 @@ enum Commands {
     /// The account must be the enrolled signer, on every network. The wallet shows what the
     /// issuer may do with the asset and refuses known imitations. When the issuer can take the
     /// asset back, the wallet needs your approval for that. Without a current one, it asks for
-    /// it. If that works, it returns an approval id with `ok: true` and exit code 1: approve it
+    /// it. If that works, it returns an approval ID with `ok: true` and exit code 1: approve it
     /// and run the command again. A limit of 0 removes the trustline; the balance must be 0 then.
     ///
     /// A protected profile also needs `--business-id`.

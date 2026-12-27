@@ -425,7 +425,7 @@ elif [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ "$1" = approve ] && [ "$2" = --id ]; 
     refuse 64 "the form is not one of the listed forms"
   fi
   if [[ ! "$3" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-    refuse 64 "the approval id does not match the id grammar"
+    refuse 64 "the approval ID does not match the ID grammar"
   fi
   ID=$3
   if [ "$#" -eq 4 ]; then
@@ -479,7 +479,7 @@ case "$FORM" in
   approve)
     classify_origin
     if [ "$ORIGIN" = local ]; then
-      refuse 65 "the profile is local-only; use approve --id <approval-id> --open-by-operator"
+      refuse 65 "the profile is local-only; use approve --id <APPROVAL_ID> --open-by-operator"
     fi
     exec_native "$CLI" approve --id "$ID" --profile "$PROFILE"
     ;;

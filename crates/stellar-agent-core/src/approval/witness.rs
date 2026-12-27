@@ -803,7 +803,7 @@ fn read_protected_record<'a>(
     let binding = AttestationBinding::new(profile_name, chain_id);
     let record = pending.get(nonce).ok_or_else(|| {
         WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "no pending approval with that nonce".to_owned(),
+            detail: "no pending approval with that approval ID".to_owned(),
         })
     })?;
     // The receipt check does not read a payment's stored destination. A

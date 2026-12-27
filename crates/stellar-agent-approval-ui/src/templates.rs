@@ -366,7 +366,7 @@ pub fn render_inbox_shell(
 pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> String {
     render_undecidable_page(
         "Approval not found",
-        "Approval nonce must identify a pending approval; return to the inbox and
+        "Approval ID must identify a pending approval; return to the inbox and
          select an available request.",
         BACK_TO_INBOX_LINE,
         identity,
@@ -1063,7 +1063,7 @@ fn reason_block(reason: Option<&str>) -> String {
 fn facts_block(nonce: &str, rows: &str) -> String {
     format!(
         "      <dl class=\"facts\">\n{rows}{}      </dl>\n",
-        fact_row("Nonce", nonce)
+        fact_row("Approval ID", nonce)
     )
 }
 
@@ -2101,7 +2101,7 @@ mod tests {
         let html = render_summary_html(&view);
         let labels = fact_labels(&html);
         assert_eq!(labels[..3], ["Asset", "Memo", "Source"], "{html}");
-        assert_eq!(labels.last(), Some(&"Nonce"), "{html}");
+        assert_eq!(labels.last(), Some(&"Approval ID"), "{html}");
 
         let ApprovalSummaryView::Payment {
             dest_asset,
@@ -2143,7 +2143,7 @@ mod tests {
             ],
             "{html}"
         );
-        assert_eq!(labels.last(), Some(&"Nonce"), "{html}");
+        assert_eq!(labels.last(), Some(&"Approval ID"), "{html}");
     }
 
     /// The view carries the resolved bound from either an explicit fee or caps.
@@ -2300,7 +2300,7 @@ mod tests {
         }));
         let html = render(&pay);
         for expected in [
-            "<dt>Nonce</dt>",
+            "<dt>Approval ID</dt>",
             "<dt>Kind</dt><dd>Payment</dd>",
             "<dt>Network</dt><dd>stellar:mainnet</dd>",
             "<dt>Source</dt><dd>GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY</dd>",
@@ -3113,7 +3113,7 @@ mod tests {
     fn render_not_found_page_states_the_check_and_links_inbox() {
         let html = render_not_found_page(&neutral(), TRUST_LINE_LOOPBACK);
         assert!(html.contains(
-            "Approval nonce must identify a pending approval; return to the inbox and\n         \
+            "Approval ID must identify a pending approval; return to the inbox and\n         \
              select an available request."
         ));
         assert!(html.contains(r#"href="/inbox""#));
@@ -3854,7 +3854,7 @@ mod tests {
         );
         assert!(
             html.contains(&format!(
-                "<dt>Nonce</dt><dd>{}</dd>",
+                "<dt>Approval ID</dt><dd>{}</dd>",
                 html_escape(&view.approval_nonce)
             )),
             "{html}"

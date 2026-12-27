@@ -1373,7 +1373,7 @@ case_wrapper_refuses_unlisted_verb() {
         set +f
       done
     done <<<"$FORMS"
-    REASON_WANT="the approval id does not match the id grammar"
+    REASON_WANT="the approval ID does not match the ID grammar"
     refused_without_native cli-launch approve --id ""
     id=$(letters 65)
     refused_without_native cli-launch approve --id "$id"
@@ -1891,7 +1891,7 @@ approve --id probe-2 --open-by-operator|stellar-agent approve --id probe-2 --ope
 approve --id probe-2|stellar-agent approve --id probe-2 --profile mainnet"
 ORIGIN_CHECK="stellar-agent profile policy-check --profile mainnet --origin"
 SIGNED_LINE="the profile has a signed origin, and operator-open forms are unavailable"
-LOCAL_LINE="the profile is local-only; use approve --id <approval-id> --open-by-operator"
+LOCAL_LINE="the profile is local-only; use approve --id <APPROVAL_ID> --open-by-operator"
 
 # Prints $1 as a JSON string, the form the native stub logs.
 json_string() {
@@ -4529,7 +4529,7 @@ pairs = {
     "acl-refusal restore: press Enter": [f"<REMOVE:{root}/state/acl>", ""],
     "ownership: press Enter": [f"<TOUCH:{root}/state/owner>", ""],
     "ownership restore: press Enter": [f"<REMOVE:{root}/state/owner>", ""],
-    "enter its approval id:": [f"<TOUCH:{root}/state/holder>", "probe-approval"],
+    "enter its approval ID:": [f"<TOUCH:{root}/state/holder>", "probe-approval"],
     "approval-uid: press Enter": [""],
     "ending with its closing brace:": commit.split("\n"),
     "Stop the MCP client now": [f"<REMOVE:{root}/state/holder>"],
@@ -5319,7 +5319,7 @@ case_validation_prerequisite_failure() {
       fail "validate-$platform.sh ran a step after the failed one"
     fi
     case "$TTY_OUTPUT" in
-      *"enter its approval id"* | *"press Enter after"*) fail "validate-$platform.sh asked for a dependent action" ;;
+      *"enter its approval ID"* | *"press Enter after"*) fail "validate-$platform.sh asked for a dependent action" ;;
     esac
     # An unlock before init that fails blocks the whole trace.
     printf 'fail=cli-launch keychain-unlock\n' >"$root/conf"
@@ -5464,8 +5464,8 @@ linux|account|account: enter the second field=skip
 both|profile-integrity|profile-integrity: press Enter=skip
 both|acl-refusal|acl-refusal: press Enter=skip
 both|ownership-eligibility-refusal|ownership: press Enter=skip
-both|approval-uid approval-commit audit-writer-race|enter its approval id:=<ENTER>
-both|approval-uid approval-commit audit-writer-race|enter its approval id:=probe/approval
+both|approval-uid approval-commit audit-writer-race|enter its approval ID:=<ENTER>
+both|approval-uid approval-commit audit-writer-race|enter its approval ID:=probe/approval
 both|approval-uid|approval-uid: press Enter=skip
 both|approval-commit audit-writer-race|ending with its closing brace:=$invalid_commit
 both|audit-writer-race|Stop the MCP client now=<ENTER>
@@ -5938,7 +5938,7 @@ case_validation_json_isolated() {
     (
       cd "$root"
       export PYTHONPATH="$root"
-      REPLIES=("enter its approval id:=<ENTER>")
+      REPLIES=("enter its approval ID:=<ENTER>")
       run_validation "$script" "$root" local isolated
       expect_assessment "$root/record-isolated" mcp-stdio ok
     )
