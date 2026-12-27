@@ -16,6 +16,7 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::{loader::default_policy_dir, schema::Profile};
 
+use super::policy_authoring::is_v2;
 use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
@@ -79,9 +80,7 @@ pub(in crate::commands) fn validate_bootstrap_policy(
     let doc = body
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| PolicyError::toml_syntax(body, &e))?;
-    let validated = if doc.get("version").and_then(toml_edit::Item::as_integer) == Some(2)
-        && doc.get("sequence").is_none()
-    {
+    let validated = if is_v2(&doc) && doc.get("sequence").is_none() {
         let mut with_sequence = doc.clone();
         with_sequence["sequence"] = toml_edit::value(1);
         std::borrow::Cow::Owned(with_sequence.to_string())

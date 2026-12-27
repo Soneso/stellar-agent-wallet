@@ -2946,6 +2946,7 @@ pub(super) mod tests {
             "signed",
             &policy_path(dir.path(), "signed"),
             &dir.path().join("state.window"),
+            None,
         )
         .unwrap();
         let summary = serde_json::to_value(presets::summarize(

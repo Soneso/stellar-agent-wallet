@@ -1,5 +1,6 @@
 version = 2
 scope = "profile:practice"
+sequence = 1
 
 [[rules]]
 match = { tool = "stellar_pay", chain = "stellar:testnet" }

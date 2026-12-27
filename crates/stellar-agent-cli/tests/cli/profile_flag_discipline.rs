@@ -81,7 +81,7 @@ const ALLOW_SET: &[AllowEntry] = &[];
 /// visibility class (say every `pub(crate)` field) would still clear a loose
 /// floor and report a clean tree. Adding or removing a profile-selecting
 /// subcommand is expected to move this number — update it in the same commit.
-const PROFILE_FIELDS: usize = 93;
+const PROFILE_FIELDS: usize = 94;
 
 /// Call-site shapes that substitute the literal `"default"` for an absent
 /// profile name, discarding the environment variable the flag left `None` for.
@@ -375,8 +375,8 @@ fn bracket_delta(line: &str) -> i32 {
 #[test]
 fn from_flag_is_confined_to_explicit_argument_boundaries() {
     let allowed = [
-        ("commands/profile/add_counterparty.rs", "recheck_profile"),
-        ("commands/profile/add_counterparty.rs", "start"),
+        ("commands/profile/policy_authoring.rs", "recheck_profile"),
+        ("commands/profile/policy_authoring.rs", "start"),
         ("commands/profile/apply_fragment.rs", "run"),
         ("commands/profile/bind_signer.rs", "run_with_dependencies"),
         ("commands/profile/enable_protections.rs", "run_with_keyring"),

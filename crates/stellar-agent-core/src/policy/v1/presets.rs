@@ -52,7 +52,7 @@
 //! assert_eq!(plan(&derived).recommended_balance_xlm, "6");
 //! ```
 
-use super::asset_equivalence::{assets_equivalent, total_budget_identity};
+use super::asset_equivalence::{assets_equivalent, pinned_asset, total_budget_identity};
 use super::criteria::counterparty_allowlist::destination_form;
 use super::criteria::per_period_cap::Window;
 use super::protected_minimum::{
@@ -687,6 +687,10 @@ fn rate_limits(per_minute: u32, per_hour: u32) -> [String; 2] {
     ]
 }
 
+fn amount_criterion(kind: &str, asset: &str, stroops: i128) -> String {
+    format!(r#"{{ kind = "{kind}", asset = {asset}, max_stroops = "{stroops}" }}"#)
+}
+
 /// Writes the unsigned `version = 2` policy body of `derived` for the profile
 /// `profile_name` on `chain`.
 ///
@@ -737,9 +741,10 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
             "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], \
              allowlist = []{unlisted} }}"
         ));
-        criteria.push(format!(
-            "{{ kind = \"per_tx_cap\", asset = {asset}, max_stroops = {} }}",
-            amount(derived.per_tx_cap_stroops)
+        criteria.push(amount_criterion(
+            "per_tx_cap",
+            &asset,
+            derived.per_tx_cap_stroops,
         ));
         // A threshold equal to the per-payment cap leaves no payment to
         // approve, and the loader takes a threshold only below the cap.
@@ -747,10 +752,7 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
             .approval_above_stroops
             .filter(|a| *a < derived.per_tx_cap_stroops)
         {
-            criteria.push(format!(
-                "{{ kind = \"approval_above\", asset = {asset}, max_stroops = {} }}",
-                amount(threshold)
-            ));
+            criteria.push(amount_criterion("approval_above", &asset, threshold));
         }
         for (window, cap) in [
             ("1d", derived.daily_cap_stroops),
@@ -762,10 +764,7 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
             ));
         }
         if let Some(total) = derived.total_budget_stroops {
-            criteria.push(format!(
-                "{{ kind = \"total_budget\", asset = {asset}, max_stroops = {} }}",
-                amount(total)
-            ));
+            criteria.push(amount_criterion("total_budget", &asset, total));
         }
         if FLOOR_TOOLS.contains(&tool) {
             criteria.push(format!(
@@ -1423,6 +1422,380 @@ fn apply_recipient_edit(
     }
 }
 
+/// A payment amount the owner can change across tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentLimit {
+    /// Maximum amount of one payment.
+    PerPayment,
+    /// Rolling daily cap.
+    PerDay,
+    /// Rolling weekly cap.
+    PerWeek,
+    /// Budget for this policy digest.
+    Total,
+    /// A larger payment needs approval.
+    ApprovalAbove,
+}
+
+impl PaymentLimit {
+    /// The spelling used in the command and its answer.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PerPayment => "per-payment",
+            Self::PerDay => "per-day",
+            Self::PerWeek => "per-week",
+            Self::Total => TOTAL,
+            Self::ApprovalAbove => "approval-above",
+        }
+    }
+
+    fn of(c: &InlineTable) -> Option<Self> {
+        match c.get("kind")?.as_str()? {
+            "per_tx_cap" => Some(Self::PerPayment),
+            "approval_above" => Some(Self::ApprovalAbove),
+            "total_budget" => Some(Self::Total),
+            "per_period_cap" => match window_of(c)?.label() {
+                "1d" => Some(Self::PerDay),
+                "1w" => Some(Self::PerWeek),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // Only the two optional criteria can be added to an existing policy.
+    fn insertion(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::ApprovalAbove => Some(("approval_above", "per_tx_cap")),
+            Self::Total => Some(("total_budget", "per_period_cap")),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for PaymentLimit {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        [
+            Self::PerPayment,
+            Self::PerDay,
+            Self::PerWeek,
+            Self::Total,
+            Self::ApprovalAbove,
+        ]
+        .into_iter()
+        .find(|limit| limit.name() == name)
+        .ok_or("unknown payment limit")
+    }
+}
+
+/// The result of setting one limit across the payment rules.
+#[derive(Debug)]
+pub struct LimitEdit {
+    /// Edited TOML, absent when the amount already applies everywhere.
+    pub body: Option<String>,
+    /// The asset identifier, including the issuer for classic credit.
+    pub asset: String,
+    /// The previous amount in stroops, absent for a new criterion.
+    pub previous: Option<i128>,
+    /// Zero-based rule numbers in file order.
+    pub updated_rules: Vec<usize>,
+    /// Limits without effect and account creation tools outside the edit.
+    pub warnings: Vec<String>,
+}
+
+fn payment_targets(rules: &[RuleView<'_>], chain: &str) -> Result<Vec<usize>, String> {
+    let mut targets = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        if rule.decision == "deny" || (rule.chain != "*" && rule.chain != chain) {
+            continue;
+        }
+        if rule.tool == "*"
+            && PAYMENT_TOOLS
+                .iter()
+                .any(|tool| first_match(rules, tool, chain) == Some(index))
+        {
+            return Err(format!("rule {index} matches every tool (*)"));
+        }
+        if PAYMENT_TOOLS.contains(&rule.tool) {
+            if let Some(first) = first_match(rules, rule.tool, chain)
+                && first != index
+            {
+                return Err(format!(
+                    "rule {first} shadows rule {index} for {}",
+                    rule.tool
+                ));
+            }
+            targets.push(index);
+        }
+    }
+    if targets.is_empty() {
+        return Err(format!("no editable payment rules on {chain}"));
+    }
+    Ok(targets)
+}
+
+fn inspect_limit(
+    all_rules: &[RuleView<'_>],
+    targets: &[usize],
+    limit: PaymentLimit,
+    passphrase: &str,
+) -> Result<(String, Option<i128>), String> {
+    let mut rules = Vec::with_capacity(targets.len());
+    let mut asking = Vec::new();
+    for &index in targets {
+        let rule = all_rules
+            .get(index)
+            .ok_or_else(|| format!("rule {index} is missing"))?;
+        if matches!(limit, PaymentLimit::Total | PaymentLimit::ApprovalAbove)
+            && rule.decision == "require_approval"
+        {
+            asking.push(index.to_string());
+        }
+        rules.push(rule);
+    }
+    if !asking.is_empty() {
+        let who = if let [index] = asking.as_slice() {
+            format!("rule {index} already asks")
+        } else {
+            format!("rules {} already ask", asking.join(", "))
+        };
+        return Err(format!(
+            "{who} the owner before every payment, so {} does not apply there",
+            limit.name()
+        ));
+    }
+    let mut names = rule_assets(&rules);
+    for rule in &rules {
+        names.extend(rule.unlisted_budgets().map(|(_, asset)| asset));
+    }
+    // When a rule names both an issued asset and its contract, the owner
+    // needs the spelling that shows the issuer.
+    names.sort_by_key(|name| !name.contains(':'));
+    let assets = named_assets(names, passphrase);
+    let [asset] = assets.as_slice() else {
+        return Err(format!("{} needs exactly one payment asset", limit.name()));
+    };
+    pinned_asset(&asset_normalise(asset)).map_err(|error| {
+        format!(
+            "the asset {error}. The amount needs the asset with its issuer, for example `USDC:G...`"
+        )
+    })?;
+    let mut values = Vec::new();
+    for rule in rules {
+        let mut found = false;
+        for c in rule
+            .criteria
+            .iter()
+            .filter(|c| PaymentLimit::of(c) == Some(limit))
+        {
+            found = true;
+            let value = stroops_of(c.get("max_stroops"))
+                .ok_or_else(|| format!("invalid max_stroops for {}", limit.name()))?;
+            values.push(Some(value));
+        }
+        if !found {
+            values.push(None);
+        }
+    }
+    match Agreed::of(values) {
+        Agreed::PerTool => Err(format!(
+            "{} differs or is missing in some rules",
+            limit.name()
+        )),
+        Agreed::Uniform(None) if limit.insertion().is_none() => {
+            Err(format!("{} is missing", limit.name()))
+        }
+        Agreed::Uniform(previous) => Ok((asset.clone(), previous)),
+    }
+}
+
+fn insert_limit(
+    criteria: &mut toml_edit::Array,
+    kind: &str,
+    anchor: &str,
+    asset: &str,
+    amount: i64,
+) -> Result<(), String> {
+    let position = criteria
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.as_inline_table()
+                .and_then(|c| c.get("kind"))
+                .and_then(Value::as_str)
+                == Some(anchor)
+        })
+        .map(|(i, _)| i + 1)
+        .last()
+        .unwrap_or(criteria.len());
+    let indent = criteria
+        .iter()
+        .filter_map(|v| v.decor().prefix()?.as_str())
+        .find_map(|s| s.rfind('\n').map(|start| &s[start..]));
+    let criterion = amount_criterion(kind, &toml_string(asset), i128::from(amount))
+        .parse::<Value>()
+        .map_err(|e| format!("cannot build {kind}: {e}"))?;
+    // After a comma, TOML stores a same-line comment with the next value
+    // or the closing bracket. Without a comma the last value owns both.
+    let last = position == criteria.len();
+    let move_closing = last && !criteria.trailing_comma();
+    let gap = if move_closing {
+        criteria.iter().last().and_then(|v| v.decor().suffix())
+    } else if last {
+        Some(criteria.trailing())
+    } else {
+        criteria.get(position).and_then(|v| v.decor().prefix())
+    }
+    .and_then(|raw| raw.as_str())
+    .unwrap_or_default();
+    let (comment, rest) = gap
+        .find('\n')
+        .filter(|&end| gap[..end].contains('#'))
+        .map_or(("", gap), |end| gap.split_at(end));
+    let indent = indent.unwrap_or(if comment.is_empty() { " " } else { "\n" });
+    let prefix = format!("{comment}{indent}");
+    let mut inserted = criterion.decorated(prefix, "");
+    if move_closing {
+        inserted.decor_mut().set_suffix(rest);
+        if let Some(previous) = criteria.iter_mut().last() {
+            previous.decor_mut().set_suffix("");
+        }
+    } else if !comment.is_empty() {
+        let rest = rest.to_owned();
+        if let Some(next) = criteria.get_mut(position) {
+            next.decor_mut().set_prefix(rest);
+        } else {
+            criteria.set_trailing(rest);
+        }
+    }
+    criteria.insert_formatted(position, inserted);
+    Ok(())
+}
+
+fn limit_warnings(rules: &[RuleView<'_>], targets: &[usize], chain: &str) -> Vec<String> {
+    use PaymentLimit::{ApprovalAbove, PerDay, PerPayment, PerWeek, Total};
+    let mut warnings = Vec::new();
+    for &index in targets {
+        let caps: Vec<_> = rules[index]
+            .criteria
+            .iter()
+            .filter_map(|c| Some((PaymentLimit::of(c)?, stroops_of(c.get("max_stroops"))?)))
+            .collect();
+        for &(limit, value) in &caps {
+            for &(bound, max) in &caps {
+                let ineffective = match (limit, bound) {
+                    (ApprovalAbove, PerDay | PerWeek | Total) => value >= max,
+                    (PerPayment, PerDay | PerWeek | Total)
+                    | (PerDay, PerWeek | Total)
+                    | (PerWeek, Total) => value > max,
+                    _ => false,
+                };
+                if ineffective {
+                    let warning = format!(
+                        "{} has no effect because of {}.",
+                        limit.name(),
+                        bound.name()
+                    );
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+            }
+        }
+    }
+    for tool in PROTECTED_VALUE_OUT_TOOLS {
+        if !PAYMENT_TOOLS.contains(tool) && effective(rules, tool, chain).is_some() {
+            warnings.push(format!("The limits for {tool} did not change."));
+        }
+    }
+    warnings
+}
+
+/// Changes a payment limit in stroops on each tool's first match, skipping
+/// tools with a deny rule or no match. Supply a positive classic amount.
+/// The caller validates the result with the policy loader before publication.
+///
+/// # Errors
+/// Refuses an ambiguous rule, asset, or amount, a missing required limit,
+/// or an edit whose rendered text does not confirm the requested amount.
+pub fn set_payment_limit(
+    document: &DocumentMut,
+    network: Caip2,
+    limit: PaymentLimit,
+    amount: i64,
+) -> Result<LimitEdit, String> {
+    let chain = network.caip2_str();
+    let rules = read_rules(document);
+    let targets = payment_targets(&rules, chain)?;
+    let passphrase = network.network_passphrase();
+    let (asset, previous) = inspect_limit(&rules, &targets, limit, passphrase)
+        .map_err(|reason| format!("payment rules {targets:?}: {reason}"))?;
+    if previous == Some(i128::from(amount)) {
+        return Ok(LimitEdit {
+            body: None,
+            asset,
+            previous,
+            updated_rules: Vec::new(),
+            warnings: limit_warnings(&rules, &targets, chain),
+        });
+    }
+    let mut edited = document.clone();
+    for &index in &targets {
+        let criteria = edited["rules"][index]
+            .get_mut("criteria")
+            .and_then(Item::as_array_mut)
+            .ok_or_else(|| format!("rule {index} has no criteria array"))?;
+        if previous.is_none()
+            && let Some((kind, anchor)) = limit.insertion()
+        {
+            insert_limit(criteria, kind, anchor, &asset, amount)?;
+        } else {
+            for table in criteria
+                .iter_mut()
+                .filter_map(Value::as_inline_table_mut)
+                .filter(|table| PaymentLimit::of(table) == Some(limit))
+            {
+                let value = &mut table["max_stroops"];
+                let mut new = if value.is_integer() {
+                    Value::from(amount)
+                } else {
+                    Value::from(amount.to_string())
+                };
+                *new.decor_mut() = value.decor().clone();
+                *value = new;
+            }
+        }
+    }
+    // The owner signs the rendered text. An unfamiliar layout could put a
+    // new criterion inside a comment, so refuse unless the text confirms it.
+    let body = edited.to_string();
+    let unverified = || {
+        format!(
+            "payment rules {targets:?}: could not verify the edited {}",
+            limit.name()
+        )
+    };
+    let rendered = body
+        .parse::<DocumentMut>()
+        .map_err(|error| format!("{}: {}", unverified(), toml_syntax_detail(&body, &error)))?;
+    let rules = read_rules(&rendered);
+    let (_, actual) = inspect_limit(&rules, &targets, limit, passphrase)
+        .map_err(|reason| format!("{}: {reason}", unverified()))?;
+    if actual != Some(i128::from(amount)) {
+        return Err(unverified());
+    }
+    Ok(LimitEdit {
+        body: Some(body),
+        asset,
+        previous,
+        warnings: limit_warnings(&rules, &targets, chain),
+        updated_rules: targets,
+    })
+}
+
 /// The owner signature status of a summarized body, as the caller found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1944,6 +2317,19 @@ impl RuleView<'_> {
             .iter()
             .copied()
             .filter(move |c| c.get("kind").and_then(Value::as_str) == Some(kind))
+    }
+
+    // The loader defaults an omitted budget asset to native.
+    fn unlisted_budgets(&self) -> impl Iterator<Item = (&InlineTable, &str)> {
+        self.of_kind("counterparty_allowlist")
+            .filter_map(|c| c.get("unlisted")?.as_inline_table())
+            .filter(|b| b.get("mode").and_then(Value::as_str) == Some("budget"))
+            .map(|b| {
+                (
+                    b,
+                    b.get("asset").and_then(Value::as_str).unwrap_or("native"),
+                )
+            })
     }
 }
 
@@ -2805,12 +3191,7 @@ fn tool_view(
             unlisted_only: false,
         });
     }
-    for u in rule
-        .of_kind("counterparty_allowlist")
-        .filter_map(|c| c.get("unlisted").and_then(Value::as_inline_table))
-        .filter(|u| u.get("mode").and_then(Value::as_str) == Some("budget"))
-    {
-        let budget_asset = u.get("asset").and_then(Value::as_str).unwrap_or("native");
+    for (u, budget_asset) in rule.unlisted_budgets() {
         if !assets_equivalent(budget_asset, asset, passphrase) {
             continue;
         }
@@ -2859,17 +3240,9 @@ fn tool_view(
             .filter_map(|c| c.get("kind").and_then(Value::as_str))
             .any(|kind| CLASS_CONDITION_KINDS.contains(&kind));
     let budget = rule
-        .of_kind("counterparty_allowlist")
-        .filter_map(|c| c.get("unlisted").and_then(Value::as_inline_table))
-        .find(|u| {
-            u.get("mode").and_then(Value::as_str) == Some("budget")
-                && assets_equivalent(
-                    u.get("asset").and_then(Value::as_str).unwrap_or("native"),
-                    asset,
-                    passphrase,
-                )
-        })
-        .map(|u| {
+        .unlisted_budgets()
+        .find(|(_, budget_asset)| assets_equivalent(budget_asset, asset, passphrase))
+        .map(|(u, _)| {
             let period = window_of(u)
                 .zip(stroops_of(u.get("per_period_stroops")))
                 .map(|(window, amount)| PeriodCap {
@@ -2928,32 +3301,35 @@ fn named_recipients(rules: &[&RuleView<'_>]) -> Vec<String> {
     named
 }
 
-fn named_assets(rules: &[&RuleView<'_>], passphrase: &str) -> Vec<String> {
-    let mut assets: Vec<String> = Vec::new();
+fn rule_assets<'a>(rules: &[&RuleView<'a>]) -> Vec<&'a str> {
+    let mut names = Vec::new();
     for rule in rules {
         for criterion in &rule.criteria {
-            let named: Vec<&str> = match criterion.get("kind").and_then(Value::as_str) {
-                Some("asset_allowlist") => criterion
-                    .get("assets")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect(),
-                _ => criterion
-                    .get("asset")
-                    .and_then(Value::as_str)
-                    .into_iter()
-                    .collect(),
-            };
-            for asset in named {
-                if !assets
-                    .iter()
-                    .any(|a| assets_equivalent(a, asset, passphrase))
-                {
-                    assets.push(asset.to_owned());
-                }
+            if criterion.get("kind").and_then(Value::as_str) == Some("asset_allowlist") {
+                names.extend(
+                    criterion
+                        .get("assets")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
+            } else if let Some(asset) = criterion.get("asset").and_then(Value::as_str) {
+                names.push(asset);
             }
+        }
+    }
+    names
+}
+
+fn named_assets(names: Vec<&str>, passphrase: &str) -> Vec<String> {
+    let mut assets: Vec<String> = Vec::new();
+    for asset in names {
+        if !assets
+            .iter()
+            .any(|a| assets_equivalent(a, asset, passphrase))
+        {
+            assets.push(asset.to_owned());
         }
     }
     assets
@@ -3162,7 +3538,7 @@ fn summarize_with_protection(
     let mut listed_treatments: Vec<Vec<Option<Treatment>>> = vec![Vec::new(); named.len()];
     let mut exhaustion: Vec<Option<&'static str>> = Vec::new();
     let mut without_listed: Vec<String> = Vec::new();
-    for asset in named_assets(&payment_rules, network_passphrase) {
+    for asset in named_assets(rule_assets(&payment_rules), network_passphrase) {
         let views: Vec<ToolView> = payment
             .iter()
             .filter_map(|(tool, rule)| {
@@ -4320,6 +4696,269 @@ mod tests {
             .unwrap()
             .sac_contract_id(net.passphrase())
             .unwrap()
+    }
+
+    #[test]
+    fn set_limit_preserves_every_other_preset_byte() {
+        use PaymentLimit::{ApprovalAbove, PerDay, PerPayment, PerWeek, Total};
+
+        for original in [
+            derived("shop-week", false, true),
+            derive(&xlm_input("shop-week", "70", "1")).unwrap(),
+        ] {
+            let body = policy_body(PROFILE, Caip2::Mainnet, &original);
+            for limit in [PerPayment, PerDay, PerWeek, Total, ApprovalAbove] {
+                let mut expected = original.clone();
+                let cap = match limit {
+                    PerPayment => &mut expected.per_tx_cap_stroops,
+                    PerDay => &mut expected.daily_cap_stroops,
+                    PerWeek => &mut expected.weekly_cap_stroops,
+                    Total => expected.total_budget_stroops.as_mut().unwrap(),
+                    ApprovalAbove => expected.approval_above_stroops.as_mut().unwrap(),
+                };
+                *cap += 1;
+                let amount = i64::try_from(*cap).unwrap();
+                let change = set_payment_limit(&doc(&body), Caip2::Mainnet, limit, amount).unwrap();
+                assert_eq!(change.updated_rules, [0, 1, 2, 3]);
+                assert_eq!(change.asset, original.asset.policy_id());
+                assert_eq!(
+                    change.body.unwrap(),
+                    policy_body(PROFILE, Caip2::Mainnet, &expected),
+                    "{limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_limit_inserts_optional_criteria_in_preset_order() {
+        let mut preset = derived("api-day", true, false);
+        let mut body = policy_body(PROFILE, Caip2::Mainnet, &preset);
+        for (limit, amount) in [
+            (PaymentLimit::ApprovalAbove, 1_000_000),
+            (PaymentLimit::Total, 30_000_000),
+        ] {
+            let edit = set_payment_limit(&doc(&body), Caip2::Mainnet, limit, amount).unwrap();
+            assert_eq!(edit.previous, None);
+            if limit == PaymentLimit::ApprovalAbove {
+                preset.approval_above_stroops = Some(i128::from(amount));
+            } else {
+                preset.total_budget_stroops = Some(i128::from(amount));
+            }
+            body = edit.body.unwrap();
+            assert_eq!(body, policy_body(PROFILE, Caip2::Mainnet, &preset));
+            validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE).unwrap();
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn set_limit_changes_the_engine_boundary_for_every_tool() {
+        use PaymentLimit::{ApprovalAbove, PerDay, PerPayment, PerWeek, Total};
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let listed = account(7);
+        let raw = listed_body(&derived("api-day", false, true), &listed);
+        // A bare code matches neither the issued asset nor its contract.
+        let unpinned = edit_rules(&raw, &PAYMENT_TOOLS, |criteria| {
+            criteria.clear();
+            criteria.push(criterion(&per_tx("USDC", 1)));
+        });
+        let engine = verified_engine(&unpinned);
+        for tool in PAYMENT_TOOLS {
+            assert_eq!(
+                spend(&engine, tool, &listed, 2, T0, Net::Mainnet),
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+        assert!(
+            set_payment_limit(&doc(&unpinned), Caip2::Mainnet, PerPayment, 2)
+                .unwrap_err()
+                .contains("USDC:G...")
+        );
+
+        for limit in [PerPayment, PerDay, PerWeek, Total, ApprovalAbove] {
+            // Two payments fit the original 0.2 per payment, but together
+            // fill the new aggregate cap. Space calls beyond the minute rate.
+            let aggregate = matches!(limit, PerDay | PerWeek | Total);
+            let amount = if aggregate { 3_000_000 } else { 1_000_000 };
+            let change = set_payment_limit(&doc(&raw), Caip2::Mainnet, limit, amount).unwrap();
+            let body = change.body.unwrap();
+            for tool in PAYMENT_TOOLS {
+                let engine = verified_engine_on(&body, Net::Mainnet);
+                let pay = |n, at| spend(&engine, tool, &listed, n, at, Net::Mainnet);
+                let amount = i128::from(amount);
+                if aggregate {
+                    assert_eq!(pay(amount / 2, T0), Decision::Allow);
+                    assert_eq!(pay(amount / 2, T0 + STEP_MS), Decision::Allow);
+                } else {
+                    assert_eq!(pay(amount, T0), Decision::Allow);
+                }
+                let over = pay(if aggregate { 1 } else { amount + 1 }, T0 + 2 * STEP_MS);
+                let correct = match limit {
+                    PerPayment => {
+                        matches!(over, Decision::Deny(DenyReason::PerTxCapExceeded { .. }))
+                    }
+                    PerDay => label(&over) == "deny:1d",
+                    PerWeek => label(&over) == "deny:1w",
+                    Total => label(&over) == "deny:total",
+                    ApprovalAbove => matches!(over, Decision::RequireApproval(_)),
+                };
+                assert!(correct, "{limit:?} {tool}: {over:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_limit_skips_a_wildcard_only_when_no_payment_reaches_it() {
+        let mut raw = plain_body(&[]);
+        for tool in PAYMENT_TOOLS {
+            push_rule(&mut raw, tool, Caip2::Mainnet, &[per_tx("native", 40)]);
+        }
+        let wildcard = plain_rule("*", "native", &[per_tx("native", 40)], "allow");
+        let body = format!("{raw}{wildcard}");
+        let edited =
+            set_payment_limit(&doc(&body), Caip2::Mainnet, PaymentLimit::PerPayment, 41).unwrap();
+        assert_eq!(
+            edited.body.unwrap(),
+            raw.replace(&per_tx("native", 40), &per_tx("native", 41)) + &wildcard
+        );
+
+        let reached = body.replacen("stellar_pay\"", "stellar_balances\"", 1);
+        assert_eq!(
+            set_payment_limit(&doc(&reached), Caip2::Mainnet, PaymentLimit::PerPayment, 41)
+                .unwrap_err(),
+            "rule 4 matches every tool (*)"
+        );
+    }
+
+    #[test]
+    fn set_limit_keeps_comments_and_the_closing_bracket_in_place() {
+        let cap = per_tx("XLM", 40);
+        let next = period_cap("XLM", "1d", 80);
+        let added = r#"{ kind = "approval_above", asset = "XLM", max_stroops = "20" }"#;
+        let mut template = plain_body(&[]);
+        push_rule(&mut template, "stellar_pay", Caip2::Mainnet, &[]);
+        for (before, after) in [
+            (
+                format!("[\n  {cap}, # per payment\n  {next},\n]"),
+                format!("[\n  {cap}, # per payment\n  {added},\n  {next},\n]"),
+            ),
+            (
+                format!("[\n  {cap},\n  # daily\n  {next},\n]"),
+                format!("[\n  {cap},\n  {added},\n  # daily\n  {next},\n]"),
+            ),
+            (
+                format!("[\n  {cap}, # per payment\n]"),
+                format!("[\n  {cap}, # per payment\n  {added},\n]"),
+            ),
+            (
+                format!("[\n  {cap}\n]"),
+                format!("[\n  {cap},\n  {added}\n]"),
+            ),
+            (
+                format!("[\n  {cap} # per payment\n]"),
+                format!("[\n  {cap}, # per payment\n  {added}\n]"),
+            ),
+            (
+                format!("[{cap}, # per payment\n]"),
+                format!("[{cap}, # per payment\n{added},\n]"),
+            ),
+            (
+                format!("[{cap} # per payment\n]"),
+                format!("[{cap}, # per payment\n{added}\n]"),
+            ),
+            (
+                format!("[{cap}, {next}]"),
+                format!("[{cap}, {added}, {next}]"),
+            ),
+        ] {
+            let raw = template.replace("[]", &before);
+            let change =
+                set_payment_limit(&doc(&raw), Caip2::Mainnet, PaymentLimit::ApprovalAbove, 20)
+                    .unwrap();
+            assert_eq!(change.body.unwrap(), template.replace("[]", &after));
+        }
+    }
+
+    #[test]
+    fn set_limit_respects_rule_order_assets_and_layout() {
+        let sac = CanonicalAsset::Native
+            .sac_contract_id(MAINNET_PASSPHRASE)
+            .unwrap();
+        let mut raw = plain_body(&[
+            plain_rule("stellar_pay_commit", "native", &[], "deny"),
+            plain_rule(
+                "stellar_create_account",
+                "native",
+                &[per_tx("native", 40)],
+                "allow",
+            ),
+            plain_rule(
+                "stellar_pay",
+                "native",
+                &[period_cap("native", "1d", 80), per_tx(&sac, 40)],
+                "allow",
+            ),
+            plain_rule(CREATE_TOOL, "native", &[per_tx("XLM", 40)], "allow"),
+        ])
+        .replace(MAINNET_CHAIN, "*")
+        .replace("criteria = [", "# comment\ncriteria = [");
+        raw = raw.replace(
+            "asset = \"XLM\", max_stroops = \"40\"",
+            "asset = \"XLM\", max_stroops=   40  ",
+        );
+        raw.push_str(
+            &plain_rule("stellar_pay", "native", &[per_tx("native", 40)], "allow")
+                .replace(MAINNET_CHAIN, "stellar:testnet"),
+        );
+        let change =
+            set_payment_limit(&doc(&raw), Caip2::Mainnet, PaymentLimit::PerPayment, 41).unwrap();
+        assert_eq!(change.updated_rules, [2, 3]);
+        let edited = change.body.unwrap();
+        validate_unsigned_policy(&edited, PROFILE, MAINNET_PASSPHRASE).unwrap();
+        assert_eq!(
+            edited,
+            raw.replace("max_stroops=   40", "max_stroops=   41")
+                .replace(&per_tx(&sac, 40), &per_tx(&sac, 41))
+        );
+        for (limit, expected_criterion) in [
+            (
+                PaymentLimit::ApprovalAbove,
+                r#"{ kind = "approval_above", asset = "native", max_stroops = "20" }"#,
+            ),
+            (
+                PaymentLimit::Total,
+                r#"{ kind = "total_budget", asset = "native", max_stroops = "20" }"#,
+            ),
+        ] {
+            let no_anchor = plain_body(&[plain_rule("stellar_pay", "native", &[], "allow")]);
+            let change = set_payment_limit(&doc(&no_anchor), Caip2::Mainnet, limit, 20).unwrap();
+            let expected = plain_body(&[plain_rule(
+                "stellar_pay",
+                "native",
+                &[expected_criterion.into()],
+                "allow",
+            )]);
+            assert_eq!(change.body.unwrap(), expected);
+        }
+        let classic = usdc().policy_id();
+        let contract_first = plain_body(&[plain_rule(
+            "stellar_pay",
+            &usdc_sac(Net::Mainnet),
+            &[per_tx(&classic, 40)],
+            "allow",
+        )]);
+        let change = set_payment_limit(
+            &doc(&contract_first),
+            Caip2::Mainnet,
+            PaymentLimit::PerPayment,
+            41,
+        )
+        .unwrap();
+        assert_eq!(change.asset, classic);
     }
 
     // ── Presets and derivation ─────────────────────────────────────────────

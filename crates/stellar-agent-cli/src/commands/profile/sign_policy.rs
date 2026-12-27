@@ -207,7 +207,14 @@ where
 
     let window_path =
         stellar_agent_core::profile::schema::default_policy_window_state_path_for(&profile_name);
-    let prepared = match prepare_policy(&raw, &profile, &profile_name, &policy_path, &window_path) {
+    let prepared = match prepare_policy(
+        &raw,
+        &profile,
+        &profile_name,
+        &policy_path,
+        &window_path,
+        None,
+    ) {
         Ok(prepared) => prepared,
         Err((code, detail)) => {
             render::render_json(&Envelope::<()>::err_raw(code, detail));
@@ -526,6 +533,7 @@ pub(super) fn prepare_policy(
     name: &str,
     policy_path: &std::path::Path,
     window_path: &std::path::Path,
+    advice: Option<&str>,
 ) -> Result<PreparedPolicy, (&'static str, String)> {
     use stellar_agent_core::policy::{
         PolicyError,
@@ -543,8 +551,8 @@ pub(super) fn prepare_policy(
         (
             POLICY_BODY_INVALID,
             format!(
-                "the V1 policy loader refuses the body of policy file {path} ({detail}); correct \
-                 the policy, then sign again. No file was written."
+                "the V1 policy loader refuses the body of policy file {path} ({detail}); {}. No file was written.",
+                advice.unwrap_or("correct the policy, then sign again")
             ),
         )
     };
@@ -902,6 +910,7 @@ impl From<SeedError> for PromptSignError {
 /// digest.
 pub(super) async fn sign_with_seed_text(
     seed: zeroize::Zeroizing<String>,
+    wallet_label: &str,
     mlock_required: MlockRequired,
     ttl_seconds: u32,
     enrolled_pubkey: &[u8; 32],
@@ -909,7 +918,7 @@ pub(super) async fn sign_with_seed_text(
 ) -> Result<(String, [u8; 32], [u8; 64], [u8; 32]), PromptSignError> {
     with_seed_text(
         seed,
-        "profile-policy-add-counterparty",
+        wallet_label,
         mlock_required,
         ttl_seconds,
         async |key| {
@@ -2976,7 +2985,7 @@ pub(super) mod tests {
         let window = directory.path().join("state.window");
         let policy = directory.path().join("policy.toml");
         let profile = profile_for("operator");
-        let (code, message) = prepare_policy(&body, &profile, "operator", &policy, &window)
+        let (code, message) = prepare_policy(&body, &profile, "operator", &policy, &window, None)
             .err()
             .unwrap();
         assert_eq!(code, "sign_policy.canonicalization_failed");
@@ -3047,7 +3056,7 @@ pub(super) mod tests {
         let body = "version = 2\nscope = \"profile:operator\"\nsequence = 7\n[[rules]]\n\
             match = {tool = \"stellar_balances\", chain = \"*\"}\ncriteria = []\n\
             decision = \"allow\"\n";
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window).unwrap();
+        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.sequence, Some(8));
         assert_eq!(prepared.previous_sequence, Some(7));
         assert!(
@@ -3059,7 +3068,7 @@ pub(super) mod tests {
         );
         let absent = directory.path().join("absent").join("state.window");
         assert_eq!(
-            prepare_policy(body, &profile, "operator", &policy, &absent)
+            prepare_policy(body, &profile, "operator", &policy, &absent, None)
                 .unwrap()
                 .sequence,
             Some(8)
@@ -3074,7 +3083,7 @@ pub(super) mod tests {
         assert_eq!(pin::read(&lock, &scope).unwrap(), PinState::Absent);
         pin::write_for_test(&lock, &scope, &Pin::new(10, [0; 32], [0; 32]).unwrap()).unwrap();
         drop(lock);
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window).unwrap();
+        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.sequence, Some(11));
         assert_eq!(prepared.previous_sequence, Some(10));
         let lock =
@@ -3099,14 +3108,14 @@ pub(super) mod tests {
         let body = "version = 2\nscope = \"profile:operator\"\n[[rules]]\n\
             match = {tool = \"stellar_balances\", chain = \"*\"}\ncriteria = []\n\
             decision = \"allow\"\n";
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window).unwrap();
+        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.sequence, Some(1));
         assert_eq!(prepared.previous_sequence, Some(0));
         let body = body.replace("version = 2", "version = 2\nsequence = 9223372036854775806");
-        let prepared = prepare_policy(&body, &profile, "operator", &policy, &window).unwrap();
+        let prepared = prepare_policy(&body, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.sequence, Some(i64::MAX));
         assert_eq!(prepared.previous_sequence, Some(i64::MAX - 1));
-        let error = prepare_policy(&prepared.raw, &profile, "operator", &policy, &window)
+        let error = prepare_policy(&prepared.raw, &profile, "operator", &policy, &window, None)
             .err()
             .unwrap();
         assert_eq!(
@@ -3146,7 +3155,7 @@ pub(super) mod tests {
         )
         .build();
         let raw = policy_body("operator");
-        let prepared = prepare_policy(&raw, &profile, "operator", &policy, &window).unwrap();
+        let prepared = prepare_policy(&raw, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.raw, raw);
         assert_eq!(prepared.sequence, None);
         assert!(prepared.warnings.iter().any(|w| w.contains("v2")));
@@ -3159,7 +3168,7 @@ pub(super) mod tests {
         )
         .unwrap();
         drop(lock);
-        let (code, message) = prepare_policy(&raw, &profile, "operator", &policy, &window)
+        let (code, message) = prepare_policy(&raw, &profile, "operator", &policy, &window, None)
             .err()
             .unwrap();
         assert_eq!(code, "policy.sequence_rollback");
@@ -3351,9 +3360,10 @@ pub(super) mod tests {
         .build();
         let full = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
         let invalid = full.replace("max_calls = 10", "max_calls = -1");
-        let (code, message) = prepare_policy(&invalid, &profile, "operator", &policy, &window)
-            .err()
-            .unwrap();
+        let (code, message) =
+            prepare_policy(&invalid, &profile, "operator", &policy, &window, None)
+                .err()
+                .unwrap();
         assert_eq!(code, "sign_policy.policy_body_invalid");
         let framing = format!(
             "the V1 policy loader refuses the body of policy file {} (",
@@ -3365,7 +3375,7 @@ pub(super) mod tests {
             "{message}"
         );
         let unmet = full.replace("ttl_secs = 3600", "ttl_secs = 86401");
-        let result = prepare_policy(&unmet, &profile, "operator", &policy, &window);
+        let result = prepare_policy(&unmet, &profile, "operator", &policy, &window, None);
         assert!(result.is_err());
         if let Err(error) = result {
             assert_eq!(
@@ -3484,6 +3494,7 @@ pub(super) mod tests {
             "operator",
             &policy,
             &window,
+            None,
         )
         .err()
         .unwrap();
@@ -4314,15 +4325,17 @@ pub(super) mod tests {
         let full = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
         let alias = alias_of_table(full);
 
-        let prepared_legacy = prepare_policy(full, &profile, "operator", &policy, &window).unwrap();
+        let prepared_legacy =
+            prepare_policy(full, &profile, "operator", &policy, &window, None).unwrap();
         let prepared_alias =
-            prepare_policy(&alias, &profile, "operator", &policy, &window).unwrap();
+            prepare_policy(&alias, &profile, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared_alias.sequence, prepared_legacy.sequence);
 
         let invalid_alias = alias.replace("max_calls = 10", "max_calls = -1");
-        let (code, _) = prepare_policy(&invalid_alias, &profile, "operator", &policy, &window)
-            .err()
-            .unwrap();
+        let (code, _) =
+            prepare_policy(&invalid_alias, &profile, "operator", &policy, &window, None)
+                .err()
+                .unwrap();
         assert_eq!(code, "sign_policy.policy_body_invalid");
 
         let mut partial_legacy: toml_edit::DocumentMut = full.parse().unwrap();
@@ -4341,6 +4354,7 @@ pub(super) mod tests {
             "operator",
             &policy,
             &window,
+            None,
         )
         .err()
         .unwrap();
@@ -4350,6 +4364,7 @@ pub(super) mod tests {
             "operator",
             &policy,
             &window,
+            None,
         )
         .err()
         .unwrap();
@@ -4402,19 +4417,27 @@ pub(super) mod tests {
         let standard = Profile::builder_testnet_named("operator", "s", "a", "n", "a").build();
 
         let without_chain = protected_testnet_unbound_body(None);
-        let (code, _) = prepare_policy(&without_chain, &protected, "operator", &policy, &window)
-            .err()
-            .unwrap();
+        let (code, _) = prepare_policy(
+            &without_chain,
+            &protected,
+            "operator",
+            &policy,
+            &window,
+            None,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "policy.protections_chain_mismatch");
 
         let with_chain = protected_testnet_unbound_body(Some("stellar:testnet"));
         let prepared =
-            prepare_policy(&with_chain, &protected, "operator", &policy, &window).unwrap();
+            prepare_policy(&with_chain, &protected, "operator", &policy, &window, None).unwrap();
         assert_eq!(prepared.sequence, Some(1));
 
-        let (std_code, _) = prepare_policy(&with_chain, &standard, "operator", &policy, &window)
-            .err()
-            .unwrap();
+        let (std_code, _) =
+            prepare_policy(&with_chain, &standard, "operator", &policy, &window, None)
+                .err()
+                .unwrap();
         assert_eq!(std_code, "policy.protections_table_on_standard");
     }
 
@@ -4433,7 +4456,7 @@ pub(super) mod tests {
         let path = dir.path().join("policy.toml");
         std::fs::write(&path, &body).unwrap();
 
-        let (code, _) = prepare_policy(&body, &protected, "operator", &path, &window)
+        let (code, _) = prepare_policy(&body, &protected, "operator", &path, &window, None)
             .err()
             .unwrap();
         assert_eq!(code, "policy.protections_chain_mismatch");

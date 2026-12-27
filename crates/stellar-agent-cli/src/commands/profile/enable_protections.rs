@@ -4740,6 +4740,7 @@ mod tests {
             "operator",
             &fixture.path(),
             &fixture.window,
+            None,
         )
         .unwrap();
         assert_eq!(

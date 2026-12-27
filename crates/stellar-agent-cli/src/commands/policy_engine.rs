@@ -3882,10 +3882,18 @@ decision = "allow"
 
     #[test]
     fn profile_summary_producers_use_effective_requirements() {
+        for source in [
+            include_str!("profile/add_counterparty.rs"),
+            include_str!("profile/set_limit.rs"),
+        ] {
+            let production = source.split("mod tests {").next().unwrap();
+            assert!(!production.contains("summarize("));
+            assert!(production.contains("impl EditCommand for"));
+        }
         for (file, source) in [
             (
-                "add_counterparty.rs",
-                include_str!("profile/add_counterparty.rs"),
+                "policy_authoring.rs",
+                include_str!("profile/policy_authoring.rs"),
             ),
             (
                 "enable_protections.rs",

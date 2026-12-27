@@ -25,6 +25,7 @@ pub(crate) mod rotate_audit_key;
 mod rotate_counterparty_key;
 pub(crate) mod rotate_nonce_key;
 mod rotate_policy_state_key;
+mod set_limit;
 mod show;
 pub(crate) mod sign_policy;
 
@@ -222,6 +223,12 @@ enum PolicySubcommand {
     /// to sign them again. Unsigned rules are only edited: sign them with `profile sign-policy`.
     /// An address that is already allowed changes nothing.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
+    /// Change a payment limit in the asset named by the rules.
+    ///
+    /// For signed rules, review the summary and enter the owner's secret key in the terminal.
+    /// Sign a draft later with profile sign-policy. A new signature resets the total budget.
+    /// The command can add total or approval-above. It never removes a limit.
+    SetLimit(set_limit::SetLimitArgs),
 }
 
 /// Runs the selected subcommand and returns its exit code.
@@ -234,7 +241,8 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
         ProfileSubcommand::Policy(policy) => match &policy.subcommand {
-            PolicySubcommand::AddCounterparty(a) => add_counterparty::run(a).await,
+            PolicySubcommand::AddCounterparty(a) => policy_authoring::run(a).await,
+            PolicySubcommand::SetLimit(a) => policy_authoring::run(a).await,
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
@@ -273,6 +281,7 @@ impl ProfileArgs {
             ProfileSubcommand::PolicyCheck(a) => Some(&a.profile),
             ProfileSubcommand::Policy(policy) => match &policy.subcommand {
                 PolicySubcommand::AddCounterparty(a) => Some(&a.profile),
+                PolicySubcommand::SetLimit(a) => Some(&a.profile),
             },
             ProfileSubcommand::ApplyFragment(a) => Some(&a.profile),
             ProfileSubcommand::BindSigner(a) => Some(&a.profile),

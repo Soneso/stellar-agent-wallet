@@ -43,7 +43,28 @@ restart as in step 5 below. Give them the line of step 4 for the new session fir
 stellar-agent profile policy add-counterparty --profile main --recipient G...
 ```
 
-**Any other change.**
+**Change a payment limit.** The owner runs this in their terminal for signed
+rules. You can run it on a draft if your permissions allow it. Leave the
+draft unsigned for the owner.
+
+```bash
+stellar-agent profile policy set-limit per-day 3 --profile main
+```
+
+Choose `per-payment`, `per-day`, `per-week`, `total`, or `approval-above`.
+Give a positive amount in the payment asset with up to seven decimal places.
+Keep `approval-above` below `per-payment`. The command can add a total budget
+or an approval threshold. It never removes a limit.
+`total` and `approval-above` do not apply to rules that ask the owner before
+every payment.
+
+Have the owner check the asset, issuer, and amounts before entering the owner
+key. Explain any warnings. Signing starts the total budget at zero again.
+Give the owner the line for the new session in step 4 below. After signing,
+they restart as in step 5.
+
+**Any other change.** Edit rate limits, limits for unlisted recipients,
+memos, and the minimum balance by hand.
 
 1. You edit `policies/main.toml` in the
    [wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are).
