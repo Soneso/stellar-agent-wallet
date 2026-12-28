@@ -1,0 +1,1 @@
+- The checks for private and reserved addresses also refuse `192.88.99.0/24`, the deprecated relay addresses of 6to4. Thanks to @KBVKarthik.
