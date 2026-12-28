@@ -1,1 +1,1 @@
-- `stellar.toml` requests now also refuse the deprecated 6to4 relay block `192.88.99.0/24`. Thanks to @KBVKarthik.
+- The checks for private and reserved addresses also refuse `192.88.99.0/24`, the deprecated relay addresses of 6to4. Thanks to @KBVKarthik.
