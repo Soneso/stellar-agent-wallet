@@ -1308,9 +1308,14 @@ pub(super) fn write_notes(stderr: &mut dyn Write, first: Option<(&str, &str)>, s
         .into_iter()
         .chain(steps.iter().map(|step| ("Next", step.as_str())))
     {
-        if let Err(error) = writeln!(stderr, "{label}: {text}").and_then(|()| stderr.flush()) {
-            tracing::debug!(%error, "a note could not be written to stderr; the envelope carries it");
-        }
+        write_note(stderr, format_args!("{label}: {text}"));
+    }
+}
+
+/// The envelope carries the same message if the terminal stops accepting output.
+pub(super) fn write_note(stderr: &mut dyn Write, note: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(stderr, "{note}").and_then(|()| stderr.flush()) {
+        tracing::debug!(%error, "a note could not be written to stderr; the envelope carries it");
     }
 }
 
@@ -1632,9 +1637,9 @@ pub(super) mod tests {
     #[derive(Default)]
     pub(in crate::commands::profile) struct TestStderr {
         pub(in crate::commands::profile) buffer: Buffer,
-        writes: usize,
+        pub(in crate::commands::profile) writes: usize,
         flushes: usize,
-        fail_from: Option<usize>,
+        pub(in crate::commands::profile) fail_from: Option<usize>,
         fail_flush_from: Option<usize>,
         hook: Option<Box<dyn FnOnce()>>,
     }

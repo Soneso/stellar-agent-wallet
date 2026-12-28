@@ -654,7 +654,7 @@ pub(super) async fn execute(
     let RewrittenPolicy {
         document: rewritten,
         thresholds_added,
-        additions,
+        mut additions,
     } = rewrite_policy(
         &body,
         name,
@@ -671,7 +671,7 @@ pub(super) async fn execute(
     if let Err(error @ PolicyError::ProtectedMinimumUnmet { .. }) = parse_approval_credentials(
         written_table.and_then(|table| table.get("approval_credentials")),
     ) {
-        let mut detail = error.to_string();
+        let mut detail = "The rules name no approval passkey.".to_owned();
         render::push_sentence(&mut detail, &super::init::passkey_step(name));
         render::push_sentence(&mut detail, &format!("Then {retry}. No file was written."));
         return Err(Envelope::err_raw(error.wire_code(), detail));
@@ -716,6 +716,9 @@ pub(super) async fn execute(
         enrolled: &owner,
         previewed: &prepared.raw,
     };
+    if exists {
+        additions.push("This replaces the installation key of this profile.".to_owned());
+    }
     let signing = Signing {
         secret_env: args
             .secret_env
@@ -1392,6 +1395,8 @@ mod tests {
     use stellar_agent_test_support::env_guard::ScopedEnvVar;
     const OWNER_VAR: &str = "ENABLE_OWNER_TEST";
     const WRONG_VAR: &str = "ENABLE_OTHER_TEST";
+    // Spell out the expected text so a wording change in the preview fails the tests.
+    const ROTATION_LINE: &str = "This replaces the installation key of this profile.";
     type TestFailure = (String, String);
     use ed25519_dalek::SigningKey;
     use serial_test::serial;
@@ -2660,6 +2665,10 @@ mod tests {
                     "{defect}: {message}"
                 );
                 if missing_passkey {
+                    assert!(
+                        message.starts_with("The rules name no approval passkey. "),
+                        "{message}"
+                    );
                     let option = if rotate { " --rotate" } else { "" };
                     assert!(
                         message.ends_with(&format!(
@@ -2745,8 +2754,18 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
         let earlier = std::fs::read(fixture.path()).unwrap();
+        let setup = String::from_utf8(fixture.preview.take()).unwrap();
+        assert!(!setup.contains(ROTATION_LINE));
         fixture.args.rotate = true;
         let result = fixture.run().unwrap();
+        let rotation = String::from_utf8(fixture.preview.take()).unwrap();
+        assert_eq!(
+            rotation
+                .lines()
+                .filter(|line| *line == ROTATION_LINE)
+                .count(),
+            1
+        );
         assert_eq!(result["sequence"], 3);
         assert_pin_names(&fixture, &result);
         fixture.verify_signed(3);
@@ -3679,6 +3698,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     #[serial]
     fn rotate_without_a_stored_nonce_reports_no_rotation() {
@@ -3690,6 +3710,11 @@ mod tests {
         assert!(get(&fixture.nonce_ref()).is_none());
         let output = fixture.run().unwrap();
         assert_eq!(output["rotated"], false, "{output}");
+        assert!(
+            !String::from_utf8(fixture.preview.take())
+                .unwrap()
+                .contains(ROTATION_LINE)
+        );
         let audit = std::fs::read_to_string(fixture.dir.path().join("audit.jsonl")).unwrap();
         let rows: Vec<serde_json::Value> = audit
             .lines()

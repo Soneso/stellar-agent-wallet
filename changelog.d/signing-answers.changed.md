@@ -1,0 +1,1 @@
+- The preview of `profile enable-protections --rotate` says when it replaces an installation key, and the refusal without a passkey starts with a plain sentence. After an answer other than `yes`, the terminal shows that nothing was signed.

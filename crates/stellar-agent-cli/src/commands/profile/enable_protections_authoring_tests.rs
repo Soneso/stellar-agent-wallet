@@ -439,6 +439,8 @@ fn confirmation_precedes_the_key_and_every_write() {
             .unwrap_err();
         if canceled {
             assert_eq!(failure.0, "sign_policy.canceled");
+            let text = String::from_utf8(fixture.preview.take()).unwrap();
+            assert!(text.ends_with(super::super::sign_policy::tests::CANCELED_END));
         } else {
             assert_eq!(failure.0, "sign_policy.confirmation_required");
             super::super::sign_policy::tests::assert_confirmation_retry(&failure.1, terminal);
