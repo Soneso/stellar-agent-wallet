@@ -1,0 +1,1 @@
+- `approve list` and `approve gc` refuse a profile name that has neither a saved profile nor an approval file. Thanks to @newchannelid432-code.

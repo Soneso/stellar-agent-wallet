@@ -422,11 +422,11 @@ mod tests {
         assert!(store.get(&dead_nonce).is_none(), "dead entry must be gone");
     }
 
-    // ── gc run: non-existent profile creates empty store ─────────────────────
+    // ── gc run: implicit profile without a store ─────────────────────
 
     #[tokio::test]
     #[serial]
-    async fn gc_nonexistent_profile_creates_store_and_exits_0() {
+    async fn gc_without_a_store_exits_0() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             home.path()
@@ -435,18 +435,31 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         assert_eq!(
             default_approval_dir().unwrap(),
             home.path().join("approvals")
         );
-        // When the profile store does not exist yet, open() creates it (empty).
-        // GC on an empty store evicts 0 entries and returns exit 0.
+        // Opening a missing store leaves it empty in memory without creating a store file.
         let args = GcArgs {
-            profile: Some("__stellar_agent_approve_test_gc_empty".to_owned()),
+            profile: None,
             include_consumed: false,
         };
         let code = run(args).await;
         assert_eq!(code, 0, "gc on an empty store must succeed");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn gc_refuses_an_unknown_profile() {
+        super::super::common::assert_unknown_profile_refused(async |profile| {
+            run(GcArgs {
+                profile,
+                include_consumed: false,
+            })
+            .await
+        })
+        .await;
     }
 
     // ── Full gc run against a real temp dir (via custom approval dir) ─────────

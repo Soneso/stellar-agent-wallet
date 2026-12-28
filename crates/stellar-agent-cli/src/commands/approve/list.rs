@@ -418,14 +418,14 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let dir = default_approval_dir().unwrap();
         assert_eq!(dir, home.path().join("approvals"));
-        let profile = "__stellar_agent_approve_test_list_empty";
-        let path = dir.join(format!("{profile}.toml"));
+        let path = super::super::common::approval_store_path("default").unwrap();
         assert!(!path.exists());
 
         let args = ListArgs {
-            profile: Some(profile.to_owned()),
+            profile: None,
             output: OutputFormat::Json,
             include_expired: false,
         };
@@ -450,7 +450,7 @@ mod tests {
             }),
         ));
         let args = ListArgs {
-            profile: Some(profile.to_owned()),
+            profile: None,
             output: OutputFormat::Json,
             include_expired: false,
         };
@@ -472,6 +472,64 @@ mod tests {
             rendered[0].starts_with("Error: validation.config_invalid — "),
             "{rendered:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_refuses_an_unknown_profile() {
+        super::super::common::assert_unknown_profile_refused(async |profile| {
+            run(ListArgs {
+                profile,
+                output: OutputFormat::Json,
+                include_expired: false,
+            })
+            .await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_works_with_a_profile_that_does_not_load() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        crate::common::refusal_log_fixture::write_malformed_default_profile(home.path());
+
+        crate::common::render::take_rendered_for_test();
+        let code = run(ListArgs {
+            profile: Some("default".to_owned()),
+            output: OutputFormat::Json,
+            include_expired: false,
+        })
+        .await;
+        assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["profile"], "default");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_does_not_refuse_what_it_cannot_inspect() {
+        let args = || ListArgs {
+            profile: Some("unsaved".to_owned()),
+            output: OutputFormat::Json,
+            include_expired: false,
+        };
+        {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            std::fs::write(fixture.sandbox.path().join("profiles"), "").unwrap();
+            assert_eq!(run(args()).await, 0);
+        }
+        #[cfg(unix)]
+        {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            std::fs::write(default_approval_dir().unwrap(), "").unwrap();
+            assert_eq!(run(args()).await, 1);
+            fixture.assert_refusal(Some("approval.store_open_failed"), &[]);
+        }
     }
 
     #[tokio::test]
