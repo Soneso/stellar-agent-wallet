@@ -3325,8 +3325,8 @@ impl SeededSubject {
 }
 
 /// Composition entry 1: enrolls a passkey through the browser supplier, rejects any
-/// local or preexisting substitution, writes it into the unsigned policy before initial
-/// owner signing, completes the signed provisioning cycle, and reads back verified policy.
+/// local or preexisting substitution, writes it into the unsigned policy, enables
+/// protections with one owner signature, and reads back the verified policy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn supply_browser_credential(
     inputs: &mut Inputs,

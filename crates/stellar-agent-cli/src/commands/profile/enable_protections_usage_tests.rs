@@ -38,29 +38,15 @@ fn total_rules() -> String {
 }
 
 /// An enabled fixture whose signed body at sequence 2 holds the two total
-/// bounds, pinned by an advancing load, in check mode. Returns the pinned
-/// digest.
+/// bounds, in check mode. Returns the digest pinned at enablement.
 fn pinned_total_fixture() -> (Fixture, [u8; 32]) {
     let mut fixture = Fixture::new();
+    let draft = std::fs::read_to_string(fixture.path()).unwrap();
+    std::fs::write(fixture.path(), format!("{draft}{}", total_rules())).unwrap();
     fixture.run().unwrap();
-    fixture.sign(&format!("{}{}", fixture.rewritten_body(2, 1), total_rules()));
-    let owner = fixture.owner.verifying_key().to_bytes();
-    load_verified_policy(
-        &PolicyLoad {
-            path: &fixture.path(),
-            profile: &fixture.profile,
-            profile_name: "operator",
-            owner_pubkey: &owner,
-            owner_source: OwnerKeySource::Keyring,
-            window_path: &fixture.window,
-        },
-        PolicyStateStore::new(),
-        PinMode::Advance,
-    )
-    .unwrap();
     fixture.args.check = true;
     let PinState::Present(pin) = fixture.pin() else {
-        panic!("the advancing load pins the body");
+        panic!("enablement pins the body");
     };
     assert_eq!(pin.sequence(), 2);
     (fixture, pin.digest())
@@ -151,12 +137,7 @@ fn usage_rows_join_scope_and_floor() {
     for (use_stroops, remaining) in [(8, "2"), (10, "0"), (12, "0")] {
         assert_eq!(
             usage_rows(&[bound(10, vec![0])], &[used(1, use_stroops)]),
-            serde_json::json!([row(
-                "10",
-                &use_stroops.to_string(),
-                remaining,
-                rule_zero()
-            )]),
+            serde_json::json!([row("10", &use_stroops.to_string(), remaining, rule_zero())]),
             "use {use_stroops}"
         );
     }
@@ -194,7 +175,11 @@ fn check_reports_usage_only_for_trusted_current_state() {
     let checked = |label: &str| {
         let before = wallet_state(&fixture);
         let result = fixture.run();
-        assert_eq!(wallet_state(&fixture), before, "{label}: the check writes nothing");
+        assert_eq!(
+            wallet_state(&fixture),
+            before,
+            "{label}: the check writes nothing"
+        );
         let status = exit_code(&result);
         let output = result.unwrap();
         assert_eq!(status, i32::from(output["valid"] != true), "{label}");
@@ -204,7 +189,10 @@ fn check_reports_usage_only_for_trusted_current_state() {
     assert!(!fixture.window.exists());
     let output = checked("first use");
     assert_eq!(output["valid"], true, "{output}");
-    assert_eq!(output["total_budget_usage"], usage_of(["0", "0"], ["10", "20"]));
+    assert_eq!(
+        output["total_budget_usage"],
+        usage_of(["0", "0"], ["10", "20"])
+    );
     assert_eq!(usage_check(&output), ("passed".to_owned(), None));
 
     let contract = format!("total:{}", native_contract());
@@ -240,11 +228,19 @@ fn check_reports_usage_only_for_trusted_current_state() {
     );
     let output = checked("committed rows");
     assert_eq!(output["valid"], true, "{output}");
-    assert_eq!(output["total_budget_usage"], usage_of(["6", "6"], ["4", "14"]));
+    assert_eq!(
+        output["total_budget_usage"],
+        usage_of(["6", "6"], ["4", "14"])
+    );
 
     for (label, version, retired, epoch) in [
         ("earlier build", EARLIER_BUILD_VERSION, None, None),
-        ("retired digest", TOTAL_INTENTS_VERSION, Some(digest), Some(digest)),
+        (
+            "retired digest",
+            TOTAL_INTENTS_VERSION,
+            Some(digest),
+            Some(digest),
+        ),
     ] {
         seal_total_rows(
             &store,
@@ -361,8 +357,7 @@ fn assert_repin_race(fixture: &Fixture, digest: [u8; 32], repinned: Pin) {
     BEFORE_USAGE_READ.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move || {
             let lock =
-                WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
-                    .unwrap();
+                WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id).unwrap();
             pin::write_for_test(&lock, &PinScope::for_profile(&window, &profile), &written)
                 .unwrap();
         }));
@@ -370,7 +365,10 @@ fn assert_repin_race(fixture: &Fixture, digest: [u8; 32], repinned: Pin) {
     let result = fixture.run();
     let ran = BEFORE_USAGE_READ.with_borrow(Option::is_none);
     BEFORE_USAGE_READ.with_borrow_mut(|hook| *hook = None);
-    assert!(ran, "the repin ran between the inspection and the usage read");
+    assert!(
+        ran,
+        "the repin ran between the inspection and the usage read"
+    );
     assert_eq!(fixture.pin(), PinState::Present(repinned));
     assert_eq!(exit_code(&result), 0);
     let output = result.unwrap();
@@ -434,14 +432,17 @@ fn the_ceremony_reads_an_earlier_window_state_without_rewriting_it() {
         None,
         &[(1, "total:native", 6, None)],
     );
+    drop(acquire(&fixture.path()).unwrap());
     let before = wallet_state(&fixture);
-    let (code, _) = fixture.run_into(&mut render::FailingWriter::Write).unwrap_err();
+    let (code, _) = fixture
+        .run_into(&mut render::FailingWriter::Write)
+        .unwrap_err();
     assert_eq!(code, "profile.spending_preview_unwritable");
     assert_eq!(wallet_state(&fixture), before);
 
     let window = std::fs::read(&fixture.window).unwrap();
     let output = fixture.run().unwrap();
-    let preview: serde_json::Value = serde_json::from_slice(&fixture.preview.borrow()).unwrap();
+    let preview = fixture.shown.borrow().clone().unwrap();
     assert_eq!(preview["window_state"], "recorded");
     assert_eq!(output["window_state"], "recorded");
     assert!(output["spending_summary"].is_object(), "{output}");
@@ -470,12 +471,14 @@ fn unverifiable_window_state_refuses_the_ceremony_before_its_preview() {
                 .delete_credential()
                 .unwrap();
         }),
-        ("removed file", |fixture| std::fs::remove_file(&fixture.window).unwrap()),
+        ("removed file", |fixture| {
+            std::fs::remove_file(&fixture.window).unwrap()
+        }),
     ];
     for (label, damage) in damages {
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         fixture.args.rotate = true;
         seal_total_rows(
             &PersistedWindowStore::at_path(fixture.window.clone()),

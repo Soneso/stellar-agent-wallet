@@ -133,18 +133,16 @@ Go on when the answer has `valid: true`.
 
 ## 7. Sign and switch on (owner)
 
-Ask the owner to check the network, limits, recipients, protections, and passkey
-fingerprints in each preview before typing `yes`. Do not touch the file from here on.
-Run one block at a time. If they cancel, they run `unset OWNER_KEY` and stop.
-The first line of step 4 comes first, alone. Then:
+Set any custom `cross_check_thresholds` in the draft first. Enablement adds `"1"`
+for each allowed asset besides XLM without a threshold. The answer lists those assets
+in `cross_check_thresholds_added`.
+
+The owner runs the first line of step 4 alone. Ask them to check the network, both
+hosts, limits, fees, recipients, and passkey fingerprints in the preview before typing
+`yes`. If they cancel, they run `unset OWNER_KEY` and stop.
 
 ```bash
-stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
-```
-
-```bash
-stellar-agent profile enable-protections --profile main
-stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+stellar-agent profile enable-protections --profile main --secret-env OWNER_KEY
 ```
 
 ```bash
@@ -152,10 +150,7 @@ unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```
 
-The owner signs twice, because switching on changes the file. It ties the rules to this
-computer and adds what the second provider must confirm, listed as
-`cross_check_thresholds_added`. The last command lists what is still missing. `ok: true`
-alone is not enough: every check in the answer must pass.
+Every check must pass. Restart the agent program to load the signed rules.
 
 ## 8. Accept USDC (owner)
 

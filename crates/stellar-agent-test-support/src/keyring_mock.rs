@@ -536,6 +536,7 @@ pub fn install_with_write_error(
         target: (service.to_owned(), account.to_owned()),
         error: Arc::new(std::sync::Mutex::new(Some(err))),
         failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        refused: Arc::default(),
     });
     keyring_core::set_default_store(store);
     Ok(())
@@ -560,9 +561,21 @@ pub fn install_with_write_failure_switch(
         target: (service.to_owned(), account.to_owned()),
         error: Arc::new(std::sync::Mutex::new(None)),
         failing: Arc::clone(&failing),
+        refused: Arc::default(),
     };
     keyring_core::set_default_store(Arc::new(store));
     Ok(failing)
+}
+
+/// Takes the last value refused by [`install_with_write_failure_switch`]
+/// so the test can check that the error did not disclose it.
+pub fn take_refused_write() -> Option<Vec<u8>> {
+    let store = keyring_core::get_default_store()?;
+    let mock = store.as_any().downcast_ref::<WriteErrorStore>()?;
+    mock.refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 struct WriteErrorStore {
@@ -570,6 +583,7 @@ struct WriteErrorStore {
     target: (String, String),
     error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
     failing: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl keyring_core::api::CredentialStoreApi for WriteErrorStore {
@@ -594,6 +608,7 @@ impl keyring_core::api::CredentialStoreApi for WriteErrorStore {
                     inner: entry,
                     error: Arc::clone(&self.error),
                     failing: Arc::clone(&self.failing),
+                    refused: Arc::clone(&self.refused),
                 },
             )));
         }
@@ -609,11 +624,16 @@ struct WriteErrorCred {
     inner: keyring_core::Entry,
     error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
     failing: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl keyring_core::api::CredentialApi for WriteErrorCred {
     fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secret.to_vec());
             return Err(keyring_core::Error::NoEntry);
         }
         let pending = match self.error.lock() {

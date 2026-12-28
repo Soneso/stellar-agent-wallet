@@ -94,6 +94,8 @@ An older policy still has a valid signature. A policy of version 2 therefore has
 
 A signature also does not show that a policy restricts anything. For a protected write the policy must contain a minimum: a fee cap, at least one approval passkey, and restrictions on each rule that permits a payment. These are limits for each payment and each period, a rate limit, an asset list, and a destination list. The policy also names the profile, both endpoint hosts, and the digest of a random value in this installation's keyring. A copy on another computer enables nothing.
 
+`profile enable-protections` shows the final rules and asks the owner to sign once. It records the audit entry, pins the signed rules, replaces the file, and stores the random value last. Rotation also needs the owner key. Both signing commands warn when a file has a lower sequence than the pin. With `--yes`, the owner accepts the file without a question, including older limits and recipients.
+
 **Why this way.** The profile file is not signed, so it cannot loosen what the signed policy fixes for a protected profile.
 
 The server loads the policy once. Before a protected write it compares its copy with the file and refuses if they differ, until a restart. Loading the new file at once could mix two policies in one action.

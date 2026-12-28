@@ -99,7 +99,7 @@ enum CredentialSubcommand {
     ///
     /// After you type the browser code here, the wallet adds the passkey to the rules.
     /// Payments that need the edited rules are refused until you check the fingerprints
-    /// and sign with profile sign-policy.
+    /// and sign. Use profile enable-protections for setup and profile sign-policy for later edits.
     Enroll(EnrollApprovalCredentialArgs),
 }
 

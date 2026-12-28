@@ -40,7 +40,29 @@ use crate::policy::v1::criteria::{
 use crate::policy::v1::schema::validate_policy_keys;
 use crate::policy::v1::signature::{digest, verify};
 use crate::policy::{Decision, DenyReason, PolicyError};
-use crate::profile::name::sign_policy_command;
+use crate::profile::name::first_signature_command;
+
+/// The command that signs the installed rules of `name`.
+///
+/// `protected` indicates that the profile requires protections. First use
+/// signs the installation binding. Later edits keep that binding.
+#[must_use]
+pub fn installed_signing_command(name: &str, protected: bool, document: &DocumentMut) -> String {
+    first_signature_command(name, needs_installation_binding(protected, document))
+}
+
+/// Whether the rules need a binding before their first protected signature.
+/// An unreadable table cannot establish that the binding is absent.
+#[must_use]
+pub fn needs_installation_binding(protected: bool, document: &DocumentMut) -> bool {
+    protected
+        && super::schema::protections_item(document).is_ok_and(|item| {
+            item.is_none_or(|item| {
+                item.as_table_like()
+                    .is_some_and(|table| !table.contains_key("installation_nonce_sha256"))
+            })
+        })
+}
 
 /// Oldest accepted policy file version.
 ///
@@ -291,7 +313,12 @@ pub fn load_signed_policy_text(
             detail: format!(
                 "policy file has no `[signature]` table; the owner signs it with \
                  `{}`",
-                sign_policy_command(profile_name)
+                installed_signing_command(
+                    profile_name,
+                    network_passphrase == crate::profile::caip2::MAINNET_PASSPHRASE
+                        || super::schema::has_protections_table(&doc),
+                    &doc
+                )
             ),
         })?;
     let (owner_id, sig_hex) = extract_signature_fields(sig_item)?;
@@ -1861,14 +1888,37 @@ mod tests {
     fn load_signed_policy_missing_signature_rejected() {
         let (_sk, pk) = make_keypair();
         let dir = TempDir::new().unwrap();
-        // Policy without a [signature] table.
-        let path = write_policy(&dir, "alice.toml", MINIMAL_BODY);
-
-        assert_parse_failure(
-            load_signed_policy(&path, "alice", &pk, TESTNET_PASSPHRASE),
-            "policy file has no `[signature]` table; the owner signs it with \
-             `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`",
-        );
+        for (network, extra, command) in [
+            (TESTNET_PASSPHRASE, "", "sign-policy"),
+            (MAINNET_PASSPHRASE, "", "enable-protections"),
+            (TESTNET_PASSPHRASE, "[protections]", "enable-protections"),
+            (TESTNET_PASSPHRASE, "[mainnet]", "enable-protections"),
+            (
+                TESTNET_PASSPHRASE,
+                "[protections]\ninstallation_nonce_sha256 = 'bound'",
+                "sign-policy",
+            ),
+            (
+                MAINNET_PASSPHRASE,
+                "[mainnet]\ninstallation_nonce_sha256 = 'bound'",
+                "sign-policy",
+            ),
+            (MAINNET_PASSPHRASE, "protections = false", "sign-policy"),
+            (
+                TESTNET_PASSPHRASE,
+                "[protections]\n[mainnet]",
+                "sign-policy",
+            ),
+        ] {
+            let path = write_policy(&dir, "alice.toml", &format!("{MINIMAL_BODY}{extra}\n"));
+            assert_parse_failure(
+                load_signed_policy(&path, "alice", &pk, network),
+                &format!(
+                    "policy file has no `[signature]` table; the owner signs it with \
+                 `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`"
+                ),
+            );
+        }
     }
 
     // ── load_signed_policy_corrupted_toml_rejected ────────────────────────────

@@ -43,6 +43,26 @@ pub fn sign_policy_command(profile_name: &str) -> String {
     )
 }
 
+/// The command that binds and signs the rules of a protected installation.
+/// `OWNER_SEED` stands as in [`sign_policy_command`].
+#[must_use]
+pub fn enable_protections_command(profile_name: &str) -> String {
+    format!(
+        "stellar-agent profile enable-protections --profile {} --secret-env OWNER_SEED",
+        shell_word(profile_name)
+    )
+}
+
+/// The first signature must include the installation binding on protected profiles.
+#[must_use]
+pub fn first_signature_command(profile_name: &str, protected: bool) -> String {
+    if protected {
+        enable_protections_command(profile_name)
+    } else {
+        sign_policy_command(profile_name)
+    }
+}
+
 /// The command that enrolls the owner key of `profile_name`. A caller adds
 /// `--force` where an enrolled key is replaced.
 ///

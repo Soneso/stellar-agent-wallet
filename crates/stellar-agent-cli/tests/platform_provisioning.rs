@@ -978,12 +978,20 @@ fn platform_provisions_and_verifies_signed_installation() {
             assert_eq!(
                 seed,
                 match stage {
-                    "owner" | "binding" | "initial_sign" | "bound_sign" =>
+                    "owner" | "binding" | "enable" =>
                         Some((platform::OWNER_SEED, identities.owner.as_str())),
                     "signer" => Some((platform::SIGNER_SEED, identities.signer.as_str())),
                     _ => None,
                 }
             );
+            if stage == "enable" {
+                assert_eq!(args[1], "enable-protections");
+                assert!(args.iter().any(|arg| arg == "--yes"));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--secret-env", platform::OWNER_SEED])
+                );
+            }
             if let Some((slot, value)) = seed {
                 assert!(args.iter().any(|arg| arg == slot));
                 assert!(
@@ -1034,9 +1042,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "nonce_key",
         "attestation_key",
         "window_key",
-        "initial_sign",
         "enable",
-        "bound_sign",
         "check",
         "check",
     ];
@@ -1153,8 +1159,8 @@ fn platform_provisions_and_verifies_signed_installation() {
         "check"
     );
     assert_eq!(
-        invalid.stages.borrow().len(),
-        11,
+        invalid.stages.borrow().as_slice(),
+        expected.strip_suffix(&["check"]).unwrap(),
         "failed full verification stops the second check"
     );
     let original = std::fs::read_to_string(fixture.policy_path()).unwrap();
@@ -1208,7 +1214,7 @@ fn platform_provisions_and_verifies_signed_installation() {
     );
     assert_eq!(
         adapter.stages.borrow().as_slice(),
-        &expected[..10],
+        expected.strip_suffix(&["check", "check"]).unwrap(),
         "production verified load must run before checks"
     );
     let items = [

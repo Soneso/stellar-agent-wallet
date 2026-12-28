@@ -8991,11 +8991,9 @@ pub(crate) mod tests {
                 assert_eq!(
                     run.message(),
                     "pay on mainnet requires a signed policy with a [protections] or [mainnet] \
-                     table; run `stellar-agent profile enable-mainnet --profile \
-                     mainnet-pay-no-table` (a first enablement needs a signed version 2 policy, \
-                     an existing one needs --rotate), complete the [mainnet] table that it adds, \
-                     then run `stellar-agent profile sign-policy --profile mainnet-pay-no-table \
-                     --secret-env OWNER_SEED`",
+                     table. Enroll a passkey in version 2 rules, then run `stellar-agent profile \
+                     enable-protections --profile mainnet-pay-no-table --secret-env OWNER_SEED` \
+                     (alias profile enable-mainnet). Add --rotate for an existing installation.",
                     "enabled: {enabled}"
                 );
             }

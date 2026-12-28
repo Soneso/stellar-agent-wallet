@@ -662,9 +662,8 @@ case "$FORM" in
     install_staged "$POLICY_FILE" "the installed policy path"
     exit 0
     ;;
-  sign-policy)
+  sign-policy | enable-mainnet)
     exec_with_secret "Policy signing secret key" \
-      "$CLI" profile sign-policy --secret-env "$SECRET_VARIABLE" --profile "$PROFILE"
+      "$CLI" profile "$FORM" --secret-env "$SECRET_VARIABLE" --profile "$PROFILE"
     ;;
-  enable-mainnet) exec_native "$CLI" profile enable-mainnet --profile "$PROFILE" ;;
 esac

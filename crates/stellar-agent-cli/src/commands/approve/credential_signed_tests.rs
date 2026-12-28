@@ -486,7 +486,13 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     assert!(installed.contains(&stellar_agent_core::hex::encode(&SIGNED_CERT_SPKI_SHA256)));
     let body = setup.body();
     assert!(!body.contains("approval_credentials") && !body.contains("[signature]"));
-    let path = setup.write_body(&body);
+    let without = |key: &str| {
+        body.lines()
+            .filter(|line| !line.starts_with(&format!("{key} =")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let path = setup.write_body(&without("installation_nonce_sha256"));
     let run = signed_run(
         &setup,
         setup.args(&path, &[]),
@@ -494,13 +500,15 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     )
     .await;
     assert_eq!(run.exit, 0, "{:?}", run.rendered);
+    let file = stellar_agent_core::profile::name::shell_word(path.to_str().unwrap());
+    assert_eq!(
+        run.rendered[0]["data"]["next_steps"][0],
+        format!(
+            "Replace the installed rules with `{file}`, then run \
+             `stellar-agent profile enable-protections --profile main --secret-env OWNER_SEED`."
+        )
+    );
 
-    let without = |key: &str| {
-        body.lines()
-            .filter(|line| !line.starts_with(&format!("{key} =")))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     for (text, code, detail) in [
         (
             without("approval_cert_spki_sha256"),

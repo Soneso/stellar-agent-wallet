@@ -94,7 +94,7 @@ stellar-agent approve credential enroll --profile rehearsal
 The owner creates the passkey in the browser, types the code from the page into the terminal
 within five minutes, and saves `credential_fingerprint`. The wallet adds the passkey
 to `policies/rehearsal.toml` and keeps the testnet chain. Ask the owner to compare all
-fingerprints with their enrollment answers before each signature.
+fingerprints with their enrollment answers before signing.
 
 Check the file. If something is wrong, the answer says what:
 
@@ -104,16 +104,12 @@ stellar-agent profile policy-check --profile rehearsal < "/full/path/to/policies
 
 ## 6. Sign and switch on (owner)
 
-The line with `printf` from step 4 comes first, alone. Before each `yes`, check the
-rules in the preview. Then:
+Set any custom thresholds in the draft first. The owner runs the line with `printf`
+from step 4 alone. Check the testnet chain, hosts, limits, recipients, and passkey
+fingerprints in the preview. Type `yes` only if they match.
 
 ```bash
-stellar-agent profile sign-policy --profile rehearsal --secret-env OWNER_KEY
-```
-
-```bash
-stellar-agent profile enable-protections --profile rehearsal
-stellar-agent profile sign-policy --profile rehearsal --secret-env OWNER_KEY
+stellar-agent profile enable-protections --profile rehearsal --secret-env OWNER_KEY
 ```
 
 ```bash

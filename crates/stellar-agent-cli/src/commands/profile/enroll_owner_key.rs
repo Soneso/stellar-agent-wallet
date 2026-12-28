@@ -18,7 +18,6 @@ use stellar_agent_core::error::WalletError;
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_core::policy::state_lock::{WindowStoreLock, window_lock_path};
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, Profile, default_policy_window_state_path_for,
 };
@@ -339,12 +338,11 @@ fn authorize_at(
             format!(
                 "profile '{profile_name}' holds an enablement nonce at keyring service \
                  '{}' account '{}' but stores no policy pin at account '{}'; remove the nonce \
-                 entry with the platform keyring tool, run `stellar-agent profile \
-                 enable-mainnet --profile {}`, and sign the rebound policy",
+                 entry with the platform keyring tool, then run `{}`",
                 nonce_entry.service,
                 nonce_entry.account,
                 pin_entry.account,
-                shell_word(profile_name)
+                stellar_agent_core::profile::name::enable_protections_command(profile_name)
             )
         } else {
             format!(
@@ -1661,13 +1659,19 @@ mod tests {
         let pinned = f.pin();
         for form in [&[][..], &["--rotate"][..]] {
             let command = <Command as clap::Parser>::try_parse_from(
-                ["enable-mainnet", "--profile", "operator"]
-                    .iter()
-                    .chain(form),
+                [
+                    "enable-mainnet",
+                    "--profile",
+                    "operator",
+                    "--secret-env",
+                    &f.var,
+                ]
+                .iter()
+                .chain(form),
             )
             .unwrap();
             let mut audited = false;
-            let (refused, detail) = super::super::enable_protections::execute(
+            let failure = super::super::enable_protections::execute(
                 &command.args,
                 "operator",
                 &loaded,
@@ -1682,10 +1686,15 @@ mod tests {
                 },
                 |_, _| Ok(()),
                 &mut crate::common::spending_preview::SpendingPreview::new(&mut std::io::sink()),
+                crate::common::tty::read_line_from_terminal,
             )
-            .unwrap_err();
+            .await
+            .unwrap_err()
+            .error
+            .unwrap();
+            let detail = failure.message;
             assert_eq!(
-                refused, "profile.enable_protections_precondition",
+                failure.code, "profile.enable_protections_precondition",
                 "{form:?}"
             );
             assert!(detail.contains("key_scope"), "{form:?}: {detail}");

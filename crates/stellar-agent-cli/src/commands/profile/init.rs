@@ -47,7 +47,7 @@ use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader::{self, ProfileSaveError};
 use stellar_agent_core::profile::name::{
     ENROLL_SIGNER_OPTIONS, bind_signer_command, enroll_owner_key_command, enroll_signer_command,
-    shell_word, sign_policy_command,
+    first_signature_command, shell_word,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyContext, refuse_reserved_key_coordinate};
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
@@ -1173,18 +1173,17 @@ fn next_steps(
             steps.push(format!(
                 "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
                  the profile file. Choose an independently administered endpoint on a different \
-                 host; `stellar-agent profile enable-protections --profile {word}` refuses a \
+                 host; `profile enable-protections` refuses a \
                  protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile {word}` reads these settings from standard input."
             ));
             steps.push(passkey_step(profile_name));
         }
+        let sign = first_signature_command(profile_name, protected);
         steps.push(format!(
-            "Run `{}` to sign `policies/{profile_name}.toml`.",
-            sign_policy_command(profile_name)
+            "Run `{sign}` to sign `policies/{profile_name}.toml`."
         ));
         if protected {
-            steps.push(format!("Run `stellar-agent profile enable-protections --profile {word}` (alias enable-mainnet), then `{}` to sign the installation binding.", sign_policy_command(profile_name)));
             steps.push(format!("Run `stellar-agent profile enable-protections --profile {word} --check`, which lists what is still missing."));
             steps.push(format!("Use `stellar-agent approve serve --profile {word} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
         }
@@ -1831,7 +1830,6 @@ pub(super) mod tests {
                 "bind-signer",
                 "oracle_provider_url",
                 "credential enroll",
-                "sign-policy",
                 "enable-protections",
                 "--check",
                 "approve serve",
@@ -1841,14 +1839,12 @@ pub(super) mod tests {
         assert!(steps[4].contains("`[providers.primary]`"));
         assert!(steps[4].contains("different host"));
         assert!(steps[4].contains("profile.protected_oracle_required"));
-        assert!(steps[4].contains("`stellar-agent profile enable-protections --profile alpha`"));
+        assert!(steps[4].contains("`profile enable-protections`"));
         assert!(steps[5].contains("(add --origin-from ORIGIN_FILE for a signed origin)"));
         assert_eq!(
-            steps[7..9],
+            steps[6..8],
             [
-                "Run `stellar-agent profile enable-protections --profile alpha` (alias \
-                 enable-mainnet), then `stellar-agent profile sign-policy --profile alpha \
-                 --secret-env OWNER_SEED` to sign the installation binding.",
+                "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_SEED` to sign `policies/alpha.toml`.",
                 "Run `stellar-agent profile enable-protections --profile alpha --check`, which \
                  lists what is still missing.",
             ]
@@ -2826,20 +2822,17 @@ pub(super) mod tests {
                  --owner-secret-env OWNER_SEED` to bind the signer to its owner.\n\
                  4. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
                  the profile file. Choose an independently administered endpoint on a different \
-                 host; `stellar-agent profile enable-protections --profile envelope-table` refuses \
+                 host; `profile enable-protections` refuses \
                  a protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile envelope-table` reads these settings from standard input.\n\
                  5. Enroll a real passkey with `stellar-agent approve credential enroll --profile \
                  envelope-table` (add --origin-from ORIGIN_FILE for a signed origin). The wallet \
                  adds it to the rules. Check all passkey fingerprints before signing.\n\
-                 6. Run `stellar-agent profile sign-policy --profile envelope-table --secret-env \
+                 6. Run `stellar-agent profile enable-protections --profile envelope-table --secret-env \
                  OWNER_SEED` to sign `policies/envelope-table.toml`.\n\
-                 7. Run `stellar-agent profile enable-protections --profile envelope-table` (alias \
-                 enable-mainnet), then `stellar-agent profile sign-policy --profile envelope-table \
-                 --secret-env OWNER_SEED` to sign the installation binding.\n\
-                 8. Run `stellar-agent profile enable-protections --profile envelope-table --check`, \
+                 7. Run `stellar-agent profile enable-protections --profile envelope-table --check`, \
                  which lists what is still missing.\n\
-                 9. Use `stellar-agent approve serve --profile envelope-table --open-by-operator` \
+                 8. Use `stellar-agent approve serve --profile envelope-table --open-by-operator` \
                  for local consent, or --remote --confirm-remote-exposure for the signed origin. \
                  Provisioning and consent grant no runtime write permission.",
                 profile_path(dir.path(), "envelope-table").display()
@@ -2973,6 +2966,7 @@ pub(super) mod tests {
             &policy_path(dir.path(), "signed"),
             &dir.path().join("state.window"),
             None,
+            super::super::sign_policy::SIGN_AGAIN,
         )
         .unwrap();
         let summary = serde_json::to_value(presets::summarize(
@@ -3413,7 +3407,9 @@ pub(super) mod tests {
                 assert!(text.contains("enroll-signer --profile NAME "));
                 assert!(!text.contains("--profile default"));
                 assert_eq!(
-                    text.contains("profile enable-protections --profile NAME`"),
+                    text.contains(
+                        "profile enable-protections --profile NAME --secret-env OWNER_SEED`"
+                    ),
                     engine == PolicyEngineKind::V1
                 );
                 assert!(!text.contains("profile.protected_writes_unavailable"));
@@ -3425,7 +3421,7 @@ pub(super) mod tests {
     #[test]
     fn next_steps_for_protected_v1_require_policy_body_version_2() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
-        assert_eq!(steps.len(), 10, "{steps:#?}");
+        assert_eq!(steps.len(), 9, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
             "`version = 2`",
@@ -3462,7 +3458,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             mainnet_steps[6],
-            "Run `stellar-agent profile sign-policy --profile alpha --secret-env OWNER_SEED` to sign \
+            "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_SEED` to sign \
              `policies/alpha.toml`."
         );
 

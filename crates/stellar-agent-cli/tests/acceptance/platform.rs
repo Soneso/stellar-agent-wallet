@@ -1986,22 +1986,22 @@ pub(crate) fn provision(
             )?;
         }
     }
-    for (stage, command) in [
-        ("initial_sign", "sign-policy"),
-        ("enable", "enable-protections"),
-        ("bound_sign", "sign-policy"),
-    ] {
-        let mut args: Vec<String> = ["profile", command, "--profile", name]
-            .map(str::to_owned)
-            .into();
-        let seed = if command == "sign-policy" {
-            args.extend(["--yes".into(), "--secret-env".into(), OWNER_SEED.into()]);
-            Some((OWNER_SEED, secrets.owner.as_str()))
-        } else {
-            None
-        };
-        call(stage, args, seed, None)?;
-    }
+    call(
+        "enable",
+        [
+            "profile",
+            "enable-protections",
+            "--profile",
+            name,
+            "--yes",
+            "--secret-env",
+            OWNER_SEED,
+        ]
+        .map(str::to_owned)
+        .into(),
+        Some((OWNER_SEED, &secrets.owner)),
+        None,
+    )?;
     let profile = load_configured(name, inputs, true)?;
     verified_installation(&profile, name)?;
     for _ in 0..2 {

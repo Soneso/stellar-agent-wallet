@@ -27,7 +27,7 @@ use stellar_agent_core::wallet::WalletLifecycleError;
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
     OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
-    enroll_owner_key_command, shell_word, sign_policy_command,
+    enroll_owner_key_command,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
@@ -516,11 +516,9 @@ fn protected_policy_from(
                 "network.mainnet_write_forbidden",
                 format!(
                     "{verb} on mainnet requires a signed policy with a [protections] or \
-                     [mainnet] table; run `stellar-agent profile enable-mainnet --profile {}` (a \
-                     first enablement needs a signed version 2 policy, an existing one needs \
-                     --rotate), complete the [mainnet] table that it adds, then run `{}`",
-                    shell_word(profile_name),
-                    sign_policy_command(profile_name)
+                     [mainnet] table. Enroll a passkey in version 2 rules, then run `{}` \
+                     (alias profile enable-mainnet). Add --rotate for an existing installation.",
+                    stellar_agent_core::profile::name::enable_protections_command(profile_name)
                 ),
             )
         })
