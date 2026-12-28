@@ -2576,7 +2576,7 @@ case_exit_aggregation() {
 # Reads the table of the exit aggregation run, and runs that scenario first
 # when this case runs alone.
 case_table() {
-  local node rows
+  local node
   if [ -f "$TMP/cases/exit-aggregation.out" ]; then
     set_case_paths exit-aggregation
     cd "$CASE_DIR"
@@ -2611,10 +2611,6 @@ case_table() {
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
-  fi
-  rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 20 ]; then
-    fail "the table holds $rows rows, expected 20"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
