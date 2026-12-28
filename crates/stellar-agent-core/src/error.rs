@@ -24,7 +24,9 @@
 //!
 //! A message shows an account ID in full, because an operator needs it to
 //! check the failure. A caller that logs the error must first shorten the ID to
-//! its first five and last five characters.
+//! its first five and last five characters. `LedgerError::TrustlineMissing` and
+//! `LedgerError::DestinationInvalid` already hold the short form when the network
+//! refused a sent payment. `LedgerError::PaymentUnderfunded` names the issuer in full.
 //! The messages of `DefiAdapterError` already hold shortened addresses.
 
 use std::borrow::Cow;
@@ -3214,8 +3216,11 @@ impl ProtocolError {
 
 /// The ledger refused an operation.
 ///
-/// The result of the ledger does not name all values. A field then holds a
-/// placeholder such as `unknown`. Redact account IDs before logging.
+/// When the network refused a sent payment, [`Self::TrustlineMissing`] and
+/// [`Self::DestinationInvalid`] hold addresses in short form. A value that the
+/// sent envelope does not give, or an asset with an invalid code, is a placeholder
+/// such as `unknown`. [`Self::PaymentUnderfunded`] and all other cases hold
+/// addresses in full: shorten them before logging.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LedgerError {
@@ -3252,16 +3257,19 @@ pub enum LedgerError {
     /// account does not exist.
     #[error("destination '{destination}' is not a valid destination for this operation")]
     DestinationInvalid {
-        /// The destination.
+        /// The destination, in short form or as a placeholder when the network
+        /// refused a sent payment.
         destination: String,
     },
 
     /// An account has no trustline for the asset.
     #[error("account '{account}' is missing a trustline for asset '{asset}'")]
     TrustlineMissing {
-        /// The asset.
+        /// The asset, with its issuer in short form or as a placeholder when the
+        /// network refused a sent payment.
         asset: String,
-        /// The account.
+        /// The account, in short form or as a placeholder when the network
+        /// refused a sent payment.
         account: String,
     },
 

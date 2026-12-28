@@ -1850,7 +1850,7 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 }
 
 /// Renders `err` for the client with account addresses redacted to their first
-/// and last five characters.
+/// and last five characters. An address already in short form stays as it is.
 ///
 /// The variants below are rebuilt here. Every other one is rendered with its own
 /// text, so a new variant that names an account in full must be added here.

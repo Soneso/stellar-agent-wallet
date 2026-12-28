@@ -28,6 +28,7 @@ use stellar_agent_core::envelope_decode::{TRANSACTION_ENVELOPE_XDR_FORM, strict_
 use stellar_agent_core::error::{
     LedgerError, NetworkError, ProtocolError, SubmissionError, WalletError,
 };
+use stellar_agent_core::observability::redact::redact_strkey_first5_last5;
 use stellar_xdr::{
     InnerTransactionResultResult, Operation, OperationBody, OperationResult, OperationResultTr,
     PaymentResult, ReadXdr, TransactionEnvelope, TransactionResult, TransactionResultResult,
@@ -1479,7 +1480,7 @@ where
         send_deadline,
         timeout.as_secs(),
         intent,
-        envelope_operations(envelope),
+        Some(envelope),
         server_tx_hash.0,
         recorder,
         signer_kind,
@@ -1693,7 +1694,7 @@ async fn poll_for_confirmation<P, F>(
     send_deadline: tokio::time::Instant,
     timeout_secs: u64,
     intent: &SubmissionIntent,
-    operations: &[Operation],
+    envelope: Option<&TransactionEnvelope>,
     tx_hash: [u8; 32],
     recorder: Option<&dyn SubmissionRecorder>,
     signer_kind: Option<SubmissionSignerKind>,
@@ -1784,7 +1785,7 @@ where
             "FAILED" => {
                 return Err(settle_failed_answer(
                     &record,
-                    operations,
+                    envelope,
                     tx_hash,
                     witness,
                     send_deadline,
@@ -1821,7 +1822,7 @@ where
 )]
 async fn settle_failed_answer(
     record: &TransactionRecord,
-    operations: &[Operation],
+    envelope: Option<&TransactionEnvelope>,
     tx_hash: [u8; 32],
     witness: FailureWitness<'_>,
     send_deadline: tokio::time::Instant,
@@ -1831,13 +1832,13 @@ async fn settle_failed_answer(
 ) -> WalletError {
     let redacted = redact_tx_hash(&intent.tx_hash);
     let confirmed = match witness {
-        FailureWitness::Primary => Ok(map_failed_record(record, operations)),
+        FailureWitness::Primary => Ok(map_failed_record(record, envelope)),
         FailureWitness::Oracle(Err(unbound)) => Err(unbound.to_owned()),
         FailureWitness::Oracle(Ok(oracle)) => oracle
             .transaction(&stellar_xdr::Hash(tx_hash), send_deadline)
             .await
             .and_then(|oracle_record| usable_oracle_failure(&oracle_record, &tx_hash))
-            .map(|result| map_failed_result(Some(&result), operations)),
+            .map(|result| map_failed_result(Some(&result), envelope)),
     };
     let err = match confirmed {
         Ok(err) => err,
@@ -1892,7 +1893,7 @@ pub async fn confirm_oracle_failure_for_test(
         .transaction(&stellar_xdr::Hash(tx_hash), deadline)
         .await
         .and_then(|record| usable_oracle_failure(&record, &tx_hash))
-        .map(|result| map_failed_result(Some(&result), &[]).code())
+        .map(|result| map_failed_result(Some(&result), None).code())
 }
 
 /// The failure result of an oracle answer, when that answer can confirm that
@@ -2324,14 +2325,13 @@ fn map_rpc_error_generic(
 ///
 /// An undecodable result still reports a failure on chain, with the code
 /// `ledger.op_failed`. The returned error and a receipt's failure code both
-/// come from this mapping, so they agree. [`map_failed_result`] defines
-/// `operations`.
+/// come from this mapping, so they agree.
 pub(crate) fn map_failed_record(
     record: &TransactionRecord,
-    operations: &[Operation],
+    envelope: Option<&TransactionEnvelope>,
 ) -> WalletError {
     match record.result() {
-        Ok(result) => map_failed_result(result.as_ref(), operations),
+        Ok(result) => map_failed_result(result.as_ref(), envelope),
         Err(e) => WalletError::Ledger(LedgerError::OpFailed {
             op: "unknown".to_owned(),
             result_code: format!("undecodable result XDR: {e}"),
@@ -2345,12 +2345,13 @@ pub(crate) fn map_failed_record(
 /// failed it, so the first failed operation is reported. An inner failure of a
 /// fee bump gives only the name of its code and a shortened hash.
 ///
-/// `operations` are those of the envelope that the wallet sent, never of an
-/// answer. A result names no asset, so the operation at the same index supplies
-/// it. An empty slice leaves the asset out.
+/// `envelope` is the one that the wallet sent, never one of an answer. A result
+/// names no account and no asset, so the payment at the same index of the
+/// envelope supplies them. A fee bump supplies only the asset of an underfunded
+/// payment. Without a payment at that index, the error holds placeholders.
 pub(crate) fn map_failed_result(
     result: Option<&TransactionResult>,
-    operations: &[Operation],
+    envelope: Option<&TransactionEnvelope>,
 ) -> WalletError {
     let Some(result) = result else {
         return WalletError::Ledger(LedgerError::OpFailed {
@@ -2377,7 +2378,9 @@ pub(crate) fn map_failed_result(
                 .enumerate()
                 .find(|(_, op)| !operation_succeeded(op))
             {
-                map_operation_result(failed_op, operations.get(index))
+                let operation =
+                    envelope.and_then(|envelope| envelope_operations(envelope).get(index));
+                map_operation_result(failed_op, envelope, operation)
             } else {
                 WalletError::Ledger(LedgerError::OpFailed {
                     op: "unknown".to_owned(),
@@ -2477,7 +2480,47 @@ fn operation_succeeded(op: &OperationResult) -> bool {
     code == 0
 }
 
-fn map_operation_result(op: &OperationResult, operation: Option<&Operation>) -> WalletError {
+/// Stands in an error for a value that the sent envelope does not give, or for an
+/// asset with an invalid code.
+const UNKNOWN_PAYMENT_FIELD: &str = "unknown";
+
+/// The destination, source, and asset of the failed payment, with addresses in
+/// short form. `None` for a fee bump, a legacy envelope, and any other operation.
+fn failed_payment_names(
+    envelope: Option<&TransactionEnvelope>,
+    operation: Option<&Operation>,
+) -> Option<(String, String, String)> {
+    use crate::operation_entry::muxed_strkey;
+
+    let TransactionEnvelope::Tx(v1) = envelope? else {
+        return None;
+    };
+    let operation = operation?;
+    let OperationBody::Payment(payment) = &operation.body else {
+        return None;
+    };
+    let source = operation
+        .source_account
+        .as_ref()
+        .unwrap_or(&v1.tx.source_account);
+    let asset =
+        strict_asset_string(&payment.asset).unwrap_or_else(|_| UNKNOWN_PAYMENT_FIELD.to_owned());
+    let asset = match asset.split_once(':') {
+        Some((code, issuer)) => format!("{code}:{}", redact_strkey_first5_last5(issuer)),
+        None => asset,
+    };
+    Some((
+        redact_strkey_first5_last5(&muxed_strkey(&payment.destination)),
+        redact_strkey_first5_last5(&muxed_strkey(source)),
+        asset,
+    ))
+}
+
+fn map_operation_result(
+    op: &OperationResult,
+    envelope: Option<&TransactionEnvelope>,
+    operation: Option<&Operation>,
+) -> WalletError {
     match op {
         OperationResult::OpInner(OperationResultTr::Payment(payment_result)) => {
             match payment_result {
@@ -2490,18 +2533,28 @@ fn map_operation_result(op: &OperationResult, operation: Option<&Operation>) -> 
                     };
                     WalletError::Ledger(LedgerError::PaymentUnderfunded { asset })
                 }
-                PaymentResult::NoTrust => WalletError::Ledger(LedgerError::TrustlineMissing {
-                    asset: "unknown".to_owned(),
-                    account: "destination".to_owned(),
-                }),
-                PaymentResult::SrcNoTrust => WalletError::Ledger(LedgerError::TrustlineMissing {
-                    asset: "unknown".to_owned(),
-                    account: "source".to_owned(),
-                }),
+                PaymentResult::NoTrust | PaymentResult::SrcNoTrust => {
+                    let (destination, source, asset) = failed_payment_names(envelope, operation)
+                        .unwrap_or_else(|| {
+                            (
+                                "destination".into(),
+                                "source".into(),
+                                UNKNOWN_PAYMENT_FIELD.into(),
+                            )
+                        });
+                    let account = if matches!(payment_result, PaymentResult::SrcNoTrust) {
+                        source
+                    } else {
+                        destination
+                    };
+                    WalletError::Ledger(LedgerError::TrustlineMissing { asset, account })
+                }
                 PaymentResult::NoDestination => {
-                    WalletError::Ledger(LedgerError::DestinationInvalid {
-                        destination: "unknown".to_owned(),
-                    })
+                    let destination = failed_payment_names(envelope, operation).map_or_else(
+                        || UNKNOWN_PAYMENT_FIELD.to_owned(),
+                        |(destination, _, _)| destination,
+                    );
+                    WalletError::Ledger(LedgerError::DestinationInvalid { destination })
                 }
                 other => WalletError::Ledger(LedgerError::OpFailed {
                     op: "Payment".to_owned(),
@@ -2525,6 +2578,104 @@ fn map_operation_result(op: &OperationResult, operation: Option<&Operation>) -> 
 }
 
 #[cfg(test)]
+mod failed_operation_names {
+    use super::destination_tests::*;
+    use super::failed_result_tests::{payment as result, tx_failed_of};
+    use super::{PaymentResult, TransactionEnvelope, redact_strkey_first5_last5 as short};
+
+    fn assert_names(
+        envelope: Option<&TransactionEnvelope>,
+        index: usize,
+        names: Option<(&str, &str, &str)>,
+    ) {
+        let error = |failure| {
+            let mut results = vec![result(PaymentResult::Success); index];
+            results.push(result(failure));
+            tx_failed_of(results, envelope).to_string()
+        };
+        let (destination, source, asset) = names.unwrap_or(("destination", "source", "unknown"));
+        for (failure, account) in [
+            (PaymentResult::NoTrust, destination),
+            (PaymentResult::SrcNoTrust, source),
+        ] {
+            assert_eq!(
+                error(failure),
+                format!("account '{account}' is missing a trustline for asset '{asset}'")
+            );
+        }
+        let destination = names.map_or("unknown", |(destination, _, _)| destination);
+        assert_eq!(
+            error(PaymentResult::NoDestination),
+            format!("destination '{destination}' is not a valid destination for this operation")
+        );
+    }
+
+    fn transaction_source() -> String {
+        short(&stellar_strkey::ed25519::PublicKey(TRANSACTION_SOURCE).to_string())
+    }
+
+    #[test]
+    fn the_second_payment_names_its_destination_transaction_source_and_short_issuer() {
+        let envelope = envelope_for_destinations(vec![
+            payment(&muxed_destination(1)),
+            issued_payment(*b"USDC"),
+        ]);
+        let issuer = stellar_strkey::ed25519::PublicKey(ISSUER).to_string();
+        assert_names(
+            Some(&envelope),
+            1,
+            Some((
+                &short(&plain_destination()),
+                &transaction_source(),
+                &format!("USDC:{}", short(&issuer)),
+            )),
+        );
+    }
+
+    #[test]
+    fn a_native_payment_names_the_muxed_destination_and_operation_source() {
+        let destination = muxed_destination(1);
+        let source = muxed_destination(2);
+        let mut operation = payment(&destination);
+        operation.source_account = Some(payment_account(&source));
+        let envelope = envelope_for_destinations(vec![operation]);
+        assert_names(
+            Some(&envelope),
+            0,
+            Some((&short(&destination), &short(&source), "XLM")),
+        );
+    }
+
+    #[test]
+    fn a_control_character_leaves_only_the_asset_unknown() {
+        let envelope = envelope_for_destinations(vec![issued_payment(*b"US\nC")]);
+        assert_names(
+            Some(&envelope),
+            0,
+            Some((
+                &short(&plain_destination()),
+                &transaction_source(),
+                "unknown",
+            )),
+        );
+    }
+
+    #[test]
+    fn without_a_matching_v1_payment_the_names_are_placeholders() {
+        let inner = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
+        for envelope in [
+            None,
+            Some(fee_bump(inner.clone())),
+            Some(legacy(inner)),
+            Some(envelope_for_destinations(vec![])),
+            Some(envelope_for_destinations(vec![nonpayment()])),
+        ] {
+            assert_names(envelope.as_ref(), 0, None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod failed_result_tests {
     #![allow(
         clippy::unwrap_used,
@@ -2533,20 +2684,24 @@ mod failed_result_tests {
 
     use stellar_xdr::{ChangeTrustResult, CreateAccountResult, TransactionResultExt, VecM};
 
+    use super::destination_tests::{
+        ISSUER, envelope_for_destinations, fee_bump, issued_payment, plain_destination,
+    };
     use super::*;
 
-    fn payment(result: PaymentResult) -> OperationResult {
+    pub(super) fn payment(result: PaymentResult) -> OperationResult {
         OperationResult::OpInner(OperationResultTr::Payment(result))
     }
 
     /// The error a `TxFailed` result with `ops` maps to.
     fn tx_failed(ops: Vec<OperationResult>) -> WalletError {
-        tx_failed_of(ops, &[])
+        tx_failed_of(ops, None)
     }
 
-    /// The error a `TxFailed` result with `ops` of an envelope with
-    /// `operations` maps to.
-    fn tx_failed_of(ops: Vec<OperationResult>, operations: &[Operation]) -> WalletError {
+    pub(super) fn tx_failed_of(
+        ops: Vec<OperationResult>,
+        envelope: Option<&TransactionEnvelope>,
+    ) -> WalletError {
         let ops: VecM<OperationResult> = ops.try_into().unwrap();
         map_failed_result(
             Some(&TransactionResult {
@@ -2554,49 +2709,44 @@ mod failed_result_tests {
                 result: TransactionResultResult::TxFailed(ops),
                 ext: TransactionResultExt::V0,
             }),
-            operations,
+            envelope,
         )
     }
+
     /// An underfunded payment names the asset of the operation at the failed
     /// index, under one code.
     #[test]
     fn an_underfunded_payment_names_the_asset_of_its_operation() {
-        use stellar_xdr::{
-            AlphaNum4, Asset, AssetCode4, MuxedAccount, OperationBody, PaymentOp, Uint256,
-        };
-        let pay = |asset| Operation {
-            source_account: None,
-            body: OperationBody::Payment(PaymentOp {
-                destination: MuxedAccount::Ed25519(Uint256([2; 32])),
-                asset,
-                amount: 1,
-            }),
-        };
-        let issuer = stellar_strkey::ed25519::PublicKey([9; 32]).to_string();
-        let usdc = pay(Asset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(*b"USDC"),
-            issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
-                [9; 32],
-            ))),
-        }));
-        let xlm = pay(Asset::Native);
+        let issuer = stellar_strkey::ed25519::PublicKey(ISSUER);
+        let usdc = issued_payment(*b"USDC");
+        let xlm = destination_tests::payment(&plain_destination());
         let first = vec![payment(PaymentResult::Underfunded)];
         let second = vec![
             payment(PaymentResult::Success),
             payment(PaymentResult::Underfunded),
         ];
         let of_usdc = format!("insufficient balance of USDC:{issuer}");
-        for (results, operations, text) in [
-            (&first, vec![usdc.clone()], of_usdc.as_str()),
-            (&first, vec![xlm.clone()], "insufficient balance of XLM"),
-            (&second, vec![xlm, usdc], of_usdc.as_str()),
+        let issued = envelope_for_destinations(vec![usdc.clone()]);
+        for (results, envelope, text) in [
+            (&first, fee_bump(issued.clone()), of_usdc.as_str()),
+            (&first, issued, of_usdc.as_str()),
             (
                 &first,
-                vec![],
+                envelope_for_destinations(vec![xlm.clone()]),
+                "insufficient balance of XLM",
+            ),
+            (
+                &second,
+                envelope_for_destinations(vec![xlm, usdc]),
+                of_usdc.as_str(),
+            ),
+            (
+                &first,
+                envelope_for_destinations(vec![]),
                 "insufficient balance of the payment's asset",
             ),
         ] {
-            let error = tx_failed_of(results.clone(), &operations);
+            let error = tx_failed_of(results.clone(), Some(&envelope));
             assert_eq!(error.code(), "ledger.insufficient_balance");
             assert_eq!(error.to_string(), text);
         }
@@ -3157,7 +3307,7 @@ mod tests {
     fn map_operation_result_no_trust_surfaces_trustline_missing() {
         use stellar_xdr::OperationResultTr;
         let op = OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::NoTrust));
-        let err = map_operation_result(&op, None);
+        let err = map_operation_result(&op, None, None);
         assert!(
             matches!(
                 err,
@@ -3185,7 +3335,7 @@ mod tests {
             result: TransactionResultResult::TxBadSeq,
             ext: TransactionResultExt::V0,
         };
-        let err = map_failed_result(Some(&result), &[]);
+        let err = map_failed_result(Some(&result), None);
         assert!(
             matches!(
                 err,
@@ -3232,7 +3382,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result), &[]);
+        let err = map_failed_result(Some(&tx_result), None);
 
         // Must be FeeBumpInnerRejected, not a generic OpFailed.
         let (inner_result_code, inner_tx_hash_redacted) = match &err {
@@ -3314,7 +3464,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result), &[]);
+        let err = map_failed_result(Some(&tx_result), None);
         // Must NOT be FeeBumpInnerRejected, the inner tx applied.
         // Maps to the defensive OpFailed arm.
         assert!(
@@ -3395,7 +3545,7 @@ mod tests {
                         deadline,
                         2,
                         &intent,
-                        &[],
+                        None,
                         [0xcd; 32],
                         recorder,
                         None,
@@ -3432,7 +3582,7 @@ mod tests {
         let intent = poll_intent();
         let error = settle_failed_answer(
             &answer("FAILED"),
-            &[],
+            None,
             [0xcd; 32],
             FailureWitness::Oracle(Err("the authorization binds no signed oracle host")),
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -3524,7 +3674,7 @@ mod tests {
                 deadline,
                 1,
                 &intent,
-                &[],
+                None,
                 [0xcd; 32],
                 Some(&recorder),
                 None,
@@ -3574,7 +3724,7 @@ mod tests {
             deadline,
             1,
             &intent,
-            &[],
+            None,
             [0xcd; 32],
             Some(&recorder),
             None,
@@ -3709,7 +3859,7 @@ mod tests {
                     send_deadline,
                     timeout.as_secs(),
                     intent,
-                    &[],
+                    None,
                     [0xcd; 32],
                     Some(recorder),
                     None,
@@ -5656,17 +5806,14 @@ mod tests {
             case.server.verify().await;
         }
 
-        /// The oracle's own `FAILED` is returned under the code of the
-        /// oracle's result, and the submission stands: a reported failure does
-        /// not release possible spending and writes no failed row.
-        #[tokio::test]
-        #[serial(clock)]
-        #[serial]
-        async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
+        async fn confirmed_failure(
+            result: TransactionResultResult,
+        ) -> (WalletError, SignedTestEnvelope) {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let case = Case::new("submit-failed-oracle-failed").await;
+
             mount_answers(
                 &case.server,
                 &case.envelope,
@@ -5677,7 +5824,7 @@ mod tests {
                 transaction_answer(&case.envelope, "FAILED", Some(BAD_SEQ_RESULT_XDR)),
             )
             .await;
-            let oracle_result = result_xdr(TransactionResultResult::TxInsufficientFee);
+            let oracle_result = result_xdr(result);
             let (_oracle_server, oracle) = oracle_answering(transaction_answer(
                 &case.envelope,
                 "FAILED",
@@ -5691,7 +5838,6 @@ mod tests {
                 .await
                 .expect_err("a confirmed failure is returned");
 
-            assert_eq!(error.code(), "ledger.op_failed", "the oracle's code");
             assert_eq!(recorder.outcomes(), ["on_chain_failed"]);
             assert!(case.reservation_is_open(), "the reservation stands");
             assert_eq!(case.receipt_status(), ReceiptStatus::Pending);
@@ -5703,6 +5849,35 @@ mod tests {
             let log = std::fs::read_to_string(&case.fx.profile.audit_log_path).unwrap();
             assert!(!log.contains("submission.sequence_number_stale"), "{log}");
             case.server.verify().await;
+            (error, case.envelope)
+        }
+
+        /// The oracle's own `FAILED` is returned under the code of the
+        /// oracle's result, and the submission stands: a reported failure does
+        /// not release possible spending and writes no failed row.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
+            let (error, _) = confirmed_failure(TransactionResultResult::TxInsufficientFee).await;
+            assert_eq!(error.code(), "ledger.op_failed", "the oracle's code");
+        }
+
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_missing_trustline_confirmed_by_the_oracle_names_the_destination_and_asset() {
+            let result = TransactionResultResult::TxFailed(
+                vec![failed_result_tests::payment(PaymentResult::NoTrust)]
+                    .try_into()
+                    .unwrap(),
+            );
+            let (error, envelope) = confirmed_failure(result).await;
+            let destination = redact_strkey_first5_last5(envelope.destination());
+            assert_eq!(
+                error.inner().to_string(),
+                format!("account '{destination}' is missing a trustline for asset 'XLM'")
+            );
         }
 
         /// Submits under a grant of `fx` whose primary answers `FAILED` and

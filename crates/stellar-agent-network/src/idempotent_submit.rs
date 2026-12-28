@@ -32,14 +32,14 @@ use stellar_agent_core::profile::receipt::{
     BeginOutcome, PaymentDestinations, ReceiptStatus, ReceiptStore, SubmissionReceipt,
 };
 use stellar_rpc_client::GetHealthResponse;
-use stellar_xdr::{Operation, Preconditions, ReadXdr, TransactionEnvelope};
+use stellar_xdr::{Preconditions, ReadXdr, TransactionEnvelope};
 
 use crate::StellarRpcClient;
 use crate::client::{RpcEndpoint, STALE_PENDING_RECOVERY, rpc_call_error, unexpected_status};
 use crate::retry::{
     RetryPolicy, is_retryable_poll_error, is_retryable_send_error, retry_with_backoff,
 };
-use crate::submit::{SubmissionResult, envelope_operations, map_failed_record, redact_tx_hash};
+use crate::submit::{SubmissionResult, map_failed_record, redact_tx_hash};
 use crate::transaction_record::TransactionRecord;
 
 /// The wait between two reads of the receipt while another caller may still
@@ -192,7 +192,7 @@ pub async fn submit_transaction_idempotent(
             stale_receipt,
             &envelope_hash,
             envelope_xdr,
-            envelope_operations(&envelope),
+            Some(&envelope),
             timeout,
             network_passphrase,
             max_time,
@@ -337,7 +337,7 @@ pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
 }
 
 /// Settles a receipt whose sender did not finish, for example after a crash.
-/// `operations` are those of the envelope in `envelope_xdr`.
+/// `envelope` is the decoded `envelope_xdr`.
 ///
 /// One `getTransaction` read decides. A final status is recorded and returned.
 /// After `NOT_FOUND` the same signed bytes are sent again, unless `max_time`
@@ -350,7 +350,7 @@ async fn handle_stale_pending(
     receipt: SubmissionReceipt,
     envelope_hash: &str,
     envelope_xdr: &str,
-    operations: &[Operation],
+    envelope: Option<&TransactionEnvelope>,
     timeout: Duration,
     network_passphrase: &str,
     max_time: u64,
@@ -413,7 +413,7 @@ async fn handle_stale_pending(
         "FAILED" => {
             // The endpoint reported the failure, so the receipt becomes `Failed` also
             // when the result does not decode.
-            let err = map_failed_record(&record, operations);
+            let err = map_failed_record(&record, envelope);
             let code = err.code().to_owned();
             tracing::warn!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
@@ -745,7 +745,7 @@ pub(crate) async fn submit_with_retention_poll(
                 || client.get_health(),
                 RetentionPoll {
                     destinations,
-                    operations: envelope_operations(&envelope),
+                    envelope: Some(&envelope),
                     store,
                     url: &client.url,
                     envelope_hash,
@@ -822,8 +822,9 @@ const FINAL_RETENTION_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// What [`poll_with_retention`] needs besides its two reads.
 struct RetentionPoll<'a> {
     destinations: &'a PaymentDestinations,
-    /// Those of the sent envelope, which name the asset of a failed payment.
-    operations: &'a [Operation],
+    /// The envelope of the sent transaction, which names the account and asset
+    /// of a failed payment.
+    envelope: Option<&'a TransactionEnvelope>,
     store: &'a ReceiptStore,
     url: &'a RpcEndpoint,
     envelope_hash: &'a str,
@@ -866,7 +867,7 @@ where
 {
     let RetentionPoll {
         destinations,
-        operations,
+        envelope,
         store,
         url,
         envelope_hash,
@@ -962,7 +963,7 @@ where
             }
 
             "FAILED" => {
-                let err = map_failed_record(&record, operations);
+                let err = map_failed_record(&record, envelope);
                 let code = err.code().to_owned();
                 tracing::warn!(
                     envelope_hash = %redacted,
@@ -1904,7 +1905,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
-            &[],
+            None,
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -1960,6 +1961,8 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer};
 
+        use crate::submit::destination_tests::{ISSUER, envelope_for_destinations, issued_payment};
+
         const FAKE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let (xdr, envelope_hash, _dir, store) = stale_pending_fixture(FAKE_HASH);
 
@@ -1992,26 +1995,14 @@ mod tests {
         let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
 
         let receipt = store.get(&envelope_hash).unwrap().unwrap();
-        let payment = Operation {
-            source_account: None,
-            body: stellar_xdr::OperationBody::Payment(stellar_xdr::PaymentOp {
-                destination: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([2; 32])),
-                asset: stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
-                    asset_code: stellar_xdr::AssetCode4(*b"USDC"),
-                    issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
-                        stellar_xdr::Uint256([9; 32]),
-                    )),
-                }),
-                amount: 1,
-            }),
-        };
+        let envelope = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
         let result = handle_stale_pending(
             &client,
             &store,
             receipt,
             &envelope_hash,
             &xdr,
-            std::slice::from_ref(&payment),
+            Some(&envelope),
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2030,7 +2021,7 @@ mod tests {
             err.to_string(),
             format!(
                 "insufficient balance of USDC:{}",
-                stellar_strkey::ed25519::PublicKey([9; 32])
+                stellar_strkey::ed25519::PublicKey(ISSUER)
             )
         );
         let finalised = store.get(&envelope_hash).unwrap().unwrap();
@@ -2082,7 +2073,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
-            &[],
+            None,
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2269,7 +2260,7 @@ mod tests {
             receipt,
             &envelope_hash,
             xdr,
-            &[],
+            None,
             Duration::from_secs(5),
             TESTNET_PASSPHRASE,
             0,
@@ -2423,7 +2414,7 @@ mod tests {
         fn poll(&self, deadline: tokio::time::Instant) -> RetentionPoll<'_> {
             RetentionPoll {
                 destinations: &PaymentDestinations::None,
-                operations: &[],
+                envelope: None,
                 store: &self.store,
                 url: &self.endpoint,
                 envelope_hash: &self.envelope_hash,
