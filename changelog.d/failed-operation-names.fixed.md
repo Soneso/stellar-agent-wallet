@@ -1,0 +1,1 @@
+- A refused payment now names the destination or source account (redacted) and the asset in its error, instead of `unknown`, when the wallet can read them from the submitted envelope.

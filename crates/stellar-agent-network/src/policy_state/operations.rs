@@ -1269,7 +1269,7 @@ fn failure_code_of(result_xdr: &str) -> Option<String> {
         stellar_agent_xdr_limits::untrusted_decode_limits(result_xdr.len()),
     )
     .ok()?;
-    let code = crate::submit::map_failed_result(Some(&result), &[]).code();
+    let code = crate::submit::map_failed_result(Some(&result), None).code();
     code_fits(code).then(|| code.to_owned())
 }
 

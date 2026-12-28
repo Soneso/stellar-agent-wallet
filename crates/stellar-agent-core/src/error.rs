@@ -3214,8 +3214,9 @@ impl ProtocolError {
 
 /// The ledger refused an operation.
 ///
-/// The result of the ledger does not name all values. A field then holds a
-/// placeholder such as `unknown`. Redact account IDs before logging.
+/// The wallet names the account and asset from the submitted envelope when
+/// they are available; otherwise a field holds a placeholder such as
+/// `unknown`. Account IDs are redacted before logging.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LedgerError {

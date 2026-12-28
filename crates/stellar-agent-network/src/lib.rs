@@ -89,6 +89,7 @@ pub use redact::{
     redact_url_authority,
 };
 pub use stellar_agent_core::classic_address::MUXED_ISSUER_REASON;
+pub use stellar_agent_core::observability::redact::redact_strkey_first5_last5;
 
 pub use account::{
     AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,
