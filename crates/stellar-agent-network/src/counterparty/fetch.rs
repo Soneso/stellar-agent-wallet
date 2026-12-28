@@ -39,6 +39,7 @@ const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// - 127.0.0.0/8, loopback (RFC 1122)
 /// - 169.254.0.0/16, link-local (RFC 3927)
 /// - 192.0.0.0/24, IETF protocol assignments (RFC 6890)
+/// - 192.88.99.0/24, deprecated relay anycast of 6to4 (RFC 3068)
 /// - 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, documentation (RFC 5737)
 /// - 198.18.0.0/15, benchmarking (RFC 2544)
 /// - 224.0.0.0/4, multicast (IANA IPv4 Address Space Registry, RFC 5771)
@@ -75,6 +76,8 @@ pub fn is_private_or_reserved(addr: IpAddr) -> bool {
             || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
             // 198.18.0.0/15
             || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+            // 192.88.99.0/24, deprecated relay anycast of 6to4
+            || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
             // 240.0.0.0/4
             || octets[0] >= 240
     }
@@ -843,6 +846,9 @@ mod tests {
             // 240.0.0.0/4, which follows multicast
             "240.0.0.0",
             "255.255.255.255",
+            // 192.88.99.0/24, deprecated relay anycast of 6to4
+            "192.88.99.0",
+            "192.88.99.255",
             // Below and above 2000::/3
             "::",
             "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
@@ -877,8 +883,36 @@ mod tests {
             "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
             "3fff:1000::",
             "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // Public neighbors of 192.88.99.0/24
+            "192.88.98.255",
+            "192.88.100.0",
         ] {
             assert!(!is_private_or_reserved(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    /// Globally reachable special-purpose blocks stay accepted: they are not
+    /// private or reserved, so a `stellar.toml` request may reach them.
+    #[test]
+    fn ssrf_globally_reachable_special_purpose_blocks_accepted() {
+        for (first, last) in [
+            // 192.31.196.0/24
+            ("192.31.196.0", "192.31.196.255"),
+            // 192.52.193.0/24
+            ("192.52.193.0", "192.52.193.255"),
+            // 192.175.48.0/24
+            ("192.175.48.0", "192.175.48.255"),
+            // 2620:4f:8000::/48
+            ("2620:4f:8000::", "2620:4f:8000:ffff:ffff:ffff:ffff:ffff"),
+        ] {
+            assert!(
+                !is_private_or_reserved(first.parse().unwrap()),
+                "{first} must be accepted"
+            );
+            assert!(
+                !is_private_or_reserved(last.parse().unwrap()),
+                "{last} must be accepted"
+            );
         }
     }
 
