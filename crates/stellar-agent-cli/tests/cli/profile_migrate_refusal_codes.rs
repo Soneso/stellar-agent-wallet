@@ -252,3 +252,22 @@ fn a_v1_mainnet_file_with_an_https_endpoint_migrates() {
         "{migrated}"
     );
 }
+
+#[test]
+fn a_version_1_profile_names_the_migration() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+    let path = write_v1_profile(home.path(), "treasury", "stellar:testnet", None);
+    let before = std::fs::read_to_string(&path).expect("v1 profile reads");
+
+    let output = stellar_agent_test_support::cli_cmd(home.path())
+        .args(["profile", "show", "treasury", "--json"])
+        .output()
+        .expect("profile show runs");
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("validation.config_invalid"), "{stdout}");
+    assert!(stdout.contains("stellar-agent profile migrate <name>"), "{stdout}");
+    let after = std::fs::read_to_string(&path).expect("v1 profile still reads");
+    assert_eq!(before, after);
+}

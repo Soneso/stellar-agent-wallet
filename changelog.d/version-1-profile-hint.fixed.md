@@ -1,0 +1,1 @@
+- `profile show` and `pay` now name `stellar-agent profile migrate <name>` when a schema version 1 profile fails to load. Thanks to @newchannelid432-code.
