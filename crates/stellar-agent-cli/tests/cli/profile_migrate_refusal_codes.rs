@@ -259,7 +259,10 @@ fn a_version_1_profile_names_the_migration() {
     let path = write_v1_profile(home.path(), "treasury", "stellar:testnet", None);
     let before = std::fs::read_to_string(&path).expect("v1 profile reads");
 
-    let output = stellar_agent_test_support::cli_cmd(home.path())
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stellar-agent"))
+        .env("STELLAR_AGENT_HOME", home.path())
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless")
+        .env("STELLAR_AGENT_HEADLESS_KEY", HEADLESS_KEY)
         .args(["profile", "show", "treasury", "--json"])
         .output()
         .expect("profile show runs");
