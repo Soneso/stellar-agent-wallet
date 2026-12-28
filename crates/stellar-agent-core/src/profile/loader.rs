@@ -5335,7 +5335,10 @@ mod tests {
             "expected MigrationRequired for v1 profile, got {err}"
         );
         let msg = err.to_string();
-        assert!(msg.contains("stellar-agent profile migrate <name>"), "{msg}");
+        assert!(
+            msg.contains("stellar-agent profile migrate <name>"),
+            "{msg}"
+        );
         assert!(!msg.contains(&name), "{msg}");
     }
 

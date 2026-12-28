@@ -267,7 +267,10 @@ fn a_version_1_profile_names_the_migration() {
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("validation.config_invalid"), "{stdout}");
-    assert!(stdout.contains("stellar-agent profile migrate <name>"), "{stdout}");
+    assert!(
+        stdout.contains("stellar-agent profile migrate <name>"),
+        "{stdout}"
+    );
     let after = std::fs::read_to_string(&path).expect("v1 profile still reads");
     assert_eq!(before, after);
 }
