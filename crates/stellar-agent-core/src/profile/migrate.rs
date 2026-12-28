@@ -11,7 +11,7 @@ use super::protections::{PROTECTED_SCHEMA_VERSION, STANDARD_SCHEMA_VERSION};
 use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
 /// The schema version this module migrates from.
-const V1_SCHEMA_VERSION: u32 = 1;
+pub(super) const V1_SCHEMA_VERSION: u32 = 1;
 
 const V1_KEYS: [&str; 8] = [
     "version",

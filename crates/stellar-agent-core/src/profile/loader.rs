@@ -40,6 +40,7 @@ use figment::{
     providers::{Env, Format, Serialized, Toml},
 };
 
+use super::migrate::V1_SCHEMA_VERSION;
 use super::name::{shell_word, validate_path_component_ascii_safe};
 use super::protections::{
     PROTECTED_SCHEMA_VERSION, ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION,
@@ -895,7 +896,7 @@ fn stored_identity(
         .extract()
         .map_err(extraction_error)?;
 
-    if raw.version == 1 {
+    if raw.version == V1_SCHEMA_VERSION {
         return Err(ProfileLoadError::MigrationRequired);
     }
     if !matches!(
@@ -5334,12 +5335,11 @@ mod tests {
             matches!(err, ProfileLoadError::MigrationRequired),
             "expected MigrationRequired for v1 profile, got {err}"
         );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("stellar-agent profile migrate <name>"),
-            "{msg}"
+        assert_eq!(
+            err.to_string(),
+            "the profile file is at schema version 1; \
+             run `stellar-agent profile migrate <name>` and try again"
         );
-        assert!(!msg.contains(&name), "{msg}");
     }
 
     /// The fallback reports a synthesized profile as `Synthesized` and an existing

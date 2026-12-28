@@ -23,8 +23,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// A throwaway 32-byte URL-safe base64 key for the headless keyring backend.
-const HEADLESS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+use super::tx_receipt_clear_integration::command;
 
 /// Sentinel URLs whose every component must stay out of the envelope.
 const SENTINEL_HTTP: &str =
@@ -60,17 +59,7 @@ fn run_migrate_child(
     name: &str,
     change: impl FnOnce(&mut std::process::Command),
 ) -> (i32, String) {
-    let mut command = stellar_agent_test_support::cli_child::cli_command(
-        env!("CARGO_BIN_EXE_stellar-agent"),
-        home,
-    )
-    .expect("isolated CLI child");
-    command
-        .args(["profile", "migrate", name])
-        .env("STELLAR_AGENT_HOME", home)
-        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
-        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
-        .env_remove("STELLAR_AGENT_PROFILE");
+    let mut command = command(home, &["profile", "migrate", name]);
     change(&mut command);
     let output = command.output().expect("binary runs");
     (
@@ -259,19 +248,15 @@ fn a_version_1_profile_names_the_migration() {
     let path = write_v1_profile(home.path(), "treasury", "stellar:testnet", None);
     let before = std::fs::read_to_string(&path).expect("v1 profile reads");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stellar-agent"))
-        .env("STELLAR_AGENT_HOME", home.path())
-        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless")
-        .env("STELLAR_AGENT_HEADLESS_KEY", HEADLESS_KEY)
-        .args(["profile", "show", "treasury", "--json"])
+    let output = command(home.path(), &["profile", "show", "treasury"])
         .output()
         .expect("profile show runs");
 
-    assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("validation.config_invalid"), "{stdout}");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert_eq!(error_code(&stdout), "validation.config_invalid", "{stdout}");
     assert!(
-        stdout.contains("stellar-agent profile migrate <name>"),
+        error_message(&stdout).contains("stellar-agent profile migrate <name>"),
         "{stdout}"
     );
     let after = std::fs::read_to_string(&path).expect("v1 profile still reads");
