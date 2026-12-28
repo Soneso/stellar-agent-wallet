@@ -173,7 +173,13 @@ because the keys are not in them and the rules hold for one computer.
      They hold limits and recipients, so skip step 5.
    - In step 3, use the providers from the saved `profiles/main.toml`.
    - Do not copy the old `[protections]` or `[signature]`.
-3. Go on with step 7, which signs.
+3. In step 7, check the final rules and passkey fingerprints. Sign once with
+   `profile enable-protections`, clear the owner key, and run `--check`.
+
+If a write fails before the wallet stores the installation key, fix the reported
+error and repeat the same command. To replace an existing installation key, use
+`profile enable-protections --profile main --rotate --secret-env OWNER_KEY`.
+Check any warning about older rules against your saved limits and recipients.
 
 The limits count from zero on the new computer. When it works,
 [delete the profile](#you-want-to-remove-the-wallet) on the old one.

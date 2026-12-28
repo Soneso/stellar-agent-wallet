@@ -785,15 +785,6 @@ impl ProtectedWriteFixture {
         }
         let policy_path = Self::policy_path_of(name);
         std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
-        std::fs::write(&policy_path, document).unwrap();
-        let sign = sign_policy::SignPolicyArgs {
-            yes: true,
-            previous_owner_secret_env: None,
-            profile: profile.clone(),
-            secret_env: OWNER_VAR.to_owned(),
-            file: None,
-        };
-        require_runner("sign-policy", sign_policy::run(&sign).await);
         if !spec.testnet {
             #[derive(clap::Parser)]
             struct BindSigner {
@@ -811,6 +802,15 @@ impl ProtectedWriteFixture {
             require_runner("bind-signer", bind_signer::run(&bind.args).await);
         }
         if !spec.enable {
+            std::fs::write(&policy_path, document).unwrap();
+            let sign = sign_policy::SignPolicyArgs {
+                yes: true,
+                previous_owner_secret_env: None,
+                profile: profile.clone(),
+                secret_env: OWNER_VAR.to_owned(),
+                file: None,
+            };
+            require_runner("sign-policy", sign_policy::run(&sign).await);
             return;
         }
 
@@ -819,13 +819,8 @@ impl ProtectedWriteFixture {
             #[command(flatten)]
             args: enable_protections::EnableProtectionsArgs,
         }
-        let enable =
-            EnableProtections::try_parse_from(["enable-mainnet", "--profile", name]).unwrap();
-        require_runner("enable-mainnet", enable_protections::run(&enable.args));
-
-        let raw = std::fs::read_to_string(&policy_path).unwrap();
-        let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
-        doc.remove("signature");
+        let mut doc = document.parse::<toml_edit::DocumentMut>().unwrap();
+        doc["mainnet"] = toml_edit::Item::Table(toml_edit::Table::new());
         doc["mainnet"]["classic_max_fee_per_op_stroops"] =
             toml_edit::value(i64::from(spec.signed_fee_cap));
         doc["mainnet"]["authorization_ttl_seconds"] =
@@ -868,15 +863,19 @@ impl ProtectedWriteFixture {
             doc["mainnet"]["approval_cert_spki_sha256"] =
                 toml_edit::value(stellar_agent_core::hex::encode(&pin));
         }
-        let sequence = doc
-            .get("sequence")
-            .and_then(toml_edit::Item::as_integer)
-            .unwrap_or(1);
-        doc["sequence"] = toml_edit::value(sequence + 1);
         std::fs::write(&policy_path, doc.to_string()).unwrap();
+        let enable = EnableProtections::try_parse_from([
+            "enable-mainnet",
+            "--profile",
+            name,
+            "--secret-env",
+            OWNER_VAR,
+            "--yes",
+        ])
+        .unwrap();
         require_runner(
-            "sign-policy after enable-mainnet",
-            sign_policy::run(&sign).await,
+            "enable-mainnet",
+            enable_protections::run(&enable.args).await,
         );
     }
 

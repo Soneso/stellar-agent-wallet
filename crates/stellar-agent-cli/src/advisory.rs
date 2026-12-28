@@ -494,7 +494,14 @@ mod tests {
                 "operator",
                 "--check",
             ][..],
-            &["profile", "enable-mainnet", "--profile", "operator"][..],
+            &[
+                "profile",
+                "enable-mainnet",
+                "--profile",
+                "operator",
+                "--secret-env",
+                "OWNER_KEY",
+            ][..],
             &["profile", "init", "--profile", "operator"][..],
             &[
                 "profile",

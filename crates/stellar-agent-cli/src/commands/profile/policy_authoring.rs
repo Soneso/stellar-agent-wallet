@@ -30,8 +30,8 @@
 //! # Draft path
 //!
 //! A draft carries no authority, so it needs no seed, keyring, pin or terminal.
-//! `profile sign-policy` signs it afterwards. A protected profile first needs a
-//! passkey in the draft, and the result then names that step first.
+//! A new protected profile needs a passkey before `profile enable-protections`
+//! signs the draft. Later edits use `profile sign-policy`.
 //!
 //! # Result
 //!
@@ -57,7 +57,9 @@ use stellar_agent_core::policy::v1::approval_credentials::{
     EnrollmentError, append_approval_credential,
 };
 use stellar_agent_core::policy::v1::canonical::canonical_bytes;
-use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
+use stellar_agent_core::policy::v1::loader::{
+    installed_signing_command, load_signed_policy_text, needs_installation_binding,
+};
 use stellar_agent_core::policy::v1::presets::{
     AuthorityStatus, RecipientRefusal, SpendingSummary, summarize_for_profile,
 };
@@ -68,7 +70,9 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::name::{shell_word, sign_policy_command};
+use stellar_agent_core::profile::name::{
+    enable_protections_command, shell_word, sign_policy_command,
+};
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::ownership::{normalized_path, same_path};
 use stellar_agent_core::profile::schema::{
@@ -97,7 +101,9 @@ use crate::common::render;
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview, write_preview_text};
 use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
-const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
+pub(super) const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
+/// Only version 2 rules can advance the policy pin.
+pub(super) const POLICY_VERSION_REQUIRED: &str = "profile.policy_version_required";
 const PROMPT_REQUIRED: &str = "profile.policy_owner_prompt_required";
 const SEED_PROMPT: &str = "Owner key (hidden): ";
 /// The signed body, the public key, the signature and the digest.
@@ -338,6 +344,7 @@ struct Answer<T> {
 ///
 /// Every later comparison is made against these values.
 pub(super) struct Start {
+    pub(super) retry: &'static str,
     pub(super) advice: Option<&'static str>,
     pub(super) profile: Profile,
     pub(super) profile_name: String,
@@ -373,11 +380,11 @@ pub(super) fn render_refusal(refusal: Envelope<()>, shown: Option<&Value>) -> i3
     1
 }
 
-fn raw_refusal((code, message): Failure) -> Envelope<()> {
+pub(super) fn raw_refusal((code, message): Failure) -> Envelope<()> {
     Envelope::<()>::err_raw(code, message)
 }
 
-fn changed(detail: &str) -> Envelope<()> {
+pub(super) fn changed(detail: &str) -> Envelope<()> {
     Envelope::<()>::err_raw(
         CHANGED_DURING_EDIT,
         format!("{detail}: changed during edit"),
@@ -463,7 +470,11 @@ fn sequence_failure(
 ///
 /// The rotation statement covers the digest of the body. Only the previous
 /// owner can sign a new statement, and this command never asks for that seed.
-fn rotation_failure(state: &PinState, enrolled: &[u8; 32], profile_name: &str) -> Option<Failure> {
+pub(super) fn rotation_failure(
+    state: &PinState,
+    enrolled: &[u8; 32],
+    profile_name: &str,
+) -> Option<Failure> {
     match state {
         PinState::Present(pin) if pin.owner() != *enrolled => Some((
             "profile.policy_owner_rotation_pending",
@@ -562,6 +573,7 @@ where
             Envelope::<()>::err_raw(refusal.code(), refusal.to_string())
         })?;
         Ok(Start {
+            retry: super::sign_policy::SIGN_AGAIN,
             advice: args.advice(&document),
             profile,
             profile_name,
@@ -914,19 +926,25 @@ impl EnrollmentPolicy {
         if preserve_lines(&raw, document.to_string()) != raw {
             return Err(Envelope::err_raw(Self::FORMAT_CODE, Self::FORMAT_MESSAGE));
         }
-        let sign = sign_policy_command(name);
         let is_installed = replaces_installed(&policy_path, &installed)?;
-        let next_steps = if is_installed {
-            vec![format!(
-                "Payments that need these rules are refused until you run `{sign}`."
-            )]
+        let protected = profile.protection_requirements().is_protected();
+        let next_step = if is_installed {
+            let sign = installed_signing_command(name, protected, &document);
+            format!("Payments that need these rules are refused until you run `{sign}`.")
         } else {
             let path = shell_word(&policy_path.to_string_lossy());
-            vec![format!(
-                "Run `{sign} --file {path}`, then replace the installed rules with this file."
-            )]
+            if needs_installation_binding(protected, &document) {
+                let enable = enable_protections_command(name);
+                format!("Replace the installed rules with `{path}`, then run `{enable}`.")
+            } else {
+                let sign = sign_policy_command(name);
+                format!(
+                    "Run `{sign} --file {path}`, then replace the installed rules with this file."
+                )
+            }
         };
         let start = Start {
+            retry: super::sign_policy::SIGN_AGAIN,
             advice: None,
             profile: profile.clone(),
             profile_name: name.to_owned(),
@@ -935,7 +953,10 @@ impl EnrollmentPolicy {
             raw,
             document,
         };
-        let policy = Self { start, next_steps };
+        let policy = Self {
+            start,
+            next_steps: vec![next_step],
+        };
         let (_, checked, ..) = policy.edited(None)?;
         Ok((policy, checked))
     }
@@ -1009,7 +1030,7 @@ fn signed_checks(start: &Start, enrolled: &[u8; 32]) -> Result<PinState, Envelop
     }
     if !is_v2(&start.document) {
         return Err(Envelope::<()>::err_raw(
-            "profile.policy_version_required",
+            POLICY_VERSION_REQUIRED,
             format!(
                 "policy file {} is a version 1 body, which carries no sequence, so an older \
                      version 1 signature could be restored after this change. Raise the body to \
@@ -1035,6 +1056,7 @@ fn prepare(start: &Start, body: &str) -> Result<PreparedPolicy, Failure> {
         &start.policy_path,
         &start.window_path,
         start.advice,
+        start.retry,
     )
 }
 
@@ -1219,14 +1241,7 @@ fn preview(
     )
 }
 
-/// Lists what makes the draft effective, in order. The edit leaves the
-/// protections table alone, so the draft as read answers for the edited one too.
-///
-/// The passkey comes first where the rules of a protected profile have none.
-/// `sign-policy` refuses version 2 rules whose protections table has no passkey.
-/// It signs mainnet rules without the table, but they authorize no protected
-/// payment. `sign-policy` checks everything else, also a draft with both names
-/// of the table.
+/// A protected draft needs a passkey before it can be signed.
 fn draft_next_steps(start: &Start) -> Vec<String> {
     let passkey_missing = start.profile.protection_requirements().is_protected()
         && protections_item(&start.document).is_ok_and(|table| {
@@ -1236,7 +1251,11 @@ fn draft_next_steps(start: &Start) -> Vec<String> {
     passkey_missing
         .then(|| passkey_step(&start.profile_name))
         .into_iter()
-        .chain([sign_policy_command(&start.profile_name)])
+        .chain([installed_signing_command(
+            &start.profile_name,
+            start.profile.protection_requirements().is_protected(),
+            &start.document,
+        )])
         .collect()
 }
 
@@ -1397,7 +1416,8 @@ pub(super) mod tests {
     use stellar_agent_core::policy::v1::presets::summarize;
     use stellar_agent_core::policy::v1::protected_minimum::PROTECTED_VALUE_OUT_TOOLS;
 
-    /// The command that signs the policy of [`NAME`].
+    /// The commands that sign the policy of [`NAME`].
+    const ENABLE_COMMAND: &str = r"stellar-agent profile enable-protections --profile 'it'\''s mine' --secret-env OWNER_SEED";
     const SIGN_COMMAND: &str =
         r"stellar-agent profile sign-policy --profile 'it'\''s mine' --secret-env OWNER_SEED";
     const OWNER: [u8; 32] = [0x61; 32];
@@ -2745,7 +2765,7 @@ pub(super) mod tests {
                 assert_eq!(
                     outcome.data().get("next_steps"),
                     if !signed_body {
-                        Some(serde_json::json!([SIGN_COMMAND]))
+                        Some(serde_json::json!([ENABLE_COMMAND]))
                     } else if listed {
                         None
                     } else {
@@ -3147,12 +3167,12 @@ pub(super) mod tests {
             assert_eq!(outcome.data()["changed"], !listed);
             assert_eq!(
                 outcome.data()["next_steps"],
-                serde_json::json!([PASSKEY_STEP, SIGN_COMMAND])
+                serde_json::json!([PASSKEY_STEP, ENABLE_COMMAND])
             );
             assert!(
                 outcome
                     .stderr
-                    .ends_with(&format!("Next: {PASSKEY_STEP}\nNext: {SIGN_COMMAND}\n")),
+                    .ends_with(&format!("Next: {PASSKEY_STEP}\nNext: {ENABLE_COMMAND}\n")),
                 "{}",
                 outcome.stderr
             );

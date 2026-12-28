@@ -87,9 +87,9 @@ pub(crate) enum ProfileSubcommand {
     /// Switch on the protections of a protected profile.
     ///
     /// Ties the rules to this installation and to the endpoints of the profile, so that a copy
-    /// does not work elsewhere. Needed first: the owner key, the confirmed signer, signed rules
-    /// and the endpoint `oracle_provider_url` in the profile. The rules change, so sign them
-    /// again with `profile sign-policy`.
+    /// does not work elsewhere. Enroll the owner key and a passkey, confirm the signer,
+    /// and set `oracle_provider_url` first. Review the final version 2 rules and type yes
+    /// to sign them. First use and `--rotate` require `--secret-env`.
     ///
     /// `--state` ends with exit code 0 when the protections are on and 3 when they are not.
     /// `--check` ends with exit code 1 when a check fails, although the answer has `ok: true`.
@@ -212,13 +212,13 @@ enum PolicySubcommand {
     /// Allow payments to one more address.
     ///
     /// Signed rules are shown with the change, and the terminal asks for the owner key
-    /// to sign them again. Unsigned rules are only edited: sign them with `profile sign-policy`.
+    /// to sign them again. For a draft, follow the signing step in the answer.
     /// An address that is already allowed changes nothing.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
     /// Change a payment limit in the asset named by the rules.
     ///
     /// For signed rules, review the summary and enter the owner key in the terminal.
-    /// Sign a draft later with profile sign-policy. A new signature resets the total budget.
+    /// For a draft, follow the signing step in the answer. A new signature resets the total budget.
     /// The command can add total or approval-above. It never removes a limit.
     SetLimit(set_limit::SetLimitArgs),
 }
@@ -238,7 +238,7 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
-        ProfileSubcommand::EnableProtections(a) => enable_protections::run(a),
+        ProfileSubcommand::EnableProtections(a) => Box::pin(enable_protections::run(a)).await,
         ProfileSubcommand::Init(a) => init::run(a).await,
         ProfileSubcommand::Delete(a) => delete::run(&a.name, a.protected).await,
         ProfileSubcommand::List(a) => list::run(a),

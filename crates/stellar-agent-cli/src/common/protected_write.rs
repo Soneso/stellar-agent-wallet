@@ -37,7 +37,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::caip2::Caip2;
-use stellar_agent_core::profile::name::{ResolvedProfileName, shell_word, sign_policy_command};
+use stellar_agent_core::profile::name::ResolvedProfileName;
 use stellar_agent_core::protected::oracle::require_protected_oracle;
 use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_network::checked::audit_readiness::audit_readiness;
@@ -180,10 +180,8 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
         "network.protected_write_refused",
         format!(
             "{verb} on a protected profile requires the v1 policy engine; the profile's engine is {kind:?}; \
-             set policy.engine to v1, then run `{}` and \
-             `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet)",
-            sign_policy_command(context.profile_name()),
-            shell_word(context.profile_name())
+             set policy.engine to v1, then run `{}` (alias enable-mainnet)",
+            stellar_agent_core::profile::name::enable_protections_command(context.profile_name())
         ),
     ))
 }
@@ -1750,8 +1748,7 @@ mod tests {
         assert_eq!(refused.code, "network.protected_write_refused");
         assert!(
             refused.message.ends_with(&format!(
-                "then run `stellar-agent profile sign-policy --profile {name} --secret-env \
-                 OWNER_SEED` and `stellar-agent profile enable-protections --profile {name}` \
+                "then run `stellar-agent profile enable-protections --profile {name} --secret-env OWNER_SEED` \
                  (alias enable-mainnet)",
                 name = selected.name
             )),

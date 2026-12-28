@@ -261,25 +261,23 @@ The wallet adds the passkey to `policies/main.toml` in the [wallet folder](setti
 It adds a fee limit of 10,000 stroops per classic operation if none is set.
 It leaves any other passkeys in place. Save `credential_fingerprint` from the answer.
 
-Anyone with terminal access can add a passkey. Before each signature, compare the
+Anyone with terminal access can add a passkey. Before signing, compare the
 number of passkeys and every fingerprint with your enrollment answers. Stop if any
 are unfamiliar. The new passkey can approve payments only after you sign.
 
 ### 7. Sign and switch on
 
-**Owner.** Signing makes the rules valid. Switching on ties them to this computer,
-which changes them, so you sign twice. Each time, check the network, limits,
-recipients, protections, and passkey fingerprints before typing `yes`. Run one block
-at a time. If you cancel, run `unset OWNER_KEY` and stop. Type the owner key as in
-step 4, then:
+**Owner.** The wallet ties the rules to this computer and shows the final rules
+before you sign. For each allowed asset besides XLM without a threshold, it adds
+`"1"` under `cross_check_thresholds`. The second provider then confirms every payment
+of that asset. For a different threshold, set it in the draft before this step.
+
+Enter the owner key as in step 4. Check the network, both provider hosts, limits,
+fees, recipients, and passkey fingerprints. Type `yes` only if you agree. If you
+cancel, run `unset OWNER_KEY` and stop.
 
 ```bash
-stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
-```
-
-```bash
-stellar-agent profile enable-protections --profile main
-stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY
+stellar-agent profile enable-protections --profile main --secret-env OWNER_KEY
 ```
 
 ```bash
@@ -287,10 +285,7 @@ unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```
 
-The second command also adds `"1"` under `cross_check_thresholds` for each asset beside
-XLM that the rules allow: the second provider confirms all its payments. With XLM alone,
-it adds nothing. To exempt small payments, raise the number before you sign again.
-The last command lists what is still missing.
+Every check must pass. Restart the agent program so it reads the signed rules.
 
 ### 8. Accept USDC
 

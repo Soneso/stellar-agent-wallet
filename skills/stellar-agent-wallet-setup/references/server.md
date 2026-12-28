@@ -92,17 +92,15 @@ administrator rights or a key. The page for the owner is
 
    In `rules.toml`, write the recipients into every `allowlist`, as `["G..."]`. Keep
    the passkey entry. Compare all fingerprints with the enrollment answers before
-   each signature.
-7. **Owner.** Install and sign:
+   signing.
+7. **Owner.** Install the draft. Check the final rules and type `yes` only if you agree.
 
    ```bash
    provision policy-install < rules.toml
-   provision profile sign-policy
    ```
 
    ```bash
    provision profile enable-mainnet
-   provision profile sign-policy
    ```
 
    ```bash

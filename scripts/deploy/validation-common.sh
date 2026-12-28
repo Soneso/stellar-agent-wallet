@@ -15,7 +15,7 @@
 # a file, and records only the command, the exit code, the refusal line, error
 # codes, and signs of a missing command. A ceremony keeps standard input and
 # standard error on the terminal, so prompts and single-use URLs reach the
-# operator and no file. Both policy signatures show the rules and ask for
+# operator and no file. The signing command shows the rules and asks for
 # confirmation there. Of the ceremonies, only the two credential enrollments
 # keep their standard output, which names the passkey. On macOS the
 # mcp-stdio entry also keeps the standard error of mcp-launch.
@@ -475,7 +475,7 @@ observe_keychain_unlock() {
 }
 
 # Validation starts with a prepared rules file. Install it once so enrollment
-# updates the copy that both signatures will use.
+# updates the copy that enable-protections signs.
 observe_provisioning() {
   begin "provisioning-$PHASE"
   if [ "$FRESH" != yes ]; then
@@ -503,9 +503,7 @@ observe_provisioning() {
   else
     trace_step enroll ceremony keep cli-launch approve credential enroll --origin-from-installed
   fi
-  trace_step sign-policy ceremony show provision profile sign-policy
-  trace_step enable-mainnet run_wrapper provision profile enable-mainnet
-  trace_step sign-policy-again ceremony show provision profile sign-policy
+  trace_step enable-mainnet ceremony show provision profile enable-mainnet
   trace_step state run_wrapper cli-launch profile enable-mainnet --state
   trace_step check run_wrapper cli-launch profile enable-mainnet --check
   if [ "$TRACE_BLOCKED" = no ]; then
@@ -983,7 +981,7 @@ observe_audit_writer_race() {
 # integrated-interfaces: lists the trace steps that this record references. A
 # completed trace ended every step as expected.
 observe_integrated_interfaces() {
-  local label labels="state sign-policy enable-mainnet sign-policy-again check"
+  local label labels="state enable-mainnet check"
   begin integrated-interfaces
   require_provisioned || return 0
   if [ "$PHASE" = signed-origin ]; then

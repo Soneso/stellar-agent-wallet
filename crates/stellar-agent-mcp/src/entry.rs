@@ -14,7 +14,7 @@ use stellar_agent_core::observability;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
     PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, enroll_owner_key_command,
-    resolve_profile_name, sign_policy_command, validate_path_component_ascii_safe,
+    first_signature_command, resolve_profile_name, validate_path_component_ascii_safe,
 };
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
@@ -710,6 +710,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         );
     }
 
+    let protected = profile.protection_requirements().is_protected();
     // The profile's origin fixes the audit binding check for the server's
     // lifetime, so the synthesized profile never records a binding.
     let server = match transport::build_selected_server(
@@ -719,7 +720,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     ) {
         Ok(server) => server,
         Err(err) => {
-            report_build_failure(&err, &resolved_profile.name);
+            report_build_failure(&err, &resolved_profile.name, protected);
             std::process::exit(1);
         }
     };
@@ -769,8 +770,12 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
 }
 
 /// Logs a failed server construction, with recovery guidance when there is any.
-fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, profile_name: &str) {
-    match build_failure_next_step(err, profile_name) {
+fn report_build_failure(
+    err: &stellar_agent_core::policy::BuildRegistryError,
+    profile_name: &str,
+    protected: bool,
+) {
+    match build_failure_next_step(err, profile_name, protected) {
         Some(next_step) => tracing::error!(
             profile = %profile_name,
             "stellar-agent-mcp: cannot start the server for profile '{profile_name}': {err}; \
@@ -792,6 +797,7 @@ fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, pr
 fn build_failure_next_step(
     err: &stellar_agent_core::policy::BuildRegistryError,
     profile_name: &str,
+    protected: bool,
 ) -> Option<String> {
     use stellar_agent_core::policy::BuildRegistryError as E;
     use stellar_agent_core::policy::PolicyError;
@@ -801,7 +807,7 @@ fn build_failure_next_step(
              without rules, create a profile under another name with \
              `stellar-agent profile init --profile NEW_NAME --engine noop`",
             enroll_owner_key_command(profile_name),
-            sign_policy_command(profile_name)
+            first_signature_command(profile_name, protected)
         )),
         // The start only warns about a missing keyring backend, so a profile
         // with policy rules fails here.
@@ -827,7 +833,7 @@ fn build_failure_next_step(
         } => Some(format!(
             "the V1 policy file could not be read; create it if it is missing, then sign it with \
              `{}`",
-            sign_policy_command(profile_name)
+            first_signature_command(profile_name, protected)
         )),
         _ => None,
     }
@@ -886,16 +892,18 @@ mod tests {
             profile: "alice".to_owned(),
             detail: "no entry".to_owned(),
         };
-        assert_eq!(
-            build_failure_next_step(&err, "alice").as_deref(),
-            Some(
-                "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
+        for (protected, command) in [(false, "sign-policy"), (true, "enable-protections")] {
+            assert_eq!(
+                build_failure_next_step(&err, "alice", protected),
+                Some(format!(
+                    "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
                  --profile alice --secret-env OWNER_SEED`, then sign the policy file with \
-                 `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`; to run without rules, create a profile under \
+                 `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`; to run without rules, create a profile under \
                  another name with `stellar-agent profile init --profile NEW_NAME --engine \
                  noop`"
-            )
-        );
+                ))
+            );
+        }
     }
 
     /// A policy file that fails a body check, such as an unknown key, gets no
@@ -914,22 +922,39 @@ mod tests {
             },
         ] {
             let err = policy_load_failure(source);
-            assert_eq!(build_failure_next_step(&err, "alice"), None, "{err}");
+            assert_eq!(build_failure_next_step(&err, "alice", false), None, "{err}");
         }
     }
 
     /// A policy file that cannot be read points at creating it if missing,
     /// then signing it.
     #[test]
-    fn unreadable_policy_file_hint_asks_to_create_and_sign_it() {
+    #[serial_test::serial]
+    fn unreadable_policy_file_hint_asks_to_create_and_sign_it() -> std::io::Result<()> {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let err = policy_load_failure(unreadable_policy_file());
-        assert_eq!(
-            build_failure_next_step(&err, "alice").as_deref(),
-            Some(
+        let profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "alice",
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        let protected = profile.protection_requirements().is_protected();
+        for (flag, command) in [(false, "sign-policy"), (protected, "enable-protections")] {
+            let output = stellar_agent_test_support::with_captured_logs(|| {
+                super::report_build_failure(&err, "alice", flag);
+            });
+            let expected = format!(
                 "the V1 policy file could not be read; create it if it is missing, \
-                 then sign it with `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`"
-            )
-        );
+                 then sign it with `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`"
+            );
+            assert!(output.contains(&expected), "{output}");
+        }
+        Ok(())
     }
 
     /// Every hint that prints a command writes the profile name as one shell
@@ -949,7 +974,9 @@ mod tests {
             },
             policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
         ] {
-            assert_commands_quote_the_name(&build_failure_next_step(&err, NAME_TO_QUOTE).unwrap());
+            assert_commands_quote_the_name(
+                &build_failure_next_step(&err, NAME_TO_QUOTE, false).unwrap(),
+            );
         }
         for (err, hint) in [
             (
@@ -968,7 +995,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                build_failure_next_step(&err, NAME_TO_QUOTE).as_deref(),
+                build_failure_next_step(&err, NAME_TO_QUOTE, false).as_deref(),
                 Some(hint)
             );
         }
@@ -1090,10 +1117,10 @@ mod tests {
             let message = error.to_string();
             let err = policy_load_failure(error);
             let output = stellar_agent_test_support::with_captured_logs(|| {
-                super::report_build_failure(&err, "alice");
+                super::report_build_failure(&err, "alice", false);
             });
             assert_eq!(output.matches(&message).count(), 1, "{message}: {output}");
-            (output, build_failure_next_step(&err, "alice"))
+            (output, build_failure_next_step(&err, "alice", false))
         };
         for error in [
             PolicyError::SequenceRollback,

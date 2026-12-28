@@ -1962,7 +1962,17 @@ impl PersistedWindowStore {
     /// Refuses a file that cannot be read or verified for `profile`, and a
     /// generation counter without its file.
     pub fn has_history(&self, profile: &Profile) -> Result<bool, WindowStoreError> {
-        Ok(self.read_for_inspection(profile)?.is_some())
+        Ok(self.history_generation(profile)?.is_some())
+    }
+
+    /// The authenticated generation changes even when both previews have history.
+    ///
+    /// # Errors
+    /// Refuses unreadable or unverifiable history, including a counter without a file.
+    pub fn history_generation(&self, profile: &Profile) -> Result<Option<u64>, WindowStoreError> {
+        Ok(self
+            .read_for_inspection(profile)?
+            .map(|wire| wire.generation))
     }
 
     /// Requires the supplied scope and the authenticated state to agree.

@@ -38,7 +38,7 @@ again with the new program.
 
 ## 2. Set up the profile
 
-**Close the agent program first, and keep it closed until the last signature.** An
+**Close the agent program first, and keep it closed until the rules are signed.** An
 agent with a terminal runs as your user, so it can use the commands below too. It
 could swap the rules just before you sign them.
 
@@ -79,18 +79,16 @@ sudo cat "/Users/stellar-agent/Library/Application Support/Soneso.stellar-agent/
 ```
 
 In `rules.toml`, write your recipients into every `allowlist`, as `["G..."]`.
-Keep the passkey entry. Run one block at a time. Before each signature, check the
+Keep the passkey entry. Run one block at a time. Before signing, check the
 network, limits, recipients, and protections. Compare all passkey fingerprints with
 your enrollment answers. Type `yes` only if you agree.
 
 ```bash
 provision policy-install < rules.toml
-provision profile sign-policy
 ```
 
 ```bash
 provision profile enable-mainnet
-provision profile sign-policy
 ```
 
 ```bash

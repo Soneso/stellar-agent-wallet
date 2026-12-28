@@ -1,23 +1,12 @@
 //! `stellar-agent profile enable-protections` binds a protected profile to this
 //! installation.
 //!
-//! The command stores a random nonce in the keyring and writes its hash, the
-//! profile name and the two hosts into the policy file. The owner signs that
-//! file afterwards. A copied policy file therefore authorizes no protected
-//! write on an installation with another nonce.
+//! The owner confirms and signs the final version 2 rules under the authoring
+//! lock. The nonce stays in memory until the audit row, pin, and signed file
+//! are in place. Its hash binds those rules to this installation.
 //!
-//! # Order of the writes
-//!
-//! 1. The spending preview goes to stderr. It shows the bounds that the owner
-//!    signs next. If it cannot be written, nothing else is written. It has no
-//!    bounds when neither a policy with a valid signature nor a pin exists.
-//!    Step 2 then refuses.
-//! 2. The installed policy is pinned if no pin exists. It must be a signed
-//!    version 2 policy. An installation with a nonce but no pin is refused,
-//!    with and without `--rotate`: a missing pin could hide a rollback, so no
-//!    wallet command creates it.
-//! 3. The audit row is written. A nonce is thus never stored without a record.
-//! 4. The nonce is stored, and the policy file is rewritten.
+//! A nonce without a pin could hide a rollback. Neither first use nor rotation
+//! can establish a pin in that state.
 //!
 //! Spending history that does not verify is refused before the preview. This
 //! command is no way out of that state.
@@ -35,15 +24,18 @@
 //! older copy together with the audit log, and nothing would detect it.
 
 use super::policy_authoring::{
-    acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
+    Failure, POLICY_VERSION_REQUIRED, RESTART, Recheck, Start, acquire, changed, is_v2,
+    missing_pin_lock_detail, raw_refusal, read_pin_checked, rotation_failure, write_notes,
 };
 use super::sign_policy::{
-    SequenceRefusal, assign_signing_sequence, atomic_write_string, refuse_unmeetable_policy,
+    SignedRules, Signing, atomic_write_string, confirm_and_sign, prepare_policy, publish,
 };
 use crate::common::{
+    help,
     profile_access::load_profile_reconciled,
     render,
     spending_preview::{SpendingPreview, with_shown_preview},
+    tty::read_line_from_terminal,
 };
 use clap::Args;
 use serde::Serialize;
@@ -57,27 +49,29 @@ use stellar_agent_core::{
         schema::{EventKind, PolicyDecision},
     },
     cross_check::SMALLEST_TOKEN_THRESHOLD,
-    envelope::{Envelope, OutputFormat},
+    envelope::Envelope,
     policy::{
         PolicyError,
         pin::PinState,
         v1::{
-            PolicyStateStore,
+            PolicyStateStore, parse_approval_credentials,
             presets::{
-                AuthorityStatus, PRESET_FEE_PER_OPERATION_STROOPS, SpendingSummary, TotalBound,
-                summarize_for_profile, total_bounds,
+                AuthorityStatus, SpendingSummary, TotalBound, summarize_for_profile, total_bounds,
             },
             protected_minimum::{self, RequirementStatus},
             schema::{
                 DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, LEGACY_PROTECTIONS_TABLE,
                 contract_transfer_max_fee_stroops, protections_item, protections_table_key,
             },
-            verified::{OwnerKeySource, PolicyInspection, PolicyLoad, inspect_verified_policy},
+            verified::{
+                OwnerKeySource, PolicyInspection, PolicyLoad, inspect_verified_policy,
+                pin_provisioning_policy,
+            },
         },
     },
     profile::{
         loader,
-        name::{ProfileNameSource, shell_word, sign_policy_command},
+        name::{ProfileNameSource, enable_protections_command, shell_word},
         schema::{
             KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir, default_profile_dir,
             protections_enablement_entry_ref,
@@ -93,11 +87,9 @@ use stellar_agent_core::{
 };
 use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::{
-    keyring::{EnrolledRole, enrolled_signer},
+    keyring::{EnrolledRole, KeyringOperation, enrolled_signer, map_keyring_operation_error},
     policy_state::{PersistedWindowStore, TotalUsage, TotalUsageError, WindowStoreError},
 };
-
-type Failure = (&'static str, String);
 
 /// `window_state` when neither the window state file nor its generation counter
 /// exists.
@@ -125,6 +117,11 @@ pub(crate) struct EnableProtectionsArgs {
     /// incomplete ones get those of the profile.
     #[arg(long)]
     rotate: bool,
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV, required_unless_present_any = ["state", "check"], conflicts_with_all = ["state", "check"])]
+    secret_env: Option<String>,
+    /// Show the rules and sign without asking. Required when stdin or stderr is not a terminal.
+    #[arg(long, conflicts_with_all = ["state", "check"])]
+    yes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -330,20 +327,21 @@ fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Resu
     verify_enablement_oracle(name, profile, dir).map_err(|e| (e.code(), e.to_string()))
 }
 
-pub(crate) fn run(args: &EnableProtectionsArgs) -> i32 {
+pub(crate) async fn run(args: &EnableProtectionsArgs) -> i32 {
     run_with_keyring(
         args,
         stellar_agent_network::keyring::init_platform_keyring_store,
     )
+    .await
 }
 
-fn run_with_keyring(
+async fn run_with_keyring(
     args: &EnableProtectionsArgs,
     init_keyring: impl FnOnce() -> Result<(), stellar_agent_core::error::WalletError>,
 ) -> i32 {
     let mut stderr = std::io::stderr();
     let mut preview = SpendingPreview::new(&mut stderr);
-    let result = (|| {
+    let setup = (|| {
         let name = args
             .profile
             .as_deref()
@@ -373,42 +371,40 @@ fn run_with_keyring(
         });
         admit_stored_scope(name, &profile, &profile_dir)?;
         init_keyring().map_err(|e| precondition(e.to_string()))?;
-        execute(
-            args,
-            name,
-            &profile,
-            &profile_dir,
-            &policy_path,
-            &PersistedWindowStore::for_profile(name),
-            |entry| {
-                audit_acquisition::write_strict(&profile, name, BindingCheck::Enforce, entry)
-                    .map_err(|e| (e.code(), e.to_string()))
-            },
-            atomic_write_string,
-            &mut preview,
-        )
+        Ok((name, profile, profile_dir, policy_path))
     })();
+    let result = match setup {
+        Err(error) => Err(raw_refusal(error)),
+        Ok((name, profile, profile_dir, policy_path)) => {
+            execute(
+                args,
+                name,
+                &profile,
+                &profile_dir,
+                &policy_path,
+                &PersistedWindowStore::for_profile(name),
+                |entry| {
+                    audit_acquisition::write_strict(&profile, name, BindingCheck::Enforce, entry)
+                        .map_err(|e| (e.code(), e.to_string()))
+                },
+                atomic_write_string,
+                &mut preview,
+                read_line_from_terminal,
+            )
+            .await
+        }
+    };
     let status = exit_code(&result);
     match result {
         Ok(data) => render::render_json(&Envelope::ok(data)),
-        Err((code, detail)) => {
-            render::render_json(&failure_envelope(code, detail, preview.shown()));
-        }
+        Err(error) => render::render_json(&with_shown_preview(error, preview.shown())),
     }
     status
 }
 
-fn failure_envelope(
-    code: &str,
-    detail: String,
-    preview: Option<&serde_json::Value>,
-) -> Envelope<()> {
-    with_shown_preview(Envelope::<()>::err_raw(code, detail), preview)
-}
-
 /// The exit status. `3` means that `--state` found no nonce. A failed check and
 /// an unreadable nonce exit `1`, like a refusal.
-fn exit_code(result: &Result<serde_json::Value, Failure>) -> i32 {
+fn exit_code(result: &Result<serde_json::Value, impl Sized>) -> i32 {
     match result {
         Ok(data) if data.get("state").is_some() => match data["state"].as_str() {
             Some("enabled") => 0,
@@ -431,7 +427,7 @@ fn exit_code(result: &Result<serde_json::Value, Failure>) -> i32 {
               injectable policy writer, and the spending preview it shows before its first \
               write"
 )]
-pub(super) fn execute(
+pub(super) async fn execute(
     args: &EnableProtectionsArgs,
     name: &str,
     profile: &Profile,
@@ -441,9 +437,10 @@ pub(super) fn execute(
     emit: impl FnOnce(AuditEntry) -> Result<(), Failure>,
     write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
     preview: &mut SpendingPreview<'_>,
-) -> Result<serde_json::Value, Failure> {
-    check_protected_and_keyring_backend(profile)?;
-    admit_stored_scope(name, profile, profile_dir)?;
+    read_line: impl AsyncFnOnce(&'static str) -> std::io::Result<Option<String>>,
+) -> Result<serde_json::Value, Envelope<()>> {
+    check_protected_and_keyring_backend(profile).map_err(raw_refusal)?;
+    admit_stored_scope(name, profile, profile_dir).map_err(raw_refusal)?;
     if args.state {
         let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
         let (state, code) = match has_enablement_nonce(profile) {
@@ -462,7 +459,9 @@ pub(super) fn execute(
         return Ok(data);
     }
     if !args.check {
-        require_protected_oracle(profile).map_err(|e| (e.code(), e.to_string()))?;
+        require_protected_oracle(profile)
+            .map_err(|e| (e.code(), e.to_string()))
+            .map_err(raw_refusal)?;
     }
     let mut checks = Vec::new();
     let mut record = |item: &str, result: Result<(), String>| {
@@ -524,11 +523,14 @@ pub(super) fn execute(
                 .map_err(|e| e.to_string())
         });
     record("enrolled_signer", signer);
-    let findings = stellar_agent_core::profile::key_scope::key_scope_findings_in_dir(
-        profile,
-        name,
-        profile_dir,
-    );
+    let key_scope = || {
+        stellar_agent_core::profile::key_scope::key_scope_findings_in_dir(
+            profile,
+            name,
+            profile_dir,
+        )
+    };
+    let findings = key_scope();
     let key_scope_passed = findings.is_empty();
     record(
         "key_scope",
@@ -542,23 +544,23 @@ pub(super) fn execute(
                 .join("; "))
         },
     );
-    // The inspection runs on an empty store and writes nothing. The window state
-    // is read on its own below. Unusable state thus fails only one check of
-    // `--check`, while an enablement refuses it.
-    let inspection = owner.map(|owner| {
-        inspect_verified_policy(
-            &PolicyLoad {
-                path: policy_path,
-                profile,
-                profile_name: name,
-                owner_pubkey: &owner,
-                owner_source: OwnerKeySource::Keyring,
-                window_path: window.path(),
-            },
-            PolicyStateStore::new(),
-        )
-    });
     if args.check {
+        // The inspection runs on an empty store and writes nothing. The window state
+        // is read on its own below. Unusable state thus fails only one check of
+        // `--check`, while an enablement refuses it.
+        let inspection = owner.map(|owner| {
+            inspect_verified_policy(
+                &PolicyLoad {
+                    path: policy_path,
+                    profile,
+                    profile_name: name,
+                    owner_pubkey: &owner,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: window.path(),
+                },
+                PolicyStateStore::new(),
+            )
+        });
         let spending_summary = inspected_summary(&inspection, profile);
         checks.extend(inspection_checks(
             &inspection,
@@ -580,68 +582,80 @@ pub(super) fn execute(
         }));
     }
     if let Some(failed) = checks.iter().find(|check| check.status == Status::Failed) {
-        return Err(precondition(format!(
+        return Err(raw_refusal(precondition(format!(
             "{}: {}",
             failed.item,
             failed.detail.as_deref().unwrap_or("failed")
-        )));
+        ))));
     }
-    let oracle_host = staged_oracle_host(profile)?;
-    check_stored_configuration(name, profile, profile_dir)?;
-    let window_state = if window.has_history(profile).map_err(|error| {
-        let error = TotalUsageError::State(error);
-        (error.code(), error.to_string())
-    })? {
+    let owner = owner.map_err(|detail| raw_refusal(precondition(detail)))?;
+    let oracle_host = staged_oracle_host(profile).map_err(raw_refusal)?;
+    admit_stored_scope(name, profile, profile_dir).map_err(raw_refusal)?;
+    check_stored_configuration(name, profile, profile_dir).map_err(raw_refusal)?;
+    let history = || {
+        window.history_generation(profile).map_err(|error| {
+            let error = TotalUsageError::State(error);
+            Envelope::err_raw(error.code(), error.to_string())
+        })
+    };
+    let generation = history()?;
+    let window_state = if generation.is_some() {
         WINDOW_STATE_RECORDED
     } else {
         WINDOW_STATE_NO_HISTORY
     };
+    let _authoring = acquire(policy_path).map_err(raw_refusal)?;
     let raw = std::fs::read_to_string(policy_path)
-        .map_err(|e| precondition(format!("policy_file: {e}")))?;
-    let mut body = parse_policy_body(&raw)?;
-    validate_protection_table(&mut body, profile.protection_requirements())?;
+        .map_err(|e| raw_refusal(precondition(format!("policy_file: {e}"))))?;
+    let body = parse_policy_body(&raw).map_err(raw_refusal)?;
+    let retry = if args.rotate {
+        "rerun profile enable-protections --rotate"
+    } else {
+        "rerun profile enable-protections"
+    };
+    if !is_v2(&body) {
+        return Err(Envelope::err_raw(
+            POLICY_VERSION_REQUIRED,
+            format!("Set `version = 2` in the rules file, then {retry}. No file was written."),
+        ));
+    }
     let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let entry =
         keyring_core::Entry::new(&coordinate.service, &coordinate.account).map_err(|_| {
-            precondition("nonce: the installation nonce keyring entry cannot be opened")
+            raw_refusal(precondition(
+                "nonce: the installation nonce keyring entry cannot be opened",
+            ))
         })?;
-    let exists = has_enablement_nonce(profile).map_err(|_| precondition("nonce unreadable"))?;
+    let nonce_present =
+        || has_enablement_nonce(profile).map_err(|e| Envelope::err_raw(e.code(), e.to_string()));
+    let exists = nonce_present()?;
+    let pin = read_pin_checked(name, profile, window.path()).map_err(raw_refusal)?;
     if exists {
-        refuse_absent_pin(name, profile, window.path(), &coordinate)?;
+        refuse_absent_pin(name, &pin, &coordinate).map_err(raw_refusal)?;
+    }
+    if let Some(error) = rotation_failure(&pin, &owner, name) {
+        return Err(raw_refusal(error));
     }
     if exists && !args.rotate {
-        return Err((
+        return Err(Envelope::err_raw(
             "profile.enable_protections_nonce_exists",
-            "an installation nonce is already stored; rerun with --rotate to replace it and \
-             bind the policy to the new nonce"
-                .into(),
+            "an installation nonce is already stored; rerun with --rotate to replace it and bind the policy to the new nonce",
         ));
     }
-    // The owner signs the rewritten body next, so a body that signing refuses
-    // stops here, before anything is written. The advice depends on the nonce.
-    // Without a nonce or pin, this command pins the policy and needs it signed
-    // first. With a nonce, signing refuses a table without its bindings, so this
-    // command must run before the owner signs.
-    let rerun = if args.rotate {
-        "run this command again with --rotate"
-    } else {
-        "run this command again"
-    };
-    let next_step = if exists {
-        format!("{rerun} and sign the policy")
-    } else {
-        format!("sign the policy, {rerun}, and sign the policy once more")
-    };
-    refuse_unmeetable_policy(&body, policy_path, &next_step)?;
-    let host = normalize_endpoint_host(&profile.rpc_url).map_err(|e| (e.code(), e.to_string()))?;
+    let host = normalize_endpoint_host(&profile.rpc_url)
+        .map_err(|e| Envelope::err_raw(e.code(), e.to_string()))?;
     use rand_core::{OsRng, RngCore as _};
     let mut random = zeroize::Zeroizing::new([0_u8; INSTALLATION_NONCE_BYTES]);
     OsRng
         .try_fill_bytes(random.as_mut())
-        .map_err(|_| precondition("nonce randomness"))?;
+        .map_err(|e| raw_refusal(precondition(format!("nonce randomness: {e}"))))?;
     let nonce = zeroize::Zeroizing::new(stellar_agent_core::hex::encode(random.as_ref()));
     let digest = stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes()));
-    let (rewritten, thresholds_added) = rewrite_policy(
+    let RewrittenPolicy {
+        document: rewritten,
+        thresholds_added,
+        additions,
+    } = rewrite_policy(
         &body,
         name,
         &host,
@@ -649,16 +663,34 @@ pub(super) fn execute(
         &digest,
         args.rotate,
         profile.protection_requirements(),
-    )?;
-    // A rotation keeps the hosts of a bound table, so the result names the
-    // written hosts and not those of the profile. The audit row records the
-    // endpoint host alone. A missing or non-string host is `null` in the result.
-    // The audit row uses an empty string for a missing or non-string endpoint
-    // host.
+    )
+    .map_err(raw_refusal)?;
     let written_table = protections_item(&rewritten)
-        .ok()
-        .flatten()
+        .map_err(|e| raw_refusal(policy_table_error(e)))?
         .and_then(toml_edit::Item::as_table_like);
+    if let Err(error @ PolicyError::ProtectedMinimumUnmet { .. }) = parse_approval_credentials(
+        written_table.and_then(|table| table.get("approval_credentials")),
+    ) {
+        let mut detail = error.to_string();
+        render::push_sentence(&mut detail, &super::init::passkey_step(name));
+        render::push_sentence(&mut detail, &format!("Then {retry}. No file was written."));
+        return Err(Envelope::err_raw(error.wire_code(), detail));
+    }
+    let edited = rewritten.to_string();
+    let prepared = prepare_policy(
+        &edited,
+        profile,
+        name,
+        policy_path,
+        window.path(),
+        None,
+        retry,
+    )
+    .map_err(raw_refusal)?;
+    if prepared.pin != pin {
+        return Err(changed("policy_state"));
+    }
+    // A rotation keeps the hosts of a bound table, even after the profile moved.
     let written_host = |key: &str| {
         written_table
             .and_then(|table| table.get(key))
@@ -667,43 +699,56 @@ pub(super) fn execute(
     };
     let (written_endpoint_host, written_oracle_host) =
         (written_host("endpoint_host"), written_host("oracle_host"));
-    let signed_body = inspection
-        .is_ok_and(|inspection| inspection.document.is_some())
-        .then_some(&body);
-    let preview_pin = signing_pin(name, profile, window.path(), signed_body)?;
-    let spending_summary = signing_summary(&rewritten, preview_pin, profile)?;
-    preview.show_with(
-        spending_summary.as_ref(),
-        None,
-        &[("window_state", window_state.into())],
-        OutputFormat::Json,
-    )?;
-    // The lock comes after the preview, because taking it creates a file and a
-    // preview that cannot be written must leave nothing behind. The policy text,
-    // the nonce presence, the signing sequence and the stored configuration may
-    // have changed since their first read, so they are checked again under the
-    // lock.
-    let _authoring = acquire(policy_path)?;
-    let current = std::fs::read_to_string(policy_path)
-        .map_err(|e| precondition(format!("policy_file: {e}")))?;
-    if current != raw {
-        return Err(precondition("policy_file: changed during enablement"));
-    }
-    let state_changed = || precondition("policy_state: changed during enablement");
-    if has_enablement_nonce(profile).map_err(|_| precondition("nonce unreadable"))? != exists {
-        return Err(state_changed());
-    }
-    if exists && read_pin_checked(name, profile, window.path())? == PinState::Absent {
-        return Err(state_changed());
-    }
-    if signing_pin(name, profile, window.path(), signed_body)? != preview_pin {
-        return Err(state_changed());
-    }
-    #[cfg(test)]
-    tests::observe_authoring("pin", policy_path);
-    admit_stored_scope(name, profile, profile_dir)?;
-    check_stored_configuration(name, profile, profile_dir)?;
-    ensure_policy_pin(name, profile, policy_path, window.path(), &body)?;
+    let start = Start {
+        advice: None,
+        retry,
+        profile: profile.clone(),
+        profile_name: name.into(),
+        policy_path: policy_path.into(),
+        window_path: window.path().into(),
+        raw,
+        document: prepared.document,
+    };
+    let recheck = Recheck {
+        start: &start,
+        body: &edited,
+        pin: &pin,
+        enrolled: &owner,
+        previewed: &prepared.raw,
+    };
+    let signing = Signing {
+        secret_env: args
+            .secret_env
+            .as_deref()
+            .ok_or_else(|| raw_refusal(precondition("--secret-env is required")))?,
+        previous: None,
+        yes: args.yes,
+        window_state: Some(window_state),
+        additions,
+        warnings: prepared.warnings,
+    };
+    let signed = confirm_and_sign(
+        preview,
+        &recheck,
+        signing,
+        |profile_name| loader::load_from_dir(profile_name, profile_dir, None),
+        read_line,
+        || {
+            // Recheck::revalidate already compared the stored settings.
+            // A protected profile refuses overlays of those fields.
+            if nonce_present()? != exists {
+                return Err(changed("enablement nonce"));
+            }
+            if !key_scope().is_empty() {
+                return Err(changed("key_scope"));
+            }
+            if history()? != generation {
+                return Err(changed("spending history"));
+            }
+            Ok(())
+        },
+    )
+    .await?;
     let mut audit = AuditEntry::new_tool_invocation(NewToolInvocation::new(
         "mainnet_enablement_minted",
         profile.chain_id.caip2_str(),
@@ -717,113 +762,137 @@ pub(super) fn execute(
         installation_nonce_sha256: digest.clone(),
         rotated: exists,
     };
-    // The order matters. A failure after the audit row leaves a row without a
-    // nonce. A failure after the nonce leaves a nonce that the policy does not
-    // name. Protected writes then stay refused, and `--rotate` binds the policy
-    // again with its own audit row.
-    emit(audit)?;
-    #[cfg(test)]
-    tests::observe_authoring("nonce", policy_path);
-    entry
-        .set_password(&nonce)
-        .map_err(|_| precondition("nonce write failed"))?;
-    #[cfg(test)]
-    tests::observe_authoring("replace", policy_path);
-    write_policy(policy_path, &rewritten.to_string())
-        .map_err(|e| precondition(format!("policy rewrite: {e}")))?;
-    let next = next_steps(name, profile, &body, &thresholds_added);
-    Ok(serde_json::json!({
+    write_enablement(
+        &recheck,
+        &signed,
+        prepared.sequence,
+        || emit(audit),
+        write_policy,
+        &entry,
+        &nonce,
+    )?;
+    let mut next = vec![
+        format!(
+            "stellar-agent profile enable-protections --profile {} --check",
+            shell_word(name)
+        ),
+        RESTART.to_owned(),
+    ];
+    if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
+        next.push("Mainnet writes require a build with mainnet-write enabled.".into());
+    }
+    write_notes(preview.out, None, &next);
+    let spending_summary =
+        summarize_for_profile(&start.document, profile, AuthorityStatus::Verified);
+    let mut data = serde_json::json!({
         "profile": name,
         "endpoint_host": written_endpoint_host,
         "oracle_host": written_oracle_host,
         "installation_nonce_sha256": digest,
         "policy_path": policy_path,
-        "policy_needs_signature": true,
+        "owner_address": signed.owner_address,
+        "digest": stellar_agent_core::hex::encode(&signed.digest),
+        "sequence": prepared.sequence,
         "rotated": exists,
         "cross_check_thresholds_added": thresholds_added,
         "next": next,
         "spending_summary": spending_summary,
         "window_state": window_state,
-    }))
+    });
+    if !signed.warnings.is_empty() {
+        data["warnings"] = signed.warnings.into();
+    }
+    Ok(data)
 }
 
-/// The steps the operator takes after enablement.
-///
-/// `body` is the policy before the rewrite. A default that the rewrite set for
-/// `classic_max_fee_per_op_stroops` is thus still listed for review. The step for
-/// the thresholds is left out when the rewrite added an entry, because the result
-/// lists those entries in `cross_check_thresholds_added`.
-fn next_steps(
-    name: &str,
-    profile: &Profile,
-    body: &toml_edit::DocumentMut,
-    thresholds_added: &[CanonicalAsset],
-) -> Vec<String> {
-    let outcomes = protected_minimum::evaluate(body, profile, name);
-    let passed = |requirement: &str| {
-        outcomes.iter().any(|outcome| {
-            outcome.requirement == requirement && outcome.status == RequirementStatus::Passed
-        })
+/// Store the nonce last because it activates the binding. The audit row, pin,
+/// and signed file must all be in place before the installation can use it.
+fn write_enablement(
+    recheck: &Recheck<'_>,
+    signed: &SignedRules,
+    sequence: Option<i64>,
+    write_audit: impl FnOnce() -> Result<(), Failure>,
+    write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
+    entry: &keyring_core::Entry,
+    nonce: &str,
+) -> Result<(), Envelope<()>> {
+    let start = recheck.start;
+    let profile = &start.profile;
+    let name = &start.profile_name;
+    let policy_path = &start.policy_path;
+    let retry = start.retry;
+    let load = PolicyLoad {
+        path: policy_path,
+        profile,
+        profile_name: name,
+        owner_pubkey: recheck.enrolled,
+        owner_source: OwnerKeySource::Keyring,
+        window_path: &start.window_path,
     };
-    let mainnet = protections_item(body)
-        .ok()
-        .flatten()
-        .and_then(toml_edit::Item::as_table_like);
-    let has_fee_cap = passed("fee_cap");
-    let has_ttl = mainnet
-        .and_then(|table| table.get("authorization_ttl_seconds"))
-        .is_some()
-        && passed("ttl");
-    let has_thresholds = mainnet
-        .and_then(|table| table.get("cross_check_thresholds"))
-        .and_then(toml_edit::Item::as_table_like)
-        .is_some_and(|table| !table.is_empty())
-        && passed("thresholds");
-    let has_credentials = passed("approval_credentials");
-
-    let mut next = Vec::new();
-    let table = protections_table_key(body)
-        .ok()
-        .flatten()
-        .unwrap_or(LEGACY_PROTECTIONS_TABLE);
-    if !has_fee_cap {
-        next.push(format!(
-            "Review [{table}].classic_max_fee_per_op_stroops ({PRESET_FEE_PER_OPERATION_STROOPS} when absent)."
-        ));
+    let recovery = format!("After correcting the error, {retry} with the same options.");
+    let stopped =
+        |(code, detail): Failure| Envelope::err_raw(code, format!("{detail}. {recovery}"));
+    write_audit().map_err(stopped)?;
+    #[cfg(test)]
+    tests::observe_authoring("pin", policy_path);
+    if *recheck.pin == PinState::Absent {
+        if let Some(parent) = start.window_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| stopped(precondition(format!("policy state directory: {e}"))))?;
+        }
+        let document = parse_policy_body(&signed.rendered).map_err(stopped)?;
+        pin_provisioning_policy(&load, &document)
+            .map_err(|e| stopped((e.wire_code(), e.to_string())))?;
     }
-    if !has_ttl {
-        next.push(format!("Set optional [{table}].authorization_ttl_seconds."));
-    }
-    if !has_thresholds && thresholds_added.is_empty() {
-        next.push(format!("Set optional [{table}].cross_check_thresholds."));
-    }
-    if !has_credentials {
-        next.push(super::init::passkey_step(name));
-    }
-    next.push(sign_policy_command(name));
-    if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
-        next.push("Mainnet writes require a build with mainnet-write enabled.".into());
-    }
-    next
+    #[cfg(test)]
+    tests::observe_authoring("replace", policy_path);
+    publish(&load, &signed.rendered, write_policy, Some(&recovery)).map_err(raw_refusal)?;
+    // A pin writer must not change the binding between comparison and activation.
+    stellar_agent_core::policy::v1::verified::with_pin_without_creating(
+        &start.window_path,
+        profile,
+        |published| {
+            let PinState::Present(pin) = published else {
+                return Err(stopped((
+                    PolicyError::PinAbsent.wire_code(),
+                    "The policy pin disappeared before activation".into(),
+                )));
+            };
+            if Some(pin.sequence()) != sequence
+                || pin.digest() != signed.digest
+                || pin.owner() != *recheck.enrolled
+            {
+                return Err(stopped((
+                    super::policy_authoring::CHANGED_DURING_EDIT,
+                    "The policy pin changed before activation".into(),
+                )));
+            }
+            #[cfg(test)]
+            tests::observe_authoring("nonce", policy_path);
+            entry.set_password(nonce).map_err(|error| {
+                let cause = map_keyring_operation_error(
+                    &error,
+                    KeyringOperation::Write,
+                    &profile.policy_window_state_key_id.service,
+                );
+                stopped((cause.code(), format!("nonce write failed: {cause}")))
+            })
+        },
+    )
+    .map_err(|e| stopped((e.wire_code(), e.to_string())))??;
+    Ok(())
 }
 
 /// Refuses an installation that holds an enablement nonce but no policy pin.
 ///
 /// The pin protects against an older signed policy. If it is gone, any signed
 /// policy could take its place, so the operator must first remove the nonce at
-/// `nonce` and enable again. When only the lock file of the window state is
-/// missing, the refusal names that file instead. This check writes nothing.
+/// `nonce` and enable again. The caller has already checked the lock file.
 ///
 /// # Errors
 ///
-/// `policy.pin_absent`, or the code of a failed pin or lock read.
-fn refuse_absent_pin(
-    name: &str,
-    profile: &Profile,
-    window_path: &Path,
-    nonce: &KeyringEntryRef,
-) -> Result<(), Failure> {
-    let state = read_pin_checked(name, profile, window_path)?;
+/// `policy.pin_absent` when the installation has lost its pin.
+fn refuse_absent_pin(name: &str, state: &PinState, nonce: &KeyringEntryRef) -> Result<(), Failure> {
     if let PinState::Present(_) = state {
         return Ok(());
     }
@@ -841,54 +910,11 @@ fn absent_pin_detail(name: &str, nonce: &KeyringEntryRef) -> String {
     format!(
         "the installation holds an enablement nonce but no policy pin, and no wallet \
          command establishes the pin of an enabled installation; remove the keyring entry \
-         with service '{}' and account '{}' with the platform keyring tool, rerun \
-         `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet), and \
-         sign the rebound policy; nothing was written",
+         with service '{}' and account '{}' with the platform keyring tool, then run `{}` (alias enable-mainnet). Nothing was written",
         nonce.service,
         nonce.account,
-        shell_word(name)
+        enable_protections_command(name)
     )
-}
-
-/// The sequence that `sign-policy` will find pinned after this ceremony.
-///
-/// This is the sequence of the existing pin, or of `signed_body`, the installed
-/// policy with a valid signature, which [`ensure_policy_pin`] is about to pin.
-/// The preview needs it to show the sequence that the owner signs. The outer
-/// `None` means that neither exists, so that [`ensure_policy_pin`] will refuse.
-///
-/// # Errors
-///
-/// The refusals of [`read_pin_checked`].
-fn signing_pin(
-    name: &str,
-    profile: &Profile,
-    window_path: &Path,
-    signed_body: Option<&toml_edit::DocumentMut>,
-) -> Result<Option<Option<i64>>, Failure> {
-    match read_pin_checked(name, profile, window_path)? {
-        PinState::Present(pin) => Ok(Some(Some(pin.sequence()))),
-        PinState::Absent => {
-            Ok(signed_body.map(|body| body.get("sequence").and_then(toml_edit::Item::as_integer)))
-        }
-    }
-}
-
-/// `rewritten` with the sequence that `sign-policy` will assign for `pin`.
-fn signing_body(
-    rewritten: &toml_edit::DocumentMut,
-    pin: Option<i64>,
-) -> Result<toml_edit::DocumentMut, Failure> {
-    let mut body = rewritten.clone();
-    match assign_signing_sequence(&mut body, pin) {
-        Ok(_) => Ok(body),
-        Err(SequenceRefusal::Invalid) => Err(precondition(
-            "policy_file: the sequence must be in 1..=i64::MAX",
-        )),
-        Err(SequenceRefusal::Exhausted) => Err(precondition(
-            "policy_file: the sequence cannot advance past i64::MAX",
-        )),
-    }
 }
 
 fn inspected_summary(
@@ -905,78 +931,6 @@ fn inspected_summary(
             summarize_for_profile(document, profile, status)
         })
     })
-}
-
-/// The bounds that the owner signs next, or `None` when [`signing_pin`] found
-/// neither a pin nor a signed body.
-fn signing_summary(
-    rewritten: &toml_edit::DocumentMut,
-    preview_pin: Option<Option<i64>>,
-    profile: &Profile,
-) -> Result<Option<SpendingSummary>, Failure> {
-    match preview_pin {
-        Some(pin) => Ok(Some(summarize_for_profile(
-            &signing_body(rewritten, pin)?,
-            profile,
-            AuthorityStatus::RequiresSignature,
-        ))),
-        None => Ok(None),
-    }
-}
-
-/// Keeps an existing pin, or pins the installed signed version 2 policy.
-///
-/// The pin must exist before the nonce is stored, because an installation with
-/// a nonce and no pin is refused from then on. The caller has already refused
-/// that state, and [`pin_provisioning_policy`] refuses it again under the lock.
-///
-/// [`pin_provisioning_policy`]:
-/// stellar_agent_core::policy::v1::verified::pin_provisioning_policy
-fn ensure_policy_pin(
-    name: &str,
-    profile: &Profile,
-    policy_path: &Path,
-    window_path: &Path,
-    body: &toml_edit::DocumentMut,
-) -> Result<(), Failure> {
-    use stellar_agent_core::policy::v1::verified::{
-        pin_provisioning_policy, read_pin_without_creating,
-    };
-    let error = |e: PolicyError| (e.wire_code(), e.to_string());
-    if let PinState::Present(_) =
-        read_pin_without_creating(window_path, profile).map_err(|e| pin_read_failure(name, e))?
-    {
-        return Ok(());
-    }
-    if let Some(parent) = window_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| precondition(format!("policy state directory: {e}")))?;
-    }
-    let owner = read_owner_key(&KeyringEntryRef::default_owner_key(name)).map_err(precondition)?;
-    if body.get("version").and_then(toml_edit::Item::as_integer) != Some(2) {
-        stellar_agent_core::policy::v1::loader::load_signed_policy_text(
-            &body.to_string(),
-            name,
-            &owner,
-            &profile.network_passphrase,
-        )
-        .map_err(error)?;
-        return Err(precondition(
-            "sign a v2 policy before enabling the protections",
-        ));
-    }
-    pin_provisioning_policy(
-        &PolicyLoad {
-            path: policy_path,
-            profile,
-            profile_name: name,
-            owner_pubkey: &owner,
-            owner_source: OwnerKeySource::Keyring,
-            window_path,
-        },
-        body,
-    )
-    .map_err(error)
 }
 
 /// The advice for an absent pin while the window key can be that of another
@@ -1306,9 +1260,7 @@ fn policy_table_error(error: PolicyError) -> Failure {
 
 /// Returns the protections table after a check of its signed chain.
 ///
-/// An existing pin skips the check of the body in [`ensure_policy_pin`], so the
-/// chain is checked here on every run. Only a mainnet policy may lack the
-/// table.
+/// Only a mainnet policy may lack the table.
 fn validate_protection_table(
     body: &mut toml_edit::DocumentMut,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -1335,6 +1287,14 @@ fn validate_protection_table(
     Ok(Some(table))
 }
 
+/// Record the preview lines at insertion so authored values are never labeled as defaults.
+#[derive(Debug)]
+struct RewrittenPolicy {
+    document: toml_edit::DocumentMut,
+    thresholds_added: Vec<CanonicalAsset>,
+    additions: Vec<String>,
+}
+
 /// Writes the installation binding into a copy of `body`.
 ///
 /// A first enablement and an incomplete table get the full binding. A rotation
@@ -1354,16 +1314,12 @@ fn rewrite_policy(
     digest: &str,
     rotate: bool,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<(toml_edit::DocumentMut, Vec<CanonicalAsset>), Failure> {
-    // Signing and `--check` report an invalid threshold table; it is no reason
-    // to refuse the rotation of a pinned draft here.
+) -> Result<RewrittenPolicy, Failure> {
+    let mut additions = Vec::new();
+    // Preparation reports malformed thresholds before the preview.
     let thresholds_added =
         protected_minimum::assets_without_threshold(body, requirements).unwrap_or_default();
     let mut body = body.clone();
-    let valid_version = matches!(
-        body.get("version").and_then(toml_edit::Item::as_integer),
-        Some(1 | 2)
-    );
     let contract_fee = contract_transfer_max_fee_stroops(&body).map_err(|_| {
         precondition(format!(
             "contract_transfer_max_fee_stroops: must be an integer in 0..={}",
@@ -1376,16 +1332,15 @@ fn rewrite_policy(
             Some(table) => table,
             None => new_table.insert(toml_edit::Table::new()),
         };
-    if !valid_version {
-        return Err(precondition("body_version: policy version must be 1 or 2"));
-    }
     let needs_contract_fee = contract_fee?.is_none();
     let full_binding = !rotate || !is_bound_protections_table(table);
     if full_binding {
         table.insert("profile", toml_edit::value(name));
         table.insert("endpoint_host", toml_edit::value(host));
         table.insert("oracle_host", toml_edit::value(oracle_host));
-        stellar_agent_core::policy::v1::presets::fill_classic_fee_cap(table);
+        if let Some(cap) = stellar_agent_core::policy::v1::presets::fill_classic_fee_cap(table) {
+            additions.push(format!("Added classic_max_fee_per_op_stroops: {cap}"));
+        }
     }
     table.insert("installation_nonce_sha256", toml_edit::value(digest));
     if !thresholds_added.is_empty()
@@ -1401,26 +1356,26 @@ fn rewrite_policy(
                 &asset.to_string(),
                 toml_edit::value(SMALLEST_TOKEN_THRESHOLD),
             );
+            additions.push(format!(
+                "Added cross_check_thresholds.{asset}: {SMALLEST_TOKEN_THRESHOLD}"
+            ));
         }
     }
     if needs_contract_fee {
+        additions.push(format!(
+            "Added contract_transfer_max_fee_stroops: {DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS}"
+        ));
         body["contract_transfer_max_fee_stroops"] =
             toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
-    }
-    if full_binding
-        && let Some(version) = body
-            .get_mut("version")
-            .and_then(toml_edit::Item::as_value_mut)
-        && version.as_integer() != Some(2)
-    {
-        let decor = version.decor().clone();
-        *version = toml_edit::Value::from(2);
-        *version.decor_mut() = decor;
     }
     if let Some(table) = new_table {
         body[LEGACY_PROTECTIONS_TABLE] = toml_edit::Item::Table(table);
     }
-    Ok((body, thresholds_added))
+    Ok(RewrittenPolicy {
+        document: body,
+        thresholds_added,
+        additions,
+    })
 }
 
 #[cfg(test)]
@@ -1431,15 +1386,19 @@ mod tests {
         clippy::panic,
         reason = "test fixtures fail loudly"
     )]
+    use super::super::policy_authoring::pin_read_failure;
     use super::*;
+    use futures::executor::block_on;
+    use stellar_agent_test_support::env_guard::ScopedEnvVar;
+    const OWNER_VAR: &str = "ENABLE_OWNER_TEST";
+    const WRONG_VAR: &str = "ENABLE_OTHER_TEST";
+    type TestFailure = (String, String);
     use ed25519_dalek::SigningKey;
     use serial_test::serial;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use stellar_agent_core::error::ProtectedOracleGap;
-    use stellar_agent_core::policy::v1::presets::{
-        PROVISIONING_CLASSIC_FEE_CAP_STROOPS, summarize,
-    };
+    use stellar_agent_core::policy::v1::presets::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
     use stellar_agent_core::{
         policy::{
             pin::{self, Pin, PinScope},
@@ -1480,7 +1439,7 @@ mod tests {
             rotate,
             mainnet_requirements(),
         )
-        .map(|(doc, _)| doc.to_string())
+        .map(|rewrite| rewrite.document.to_string())
     }
     /// The oracle host of the fixture profile's oracle URL.
     const ORACLE: &str = "oracle.example.invalid";
@@ -1546,17 +1505,6 @@ mod tests {
             )
             .is_none()
         );
-        let doc: toml_edit::DocumentMut = raw.parse().unwrap();
-        for pin in [Some(None), Some(Some(3))] {
-            let summary = signing_summary(&doc, pin, &profile).unwrap().unwrap();
-            assert_eq!(summary.authority_status, AuthorityStatus::RequiresSignature);
-            let summary = serde_json::to_value(summary).unwrap();
-            assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
-            assert_eq!(summary["sequence"], if pin == Some(None) { 2 } else { 4 });
-        }
-        assert!(signing_summary(&doc, None, &profile).unwrap().is_none());
-        let bad_seq: toml_edit::DocumentMut = "version = 2\nsequence = 0\n".parse().unwrap();
-        assert!(signing_summary(&bad_seq, Some(None), &profile).is_err());
     }
 
     #[test]
@@ -1580,8 +1528,10 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let seen = calls.clone();
             render::take_rendered_for_test();
-            let result = run_with_keyring(
+            let result = block_on(run_with_keyring(
                 &EnableProtectionsArgs {
+                    secret_env: Some(OWNER_VAR.into()),
+                    yes: true,
                     profile: Some("protected-op".to_owned()),
                     check,
                     state,
@@ -1591,7 +1541,7 @@ mod tests {
                     seen.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-            );
+            ));
             let output = render::take_rendered_for_test();
             assert_eq!(result, 1);
             assert_eq!(
@@ -1635,6 +1585,7 @@ mod tests {
         window: std::path::PathBuf,
         /// What the ceremony wrote as its spending preview.
         preview: RefCell<Vec<u8>>,
+        shown: RefCell<Option<serde_json::Value>>,
     }
     impl Fixture {
         fn new() -> Self {
@@ -1704,7 +1655,8 @@ mod tests {
         }
         /// Saves `profile` and seeds the keyring and the policy of an
         /// installation ready for its first enablement.
-        fn seeded(profile: Profile) -> Self {
+        fn seeded(mut profile: Profile) -> Self {
+            profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
             let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             assert!(
                 dir.path()
@@ -1724,15 +1676,23 @@ mod tests {
                     .render()
                     .unwrap(),
             );
-            let mut body = FULL.parse::<toml_edit::DocumentMut>().unwrap();
-            body.remove("mainnet");
+            let mut body = parse_policy_body(&unbound_body(false)).unwrap();
+            for key in [
+                "classic_max_fee_per_op_stroops",
+                "cross_check_thresholds",
+                "authorization_ttl_seconds",
+            ] {
+                body["mainnet"].as_table_like_mut().unwrap().remove(key);
+            }
             body["sequence"] = toml_edit::value(1);
             std::fs::write(dir.path().join("policy.toml"), body.to_string()).unwrap();
             let window = dir.path().join("state.window");
-            let fixture = Self {
+            Self {
                 dir,
                 profile,
                 args: EnableProtectionsArgs {
+                    secret_env: Some(OWNER_VAR.into()),
+                    yes: true,
                     profile: Some("operator".into()),
                     check: false,
                     state: false,
@@ -1741,9 +1701,8 @@ mod tests {
                 owner,
                 window,
                 preview: RefCell::new(Vec::new()),
-            };
-            fixture.sign(&body.to_string());
-            fixture
+                shown: RefCell::new(None),
+            }
         }
         fn path(&self) -> std::path::PathBuf {
             self.dir.path().join("policy.toml")
@@ -1768,12 +1727,14 @@ mod tests {
             &self,
             emit: impl FnOnce(AuditEntry) -> Result<(), Failure>,
             write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
-        ) -> Result<serde_json::Value, Failure> {
+        ) -> Result<serde_json::Value, TestFailure> {
             let mut buffer = self.preview.borrow_mut();
-            self.execute_into(&mut *buffer, emit, write_policy)
+            self.execute_into(&mut *buffer, emit, write_policy, || {
+                panic!("unexpected question")
+            })
         }
         /// Runs the ceremony with its preview written to `out`.
-        fn run_into(&self, out: &mut dyn std::io::Write) -> Result<serde_json::Value, Failure> {
+        fn run_into(&self, out: &mut dyn std::io::Write) -> Result<serde_json::Value, TestFailure> {
             self.execute_into(
                 out,
                 |entry| {
@@ -1781,6 +1742,21 @@ mod tests {
                     Ok(())
                 },
                 atomic_write_string,
+                || panic!("unexpected question"),
+            )
+        }
+        fn answer(
+            &self,
+            reply: impl FnOnce() -> std::io::Result<Option<String>>,
+        ) -> Result<serde_json::Value, TestFailure> {
+            self.execute_into(
+                &mut *self.preview.borrow_mut(),
+                |entry| {
+                    self.append_audit(&entry);
+                    Ok(())
+                },
+                atomic_write_string,
+                reply,
             )
         }
         fn execute_into(
@@ -1788,8 +1764,14 @@ mod tests {
             out: &mut dyn std::io::Write,
             emit: impl FnOnce(AuditEntry) -> Result<(), Failure>,
             write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
-        ) -> Result<serde_json::Value, Failure> {
-            execute(
+            reply: impl FnOnce() -> std::io::Result<Option<String>>,
+        ) -> Result<serde_json::Value, TestFailure> {
+            let seed = keyring_mock::sstrkey_for_seed(self.owner.to_bytes());
+            let wrong = keyring_mock::sstrkey_for_seed([12; 32]);
+            let _key = ScopedEnvVar::new(OWNER_VAR, Some(seed.as_ref()));
+            let _other = ScopedEnvVar::new(WRONG_VAR, Some(wrong.as_ref()));
+            let mut preview = SpendingPreview::new(out);
+            let result = block_on(execute(
                 &self.args,
                 "operator",
                 &self.profile,
@@ -1798,10 +1780,16 @@ mod tests {
                 &PersistedWindowStore::at_path(self.window.clone()),
                 emit,
                 write_policy,
-                &mut SpendingPreview::new(out),
-            )
+                &mut preview,
+                async |_| reply(),
+            ));
+            self.shown.replace(preview.shown().cloned());
+            result.map_err(|envelope| {
+                let error = envelope.error.unwrap();
+                (error.code, error.message)
+            })
         }
-        fn run(&self) -> Result<serde_json::Value, Failure> {
+        fn run(&self) -> Result<serde_json::Value, TestFailure> {
             self.run_with(
                 |entry| {
                     self.append_audit(&entry);
@@ -2015,70 +2003,56 @@ mod tests {
 
     #[test]
     #[serial]
-    fn ceremony_pins_the_verified_policy_before_enablement() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let initial = load_verified_policy(
-            &PolicyLoad {
-                path: &fixture.path(),
-                profile: &fixture.profile,
-                profile_name: "operator",
-                owner_pubkey: &fixture.owner.verifying_key().to_bytes(),
-                owner_source: OwnerKeySource::Keyring,
-                window_path: &fixture.window,
-            },
-            PolicyStateStore::new(),
-            PinMode::CompareOnly,
-        )
-        .unwrap();
+    fn ceremony_pins_the_signed_draft_before_enablement() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fixture = Fixture::new();
         let output = fixture
             .run_with(
                 |entry| {
-                    assert_eq!(
-                        fixture.pin(),
-                        PinState::Present(
-                            Pin::new(initial.sequence(), initial.digest(), initial.owner())
-                                .unwrap()
-                        )
-                    );
+                    assert_eq!(fixture.pin(), PinState::Absent);
                     assert!(get(&fixture.nonce_ref()).is_none());
                     fixture.append_audit(&entry);
                     Ok(())
                 },
-                atomic_write_string,
+                |path, text| {
+                    assert!(fixture.dir.path().join("audit.jsonl").exists());
+                    assert!(get(&fixture.nonce_ref()).is_none());
+                    assert!(
+                        pin::entry_present(&fixture.profile.policy_window_state_key_id).unwrap()
+                    );
+                    atomic_write_string(path, text)
+                },
             )
             .unwrap();
-        let raw = std::fs::read_to_string(fixture.path()).unwrap();
-        let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
-        assert_eq!(doc["version"].as_integer(), Some(2));
-        assert_eq!(doc["sequence"].as_integer(), Some(1));
-        assert_eq!(doc["mainnet"]["profile"].as_str(), Some("operator"));
-        assert_eq!(output["policy_needs_signature"], true);
+        fixture.verify_signed(2);
+        assert!(output.get("policy_needs_signature").is_none());
         assert_eq!(output["rotated"], false);
-        assert!(
-            output["next"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v.as_str().unwrap().contains("sign-policy"))
-        );
-        let next = output["next"].to_string();
-        for field in [
-            "classic_max_fee_per_op_stroops",
-            "authorization_ttl_seconds",
-            "cross_check_thresholds",
-            "stellar-agent approve credential enroll --profile operator",
-            "Check all passkey fingerprints",
-        ] {
-            assert!(next.contains(field));
-        }
+        assert_eq!(output["sequence"], 2);
         assert_eq!(
-            next.contains("build with mainnet-write enabled"),
-            !cfg!(feature = "mainnet-write")
+            output["owner_address"],
+            stellar_strkey::ed25519::PublicKey(fixture.owner.verifying_key().to_bytes())
+                .to_string()
+                .to_string()
         );
-        fixture.sign_rewritten_and_verify(2);
+        assert_pin_names(&fixture, &output);
+        assert_eq!(output["spending_summary"]["authority_status"], "verified");
+        let mut next = vec![
+            "stellar-agent profile enable-protections --profile operator --check",
+            RESTART,
+        ];
+        if !cfg!(feature = "mainnet-write") {
+            next.push("Mainnet writes require a build with mainnet-write enabled.");
+        }
+        assert_eq!(output["next"], serde_json::json!(next));
+        let stderr = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
+        let nonce = get(&fixture.nonce_ref()).unwrap();
+        assert!(!output.to_string().contains(&nonce));
+        assert!(!stderr.contains(&nonce));
+        for step in next {
+            assert!(stderr.contains(step));
+        }
+        assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], true);
     }
     #[test]
     #[serial]
@@ -2117,9 +2091,8 @@ mod tests {
                     "policy.pin_absent: the installation holds an enablement nonce but no policy \
                      pin, and no wallet command establishes the pin of an enabled installation; \
                      remove the keyring entry with service '{}' and account '{}' with the \
-                     platform keyring tool, rerun `stellar-agent profile enable-protections \
-                     --profile operator` (alias enable-mainnet), and sign the rebound policy; \
-                     nothing was written",
+                     platform keyring tool, then run `stellar-agent profile enable-protections \
+                     --profile operator --secret-env OWNER_SEED` (alias enable-mainnet). Nothing was written",
                     nonce.service, nonce.account
                 );
                 (remedy, see_pin_row("failed"))
@@ -2280,7 +2253,7 @@ mod tests {
             doc["mainnet"]["oracle_host"].as_str(),
             Some("oracle.example.invalid:8443")
         );
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
     }
 
     /// A profile without an oracle URL, or with a hostless one, has no
@@ -2326,7 +2299,7 @@ mod tests {
         std::fs::write(&path, stored.to_string()).unwrap();
         let before = persisted(&fixture);
         render::take_rendered_for_test();
-        assert_eq!(run_with_keyring(&fixture.args, || Ok(())), 1);
+        assert_eq!(block_on(run_with_keyring(&fixture.args, || Ok(()))), 1);
         let output = render::take_rendered_for_test();
         assert_eq!(output.len(), 1);
         assert_eq!(
@@ -2362,7 +2335,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.protections_enablement_invalid",
+                "profile.protections_enablement_invalid".into(),
                 "profile.protections_enablement_invalid: oracle_host".to_owned()
             )
         );
@@ -2381,7 +2354,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         fixture.args.check = true;
         assert_eq!(
             check_of(&fixture.run().unwrap(), "enablement"),
@@ -2428,7 +2401,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         fixture.profile.policy_window_state_key_id =
             KeyringEntryRef::default_policy_window_state_key("other");
         put(&fixture.nonce_ref(), "nonce of another installation");
@@ -2469,7 +2442,7 @@ mod tests {
         for nonce_present in [true, false] {
             let mut fixture = Fixture::new();
             fixture.run().unwrap();
-            fixture.sign_rewritten_and_verify(2);
+            fixture.verify_signed(2);
             let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &fixture.profile.policy_window_state_key_id,
             );
@@ -2479,13 +2452,8 @@ mod tests {
                 &fixture.profile.policy_window_state_key_id,
             ))
             .unwrap();
-            let (code, remedy) = refuse_absent_pin(
-                "operator",
-                &fixture.profile,
-                &fixture.window,
-                &fixture.nonce_ref(),
-            )
-            .unwrap_err();
+            let (code, remedy) =
+                read_pin_checked("operator", &fixture.profile, &fixture.window).unwrap_err();
             if !nonce_present {
                 let nonce = fixture.nonce_ref();
                 keyring_core::Entry::new(&nonce.service, &nonce.account)
@@ -2536,7 +2504,7 @@ mod tests {
         use stellar_agent_core::policy::state_lock::window_lock_path;
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         fixture.args.check = true;
         let window_key = &fixture.profile.policy_window_state_key_id;
         let assert_code = |code: &str| {
@@ -2568,7 +2536,7 @@ mod tests {
         for nonce_present in [true, false] {
             let mut fixture = Fixture::new();
             fixture.run().unwrap();
-            fixture.sign_rewritten_and_verify(2);
+            fixture.verify_signed(2);
             std::fs::remove_file(window_lock_path(
                 &fixture.window,
                 &fixture.profile.policy_window_state_key_id,
@@ -2604,37 +2572,110 @@ mod tests {
 
     #[test]
     #[serial]
-    fn first_enablement_refuses_a_v1_or_unsigned_policy_and_writes_nothing() {
+    fn enablement_refuses_before_changing_the_installation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for (body, code) in [
-            ("v1", "profile.enable_protections_precondition"),
-            ("unsigned", "policy.policy_file_parse_failed"),
-        ] {
-            let fixture = Fixture::new();
-            let mut doc = std::fs::read_to_string(fixture.path())
-                .unwrap()
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            if body == "v1" {
-                doc.remove("sequence");
-                doc["version"] = toml_edit::value(1);
-                fixture.sign(&doc.to_string());
-            } else {
-                doc.remove("signature");
+        for rotate in [false, true] {
+            for defect in [
+                "version",
+                "passkeys",
+                "empty passkeys",
+                "invalid passkey",
+                "wrong scope",
+                "wrong key",
+                "pending owner",
+            ] {
+                let mut fixture = Fixture::new();
+                if rotate {
+                    fixture.run().unwrap();
+                    fixture.args.rotate = true;
+                }
+                let original = std::fs::read_to_string(fixture.path()).unwrap();
+                let mut doc = parse_policy_body(&original).unwrap();
+                let expected = match defect {
+                    "version" => {
+                        doc["version"] = toml_edit::value(1);
+                        "profile.policy_version_required"
+                    }
+                    "passkeys" => {
+                        doc["mainnet"]
+                            .as_table_like_mut()
+                            .unwrap()
+                            .remove("approval_credentials");
+                        "policy.protected_minimum_unmet"
+                    }
+                    "empty passkeys" => {
+                        doc["mainnet"]["approval_credentials"] =
+                            toml_edit::value(toml_edit::Array::new());
+                        // A later body error must not mask the missing passkey.
+                        doc["scope"] = toml_edit::value("profile:other");
+                        "policy.protected_minimum_unmet"
+                    }
+                    "invalid passkey" => {
+                        doc["mainnet"]["approval_credentials"] = toml_edit::value(
+                            [toml_edit::InlineTable::new()]
+                                .into_iter()
+                                .collect::<toml_edit::Array>(),
+                        );
+                        "sign_policy.canonicalization_failed"
+                    }
+                    "wrong scope" => {
+                        doc["scope"] = toml_edit::value("profile:other");
+                        "sign_policy.policy_body_invalid"
+                    }
+                    "pending owner" => {
+                        let lock = WindowStoreLock::acquire_for(
+                            &fixture.window,
+                            &fixture.profile.policy_window_state_key_id,
+                        )
+                        .unwrap();
+                        pin::write_for_test(
+                            &lock,
+                            &PinScope::for_profile(&fixture.window, &fixture.profile),
+                            &Pin::new(3, [1; 32], [12; 32]).unwrap(),
+                        )
+                        .unwrap();
+                        "profile.policy_owner_rotation_pending"
+                    }
+                    _ => {
+                        fixture.args.secret_env = Some(WRONG_VAR.into());
+                        "sign_policy.owner_key_mismatch"
+                    }
+                };
                 std::fs::write(fixture.path(), doc.to_string()).unwrap();
+                fixture.preview.borrow_mut().clear();
+                drop(acquire(&fixture.path()).unwrap());
+                let before = wallet_state(&fixture);
+                let (code, message) = fixture.run().unwrap_err();
+                assert_eq!(code, expected, "{message}");
+                assert_eq!(wallet_state(&fixture), before);
+                if defect != "wrong key" {
+                    assert!(fixture.preview.borrow().is_empty());
+                }
+                let missing_passkey = matches!(defect, "passkeys" | "empty passkeys");
+                assert_eq!(
+                    message.contains(&super::super::init::passkey_step("operator")),
+                    missing_passkey,
+                    "{defect}: {message}"
+                );
+                if missing_passkey {
+                    let option = if rotate { " --rotate" } else { "" };
+                    assert!(
+                        message.ends_with(&format!(
+                            "Then rerun profile enable-protections{option}. No file was written."
+                        )),
+                        "{message}"
+                    );
+                }
+                if defect == "version" {
+                    assert!(message.contains("version = 2"));
+                }
+                if rotate && defect != "pending owner" {
+                    std::fs::write(fixture.path(), original).unwrap();
+                    fixture.verify_signed(2);
+                }
             }
-            let file = std::fs::read(fixture.path()).unwrap();
-            let (refused, detail) = fixture.run().unwrap_err();
-            assert_eq!(refused, code, "{body}: {detail}");
-            if body == "v1" {
-                assert_eq!(detail, "sign a v2 policy before enabling the protections");
-            }
-            assert_eq!(get(&fixture.nonce_ref()), None, "{body}");
-            assert!(!fixture.dir.path().join("audit.jsonl").exists(), "{body}");
-            assert_eq!(fixture.pin(), PinState::Absent, "{body}");
-            assert_eq!(std::fs::read(fixture.path()).unwrap(), file, "{body}");
         }
     }
     /// A policy with a criterion that no call can meet refuses the first
@@ -2647,24 +2688,12 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for (enabled, rotate, next_step) in [
-            (
-                false,
-                false,
-                "sign the policy, run this command again, and sign the policy once more",
-            ),
-            (
-                false,
-                true,
-                "sign the policy, run this command again with --rotate, and sign the policy once \
-                 more",
-            ),
-            (
-                true,
-                true,
-                "run this command again with --rotate and sign the policy",
-            ),
-        ] {
+        for (enabled, rotate) in [(false, false), (false, true), (true, true)] {
+            let next_step = if rotate {
+                "rerun profile enable-protections --rotate"
+            } else {
+                "rerun profile enable-protections"
+            };
             let mut fixture = Fixture::new();
             if enabled {
                 fixture.run().unwrap();
@@ -2676,6 +2705,7 @@ mod tests {
                 "criteria = [{ kind = \"sep10_session_active\" },",
                 1,
             ));
+            drop(acquire(&fixture.path()).unwrap());
             let (nonce, pin, files) = (
                 get(&fixture.nonce_ref()),
                 fixture.pin(),
@@ -2703,53 +2733,92 @@ mod tests {
                 fixture.sign(&body);
             }
             fixture.run().unwrap();
-            fixture.sign_rewritten_and_verify(2);
+            fixture.verify_signed(if enabled { 3 } else { 2 });
         }
     }
     #[test]
     #[serial]
-    fn rotate_leaves_an_existing_pin_unchanged() {
+    fn rotate_advances_the_pin_and_refuses_the_earlier_file() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        let pinned = fixture.pin();
-        assert!(matches!(&pinned, PinState::Present(pin) if pin.sequence() == 1));
-        // The rewritten policy is not signed yet; the rotation keeps the pin
-        // and loads nothing.
+        let earlier = std::fs::read(fixture.path()).unwrap();
         fixture.args.rotate = true;
-        fixture.run().unwrap();
-        assert_eq!(fixture.pin(), pinned);
-        fixture.sign_rewritten_and_verify(2);
-        let advanced = fixture.pin();
-        fixture.run().unwrap();
-        assert_eq!(fixture.pin(), advanced);
-        fixture.sign_rewritten_and_verify(3);
+        let result = fixture.run().unwrap();
+        assert_eq!(result["sequence"], 3);
+        assert_pin_names(&fixture, &result);
+        fixture.verify_signed(3);
+        std::fs::write(fixture.path(), earlier).unwrap();
+        fixture.args.rotate = false;
+        let check = check_native_body(&mut fixture).unwrap();
+        assert_eq!(check["valid"], false);
+        assert!(
+            check.to_string().contains("policy.sequence_rollback"),
+            "{check}"
+        );
     }
-    /// An installation that holds a nonce but no pin refuses both forms of
-    /// the ceremony with `policy.pin_absent`, whether the pin entry alone or
-    /// also the lock file is missing, and writes no nonce, pin, audit row,
-    /// policy, or file.
+    /// Losing the pin of an enabled installation stops both forms before any
+    /// write. Losing or advancing it during publication stops activation.
     #[test]
     #[serial]
-    fn an_enabled_installation_without_a_pin_refuses_both_forms_and_writes_nothing() {
+    fn a_missing_or_changed_pin_prevents_activation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use stellar_agent_core::policy::state_lock::window_lock_path;
-        for missing in ["pin", "pin_and_lock"] {
+        for change in [
+            "deleted during write",
+            "advanced during write",
+            "pin",
+            "pin_and_lock",
+        ] {
             let mut fixture = Fixture::new();
-            fixture.run().unwrap();
-            fixture.sign_rewritten_and_verify(2);
             let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &fixture.profile.policy_window_state_key_id,
             );
-            keyring_core::Entry::new(&pin.service, &pin.account)
-                .unwrap()
-                .delete_credential()
-                .unwrap();
-            if missing == "pin_and_lock" {
+            let entry = keyring_core::Entry::new(&pin.service, &pin.account).unwrap();
+            if matches!(change, "deleted during write" | "advanced during write") {
+                // Capture a valid newer pin before the writer takes the state lock.
+                let advanced = (change == "advanced during write").then(|| {
+                    fixture.put_pin(9);
+                    let value = entry.get_password().unwrap();
+                    entry.delete_credential().unwrap();
+                    value
+                });
+                let failure = fixture
+                    .run_with(
+                        |_| Ok(()),
+                        |path, text| {
+                            atomic_write_string(path, text)?;
+                            if let Some(value) = &advanced {
+                                entry.set_password(value).unwrap();
+                            } else {
+                                entry.delete_credential().unwrap();
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    failure.0,
+                    if advanced.is_some() {
+                        "profile.policy_changed_during_edit"
+                    } else {
+                        "policy.pin_absent"
+                    }
+                );
+                assert!(failure.1.contains("enable-protections"));
+                assert!(get(&fixture.nonce_ref()).is_none());
+                fixture.run().unwrap();
+                assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], true);
+                continue;
+            }
+            fixture.run().unwrap();
+            fixture.verify_signed(2);
+            entry.delete_credential().unwrap();
+            if change == "pin_and_lock" {
                 std::fs::remove_file(window_lock_path(
                     &fixture.window,
                     &fixture.profile.policy_window_state_key_id,
@@ -2763,14 +2832,14 @@ mod tests {
             for rotate in [false, true] {
                 fixture.args.rotate = rotate;
                 let (code, detail) = fixture.run().unwrap_err();
-                assert_eq!(code, "policy.pin_absent", "{missing}, {rotate}: {detail}");
-                if missing == "pin" {
+                assert_eq!(code, "policy.pin_absent", "{change}, {rotate}: {detail}");
+                if change == "pin" {
                     assert!(detail.contains("profile enable-protections --profile operator"));
                     assert!(detail.contains("alias enable-mainnet"));
                 }
                 assert!(
                     detail.contains(&fixture.nonce_ref().account),
-                    "{missing}, {rotate}: {detail}"
+                    "{change}, {rotate}: {detail}"
                 );
                 assert_eq!(get(&fixture.nonce_ref()), Some(nonce.clone()));
                 assert_eq!(fixture.pin(), PinState::Absent);
@@ -2779,7 +2848,7 @@ mod tests {
                     std::fs::read(fixture.dir.path().join("audit.jsonl")).unwrap(),
                     audit
                 );
-                assert_eq!(fixture.listing(), listing, "{missing}, {rotate}");
+                assert_eq!(fixture.listing(), listing, "{change}, {rotate}");
             }
         }
     }
@@ -2796,7 +2865,7 @@ mod tests {
         for nonce_present in [true, false] {
             let mut fixture = Fixture::new();
             fixture.run().unwrap();
-            fixture.sign_rewritten_and_verify(2);
+            fixture.verify_signed(2);
             let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &fixture.profile.policy_window_state_key_id,
             );
@@ -2859,7 +2928,7 @@ mod tests {
         use stellar_agent_core::policy::state_lock::window_lock_path;
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         let pinned = fixture.pin();
         let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
             &fixture.profile.policy_window_state_key_id,
@@ -2915,11 +2984,7 @@ mod tests {
         assert_eq!(fixture.pin(), pinned);
         assert_eq!(get(&fixture.nonce_ref()), Some(nonce));
     }
-    /// The documented recovery: with the nonce entry removed, the first
-    /// enablement pins the installed signed policy and stores a new nonce.
-    /// Neither the policy bound to the replaced nonce nor the unsigned
-    /// rewrite authorizes a mainnet write until the owner signs the rebound
-    /// policy at a higher sequence.
+    /// Recovery signs a higher sequence so that restoring the old file still fails.
     #[test]
     #[serial]
     fn removing_the_nonce_entry_lets_the_first_enablement_pin_the_installed_policy() {
@@ -2928,7 +2993,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let fixture = Fixture::new();
         fixture.run().unwrap();
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         let pinned = fixture.pin();
         let bound_to_old_nonce = std::fs::read_to_string(fixture.path()).unwrap();
         let old_nonce = get(&fixture.nonce_ref()).unwrap();
@@ -2959,30 +3024,11 @@ mod tests {
         };
         let output = fixture.run().unwrap();
         assert_eq!(output["rotated"], false);
-        assert_eq!(fixture.pin(), pinned);
+        assert_ne!(fixture.pin(), pinned);
         assert_ne!(get(&fixture.nonce_ref()).unwrap(), old_nonce);
-        let rebound = std::fs::read_to_string(fixture.path()).unwrap();
-        assert_eq!(
-            load(&fixture).err().unwrap().wire_code(),
-            "policy.owner_signature_invalid"
-        );
+        fixture.verify_signed(3);
         std::fs::write(fixture.path(), &bound_to_old_nonce).unwrap();
-        let verified = load(&fixture).unwrap();
-        assert_eq!(
-            verify_enablement(
-                &verified,
-                "operator",
-                ProfileNameSource::Flag,
-                &fixture.profile,
-                &fixture.dir.path().join("profiles"),
-                &read_enablement_nonce,
-            )
-            .unwrap_err()
-            .code(),
-            "profile.protections_enablement_invalid"
-        );
-        std::fs::write(fixture.path(), rebound).unwrap();
-        fixture.sign_rewritten_and_verify(3);
+        assert!(matches!(load(&fixture), Err(PolicyError::SequenceRollback)));
     }
     #[test]
     #[serial]
@@ -3065,10 +3111,8 @@ mod tests {
         assert_eq!(get(&fixture.nonce_ref()), None);
         assert!(!fixture.dir.path().join("audit.jsonl").exists());
     }
-    /// A first enablement from a v2 policy without `[mainnet]` still pins
-    /// and enables. The check then names `approval_credentials` when the
-    /// owner signed the bound body without one or with an empty list, and
-    /// passes it once the body lists a credential.
+    /// First enablement requires a passkey. The check reports missing or
+    /// empty credentials in a later file and passes with the original rules.
     #[test]
     #[serial]
     fn enablement_check_reports_approval_credentials() {
@@ -3130,7 +3174,6 @@ mod tests {
             );
         }
         std::fs::write(fixture.path(), &bound).unwrap();
-        fixture.sign(&fixture.rewritten_body(2, 1));
         let output = fixture.run().unwrap();
         assert_eq!(
             check_of(&output, "approval_credentials"),
@@ -3147,44 +3190,46 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fixture = Fixture::new();
-        let mut doc = std::fs::read_to_string(fixture.path())
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        doc.remove("signature");
-        std::fs::write(fixture.path(), doc.to_string()).unwrap();
-        fixture.args.check = true;
-        let output = fixture.run().unwrap();
-        assert_eq!(output["valid"], false);
-        assert_eq!(
-            check_of(&output, "verified_policy"),
-            (
-                "failed".to_owned(),
-                Some(
-                    "policy.policy_file_parse_failed: policy file parse failed: policy file has \
-                     no `[signature]` table; the owner signs it with `stellar-agent profile \
-                     sign-policy --profile operator --secret-env OWNER_SEED`"
-                        .to_owned()
-                )
-            )
-        );
-        assert_eq!(
-            check_of(&output, "pin"),
-            (
-                "not_evaluated".to_owned(),
-                Some("the verified load stopped before the pin comparison".to_owned())
-            )
-        );
-        for &item in ["enablement"].iter().chain(protected_minimum::REQUIREMENTS) {
+        for make in [Fixture::new, protected_fixture] {
+            let mut fixture = make();
+            let mut doc = std::fs::read_to_string(fixture.path())
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            doc.remove("signature");
+            std::fs::write(fixture.path(), doc.to_string()).unwrap();
+            fixture.args.check = true;
+            let output = fixture.run().unwrap();
+            assert_eq!(output["valid"], false);
             assert_eq!(
-                check_of(&output, item),
+                check_of(&output, "verified_policy"),
+                (
+                    "failed".to_owned(),
+                    Some(
+                        "policy.policy_file_parse_failed: policy file parse failed: policy file has \
+                         no `[signature]` table; the owner signs it with `stellar-agent profile \
+                         enable-protections --profile operator --secret-env OWNER_SEED`"
+                            .to_owned()
+                    )
+                )
+            );
+            assert_eq!(
+                check_of(&output, "pin"),
                 (
                     "not_evaluated".to_owned(),
-                    Some("the verified policy did not load".to_owned())
-                ),
-                "{item}"
+                    Some("the verified load stopped before the pin comparison".to_owned())
+                )
             );
+            for &item in ["enablement"].iter().chain(protected_minimum::REQUIREMENTS) {
+                assert_eq!(
+                    check_of(&output, item),
+                    (
+                        "not_evaluated".to_owned(),
+                        Some("the verified policy did not load".to_owned())
+                    ),
+                    "{item}"
+                );
+            }
         }
     }
     #[test]
@@ -3344,7 +3389,10 @@ mod tests {
             assert_eq!(take(), Vec::<String>::new(), "{gap:?}: keyring reads");
             assert_eq!(
                 refused,
-                ("profile.protected_oracle_required", gap.text().to_owned()),
+                (
+                    "profile.protected_oracle_required".into(),
+                    gap.text().to_owned()
+                ),
                 "{gap:?}"
             );
             assert!(!audited, "{gap:?}");
@@ -3443,7 +3491,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.enable_protections_nonce_exists",
+                "profile.enable_protections_nonce_exists".into(),
                 "an installation nonce is already stored; rerun with --rotate to replace it and \
                  bind the policy to the new nonce"
                     .to_owned()
@@ -3455,13 +3503,16 @@ mod tests {
         assert_eq!(output["rotated"], true);
         assert_ne!(get(&fixture.nonce_ref()).unwrap(), old_nonce);
         let mut old = before.parse::<toml_edit::DocumentMut>().unwrap();
+        old["sequence"] = toml_edit::value(8);
+        old.remove("signature");
         old["contract_transfer_max_fee_stroops"] = toml_edit::value(1_000_000);
         old["mainnet"]["installation_nonce_sha256"] =
             toml_edit::value(output["installation_nonce_sha256"].as_str().unwrap());
-        assert_eq!(
-            std::fs::read_to_string(fixture.path()).unwrap(),
-            old.to_string()
-        );
+        let mut current =
+            parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        current.remove("signature");
+        assert_eq!(current.to_string(), old.to_string());
+        fixture.verify_signed(8);
     }
     /// A rotation of a bound table keeps its signed hosts, and the result and
     /// the audit row name those hosts, not the ones the profile names after
@@ -3509,12 +3560,9 @@ mod tests {
             .unwrap();
         assert_eq!(doc["mainnet"]["oracle_host"].as_str(), Some(ORACLE));
     }
-    /// A rotation of a table without `oracle_host` binds in full, while a
-    /// bound table with non-string hosts keeps them and reports none; the
-    /// audit row then names an empty host.
     #[test]
     #[serial]
-    fn rotate_binds_absent_oracle_host_in_full_and_keeps_non_string_hosts() {
+    fn rotate_binds_absent_oracle_host_and_refuses_non_string_hosts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3535,109 +3583,101 @@ mod tests {
             }
             std::fs::write(fixture.path(), doc.to_string()).unwrap();
             fixture.args.rotate = true;
-            let output = fixture.run().unwrap();
-            let row_host = fixture.last_audit_row()["endpoint_host"].clone();
             if absent {
-                assert_eq!(output["oracle_host"], ORACLE, "{output}");
-                assert_eq!(output["endpoint_host"], "rpc.example.invalid", "{output}");
-                assert_eq!(row_host, "rpc.example.invalid");
-            } else {
-                assert_eq!(output["oracle_host"], serde_json::Value::Null, "{output}");
-                assert_eq!(output["endpoint_host"], serde_json::Value::Null, "{output}");
-                assert_eq!(row_host, "");
-            }
-            let doc = std::fs::read_to_string(fixture.path())
-                .unwrap()
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            if absent {
+                let output = fixture.run().unwrap();
+                assert_eq!(output["oracle_host"], ORACLE);
+                assert_eq!(output["endpoint_host"], "rpc.example.invalid");
                 assert_eq!(
-                    doc["mainnet"]["oracle_host"].as_str(),
-                    Some(ORACLE),
-                    "absent={absent}"
+                    fixture.last_audit_row()["endpoint_host"],
+                    "rpc.example.invalid"
                 );
+                fixture.verify_signed(8);
             } else {
+                let before = wallet_state(&fixture);
                 assert_eq!(
-                    doc["mainnet"].get("oracle_host").is_none(),
-                    absent,
-                    "absent={absent}"
+                    fixture.run().unwrap_err().0,
+                    "policy.policy_file_parse_failed"
                 );
+                assert_eq!(wallet_state(&fixture), before);
             }
         }
     }
     #[test]
     #[serial]
-    fn rotate_binds_in_full_after_a_failed_policy_rewrite() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fixture = Fixture::new();
-        let before = std::fs::read(fixture.path()).unwrap();
-        let nonce_at_audit = RefCell::new(Vec::new());
-        let failed = fixture.run_with(
-            |entry| {
-                nonce_at_audit.borrow_mut().push(get(&fixture.nonce_ref()));
-                fixture.append_audit(&entry);
-                Ok(())
-            },
-            |_, _| Err(std::io::Error::other("injected")),
-        );
-        assert_eq!(
-            failed.unwrap_err(),
-            (
-                "profile.enable_protections_precondition",
-                "policy rewrite: injected".to_owned()
-            )
-        );
-        let stored = get(&fixture.nonce_ref()).unwrap();
-        assert_eq!(std::fs::read(fixture.path()).unwrap(), before);
-        assert_eq!(
-            fixture.run().unwrap_err().0,
-            "profile.enable_protections_nonce_exists"
-        );
-        fixture.args.rotate = true;
-        let output = fixture
-            .run_with(
-                |entry| {
-                    nonce_at_audit.borrow_mut().push(get(&fixture.nonce_ref()));
-                    fixture.append_audit(&entry);
-                    Ok(())
-                },
-                atomic_write_string,
-            )
-            .unwrap();
-        assert_eq!(output["rotated"], true);
-        assert_eq!(
-            *nonce_at_audit.borrow(),
-            vec![None, Some(stored.clone())],
-            "each audit row precedes its nonce write"
-        );
-        assert_ne!(get(&fixture.nonce_ref()).unwrap(), stored);
-        let doc = std::fs::read_to_string(fixture.path())
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        assert_eq!(doc["version"].as_integer(), Some(2));
-        assert_eq!(doc["mainnet"]["profile"].as_str(), Some("operator"));
-        assert_eq!(
-            doc["mainnet"]["endpoint_host"].as_str(),
-            Some("rpc.example.invalid")
-        );
-        assert_eq!(doc["mainnet"]["oracle_host"].as_str(), Some(ORACLE));
-        assert_eq!(output["oracle_host"], ORACLE);
-        assert_eq!(
-            doc["mainnet"]["installation_nonce_sha256"].as_str(),
-            output["installation_nonce_sha256"].as_str()
-        );
-        let audit = std::fs::read_to_string(fixture.dir.path().join("audit.jsonl")).unwrap();
-        let rows: Vec<serde_json::Value> = audit
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        let rotated: Vec<_> = rows.iter().map(|row| row["rotated"].as_bool()).collect();
-        assert_eq!(rotated, vec![Some(false), Some(true)], "{audit}");
-        fixture.sign_rewritten_and_verify(2);
+    fn write_stops_preserve_nonce_and_allow_the_same_command() {
+        use std::sync::atomic::Ordering;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for rotate in [false, true] {
+            for stop in ["audit", "pin", "file", "nonce"] {
+                let profile = Fixture::profile();
+                let key = &profile.policy_window_state_key_id;
+                let coordinate = if stop == "nonce" {
+                    protections_enablement_entry_ref(key)
+                } else {
+                    stellar_agent_core::profile::schema::policy_pin_entry_ref(key)
+                };
+                let fail = keyring_mock::install_with_write_failure_switch(
+                    &coordinate.service,
+                    &coordinate.account,
+                )
+                .unwrap();
+                let mut fixture = Fixture::seeded(profile);
+                if rotate {
+                    fixture.run().unwrap();
+                    fixture.args.rotate = true;
+                    // The replacement draft must stay unusable even at the earliest stop.
+                    std::fs::write(fixture.path(), unbound_body(false)).unwrap();
+                }
+                let original = std::fs::read(fixture.path()).unwrap();
+                let pin = fixture.pin();
+                let nonce = get(&fixture.nonce_ref());
+                fail.store(matches!(stop, "pin" | "nonce"), Ordering::SeqCst);
+                let failure = fixture
+                    .run_with(
+                        |entry| {
+                            if stop == "audit" {
+                                return Err(("audit.injected", "failed".into()));
+                            }
+                            fixture.append_audit(&entry);
+                            Ok(())
+                        },
+                        |path, text| {
+                            if stop == "file" {
+                                return Err(std::io::Error::other("replace failed"));
+                            }
+                            atomic_write_string(path, text)
+                        },
+                    )
+                    .unwrap_err();
+                fail.store(false, Ordering::SeqCst);
+                if stop == "nonce" {
+                    let refused =
+                        zeroize::Zeroizing::new(keyring_mock::take_refused_write().unwrap());
+                    let value = std::str::from_utf8(&refused).unwrap();
+                    assert_eq!(value.len(), 2 * INSTALLATION_NONCE_BYTES);
+                    assert!(!failure.1.contains(value));
+                }
+                assert!(
+                    failure.1.contains("enable-protections"),
+                    "{stop}: {failure:?}"
+                );
+                assert_eq!(failure.1.contains("--rotate"), rotate);
+                assert_eq!(get(&fixture.nonce_ref()), nonce);
+                if let Some(value) = nonce {
+                    assert!(!failure.1.contains(&value));
+                }
+                assert_eq!(
+                    std::fs::read(fixture.path()).unwrap() == original,
+                    stop != "nonce"
+                );
+                assert_eq!(fixture.pin() == pin, matches!(stop, "audit" | "pin"));
+                let check = check_native_body(&mut fixture).unwrap();
+                assert_eq!(check["valid"], false, "{stop}: {check}");
+                fixture.run().unwrap();
+                assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], true);
+            }
+        }
     }
     #[test]
     #[serial]
@@ -3659,66 +3699,7 @@ mod tests {
         assert_eq!(rows[0]["kind"], "mainnet_enablement_minted");
         assert_eq!(rows[0]["rotated"], false);
     }
-    #[test]
-    #[serial]
-    fn audit_failure_leaves_nonce_and_policy_untouched() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let before = std::fs::read(fixture.path()).unwrap();
-        let result = fixture.run_with(
-            |_| Err(("audit.injected", "failed".into())),
-            atomic_write_string,
-        );
-        assert_eq!(result.unwrap_err().0, "audit.injected");
-        assert!(get(&fixture.nonce_ref()).is_none());
-        assert_eq!(std::fs::read(fixture.path()).unwrap(), before);
-    }
-    #[test]
-    #[serial]
-    fn nonce_failure_leaves_audit_row_and_unchanged_policy() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let coordinate = fixture.nonce_ref();
-        keyring_mock::install_with_write_error(
-            &coordinate.service,
-            &coordinate.account,
-            None,
-            keyring_core::Error::NoEntry,
-        )
-        .unwrap();
-        put(
-            &KeyringEntryRef::default_owner_key("operator"),
-            &stellar_strkey::ed25519::PublicKey(fixture.owner.verifying_key().to_bytes())
-                .to_string(),
-        );
-        put(
-            &signer_identity_entry_ref(&fixture.profile.mcp_signer_default),
-            &SignerIdentityRecord::signed_for_test(
-                [2; 32],
-                "operator",
-                &fixture.profile,
-                &fixture.owner,
-            )
-            .render()
-            .unwrap(),
-        );
-        let before = std::fs::read(fixture.path()).unwrap();
-        assert_eq!(
-            fixture.run().unwrap_err(),
-            (
-                "profile.enable_protections_precondition",
-                "nonce write failed".to_owned()
-            )
-        );
-        let audit = std::fs::read_to_string(fixture.dir.path().join("audit.jsonl")).unwrap();
-        assert!(audit.contains("mainnet_enablement_minted"));
-        assert_eq!(std::fs::read(fixture.path()).unwrap(), before);
-        assert!(get(&coordinate).is_none());
-    }
+
     /// A process on the headless keyring store is refused with the backend
     /// named, in ceremony and check modes, and nothing is written.
     #[test]
@@ -3859,15 +3840,17 @@ mod tests {
             (Some("default".to_owned()), DEFAULT_PROFILE_REFUSED),
         ] {
             let args = EnableProtectionsArgs {
+                secret_env: Some(OWNER_VAR.into()),
+                yes: true,
                 profile,
                 check: false,
                 state: false,
                 rotate: false,
             };
             render::take_rendered_for_test();
-            let exit = run_with_keyring(&args, || {
+            let exit = block_on(run_with_keyring(&args, || {
                 panic!("keyring initialization must not run on missing or default profile");
-            });
+            }));
             let rendered = render::take_rendered_for_test();
             assert_eq!(exit, 1, "{expected_code}: {rendered:?}");
             assert_eq!(rendered.len(), 1, "{expected_code}");
@@ -3961,13 +3944,15 @@ mod tests {
         ];
         for (profile, expected_code, expected_message) in cases {
             let args = EnableProtectionsArgs {
+                secret_env: Some(OWNER_VAR.into()),
+                yes: true,
                 profile,
                 check: false,
                 state: false,
                 rotate: false,
             };
             render::take_rendered_for_test();
-            let exit = run_with_keyring(&args, || Ok(()));
+            let exit = block_on(run_with_keyring(&args, || Ok(())));
             let rendered = render::take_rendered_for_test();
             assert_eq!(exit, 1, "{expected_code}: {rendered:?}");
             assert_eq!(rendered.len(), 1, "{expected_code}");
@@ -3982,7 +3967,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.enable_protections_not_protected",
+                "profile.enable_protections_not_protected".into(),
                 "enablement requires a protected profile".to_owned()
             )
         );
@@ -3990,10 +3975,6 @@ mod tests {
         // `rewrite_policy` precondition messages also name the check and accepted form.
         let digest = "0".repeat(64);
         let rewrite_cases = [
-            (
-                "version = 3\nscope = \"profile:operator\"\n",
-                "body_version: policy version must be 1 or 2",
-            ),
             (
                 "version = 2\nscope = \"profile:operator\"\ncontract_transfer_max_fee_stroops = -1\n",
                 "contract_transfer_max_fee_stroops: must be an integer in 0..=4294967295",
@@ -4032,7 +4013,7 @@ mod tests {
         assert_eq!(
             nonce_fixture.run().unwrap_err(),
             (
-                "profile.enable_protections_precondition",
+                "profile.enable_protections_precondition".into(),
                 "nonce: the installation nonce keyring entry cannot be opened".to_owned(),
             )
         );
@@ -4121,7 +4102,7 @@ mod tests {
 
     #[test]
     fn policy_rewrite_preserves_other_keys_byte_for_byte() {
-        let raw = "# header\nversion = 1 # version\nscope = 'profile:operator' # scope\n\n\
+        let raw = "# header\nversion = 2 # version\nscope = 'profile:operator' # scope\n\n\
             [[rules]] # rule\nmatch = { tool = 'stellar_balances', chain = 'stellar:mainnet' }\n\
             criteria = [] # criteria\ndecision = 'allow' # decision\n";
         let body = raw.parse::<toml_edit::DocumentMut>().unwrap();
@@ -4152,34 +4133,6 @@ mod tests {
             rewritten.starts_with("# header\nversion = 2 # version\nscope"),
             "{rewritten}"
         );
-
-        let spaced = "# header\nversion  =   1   # spaced\n";
-        let promoted = "# header\nversion  =   2   # spaced\n";
-        for table in [
-            LEGACY_PROTECTIONS_TABLE,
-            stellar_agent_core::policy::v1::schema::PROTECTIONS_TABLE,
-        ] {
-            for (case, bound, rotate, expected) in [
-                ("first binding", "", false, promoted),
-                ("incomplete rotation", INCOMPLETE_BINDING, true, promoted),
-                ("complete rotation", COMPLETE_BINDING, true, spaced),
-            ] {
-                let rewritten = rewrite_policy(
-                    &version_policy(spaced, table, bound),
-                    "operator",
-                    "rpc.example.invalid",
-                    ORACLE,
-                    &"0".repeat(64),
-                    rotate,
-                )
-                .unwrap();
-                assert!(
-                    rewritten
-                        .starts_with(&format!("{expected}scope = 'profile:operator' # scope\n")),
-                    "{table} {case}: {rewritten}"
-                );
-            }
-        }
     }
 
     /// Enablement refuses a reserved window-key service before opening keys.
@@ -4193,12 +4146,14 @@ mod tests {
         profile.policy_window_state_key_id = fixture.coordinate.clone();
         loader::save_to_dir(name, &profile, &fixture.home().join("profiles")).unwrap();
         let args = EnableProtectionsArgs {
+            secret_env: Some(OWNER_VAR.into()),
+            yes: true,
             profile: Some(name.to_owned()),
             check: false,
             state: false,
             rotate: true,
         };
-        fixture.assert_rendered_refusal(run_with_keyring(&args, || fixture.init()));
+        fixture.assert_rendered_refusal(block_on(run_with_keyring(&args, || fixture.init())));
     }
 
     /// Guards `STELLAR_AGENT_KEYRING_BACKEND` and
@@ -4290,6 +4245,8 @@ mod tests {
                 ("rotate", false, false, true),
             ] {
                 let args = EnableProtectionsArgs {
+                    secret_env: Some(OWNER_VAR.into()),
+                    yes: true,
                     profile: Some("operator".to_owned()),
                     check,
                     state,
@@ -4298,14 +4255,14 @@ mod tests {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let calls_spy = Arc::clone(&calls);
                 render::take_rendered_for_test();
-                let exit = run_with_keyring(&args, move || {
+                let exit = block_on(run_with_keyring(&args, move || {
                     calls_spy.fetch_add(1, Ordering::SeqCst);
                     Err(stellar_agent_core::error::WalletError::Auth(
                         stellar_agent_core::error::AuthError::KeyringConfigInvalid {
                             detail: "keyring init must not run".to_owned(),
                         },
                     ))
-                });
+                }));
                 let rendered = render::take_rendered_for_test();
                 assert_eq!(exit, 1, "{label}, {mode_label}: {rendered:?}");
                 assert_eq!(
@@ -4331,7 +4288,7 @@ mod tests {
                 // The real `run()` entrypoint (using `init_platform_keyring_store`)
                 // refuses with `network.protected_keyring_backend_unsupported`.
                 render::take_rendered_for_test();
-                let real_exit = run(&args);
+                let real_exit = block_on(run(&args));
                 let real_rendered = render::take_rendered_for_test();
                 assert_eq!(real_exit, 1, "real run {label}, {mode_label}");
                 assert_eq!(
@@ -4380,6 +4337,8 @@ mod tests {
                 ("check", false, true),
             ] {
                 let args = EnableProtectionsArgs {
+                    secret_env: Some(OWNER_VAR.into()),
+                    yes: true,
                     profile: Some("testnet-op".to_owned()),
                     check,
                     state,
@@ -4388,10 +4347,10 @@ mod tests {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let calls_spy = Arc::clone(&calls);
                 render::take_rendered_for_test();
-                let exit = run_with_keyring(&args, move || {
+                let exit = block_on(run_with_keyring(&args, move || {
                     calls_spy.fetch_add(1, Ordering::SeqCst);
                     Ok(())
-                });
+                }));
                 let rendered = render::take_rendered_for_test();
                 assert_eq!(exit, 1, "{label}, {mode_label}: {rendered:?}");
                 assert_eq!(
@@ -4415,16 +4374,18 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_spy = Arc::clone(&calls);
         let args = EnableProtectionsArgs {
+            secret_env: Some(OWNER_VAR.into()),
+            yes: true,
             profile: Some("operator".to_owned()),
             check: false,
             state: true,
             rotate: false,
         };
         render::take_rendered_for_test();
-        let exit = run_with_keyring(&args, move || {
+        let exit = block_on(run_with_keyring(&args, move || {
             calls_spy.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        });
+        }));
         let rendered = render::take_rendered_for_test();
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -4447,7 +4408,7 @@ mod tests {
         fixture.signed_body(7);
         fixture.args.check = true;
         let expected = [
-            r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"item":"verified_policy","status":"passed"},{"detail":"sequence 1","item":"pin","status":"passed"},{"item":"enablement","status":"passed"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":true},"request_id":"fixed-id"}"#,
+            r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"item":"verified_policy","status":"passed"},{"detail":"sequence 2","item":"pin","status":"passed"},{"item":"enablement","status":"passed"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":true},"request_id":"fixed-id"}"#,
             r#"{"ok":true,"data":{"checks":[{"item":"chain_id","status":"passed"},{"item":"rpc_url","status":"passed"},{"item":"engine","status":"passed"},{"item":"owner_key","status":"passed"},{"item":"enrolled_signer","status":"passed"},{"item":"key_scope","status":"passed"},{"code":"policy.sequence_rollback","detail":"policy.sequence_rollback: this rules file is older than the last one that this wallet accepted, or it is a version 1 file without a sequence number. Put the newest signed file back. If it is lost, check every limit and recipient in this file, then sign it as version 2","item":"verified_policy","status":"failed"},{"code":"policy.sequence_rollback","detail":"policy.sequence_rollback: this rules file is older than the last one that this wallet accepted, or it is a version 1 file without a sequence number. Put the newest signed file back. If it is lost, check every limit and recipient in this file, then sign it as version 2; pinned sequence 9","item":"pin","status":"failed"},{"detail":"the verified policy did not load","item":"enablement","status":"not_evaluated"},{"item":"body_version","status":"passed"},{"item":"mainnet_table","status":"passed"},{"item":"rules_empty","status":"passed"},{"item":"scope","status":"passed"},{"item":"chain","status":"passed"},{"item":"tool","status":"passed"},{"item":"opaque","status":"passed"},{"item":"rule_ttl","status":"passed"},{"item":"asset_allowlist","status":"passed"},{"item":"destination","status":"passed"},{"item":"home_domain","status":"passed"},{"item":"per_tx_cap","status":"passed"},{"item":"per_period_cap","status":"passed"},{"item":"rate_limit","status":"passed"},{"item":"fee_cap","status":"passed"},{"item":"thresholds","status":"passed"},{"item":"ttl","status":"passed"},{"item":"approval_credentials","status":"passed"},{"item":"approval.cert_pin_without_origin","status":"passed"},{"item":"approval.origin_without_cert_pin","status":"passed"},{"item":"oracle_provider_url","status":"passed"}],"profile":"operator","valid":false},"request_id":"fixed-id"}"#,
         ];
         for (failed, expected) in [false, true].into_iter().zip(expected) {
@@ -4470,7 +4431,7 @@ mod tests {
                 if failed { "unavailable" } else { "verified" }
             );
             // The body at sequence 7 is not the pinned authority at sequence
-            // 1, so its use is unknown; the other fields stay byte-identical.
+            // 2, so its use is unknown; the other fields stay byte-identical.
             let usage = data
                 .as_object_mut()
                 .unwrap()
@@ -4606,38 +4567,41 @@ mod tests {
         assert!(output["spending_summary"].is_null(), "{output}");
     }
 
-    /// The ceremony previews the rebound body: the signature it requires,
-    /// the fee cap the rewrite signs, and no plan; the result repeats it.
     #[test]
     #[serial]
     fn enable_preview_shows_bound_body() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::policy::v1::parse_approval_credentials;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let fixture = Fixture::new();
         let result = fixture.run().unwrap();
         let text = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
-        assert_eq!(text.lines().count(), 1, "{text}");
-        let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(preview["phase"], "before_write");
-        assert!(preview.get("plan").is_none(), "{preview}");
-        let summary = &preview["spending_summary"];
-        assert_eq!(summary["authority_status"], "requires_signature");
-        assert_eq!(summary["fee_cap_status"], "planned");
-        let rewritten = std::fs::read_to_string(fixture.path())
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        let fee = rewritten["mainnet"]["classic_max_fee_per_op_stroops"]
-            .as_integer()
-            .unwrap();
-        assert_eq!(fee, i64::from(PROVISIONING_CLASSIC_FEE_CAP_STROOPS));
-        assert_eq!(summary["classic_max_fee_per_op_stroops"], fee);
-        assert_eq!(result["spending_summary"], *summary);
-        assert_eq!(preview["window_state"], "no_history");
+        let doc = parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        let fingerprint = parse_approval_credentials(doc["mainnet"].get("approval_credentials"))
+            .unwrap()[0]
+            .fingerprint();
+        for value in [
+            "rpc.example.invalid",
+            ORACLE,
+            "window_state: no_history",
+            "sequence: 2",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            &fingerprint,
+            &format!(
+                "Added classic_max_fee_per_op_stroops: {PROVISIONING_CLASSIC_FEE_CAP_STROOPS}"
+            ),
+            &format!(
+                "Added contract_transfer_max_fee_stroops: {DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS}"
+            ),
+        ] {
+            assert!(text.contains(value), "{value}: {text}");
+        }
         assert_eq!(result["window_state"], "no_history");
+        assert_eq!(
+            result["spending_summary"]["sequence"],
+            doc["sequence"].as_integer().unwrap()
+        );
     }
-
     /// A pin names the sequence signing builds on, so a body nobody signed yet
     /// is summarized too, and one whose sequence signing refuses stops here.
     #[test]
@@ -4650,7 +4614,7 @@ mod tests {
         fixture.run().unwrap();
         fixture.args.rotate = true;
         let output = fixture.run().unwrap();
-        assert_eq!(output["spending_summary"]["sequence"], 2, "{output}");
+        assert_eq!(output["spending_summary"]["sequence"], 3, "{output}");
 
         let raw = std::fs::read_to_string(fixture.path()).unwrap();
         let mut body = raw.parse::<toml_edit::DocumentMut>().unwrap();
@@ -4660,8 +4624,8 @@ mod tests {
         fixture.preview.borrow_mut().clear();
         let before = wallet_state(&fixture);
         let (code, detail) = fixture.run().unwrap_err();
-        assert_eq!(code, "profile.enable_protections_precondition");
-        assert_eq!(detail, "policy_file: the sequence must be in 1..=i64::MAX");
+        assert_eq!(code, "sign_policy.policy_body_invalid");
+        assert!(detail.contains("sequence must be in 1..=i64::MAX"));
         assert!(fixture.preview.borrow().is_empty());
         assert_eq!(wallet_state(&fixture), before);
     }
@@ -4688,73 +4652,18 @@ mod tests {
         );
         let stored_pin = get(&pin);
         assert!(stored_pin.is_some());
+        drop(acquire(&fixture.path()).unwrap());
         let before = wallet_state(&fixture);
         assert_eq!(
             fixture.run().unwrap_err(),
-            ("policy.pin_absent", missing_pin_lock_detail("operator"))
+            (
+                "policy.pin_absent".into(),
+                missing_pin_lock_detail("operator")
+            )
         );
         assert!(fixture.preview.borrow().is_empty());
         assert_eq!(wallet_state(&fixture), before);
         assert_eq!(get(&pin), stored_pin);
-    }
-
-    /// The preview summarizes the bytes `sign-policy` signs from the rebound
-    /// body. With the pin the ceremony leaves, signing prepares exactly the
-    /// previewed body, and the previewed summary equals the summary of the
-    /// signed bytes field by field. A rotation of a bound body is signed
-    /// without an edit, so its written body is signed as it stands.
-    #[test]
-    #[serial]
-    fn enable_preview_is_the_signed_body() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fixture = Fixture::new();
-        fixture.run().unwrap();
-        let first: serde_json::Value = serde_json::from_slice(&fixture.preview.borrow()).unwrap();
-        // The installed body holds sequence 1; signing assigns 2.
-        assert_eq!(first["spending_summary"]["sequence"], 2);
-
-        fixture.sign_rewritten_and_verify(2);
-        fixture.args.rotate = true;
-        fixture.preview.borrow_mut().clear();
-        fixture.run().unwrap();
-        let shown: serde_json::Value = serde_json::from_slice(&fixture.preview.borrow()).unwrap();
-        let written = std::fs::read_to_string(fixture.path()).unwrap();
-        let PinState::Present(pin) = fixture.pin() else {
-            panic!("the ceremony leaves a pin");
-        };
-        let signed = super::super::sign_policy::prepare_policy(
-            &written,
-            &fixture.profile,
-            "operator",
-            &fixture.path(),
-            &fixture.window,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            signing_body(&parse_policy_body(&written).unwrap(), Some(pin.sequence()))
-                .unwrap()
-                .to_string(),
-            signed.raw
-        );
-        let summary = serde_json::to_value(summarize(
-            &parse_policy_body(&signed.raw).unwrap(),
-            &fixture.profile.network_passphrase,
-            AuthorityStatus::RequiresSignature,
-        ))
-        .unwrap();
-        let shown = shown["spending_summary"].as_object().unwrap();
-        let summary = summary.as_object().unwrap();
-        assert_eq!(
-            shown.keys().collect::<Vec<_>>(),
-            summary.keys().collect::<Vec<_>>()
-        );
-        for (field, value) in summary {
-            assert_eq!(&shown[field], value, "{field}");
-        }
-        assert_eq!(shown["sequence"], 3);
     }
 
     /// A stderr writer that records, at each write and flush, whether the
@@ -4803,7 +4712,8 @@ mod tests {
         fixture.run_into(&mut watch).unwrap();
         let seen = watch.seen;
         assert!(seen.len() >= 2, "{seen:?}");
-        assert!(seen.iter().all(|s| *s == (false, false, false)), "{seen:?}");
+        assert_eq!(seen.first(), Some(&(false, false, false)));
+        assert_eq!(seen.last(), Some(&(true, true, true)));
         assert!(matches!(fixture.pin(), PinState::Present(_)));
         assert!(get(&fixture.nonce_ref()).is_some());
     }
@@ -4818,6 +4728,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for writer in [render::FailingWriter::Write, render::FailingWriter::Flush] {
             let fixture = Fixture::new();
+            drop(acquire(&fixture.path()).unwrap());
             let before = persisted(&fixture);
             let mut out = writer;
             let (code, detail) = fixture.run_into(&mut out).unwrap_err();
@@ -4827,39 +4738,6 @@ mod tests {
             assert!(matches!(fixture.pin(), PinState::Absent), "{writer:?}");
             assert!(get(&fixture.nonce_ref()).is_none(), "{writer:?}");
         }
-    }
-
-    /// A refusal after the preview carries it at `error.details.preview`;
-    /// one before it carries none.
-    #[test]
-    #[serial]
-    fn failure_envelope_carries_preview() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let (code, detail) = fixture
-            .run_with(
-                |_| Err(("audit.write_failed", "the audit row failed".into())),
-                atomic_write_string,
-            )
-            .unwrap_err();
-        let shown: serde_json::Value = serde_json::from_slice(&fixture.preview.borrow()).unwrap();
-        let envelope = serde_json::to_value(failure_envelope(code, detail, Some(&shown))).unwrap();
-        assert_eq!(envelope["error"]["code"], "audit.write_failed");
-        assert_eq!(envelope["error"]["message"], "the audit row failed");
-        assert_eq!(envelope["error"]["details"]["preview"], shown);
-        assert_eq!(
-            envelope["error"]["details"]["preview"]["spending_summary"]["authority_status"],
-            "requires_signature"
-        );
-        let envelope = serde_json::to_value(failure_envelope(
-            "profile.enable_protections_precondition",
-            "nonce".into(),
-            None,
-        ))
-        .unwrap();
-        assert!(envelope["error"]["details"].is_null(), "{envelope}");
     }
 
     /// A full binding fills the preset fee cap when the body states none and
@@ -4976,37 +4854,20 @@ mod tests {
 
     #[test]
     #[serial]
-    fn contract_fee_rewrite_requires_signing_after_restart() {
+    fn contract_fee_remains_verified_after_rotation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fixture = Fixture::new();
         fixture.run().unwrap();
-        let verified = fixture.sign_rewritten_and_verify(2);
+        let verified = fixture.verify_signed(2);
         assert_eq!(
             verified.contract_transfer_max_fee_stroops(),
             Some(1_000_000)
         );
         fixture.args.rotate = true;
         fixture.run().unwrap();
-        let public = fixture.owner.verifying_key().to_bytes();
-        let load = PolicyLoad {
-            path: &fixture.path(),
-            profile: &fixture.profile,
-            profile_name: "operator",
-            owner_pubkey: &public,
-            owner_source: OwnerKeySource::Keyring,
-            window_path: &fixture.window,
-        };
-        for _ in 0..2 {
-            assert!(matches!(
-                load_verified_policy(&load, PolicyStateStore::new(), PinMode::CompareOnly),
-                Err(PolicyError::OwnerSignatureInvalid { .. })
-            ));
-        }
         assert_eq!(
-            fixture
-                .sign_rewritten_and_verify(3)
-                .contract_transfer_max_fee_stroops(),
+            fixture.verify_signed(3).contract_transfer_max_fee_stroops(),
             Some(1_000_000)
         );
     }
@@ -5021,10 +4882,10 @@ mod tests {
         assert_eq!(
             rewritten["spending_summary"]["contract_transfer_fee_cap"],
             serde_json::json!({
-                "configured_stroops": 1_000_000, "effective_stroops": null, "status": "requires_signature"
+                "configured_stroops": 1_000_000, "effective_stroops": 1_000_000, "status": "verified"
             })
         );
-        fixture.sign_rewritten_and_verify(2);
+        fixture.verify_signed(2);
         fixture.args.check = true;
         let before = persisted(&fixture);
         let output = fixture.run().unwrap();
@@ -5161,7 +5022,7 @@ mod tests {
                     .unwrap();
             }
             render::take_rendered_for_test();
-            assert_eq!(run_with_keyring(&fixture.args, || Ok(())), status);
+            assert_eq!(block_on(run_with_keyring(&fixture.args, || Ok(()))), status);
             let mut output = render::take_rendered_for_test();
             assert_eq!(output.len(), 1);
             output[0]["request_id"] = "fixed-id".into();
@@ -5188,12 +5049,12 @@ mod tests {
             );
             render::take_rendered_for_test();
             assert_eq!(
-                run_with_keyring(&fixture.args, || Err(
+                block_on(run_with_keyring(&fixture.args, || Err(
                     stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                         binding: "nonce"
                     }
                     .into()
-                )),
+                ))),
                 1
             );
             let output = render::take_rendered_for_test();
@@ -5209,9 +5070,9 @@ mod tests {
                 fixture.args.state = state;
                 render::take_rendered_for_test();
                 assert_eq!(
-                    run_with_keyring(&fixture.args, || panic!(
+                    block_on(run_with_keyring(&fixture.args, || panic!(
                         "profile load must precede initialization"
-                    )),
+                    ))),
                     1
                 );
                 let mut rendered = render::take_rendered_for_test().remove(0);
@@ -5252,148 +5113,6 @@ mod tests {
                 get(&fixture.nonce_ref()),
                 (state != "absent").then(|| "configured-nonce".to_owned())
             );
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn initial_pin_accepts_binding_free_body() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
-        let mut profile = fixture.profile.clone();
-        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-        std::fs::write(fixture.path(), unbound_body(false)).unwrap();
-        let (status, output) =
-            super::super::sign_policy::tests::native_sign(&profile, &fixture.path(), false).await;
-        assert_eq!(status, 0, "{output}");
-        let signed = std::fs::read_to_string(fixture.path()).unwrap();
-        let canonical =
-            stellar_agent_core::policy::v1::canonical::canonical_bytes(&signed).unwrap();
-        let expected = Pin::new(
-            8,
-            stellar_agent_core::policy::v1::signature::digest(&canonical),
-            fixture.owner.verifying_key().to_bytes(),
-        )
-        .unwrap();
-        assert!(
-            stellar_agent_core::policy::v1::verified::validate_profile_body(
-                &signed.parse().unwrap(),
-                &profile
-            )
-            .is_err()
-        );
-        let load = PolicyLoad {
-            path: &fixture.path(),
-            profile: &profile,
-            profile_name: "operator",
-            owner_pubkey: &fixture.owner.verifying_key().to_bytes(),
-            owner_source: OwnerKeySource::Keyring,
-            window_path: &fixture.window,
-        };
-        assert!(
-            load_verified_policy(&load, PolicyStateStore::new(), PinMode::CompareOnly).is_err()
-        );
-        fixture.run().unwrap();
-        assert_eq!(fixture.pin(), PinState::Present(expected));
-        let before = fixture.pin();
-        std::fs::write(fixture.path(), "invalid policy").unwrap();
-        ensure_policy_pin(
-            "operator",
-            &fixture.profile,
-            &fixture.path(),
-            &fixture.window,
-            &toml_edit::DocumentMut::new(),
-        )
-        .unwrap();
-        assert_eq!(fixture.pin(), before);
-        assert_eq!(
-            std::fs::read_to_string(fixture.path()).unwrap(),
-            "invalid policy"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn initial_pin_verifies_signature_sequence_and_owner() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for defect in [
-            "unsigned",
-            "tampered",
-            "wrong-owner",
-            "v1",
-            "missing-sequence",
-            "zero",
-            "negative",
-        ] {
-            let fixture = Fixture::new();
-            let mut doc = unbound_body(false)
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            match defect {
-                "v1" => {
-                    doc.remove("mainnet");
-                    doc.remove("sequence");
-                    doc["version"] = toml_edit::value(1);
-                }
-                "zero" => doc["sequence"] = toml_edit::value(0),
-                "negative" => doc["sequence"] = toml_edit::value(-1),
-                _ => (),
-            }
-            fixture.sign(&doc.to_string());
-            match defect {
-                "missing-sequence" => {
-                    let mut signed = std::fs::read_to_string(fixture.path())
-                        .unwrap()
-                        .parse::<toml_edit::DocumentMut>()
-                        .unwrap();
-                    signed.remove("sequence");
-                    std::fs::write(fixture.path(), signed.to_string()).unwrap();
-                }
-                "unsigned" => std::fs::write(fixture.path(), doc.to_string()).unwrap(),
-                "tampered" => {
-                    let raw = std::fs::read_to_string(fixture.path())
-                        .unwrap()
-                        .replace("review", "altered");
-                    std::fs::write(fixture.path(), raw).unwrap();
-                }
-                "wrong-owner" => {
-                    let other = SigningKey::from_bytes(&[12; 32]);
-                    put(
-                        &KeyringEntryRef::default_owner_key("operator"),
-                        &stellar_strkey::ed25519::PublicKey(other.verifying_key().to_bytes())
-                            .to_string(),
-                    );
-                    put(
-                        &signer_identity_entry_ref(&fixture.profile.mcp_signer_default),
-                        &SignerIdentityRecord::signed_for_test(
-                            [2; 32],
-                            "operator",
-                            &fixture.profile,
-                            &other,
-                        )
-                        .render()
-                        .unwrap(),
-                    );
-                }
-                _ => (),
-            }
-            let before = std::fs::read(fixture.path()).unwrap();
-            let error = fixture.run().unwrap_err();
-            let expected = match defect {
-                "tampered" | "wrong-owner" => "policy.owner_signature_invalid",
-                "v1" => "profile.enable_protections_precondition",
-                _ => "policy.policy_file_parse_failed",
-            };
-            assert_eq!(error.0, expected, "{defect}: {error:?}");
-            assert_eq!(std::fs::read(fixture.path()).unwrap(), before);
-            assert_eq!(fixture.pin(), PinState::Absent);
-            assert!(get(&fixture.nonce_ref()).is_none());
-            assert!(!fixture.dir.path().join("audit.jsonl").exists());
         }
     }
 
@@ -5450,30 +5169,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn unsigned_v1_reports_signature_error_before_version_refusal() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let mut body = unbound_body(false)
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        body.remove("mainnet");
-        body.remove("sequence");
-        body["version"] = toml_edit::value(1);
-        let bytes = body.to_string();
-        std::fs::write(fixture.path(), &bytes).unwrap();
-        let error = fixture.run().unwrap_err();
-        assert_eq!(error.0, "policy.policy_file_parse_failed");
-        assert!(error.1.contains("no `[signature]` table"), "{error:?}");
-        assert_eq!(fixture.pin(), PinState::Absent);
-        assert_eq!(std::fs::read_to_string(fixture.path()).unwrap(), bytes);
-        assert!(get(&fixture.nonce_ref()).is_none());
-        assert!(!fixture.dir.path().join("audit.jsonl").exists());
-    }
-
-    #[test]
-    #[serial]
     fn initial_pin_uses_the_supplied_body() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -5484,11 +5179,15 @@ mod tests {
         let body = raw.parse().unwrap();
         let canonical = stellar_agent_core::policy::v1::canonical::canonical_bytes(&raw).unwrap();
         std::fs::write(fixture.path(), "invalid policy").unwrap();
-        ensure_policy_pin(
-            "operator",
-            &fixture.profile,
-            &fixture.path(),
-            &fixture.window,
+        pin_provisioning_policy(
+            &PolicyLoad {
+                path: &fixture.path(),
+                profile: &fixture.profile,
+                profile_name: "operator",
+                owner_pubkey: &fixture.owner.verifying_key().to_bytes(),
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &fixture.window,
+            },
             &body,
         )
         .unwrap();
@@ -5568,16 +5267,20 @@ mod tests {
                 assert_eq!(fixture.pin(), PinState::Absent);
                 fixture.sign(&body);
                 let signed = std::fs::read(fixture.path()).unwrap();
-                let error = ensure_policy_pin(
-                    "operator",
-                    &fixture.profile,
-                    &fixture.path(),
-                    &fixture.window,
+                let error = pin_provisioning_policy(
+                    &PolicyLoad {
+                        path: &fixture.path(),
+                        profile: &fixture.profile,
+                        profile_name: "operator",
+                        owner_pubkey: &fixture.owner.verifying_key().to_bytes(),
+                        owner_source: OwnerKeySource::Keyring,
+                        window_path: &fixture.window,
+                    },
                     &std::str::from_utf8(&signed).unwrap().parse().unwrap(),
                 )
                 .unwrap_err();
-                assert_eq!(error.0, strict.wire_code());
-                assert_eq!(error.1, strict.to_string());
+                assert_eq!(error.wire_code(), strict.wire_code());
+                assert_eq!(error.to_string(), strict.to_string());
                 assert_eq!(std::fs::read(fixture.path()).unwrap(), signed);
                 assert_eq!(fixture.pin(), PinState::Absent);
                 assert_eq!(
@@ -5653,12 +5356,13 @@ mod tests {
                 "keys" => "sign_policy.canonicalization_failed",
                 _ => core_code,
             };
-            let mut profile = fixture.profile.clone();
-            profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
             std::fs::write(fixture.path(), &body).unwrap();
-            let (status, output) =
-                super::super::sign_policy::tests::native_sign(&profile, &fixture.path(), false)
-                    .await;
+            let (status, output) = super::super::sign_policy::tests::native_sign(
+                &fixture.profile,
+                &fixture.path(),
+                false,
+            )
+            .await;
             assert_eq!(status, 1, "{defect}: {output}");
             assert_eq!(output["error"]["code"], signing_code, "{defect}: {output}");
             assert_eq!(std::fs::read_to_string(fixture.path()).unwrap(), body);
@@ -5680,7 +5384,7 @@ mod tests {
             }
             let signed = std::fs::read(fixture.path()).unwrap();
             let result = fixture.run();
-            assert_eq!(result.unwrap_err().0, core_code, "{defect}");
+            assert_eq!(result.unwrap_err().0, signing_code, "{defect}");
             assert_eq!(std::fs::read(fixture.path()).unwrap(), signed);
             assert_eq!(fixture.pin(), PinState::Absent);
             assert!(get(&fixture.nonce_ref()).is_none());
@@ -5694,81 +5398,22 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let profile = Fixture::profile();
-        let owner_coordinate = KeyringEntryRef::default_owner_key("operator");
-        let hook_path = Arc::new(Mutex::new(None::<std::path::PathBuf>));
-        let hook_path_copy = hook_path.clone();
-        let armed = Arc::new(AtomicBool::new(false));
-        let hook_armed = armed.clone();
-        let hook_profile = profile.clone();
-        let concurrent = Pin::new(12, [12; 32], [12; 32]).unwrap();
-        let hook_pin = concurrent.clone();
-        keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
-            &owner_coordinate.service,
-            &owner_coordinate.account,
-            Arc::new(move || {
-                if hook_armed.swap(false, Ordering::SeqCst) {
-                    let path = hook_path_copy.lock().unwrap().clone().unwrap();
-                    let lock = WindowStoreLock::acquire_for(
-                        &path,
-                        &hook_profile.policy_window_state_key_id,
-                    )
-                    .unwrap();
-                    pin::write_for_test(
-                        &lock,
-                        &PinScope::for_profile(&path, &hook_profile),
-                        &hook_pin,
-                    )
-                    .unwrap();
-                }
-            }),
-        )])
-        .unwrap();
-        let fixture = Fixture::seeded(profile);
-        fixture.sign(&unbound_body(false));
-        let mut other_profile = fixture.profile.clone();
-        other_profile.policy_window_state_key_id =
-            KeyringEntryRef::default_policy_window_state_key("other");
-        let other_window = fixture.dir.path().join("other.window");
-        let other_pin = Pin::new(4, [4; 32], [4; 32]).unwrap();
-        let other_lock =
-            WindowStoreLock::acquire_for(&other_window, &other_profile.policy_window_state_key_id)
-                .unwrap();
-        pin::write_for_test(
-            &other_lock,
-            &PinScope::for_profile(&other_window, &other_profile),
-            &other_pin,
-        )
-        .unwrap();
-        drop(other_lock);
-        *hook_path.lock().unwrap() = Some(fixture.window.clone());
-        armed.store(true, Ordering::SeqCst);
+        let fixture = Fixture::new();
         let bytes = std::fs::read(fixture.path()).unwrap();
-        ensure_policy_pin(
-            "operator",
-            &fixture.profile,
-            &fixture.path(),
-            &fixture.window,
-            &std::str::from_utf8(&bytes).unwrap().parse().unwrap(),
-        )
-        .unwrap();
-        assert!(!armed.load(Ordering::SeqCst));
-        assert_eq!(fixture.pin(), PinState::Present(concurrent.clone()));
-        assert_eq!(
-            read_pin_without_creating(&other_window, &other_profile).unwrap(),
-            PinState::Present(other_pin.clone())
-        );
+        let failure = fixture
+            .run_with(
+                |entry| {
+                    fixture.append_audit(&entry);
+                    fixture.put_pin(12);
+                    Ok(())
+                },
+                atomic_write_string,
+            )
+            .unwrap_err();
+        assert_eq!(failure.0, "policy.sequence_rollback");
+        assert!(matches!(fixture.pin(), PinState::Present(pin) if pin.sequence() == 12));
         assert_eq!(std::fs::read(fixture.path()).unwrap(), bytes);
         assert!(get(&fixture.nonce_ref()).is_none());
-        assert!(!fixture.dir.path().join("audit.jsonl").exists());
-        fixture.run().unwrap();
-        assert_eq!(fixture.pin(), PinState::Present(concurrent));
-        assert_eq!(
-            read_pin_without_creating(&other_window, &other_profile).unwrap(),
-            PinState::Present(other_pin)
-        );
-        assert!(get(&fixture.nonce_ref()).is_some());
     }
 
     #[test]
@@ -5789,7 +5434,7 @@ mod tests {
             let count = probes.clone();
             keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
                 &coordinate.service, &coordinate.account, Arc::new(move || {
-                    if count.fetch_add(1, Ordering::SeqCst) == 2 {
+                    if count.fetch_add(1, Ordering::SeqCst) == 4 {
                         let path = path_copy.lock().unwrap().clone().unwrap();
                         assert!(matches!(WindowStoreLock::acquire_for(&path, &hook_profile.policy_window_state_key_id),
                             Err(stellar_agent_core::policy::state_lock::StateLockError::WriterLocked)), "nonce recheck holds the state lock");
@@ -5804,7 +5449,7 @@ mod tests {
             fixture.sign(&unbound_body(false));
             let bytes = std::fs::read(fixture.path()).unwrap();
             let error = fixture.run().unwrap_err();
-            assert_eq!(probes.load(Ordering::SeqCst), 3);
+            assert_eq!(probes.load(Ordering::SeqCst), 5);
             assert_eq!(
                 error.0,
                 if unreadable {
@@ -5815,7 +5460,7 @@ mod tests {
             );
             assert_eq!(fixture.pin(), PinState::Absent);
             assert_eq!(std::fs::read(fixture.path()).unwrap(), bytes);
-            assert!(!fixture.dir.path().join("audit.jsonl").exists());
+            assert!(fixture.dir.path().join("audit.jsonl").exists());
         }
     }
 
@@ -5828,7 +5473,6 @@ mod tests {
         mut fixture: Fixture,
     ) -> (Fixture, stellar_agent_test_support::StellarAgentHomeGuard) {
         let home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
-        fixture.profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
         fixture.window =
             stellar_agent_core::profile::schema::default_policy_window_state_path_for("operator");
         (fixture, home)
@@ -5874,14 +5518,14 @@ mod tests {
             let initialized = std::cell::Cell::new(false);
             render::take_rendered_for_test();
             assert_eq!(
-                run_with_keyring(&fixture.args, || {
+                block_on(run_with_keyring(&fixture.args, || {
                     initialized.set(true);
                     Err(stellar_agent_core::WalletError::Validation(
                         stellar_agent_core::ValidationError::ProtectionsEnablementInvalid {
                             binding: "test_backend",
                         },
                     ))
-                }),
+                })),
                 1
             );
             assert!(
@@ -5918,10 +5562,10 @@ mod tests {
             render::take_rendered_for_test();
             initialized.set(false);
             assert_eq!(
-                run_with_keyring(&fixture.args, || {
+                block_on(run_with_keyring(&fixture.args, || {
                     initialized.set(true);
                     Ok(())
-                }),
+                })),
                 1
             );
             assert!(!initialized.get(), "scope drift initialized backend");
@@ -5949,9 +5593,9 @@ mod tests {
             );
             assert_eq!(persisted(&fixture), before);
             assert_eq!(
-                run_with_keyring(&fixture.args, || panic!(
+                block_on(run_with_keyring(&fixture.args, || panic!(
                     "standard profile initialized backend"
-                )),
+                ))),
                 1
             );
         }
@@ -5982,7 +5626,7 @@ mod tests {
                 .run_with(
                     |audit| {
                         assert!(get(&fixture.nonce_ref()).is_none());
-                        assert!(matches!(fixture.pin(), PinState::Present(_)));
+                        assert_eq!(fixture.pin(), PinState::Absent);
                         assert_eq!(
                             serde_json::to_value(audit).unwrap()["chain_id"],
                             "stellar:testnet"
@@ -5990,12 +5634,16 @@ mod tests {
                         Ok(())
                     },
                     |path, text| {
-                        assert!(get(&fixture.nonce_ref()).is_some());
+                        assert!(get(&fixture.nonce_ref()).is_none());
+                        assert!(
+                            pin::entry_present(&fixture.profile.policy_window_state_key_id)
+                                .unwrap()
+                        );
                         atomic_write_string(path, text)
                     },
                 )
                 .unwrap();
-            assert_eq!(result["policy_needs_signature"], true);
+            assert_eq!(result["sequence"], 8);
             let next = result["next"].to_string();
             assert!(!next.contains("profile.protected_writes_unavailable"));
             assert!(!next.contains("build with mainnet-write"));
@@ -6003,14 +5651,8 @@ mod tests {
                 .unwrap()
                 .parse()
                 .unwrap();
+
             assert_eq!(bound[alias]["chain"].as_str(), Some("stellar:testnet"));
-            let mut draft = bound.clone();
-            draft[alias]
-                .as_table_like_mut()
-                .unwrap()
-                .remove("approval_credentials");
-            let hints = next_steps("operator", &fixture.profile, &draft, &[]).join("\n");
-            assert!(hints.contains(&super::super::init::passkey_step("operator")));
             fixture.args.rotate = true;
             for chain in [
                 None,
@@ -6049,7 +5691,8 @@ mod tests {
     fn protected_enablement_rechecks_scope_after_preview() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let fixture = protected_fixture();
+        let mut fixture = protected_fixture();
+        fixture.args.yes = false;
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
         let policy = std::fs::read(fixture.path()).unwrap();
         changed_during_preview(
@@ -6062,7 +5705,7 @@ mod tests {
                 stored["version"] = toml_edit::value(2);
                 std::fs::write(path, stored.to_string()).unwrap();
             },
-            "stored and supplied protection requirements differ",
+            "profile: changed during edit",
         );
         assert_eq!(std::fs::read(fixture.path()).unwrap(), policy);
         assert_eq!(fixture.pin(), PinState::Absent);
@@ -6074,35 +5717,22 @@ mod tests {
     fn protected_enablement_rechecks_oracle_after_preview() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let fixture = protected_fixture();
+        let mut fixture = protected_fixture();
+        fixture.args.yes = false;
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
         let policy = std::fs::read(fixture.path()).unwrap();
-        let mut writer = AtPreview {
-            bytes: Vec::new(),
-            action: Some(|| {
+        changed_during_preview(
+            &fixture,
+            || {
                 let path = fixture.dir.path().join("profiles/operator.toml");
                 let mut stored: toml_edit::DocumentMut =
                     std::fs::read_to_string(&path).unwrap().parse().unwrap();
                 stored["oracle_provider_url"] =
                     toml_edit::value("https://oracle.example.invalid/changed");
                 std::fs::write(path, stored.to_string()).unwrap();
-            }),
-        };
-        let result = fixture.run_into(&mut writer);
-        assert!(result.is_err(), "oracle drift must refuse before commit");
-        let failure = result.unwrap_err();
-        assert_eq!(
-            failure,
-            (
-                "profile.protections_enablement_invalid",
-                "profile.protections_enablement_invalid: oracle_provider".into()
-            )
+            },
+            "profile: changed during edit",
         );
-        let shown: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();
-        let envelope =
-            serde_json::to_value(failure_envelope(failure.0, failure.1, Some(&shown))).unwrap();
-        assert_eq!(envelope["error"]["details"]["preview"], shown);
-        assert!(!fixture.dir.path().join("audit.jsonl").exists());
         assert_eq!(std::fs::read(fixture.path()).unwrap(), policy);
         assert_eq!(fixture.pin(), PinState::Absent);
         assert!(get(&fixture.nonce_ref()).is_none());
@@ -6157,12 +5787,35 @@ mod tests {
     fn neutral_enablement_alias_preserves_dispatch_and_preview_order() {
         use clap::Parser;
         for spelling in ["enable-protections", "enable-mainnet"] {
+            let base = [
+                "stellar-agent",
+                "profile",
+                spelling,
+                "--profile",
+                "operator",
+            ];
+            for flags in [
+                &[][..],
+                &["--rotate"],
+                &["--state", "--yes"],
+                &["--check", "--yes"],
+                &["--state", "--secret-env", OWNER_VAR],
+                &["--check", "--secret-env", OWNER_VAR],
+            ] {
+                assert!(
+                    crate::Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))
+                        .is_err(),
+                    "{flags:?}"
+                );
+            }
             let parsed = crate::Cli::try_parse_from([
                 "stellar-agent",
                 "profile",
                 spelling,
                 "--profile",
                 "operator",
+                "--secret-env",
+                OWNER_VAR,
             ])
             .unwrap();
             assert!(crate::defers_startup_advisory(&parsed.command));
@@ -6393,18 +6046,7 @@ mod tests {
             assert_eq!(exported["credential_count"], 1);
             command(&[
                 "profile",
-                "sign-policy",
-                "--yes",
-                "--profile",
-                name,
-                "--secret-env",
-                "PROVISION_OWNER_SEED",
-            ])
-            .await;
-            command(&["profile", "enable-protections", "--profile", name]).await;
-            command(&[
-                "profile",
-                "sign-policy",
+                "enable-protections",
                 "--yes",
                 "--profile",
                 name,
@@ -6535,7 +6177,7 @@ mod tests {
         }
     }
 
-    async fn enable_native_body(fixture: &Fixture, remote: bool) -> serde_json::Value {
+    fn enable_native_body(fixture: &Fixture, remote: bool) -> serde_json::Value {
         let mut body: toml_edit::DocumentMut = unbound_body(remote)
             .replace("stellar:mainnet", fixture.profile.chain_id.caip2_str())
             .parse()
@@ -6544,48 +6186,38 @@ mod tests {
             body["mainnet"]["chain"] = toml_edit::value(fixture.profile.chain_id.caip2_str());
         }
         std::fs::write(fixture.path(), body.to_string()).unwrap();
-        let (status, output) =
-            super::super::sign_policy::tests::native_sign(&fixture.profile, &fixture.path(), false)
-                .await;
-        assert_eq!(status, 0, "{output}");
-        assert_eq!(output["data"]["sequence"], 8);
-        assert_eq!(fixture.pin(), PinState::Absent);
+
         fixture.run().unwrap()
     }
 
-    async fn sign_bound_body(fixture: &Fixture) -> (i32, serde_json::Value) {
-        super::super::sign_policy::tests::native_sign(&fixture.profile, &fixture.path(), false)
-            .await
-    }
-
-    fn check_native_body(fixture: &mut Fixture) -> Result<serde_json::Value, Failure> {
+    fn check_native_body(fixture: &mut Fixture) -> Result<serde_json::Value, TestFailure> {
         fixture.args.check = true;
         let result = fixture.run();
         fixture.args.check = false;
         result
     }
 
-    fn native_state(fixture: &mut Fixture) -> Result<serde_json::Value, Failure> {
+    fn native_state(fixture: &mut Fixture) -> Result<serde_json::Value, TestFailure> {
         fixture.args.state = true;
         let result = fixture.run();
         fixture.args.state = false;
         result
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn enablement_persists_while_check_fails() {
+    fn enablement_persists_and_check_passes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (mut fixture, _home) = cycle_fixture();
-        enable_native_body(&fixture, false).await;
+        enable_native_body(&fixture, false);
         let snapshot = persisted(&fixture);
         let nonce = get(&fixture.nonce_ref());
         assert!(nonce.is_some());
-        let stale = check_native_body(&mut fixture);
-        assert_eq!(exit_code(&stale), 1);
-        assert_eq!(stale.unwrap()["valid"], false);
+        let checked = check_native_body(&mut fixture);
+        assert_eq!(exit_code(&checked), 0);
+        assert_eq!(checked.unwrap()["valid"], true);
         let state = native_state(&mut fixture);
         assert_eq!(exit_code(&state), 0);
         assert_eq!(state.unwrap()["state"], "enabled");
@@ -6598,7 +6230,7 @@ mod tests {
     }
 
     fn assert_enabled_bindings(fixture: &Fixture, enabled: &serde_json::Value) {
-        assert_eq!(enabled["policy_needs_signature"], true);
+        assert_eq!(enabled["sequence"], 8);
         assert!(matches!(fixture.pin(), PinState::Present(pin) if pin.sequence() == 8));
         let rewritten = std::fs::read_to_string(fixture.path()).unwrap();
         let body = rewritten.parse::<toml_edit::DocumentMut>().unwrap();
@@ -6621,10 +6253,10 @@ mod tests {
         let PinState::Present(pin) = fixture.pin() else {
             panic!("missing pin");
         };
-        assert_eq!(pin.sequence(), signed["data"]["sequence"].as_i64().unwrap());
+        assert_eq!(pin.sequence(), signed["sequence"].as_i64().unwrap());
         assert_eq!(
             stellar_agent_core::hex::encode(&pin.digest()),
-            signed["data"]["digest"].as_str().unwrap()
+            signed["digest"].as_str().unwrap()
         );
     }
 
@@ -6635,13 +6267,15 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (fixture, _home) = cycle_fixture();
-        let enabled = enable_native_body(&fixture, false).await;
+        let enabled = enable_native_body(&fixture, false);
         assert_enabled_bindings(&fixture, &enabled);
-        let (status, signed) = sign_bound_body(&fixture).await;
+        let (status, signed) =
+            super::super::sign_policy::tests::native_sign(&fixture.profile, &fixture.path(), false)
+                .await;
         assert_eq!(status, 0, "{signed}");
         assert_eq!(signed["data"]["sequence"], 9);
         assert_eq!(signed["data"]["previous_sequence"], 8);
-        assert_pin_names(&fixture, &signed);
+        assert_pin_names(&fixture, &signed["data"]);
     }
 
     #[tokio::test]
@@ -6651,8 +6285,10 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (mut fixture, _home) = cycle_fixture();
-        enable_native_body(&fixture, false).await;
-        let (status, signed) = sign_bound_body(&fixture).await;
+        enable_native_body(&fixture, false);
+        let (status, signed) =
+            super::super::sign_policy::tests::native_sign(&fixture.profile, &fixture.path(), false)
+                .await;
         assert_eq!(status, 0, "{signed}");
         let snapshot = persisted(&fixture);
         let pin = fixture.pin();
@@ -6668,41 +6304,15 @@ mod tests {
         assert_eq!(get(&fixture.nonce_ref()), nonce);
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn local_cycle_completes() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (mut fixture, _home) = cycle_fixture();
-        enable_native_body(&fixture, false).await;
-        let (status, signed) = sign_bound_body(&fixture).await;
-        assert_eq!(status, 0, "{signed}");
-        assert_eq!(signed["data"]["sequence"], 9);
-        let checked = check_native_body(&mut fixture);
-        assert_eq!(exit_code(&checked), 0, "{checked:?}");
-        assert_eq!(checked.unwrap()["valid"], true);
-        let state = native_state(&mut fixture);
-        assert_eq!(exit_code(&state), 0);
-        assert_eq!(state.unwrap()["state"], "enabled");
-        assert_pin_names(&fixture, &signed);
-        assert!(get(&fixture.nonce_ref()).is_some());
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn protected_enablement_inspection_is_compare_only() {
+    fn protected_enablement_inspection_is_compare_only() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for remote in [false, true] {
             let (mut fixture, _home) = native_cycle(protected_fixture());
-            enable_native_body(&fixture, remote).await;
-            let rebound = persisted(&fixture);
-            assert_eq!(exit_code(&check_native_body(&mut fixture)), 1);
-            assert_eq!(exit_code(&native_state(&mut fixture)), 0);
-            assert_eq!(persisted(&fixture), rebound);
-            let (code, signed) = sign_bound_body(&fixture).await;
-            assert_eq!(code, 0, "{signed}");
+            enable_native_body(&fixture, remote);
+
             let bytes = persisted(&fixture);
             let pin = fixture.pin();
             let nonce = get(&fixture.nonce_ref());
@@ -6724,21 +6334,21 @@ mod tests {
             }
         }
     }
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn remote_bootstrap_cycle() {
+    fn remote_bootstrap_cycle() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (mut fixture, _home) = cycle_fixture();
-        let enabled = enable_native_body(&fixture, true).await;
+        let enabled = enable_native_body(&fixture, true);
         assert_enabled_bindings(&fixture, &enabled);
         let snapshot = persisted(&fixture);
         let nonce = get(&fixture.nonce_ref());
         assert!(nonce.is_some());
-        let stale = check_native_body(&mut fixture);
-        assert_eq!(exit_code(&stale), 1);
-        assert_eq!(stale.unwrap()["valid"], false);
+        let checked = check_native_body(&mut fixture);
+        assert_eq!(exit_code(&checked), 0);
+        assert_eq!(checked.unwrap()["valid"], true);
         let state = native_state(&mut fixture);
         assert_eq!(exit_code(&state), 0);
         assert_eq!(state.unwrap()["state"], "enabled");
@@ -6748,11 +6358,7 @@ mod tests {
         );
         assert_eq!(persisted(&fixture), snapshot);
         assert_eq!(get(&fixture.nonce_ref()), nonce);
-        let (status, signed) = sign_bound_body(&fixture).await;
-        assert_eq!(status, 0, "{signed}");
-        assert_eq!(signed["data"]["sequence"], 9);
-        assert_eq!(signed["data"]["previous_sequence"], 8);
-        assert_pin_names(&fixture, &signed);
+
         let pin = fixture.pin();
         let snapshot = persisted(&fixture);
         let checked = check_native_body(&mut fixture);
@@ -6764,183 +6370,6 @@ mod tests {
         assert_eq!(persisted(&fixture), snapshot);
         assert_eq!(fixture.pin(), pin);
         assert_eq!(get(&fixture.nonce_ref()), nonce);
-    }
-
-    /// A profile whose policy already carries fee cap, approval TTL,
-    /// cross-check thresholds, and approval credentials gets only the
-    /// sign-policy hint after a rewrite (plus the build-feature hint when
-    /// built without `mainnet-write`).
-    #[test]
-    #[serial]
-    fn full_policy_gets_only_sign_policy_hint() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fixture = Fixture::new();
-        fixture.sign(&unbound_body(false));
-        let first = fixture.run().unwrap();
-        let mut expected = vec![
-            "stellar-agent profile sign-policy --profile operator --secret-env OWNER_SEED"
-                .to_owned(),
-        ];
-        if !cfg!(feature = "mainnet-write") {
-            expected.push("Mainnet writes require a build with mainnet-write enabled.".to_owned());
-        }
-        assert_eq!(first["next"], serde_json::json!(expected), "{first}");
-
-        fixture.signed_body(9);
-        fixture.args.rotate = true;
-        let rotated = fixture.run().unwrap();
-        assert_eq!(rotated["next"], serde_json::json!(expected), "{rotated}");
-    }
-
-    /// Fee-cap hint appears when `[mainnet].classic_max_fee_per_op_stroops` is
-    /// absent in the read policy (even though rewrite inserts the preset
-    /// 10000) and disappears when already present.
-    #[test]
-    #[serial]
-    fn next_hint_fee_cap_follows_policy_state() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let present: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
-        fixture.sign(&present.to_string());
-        let with_cap = fixture.run().unwrap();
-        assert!(
-            !with_cap["next"]
-                .to_string()
-                .contains("classic_max_fee_per_op_stroops"),
-            "{with_cap}"
-        );
-
-        let unconfigured = Fixture::new();
-        let without_cap = unconfigured.run().unwrap();
-        assert!(
-            without_cap["next"]
-                .to_string()
-                .contains("classic_max_fee_per_op_stroops"),
-            "{without_cap}"
-        );
-
-        let mut single_missing: toml_edit::DocumentMut = FULL.parse().unwrap();
-        single_missing["mainnet"]
-            .as_table_like_mut()
-            .unwrap()
-            .remove("classic_max_fee_per_op_stroops");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing, &[]);
-        assert!(
-            isolated
-                .iter()
-                .any(|h| h.contains("classic_max_fee_per_op_stroops")),
-            "{isolated:?}"
-        );
-    }
-
-    /// Approval-TTL hint appears when `[mainnet].authorization_ttl_seconds` is
-    /// missing or invalid and disappears when valid.
-    #[test]
-    #[serial]
-    fn next_hint_approval_ttl_follows_policy_state() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let mut present: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
-        fixture.sign(&present.to_string());
-        let with_ttl = fixture.run().unwrap();
-        assert!(
-            !with_ttl["next"]
-                .to_string()
-                .contains("authorization_ttl_seconds"),
-            "{with_ttl}"
-        );
-
-        let fixture = Fixture::new();
-        present["mainnet"]
-            .as_table_like_mut()
-            .unwrap()
-            .remove("authorization_ttl_seconds");
-        fixture.sign(&present.to_string());
-        let without_ttl = fixture.run().unwrap();
-        assert!(
-            without_ttl["next"]
-                .to_string()
-                .contains("authorization_ttl_seconds"),
-            "{without_ttl}"
-        );
-
-        present["mainnet"]["authorization_ttl_seconds"] = toml_edit::value(999);
-        let invalid_ttl = next_steps("operator", &fixture.profile, &present, &[]);
-        assert!(
-            invalid_ttl
-                .iter()
-                .any(|h| h.contains("authorization_ttl_seconds")),
-            "{invalid_ttl:?}"
-        );
-    }
-
-    /// Cross-check thresholds hint appears when `[mainnet].cross_check_thresholds`
-    /// is missing, empty, or invalid, and disappears when populated and valid.
-    /// The rules allow XLM alone, so the rewrite adds no entry.
-    #[test]
-    #[serial]
-    fn next_hint_cross_check_thresholds_follows_policy_state() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let mut present: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
-        fixture.sign(&present.to_string());
-        let with_thresholds = fixture.run().unwrap();
-        assert!(
-            !with_thresholds["next"]
-                .to_string()
-                .contains("cross_check_thresholds"),
-            "{with_thresholds}"
-        );
-
-        let fixture = Fixture::new();
-        present["mainnet"]
-            .as_table_like_mut()
-            .unwrap()
-            .remove("cross_check_thresholds");
-        fixture.sign(&present.to_string());
-        let without_thresholds = fixture.run().unwrap();
-        assert!(
-            without_thresholds["next"]
-                .to_string()
-                .contains("cross_check_thresholds"),
-            "{without_thresholds}"
-        );
-        assert_eq!(
-            without_thresholds["cross_check_thresholds_added"],
-            serde_json::json!([])
-        );
-        assert!(
-            !std::fs::read_to_string(fixture.path())
-                .unwrap()
-                .contains("cross_check_thresholds")
-        );
-
-        present["mainnet"]["cross_check_thresholds"] =
-            toml_edit::Item::Table(toml_edit::Table::new());
-        let empty_thresholds = next_steps("operator", &fixture.profile, &present, &[]);
-        assert!(
-            empty_thresholds
-                .iter()
-                .any(|h| h.contains("cross_check_thresholds")),
-            "{empty_thresholds:?}"
-        );
-
-        present["mainnet"]["cross_check_thresholds"]["native"] = toml_edit::value("-1");
-        let invalid_thresholds = next_steps("operator", &fixture.profile, &present, &[]);
-        assert!(
-            invalid_thresholds
-                .iter()
-                .any(|h| h.contains("cross_check_thresholds")),
-            "{invalid_thresholds:?}"
-        );
     }
 
     /// A USDC preset signs without a threshold, so the witness check refuses
@@ -6973,27 +6402,36 @@ mod tests {
                 } else {
                     protected_fixture()
                 });
+
                 let profile = &fixture.profile;
-                let mut full: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
-                let passkey = format!(
-                    "approval_credentials ={}",
-                    full["mainnet"]["approval_credentials"]
-                );
+                let mut full = parse_policy_body(&unbound_body(false)).unwrap();
                 let mut body: toml_edit::DocumentMut =
                     usdc_body(profile.chain_id, "operator", preset.name, false, true)
                         .parse()
                         .unwrap();
-                // Only legacy mainnet enables without a protections table.
+                let mut protections = full.remove("mainnet").unwrap();
                 if table == "protections" {
-                    let mut protections = full.remove("mainnet").unwrap();
                     protections["chain"] = toml_edit::value("stellar:testnet");
-                    protections
-                        .as_table_like_mut()
-                        .unwrap()
-                        .remove("cross_check_thresholds");
-                    body[table] = protections;
                 }
-                fixture.sign(&body.to_string());
+                protections
+                    .as_table_like_mut()
+                    .unwrap()
+                    .remove("cross_check_thresholds");
+                let passkey = protections
+                    .as_table_like_mut()
+                    .unwrap()
+                    .remove("approval_credentials")
+                    .unwrap();
+                body[table] = protections;
+                std::fs::write(
+                    fixture.path(),
+                    append_to_table(
+                        &body.to_string(),
+                        table,
+                        &format!("approval_credentials ={passkey}"),
+                    ),
+                )
+                .unwrap();
 
                 let usdc = CanonicalAsset::classic("USDC", issuer).unwrap();
                 let contract = CanonicalAsset::contract(
@@ -7024,38 +6462,16 @@ mod tests {
                 let output = fixture.run().unwrap();
                 assert_eq!(
                     output["cross_check_thresholds_added"],
-                    serde_json::json!([usdc.to_string()]),
-                    "{table}/{}",
-                    preset.name
+                    serde_json::json!([usdc.to_string()])
                 );
-                let next = output["next"].to_string();
-                assert!(!next.contains("cross_check_thresholds"), "{next}");
-                assert_eq!(
-                    next.contains("Review [mainnet].classic_max_fee_per_op_stroops"),
-                    table == "mainnet",
-                    "{next}"
-                );
-                let written = std::fs::read_to_string(fixture.path()).unwrap();
+                let preview = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
                 assert!(
-                    written.contains(&format!(
-                        "\ncross_check_thresholds = {{ \"{usdc}\" = \"1\" }}\n"
+                    preview.contains(&format!(
+                        "Added cross_check_thresholds.{usdc}: {SMALLEST_TOKEN_THRESHOLD}"
                     )),
-                    "{written}"
+                    "{preview}"
                 );
-
-                let mut unpaired: toml_edit::DocumentMut = written.parse().unwrap();
-                unpaired[table]
-                    .as_table_like_mut()
-                    .unwrap()
-                    .remove("approval_credentials");
-                std::fs::write(
-                    fixture.path(),
-                    append_to_table(&unpaired.to_string(), table, &passkey),
-                )
-                .unwrap();
-                let (status, signed) = sign_bound_body(&fixture).await;
-                assert_eq!(status, 0, "{table}/{}: {signed}", preset.name);
-                let verified = fixture.verify_signed(2);
+                let verified = fixture.verify_signed(output["sequence"].as_i64().unwrap());
                 let thresholds = verified
                     .protections()
                     .unwrap()
@@ -7141,7 +6557,11 @@ mod tests {
             ] {
                 let digest = "0".repeat(64);
                 let rewrite = |text: &str| {
-                    let (doc, added) = super::rewrite_policy(
+                    let RewrittenPolicy {
+                        document: doc,
+                        thresholds_added: added,
+                        ..
+                    } = super::rewrite_policy(
                         &text.parse().unwrap(),
                         "operator",
                         "rpc.example.invalid",
@@ -7162,13 +6582,9 @@ mod tests {
         }
     }
 
-    /// `--rotate` adds the missing entry to a fully bound policy and keeps its
-    /// hosts. A pin admits an unsigned draft, so an invalid threshold table
-    /// stays as written there, and an allowlist entry that is no asset is
-    /// neither copied nor listed.
     #[test]
     #[serial]
-    fn rotation_adds_thresholds_and_keeps_an_invalid_table() {
+    fn rotation_adds_thresholds_and_refuses_invalid_rules() {
         use stellar_agent_test_support::rejected_value::{
             CREDENTIAL_MARKER, assert_no_marker_in_text,
         };
@@ -7181,31 +6597,33 @@ mod tests {
             .unwrap()
             .sac_contract_id(&fixture.profile.network_passphrase)
             .unwrap();
-        for (assets, before, added, after) in [
+        let draft = threshold_body("mainnet", &[USD], "")
+            .replace("asset = \"native\"", &format!("asset = \"{USD}\""));
+        std::fs::write(fixture.path(), draft).unwrap();
+        let output = fixture.run().unwrap();
+        assert_eq!(
+            output["cross_check_thresholds_added"],
+            serde_json::json!([USD])
+        );
+        let verified = fixture.verify_signed(8);
+        assert_eq!(
+            verified
+                .protections()
+                .unwrap()
+                .cross_check_thresholds
+                .as_ref()
+                .unwrap()
+                .get(USD),
+            Some(&1)
+        );
+        for (assets, before) in [
+            (&[CREDENTIAL_MARKER, USD][..], String::new()),
             (
-                &["native", USD][..],
-                String::new(),
-                &[USD][..],
-                format!("cross_check_thresholds = {{ \"{USD}\" = \"1\" }}\n"),
-            ),
-            (
-                &[CREDENTIAL_MARKER, USD],
-                String::new(),
-                &[USD],
-                format!("cross_check_thresholds = {{ \"{USD}\" = \"1\" }}\n"),
-            ),
-            (
-                &[EUR],
+                &[EUR][..],
                 format!("cross_check_thresholds = {{ \"{USD}\" = \"{CREDENTIAL_MARKER}\" }}\n"),
-                &[],
-                format!("cross_check_thresholds = {{ \"{USD}\" = \"{CREDENTIAL_MARKER}\" }}\n"),
             ),
             (
-                &[EUR],
-                format!(
-                    "[mainnet.cross_check_thresholds]\n\"{USD}\" = \"5\"\n{contract} = \"5\"\n"
-                ),
-                &[],
+                &[EUR][..],
                 format!(
                     "[mainnet.cross_check_thresholds]\n\"{USD}\" = \"5\"\n{contract} = \"5\"\n"
                 ),
@@ -7213,60 +6631,11 @@ mod tests {
         ] {
             let draft = threshold_body("mainnet", assets, &before);
             std::fs::write(fixture.path(), &draft).unwrap();
-            let mut output = fixture.run().unwrap();
-            assert_eq!(
-                output["cross_check_thresholds_added"],
-                serde_json::json!(added)
-            );
-            let next = output["next"].to_string();
-            // The spending summary shows the owner the allowlist as written.
-            output.as_object_mut().unwrap().remove("spending_summary");
-            assert_no_marker_in_text(&output.to_string(), CREDENTIAL_MARKER);
-            assert_eq!(
-                next.contains("Set optional [mainnet].cross_check_thresholds."),
-                added.is_empty(),
-                "{next}"
-            );
-            let digest = output["installation_nonce_sha256"].as_str().unwrap();
-            assert_eq!(
-                std::fs::read_to_string(fixture.path()).unwrap(),
-                threshold_body("mainnet", assets, &after).replace(&"0".repeat(64), digest)
-            );
+            let before = wallet_state(&fixture);
+            let failure = fixture.run().unwrap_err();
+            assert_no_marker_in_text(&failure.1, CREDENTIAL_MARKER);
+            assert_eq!(wallet_state(&fixture), before);
         }
-    }
-
-    /// Credential-enrollment hint appears when `[mainnet].approval_credentials`
-    /// is absent or empty and disappears when a valid credential is present.
-    #[test]
-    #[serial]
-    fn next_hint_approval_credentials_follows_policy_state() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = Fixture::new();
-        let present: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
-        fixture.sign(&present.to_string());
-        let step = super::super::init::passkey_step("operator");
-        let with_creds = fixture.run().unwrap();
-        assert!(
-            !with_creds["next"].to_string().contains(&step),
-            "{with_creds}"
-        );
-
-        let unconfigured = Fixture::new();
-        let without_creds = unconfigured.run().unwrap();
-        assert!(
-            without_creds["next"].to_string().contains(&step),
-            "{without_creds}"
-        );
-
-        let mut single_missing: toml_edit::DocumentMut = FULL.parse().unwrap();
-        single_missing["mainnet"]
-            .as_table_like_mut()
-            .unwrap()
-            .remove("approval_credentials");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing, &[]);
-        assert!(isolated.contains(&step), "{isolated:?}");
     }
 
     fn alias_doc(raw: &str) -> toml_edit::DocumentMut {
@@ -7278,7 +6647,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn rewrite_policy_and_next_steps_support_protections_table_alias() {
+    fn rewrite_policy_supports_protections_table_alias() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -7378,12 +6747,6 @@ mod tests {
                 "the policy file holds both [protections] and [mainnet]; keep one table".to_owned()
             )
         );
-
-        let profile = Fixture::profile();
-        assert_eq!(
-            next_steps("operator", &profile, &bound_alias, &[]),
-            next_steps("operator", &profile, &bound_legacy, &[])
-        );
     }
 
     #[test]
@@ -7462,51 +6825,9 @@ mod tests {
                 body.insert("protections", table);
             }
             fixture.sign(&body.to_string());
-            let before = std::fs::read(fixture.path()).unwrap();
-
-            // (1) First run fails on policy rewrite after storing the nonce.
-            let failed = fixture.run_with(
-                |entry| {
-                    fixture.append_audit(&entry);
-                    Ok(())
-                },
-                |_, _| Err(std::io::Error::other("injected")),
-            );
-            assert_eq!(
-                failed.unwrap_err(),
-                (
-                    "profile.enable_protections_precondition",
-                    "policy rewrite: injected".to_owned()
-                ),
-                "{table_key}"
-            );
-            let first_nonce = get(&fixture.nonce_ref()).expect("first nonce must be stored");
-            assert_eq!(
-                std::fs::read(fixture.path()).unwrap(),
-                before,
-                "{table_key}"
-            );
-
-            // (2) Run without --rotate refuses with nonce_exists.
-            assert_eq!(
-                fixture.run().unwrap_err().0,
-                "profile.enable_protections_nonce_exists",
-                "{table_key}"
-            );
-
-            // (3) Run with --rotate binds in full and reports written hosts.
             fixture.args.rotate = true;
-            let output = fixture
-                .run_with(
-                    |entry| {
-                        fixture.append_audit(&entry);
-                        Ok(())
-                    },
-                    atomic_write_string,
-                )
-                .unwrap();
+            let output = fixture.run().unwrap();
             let rotated_nonce = get(&fixture.nonce_ref()).unwrap();
-            assert_ne!(rotated_nonce, first_nonce, "{table_key}");
             let expected_digest =
                 stellar_agent_core::hex::encode(&sha2::Sha256::digest(rotated_nonce.as_bytes()));
             let written: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
@@ -7546,13 +6867,12 @@ mod tests {
                 "{table_key}: {output}"
             );
 
-            // (4) Written body passes provisioning validation and signs/verifies at sequence 8.
             stellar_agent_core::policy::v1::verified::validate_provisioning_body(
                 &written,
                 &fixture.profile,
             )
             .unwrap();
-            let verified = fixture.sign_rewritten_and_verify(8);
+            let verified = fixture.verify_signed(8);
             assert_eq!(verified.sequence(), 8, "{table_key}");
             let final_doc: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
                 .unwrap()
@@ -7665,8 +6985,7 @@ mod tests {
     include!("enable_protections_authoring_tests.rs");
     include!("enable_protections_usage_tests.rs");
 
-    /// The next steps and the refusal of an absent pin write the profile name
-    /// as one shell argument.
+    /// Recovery quotes the profile name as one shell argument.
     #[test]
     #[serial]
     fn printed_commands_quote_the_profile_name() {
@@ -7676,27 +6995,9 @@ mod tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let fixture = Fixture::new();
-        let steps = next_steps(
-            NAME_TO_QUOTE,
-            &fixture.profile,
-            &toml_edit::DocumentMut::new(),
-            &[],
-        );
-        let commands: Vec<_> = steps
-            .iter()
-            .filter(|step| step.contains("--profile "))
-            .collect();
-        assert_eq!(commands.len(), 2, "{steps:?}");
-        for command in commands {
-            assert_commands_quote_the_name(command);
-        }
-        let (_, refusal) = refuse_absent_pin(
-            NAME_TO_QUOTE,
-            &fixture.profile,
-            &fixture.window,
-            &fixture.nonce_ref(),
-        )
-        .unwrap_err();
+        let refusal = absent_pin_detail(NAME_TO_QUOTE, &fixture.nonce_ref());
         assert_commands_quote_the_name(&refusal);
+        assert!(refusal.contains("profile enable-protections"));
+        assert!(refusal.contains("--secret-env OWNER_SEED"));
     }
 }

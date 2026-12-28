@@ -10,8 +10,8 @@
 //!
 //! 1. The authoring lock is taken before the policy file is read and is held
 //!    until the file is replaced, so no other policy command edits the file in
-//!    between. The lock does not cover a preview that an earlier command
-//!    showed.
+//!    between. Enablement uses the same preview and signature for the rules
+//!    it binds to this installation.
 //! 2. [`prepare_policy`] refuses a body that the loader would refuse. This runs
 //!    before a seed is read, so a refused body never exposes the owner seed.
 //! 3. Show the prepared rules and confirm them before reading a seed. Recheck
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 
 use super::policy_authoring::{
     PolicyPathSource, RESTART, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
-    refuse, render_refusal, replaces_installed, write_notes,
+    raw_refusal, render_refusal, replaces_installed, write_notes,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -88,6 +88,9 @@ use crate::common::{render, resolve_profile_name};
 const CONFIRM_PROMPT: &str = "Sign these rules? Type yes: ";
 /// A missing terminal and a failed read both require a new confirmation.
 const CONFIRMATION_REQUIRED: &str = "sign_policy.confirmation_required";
+/// Both signing commands accept the same two ways to confirm.
+const CONFIRMATION_RETRY: &str =
+    "Run the command again in a terminal or pass --yes to sign without a question.";
 /// An answer other than yes ends the ceremony without using the seed.
 const CANCELED: &str = "sign_policy.canceled";
 
@@ -237,6 +240,7 @@ where
         &policy_path,
         &window_path,
         None,
+        SIGN_AGAIN,
     ) {
         Ok(prepared) => prepared,
         Err((code, detail)) => {
@@ -244,19 +248,10 @@ where
             return 1;
         }
     };
-    if !args.yes && !stdin_and_stderr_are_terminals() {
-        return refuse(
-            CONFIRMATION_REQUIRED,
-            "Signing requires a terminal on stdin and stderr. Run in a terminal or pass --yes to sign without a question.",
-            None,
-        );
-    }
-    let pinned_owner = match &prepared.pin {
-        PinState::Present(pin) => Some(pin.owner()),
-        PinState::Absent => None,
-    };
+    let mut preview = SpendingPreview::new(stderr);
     let start = Start {
         advice: None,
+        retry: SIGN_AGAIN,
         profile,
         profile_name,
         policy_path,
@@ -265,47 +260,6 @@ where
         document: prepared.document,
     };
     let rotating = args.previous_owner_secret_env.is_some();
-    let mut warnings = prepared.warnings;
-    let shown = match show_rules(
-        stderr,
-        &start,
-        rotating,
-        &enrolled_pubkey,
-        pinned_owner,
-        &mut warnings,
-    ) {
-        Ok(shown) => shown,
-        Err(status) => return status,
-    };
-    let shown = Some(&shown);
-    if !args.yes {
-        if let Err((code, message)) = write_preview_text(stderr, CONFIRM_PROMPT) {
-            return refuse(code, message, shown);
-        }
-        let answer = match read_line("sign-policy-confirmation").await {
-            Ok(answer) => answer,
-            Err(error) => {
-                return refuse(
-                    CONFIRMATION_REQUIRED,
-                    format!(
-                        "Could not read the answer from the terminal ({error}). Run again in a terminal or pass --yes."
-                    ),
-                    shown,
-                );
-            }
-        };
-        if answer
-            .as_deref()
-            .map(|line| line.trim_end_matches(['\r', '\n']))
-            != Some("yes")
-        {
-            return refuse(
-                CANCELED,
-                "Nothing was signed. The file is unchanged.",
-                shown,
-            );
-        }
-    }
     let recheck = Recheck {
         start: &start,
         body: &start.raw,
@@ -313,107 +267,44 @@ where
         enrolled: &enrolled_pubkey,
         previewed: &prepared.raw,
     };
-    if let Err(refusal) =
-        recheck.revalidate(&load_profile, &mut |path| std::fs::read_to_string(path))
+    let signing = Signing {
+        secret_env: &args.secret_env,
+        previous: args.previous_owner_secret_env.as_deref(),
+        yes: args.yes,
+        window_state: None,
+        additions: Vec::new(),
+        warnings: prepared.warnings,
+    };
+    let signed = match confirm_and_sign(
+        &mut preview,
+        &recheck,
+        signing,
+        load_profile,
+        read_line,
+        || Ok(()),
+    )
+    .await
     {
-        return render_refusal(refusal, shown);
-    }
+        Ok(signed) => signed,
+        Err(error) => return render_refusal(error, preview.shown()),
+    };
+    let SignedRules {
+        rendered,
+        derived_pubkey,
+        owner_address,
+        sig_hex,
+        digest: d,
+        replaced,
+        previous_owner_id,
+        warnings,
+    } = signed;
     let Start {
         profile,
         profile_name,
         policy_path,
         window_path,
-        document,
         ..
     } = start;
-    let raw = prepared.raw;
-    let (signed_document, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
-        &args.secret_env,
-        profile.wallet.mlock_required,
-        profile.wallet.unlock_ttl_seconds,
-        &enrolled_pubkey,
-        &raw,
-        document,
-        args.previous_owner_secret_env
-            .as_deref()
-            .map(|var_name| PreviousOwner {
-                var_name,
-                pinned: pinned_owner,
-                enrolled: enrolled_pubkey,
-            }),
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(OwnerSignError::Policy(error)) => {
-            return refuse(error.wire_code(), error.to_string(), shown);
-        }
-        Err(OwnerSignError::Env(msg)) => {
-            return refuse("sign_policy.invalid_owner_seed", msg, shown);
-        }
-        Err(OwnerSignError::Unlock(msg)) => {
-            return refuse("sign_policy.owner_seed_unlock_failed", msg, shown);
-        }
-        Err(OwnerSignError::Mismatch { derived }) => {
-            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
-                .to_string()
-                .to_string();
-            let enrolled_fingerprint = owner_key_fingerprint(&enrolled_pubkey);
-            let derived_fingerprint = owner_key_fingerprint(&derived);
-            return refuse(
-                "sign_policy.owner_key_mismatch",
-                format!(
-                    "the key in '{}' belongs to owner {derived_address} (fingerprint {derived_fingerprint}), \
-                     but the enrolled owner has fingerprint {enrolled_fingerprint}; \
-                     a policy signed with this key would be rejected by the engine. Supply the \
-                     key of the enrolled owner. No file was written. {}",
-                    args.secret_env,
-                    change_owner_hint()
-                ),
-                shown,
-            );
-        }
-        Err(OwnerSignError::PreviousMismatch { derived, expected }) => {
-            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
-                .to_string()
-                .to_string();
-            let from_pin = pinned_owner == Some(expected);
-            let expected_identity = if from_pin {
-                stellar_strkey::ed25519::PublicKey(expected)
-                    .to_string()
-                    .to_string()
-            } else {
-                format!("fingerprint {}", owner_key_fingerprint(&expected))
-            };
-            let source = if from_pin {
-                "the owner the installation's policy pin names"
-            } else if pinned_owner.is_some() {
-                "the enrolled owner, as the policy pin already names the new owner"
-            } else {
-                "the enrolled owner, as no policy pin exists"
-            };
-            return refuse(
-                "sign_policy.owner_key_mismatch",
-                format!(
-                    "the key in '{}' belongs to owner {derived_address}, but the previous \
-                     owner of this rotation is {expected_identity}, {source}. Supply the \
-                     key of that owner. No file was written.",
-                    args.previous_owner_secret_env
-                        .as_deref()
-                        .unwrap_or_default()
-                ),
-                shown,
-            );
-        }
-    };
-    let owner_address = stellar_strkey::ed25519::PublicKey(derived_pubkey)
-        .to_string()
-        .to_string();
-    let sig_hex = stellar_agent_core::hex::encode(&sig);
-    let digest_hex = stellar_agent_core::hex::encode(&d);
-
-    let (rendered, replaced, previous_owner_id) =
-        render_with_signature(signed_document, &owner_address, &sig_hex);
     let load = PolicyLoad {
         path: &policy_path,
         profile: &profile,
@@ -422,8 +313,8 @@ where
         owner_source: OwnerKeySource::Keyring,
         window_path: &window_path,
     };
-    if let Err((code, detail)) = publish(&load, &rendered) {
-        return refuse(code, detail, shown);
+    if let Err((code, detail)) = publish(&load, &rendered, atomic_write_string, None) {
+        return render_refusal(raw_refusal((code, detail)), preview.shown());
     }
 
     let mut next_steps = Vec::new();
@@ -456,7 +347,7 @@ where
         signed: true,
         owner_address,
         policy_path: policy_path.display().to_string(),
-        digest: digest_hex,
+        digest: stellar_agent_core::hex::encode(&d),
         signature: sig_hex,
         replaced,
         previous_owner_id,
@@ -468,16 +359,185 @@ where
     0
 }
 
+/// A later edit uses the signing command again. Enablement supplies its own recovery.
+pub(super) const SIGN_AGAIN: &str = "sign again";
+
+/// Owner input and the command-specific lines of a signing preview.
+pub(super) struct Signing<'a> {
+    pub(super) secret_env: &'a str,
+    pub(super) previous: Option<&'a str>,
+    pub(super) yes: bool,
+    pub(super) window_state: Option<&'static str>,
+    pub(super) additions: Vec<String>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// The signed text and the fields reported after publication.
+pub(super) struct SignedRules {
+    pub(super) rendered: String,
+    derived_pubkey: [u8; 32],
+    pub(super) owner_address: String,
+    sig_hex: String,
+    pub(super) digest: [u8; 32],
+    replaced: bool,
+    previous_owner_id: Option<String>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Confirm the prepared text and recheck all inputs before opening either owner key.
+pub(super) async fn confirm_and_sign(
+    preview: &mut SpendingPreview<'_>,
+    recheck: &Recheck<'_>,
+    mut signing: Signing<'_>,
+    load_profile: impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
+    read_line: impl AsyncFnOnce(&'static str) -> io::Result<Option<String>>,
+    check_installation: impl FnOnce() -> Result<(), Envelope<()>>,
+) -> Result<SignedRules, Envelope<()>> {
+    let start = recheck.start;
+    let enrolled_pubkey = *recheck.enrolled;
+    if !signing.yes && !stdin_and_stderr_are_terminals() {
+        return Err(Envelope::err_raw(
+            CONFIRMATION_REQUIRED,
+            format!("Signing requires a terminal on stdin and stderr. {CONFIRMATION_RETRY}"),
+        ));
+    }
+    let pinned_owner = match recheck.pin {
+        PinState::Present(pin) => Some(pin.owner()),
+        PinState::Absent => None,
+    };
+    show_rules(preview, recheck, pinned_owner, &mut signing)?;
+    if !signing.yes {
+        write_preview_text(preview.out, CONFIRM_PROMPT).map_err(raw_refusal)?;
+        let answer = match read_line("sign-policy-confirmation").await {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Err(Envelope::err_raw(
+                    CONFIRMATION_REQUIRED,
+                    format!(
+                        "Could not read the answer from the terminal ({error}). {CONFIRMATION_RETRY}"
+                    ),
+                ));
+            }
+        };
+        if answer
+            .as_deref()
+            .map(|line| line.trim_end_matches(['\r', '\n']))
+            != Some("yes")
+        {
+            return Err(Envelope::err_raw(
+                CANCELED,
+                "Nothing was signed. The file is unchanged.",
+            ));
+        }
+    }
+    recheck.revalidate(&load_profile, &mut |path| std::fs::read_to_string(path))?;
+    check_installation()?;
+    let profile = &start.profile;
+    let (signed_document, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
+        signing.secret_env,
+        profile.wallet.mlock_required,
+        profile.wallet.unlock_ttl_seconds,
+        &enrolled_pubkey,
+        recheck.previewed,
+        start.document.clone(),
+        signing.previous.map(|var_name| PreviousOwner {
+            var_name,
+            pinned: pinned_owner,
+            enrolled: enrolled_pubkey,
+        }),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(OwnerSignError::Policy(error)) => {
+            return Err(Envelope::err_raw(error.wire_code(), error.to_string()));
+        }
+        Err(OwnerSignError::Env(msg)) => {
+            return Err(Envelope::err_raw("sign_policy.invalid_owner_seed", msg));
+        }
+        Err(OwnerSignError::Unlock(msg)) => {
+            return Err(Envelope::err_raw(
+                "sign_policy.owner_seed_unlock_failed",
+                msg,
+            ));
+        }
+        Err(OwnerSignError::Mismatch { derived }) => {
+            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
+                .to_string()
+                .to_string();
+            let enrolled_fingerprint = owner_key_fingerprint(&enrolled_pubkey);
+            let derived_fingerprint = owner_key_fingerprint(&derived);
+            return Err(Envelope::err_raw(
+                "sign_policy.owner_key_mismatch",
+                format!(
+                    "the key in '{}' belongs to owner {derived_address} (fingerprint {derived_fingerprint}), \
+                     but the enrolled owner has fingerprint {enrolled_fingerprint}; \
+                     a policy signed with this key would be rejected by the engine. Supply the \
+                     key of the enrolled owner. No file was written. {}",
+                    signing.secret_env,
+                    change_owner_hint()
+                ),
+            ));
+        }
+        Err(OwnerSignError::PreviousMismatch { derived, expected }) => {
+            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
+                .to_string()
+                .to_string();
+            let from_pin = pinned_owner == Some(expected);
+            let expected_identity = if from_pin {
+                stellar_strkey::ed25519::PublicKey(expected)
+                    .to_string()
+                    .to_string()
+            } else {
+                format!("fingerprint {}", owner_key_fingerprint(&expected))
+            };
+            let source = if from_pin {
+                "the owner the installation's policy pin names"
+            } else if pinned_owner.is_some() {
+                "the enrolled owner, as the policy pin already names the new owner"
+            } else {
+                "the enrolled owner, as no policy pin exists"
+            };
+            return Err(Envelope::err_raw(
+                "sign_policy.owner_key_mismatch",
+                format!(
+                    "the key in '{}' belongs to owner {derived_address}, but the previous \
+                     owner of this rotation is {expected_identity}, {source}. Supply the \
+                     key of that owner. No file was written.",
+                    signing.previous.unwrap_or_default()
+                ),
+            ));
+        }
+    };
+    let owner_address = stellar_strkey::ed25519::PublicKey(derived_pubkey)
+        .to_string()
+        .to_string();
+    let sig_hex = stellar_agent_core::hex::encode(&sig);
+
+    let (rendered, replaced, previous_owner_id) =
+        render_with_signature(signed_document, &owner_address, &sig_hex);
+
+    Ok(SignedRules {
+        rendered,
+        derived_pubkey,
+        owner_address,
+        sig_hex,
+        digest: d,
+        replaced,
+        previous_owner_id,
+        warnings: signing.warnings,
+    })
+}
+
 /// Keep the lines beside the spending table with the preview on later refusals.
 fn show_rules(
-    stderr: &mut dyn Write,
-    start: &Start,
-    rotation: bool,
-    enrolled: &[u8; 32],
+    preview: &mut SpendingPreview<'_>,
+    recheck: &Recheck<'_>,
     pinned: Option<[u8; 32]>,
-    warnings: &mut Vec<String>,
-) -> Result<serde_json::Value, i32> {
-    let before_preview = |(code, message)| refuse(code, message, None);
+    signing: &mut Signing<'_>,
+) -> Result<(), Envelope<()>> {
+    let start = recheck.start;
+    let enrolled = recheck.enrolled;
     let summary = summarize_for_profile(
         &start.document,
         &start.profile,
@@ -488,9 +548,9 @@ fn show_rules(
         format!("Network: {}", start.profile.chain_id.caip2_str()),
         format!("File: {}", start.policy_path.display()),
     ];
-    let mut details =
-        signing_details(&start.document).map_err(|e| refuse(e.wire_code(), e.to_string(), None))?;
-    if rotation {
+    let mut details = signing_details(&start.document)
+        .map_err(|e| Envelope::err_raw(e.wire_code(), e.to_string()))?;
+    if signing.previous.is_some() {
         details.push("These rules pass to a new owner.".to_owned());
         details.push(format!(
             "enrolled owner: {}",
@@ -503,28 +563,29 @@ fn show_rules(
             details.push("new owner: known only after the key is read".to_owned());
         }
     }
-    if has_total_budget(&start.document) {
-        warnings.push(TOTAL_RESTART.to_owned());
+    if let Some(state) = signing.window_state {
+        details.push(format!("window_state: {state}"));
     }
-    details.extend_from_slice(warnings);
+    details.append(&mut signing.additions);
+    if has_total_budget(&start.document) {
+        signing.warnings.push(TOTAL_RESTART.to_owned());
+    }
+    details.extend_from_slice(&signing.warnings);
     write_preview_text(
-        stderr,
+        preview.out,
         &render::preview_lines(&lines, render::escape_for_terminal),
     )
-    .map_err(before_preview)?;
+    .map_err(raw_refusal)?;
     let tail = render::preview_lines(&details, render::signing_detail_for_terminal);
     lines.extend(details);
-    let shown = SpendingPreview::new(stderr)
-        .show_with(
-            Some(&summary),
-            None,
-            &[("signing_details", lines.into())],
-            OutputFormat::Table,
-        )
-        .map_err(before_preview)?;
-    write_preview_text(stderr, &tail)
-        .map_err(|(code, message)| refuse(code, message, Some(&shown)))?;
-    Ok(shown)
+    let mut fields = vec![("signing_details", lines.into())];
+    if let Some(state) = signing.window_state {
+        fields.push(("window_state", state.into()));
+    }
+    preview
+        .show_with(Some(&summary), None, &fields, OutputFormat::Table)
+        .map_err(raw_refusal)?;
+    write_preview_text(preview.out, &tail).map_err(raw_refusal)
 }
 
 /// Advances the pin to the signed policy and replaces the file, in the order
@@ -536,22 +597,38 @@ fn show_rules(
 /// refusal keeps its policy code and writes no file. A failed replacement
 /// reports `sign_policy.policy_file_write_failed`, and the pin may then already
 /// name the new body.
-fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, String)> {
-    publish_signed_policy(load, rendered, atomic_write_string)
+pub(super) fn publish(
+    load: &PolicyLoad<'_>,
+    rendered: &str,
+    replace: impl FnOnce(&std::path::Path, &str) -> io::Result<()>,
+    enablement_recovery: Option<&str>,
+) -> Result<(), (&'static str, String)> {
+    publish_signed_policy(load, rendered, replace)
         .map(|_| ())
         .map_err(|error| match error {
             PublishError::Policy(e) => (
                 e.wire_code(),
                 format!(
                     "the installation's policy pin cannot advance to the signed policy file {} \
-                     ({e}). No file was written.",
-                    load.path.display()
+                     ({e}). No file was written.{}",
+                    load.path.display(),
+                    enablement_recovery
+                        .map(|step| format!(" {step}"))
+                        .unwrap_or_default()
                 ),
             ),
             PublishError::Write {
                 error,
                 pin_advanced,
-            } => write_failure(load.path, &error, pin_advanced, SIGN_POLICY_RECOVERY),
+            } => {
+                // On first use provisioning already wrote the pin before publication.
+                write_failure(
+                    load.path,
+                    &error,
+                    pin_advanced || enablement_recovery.is_some(),
+                    enablement_recovery.unwrap_or(SIGN_POLICY_RECOVERY),
+                )
+            }
         })
 }
 
@@ -635,32 +712,6 @@ pub(super) struct PreparedPolicy {
     pub(super) warnings: Vec<String>,
 }
 
-/// Refuses a policy body with a criterion that no call can meet.
-///
-/// The loader accepts such a body, so the message does not name the loader. It
-/// says that no file was written, so call this before any write. `next_step`
-/// tells the owner what to do after removing the criterion.
-pub(super) fn refuse_unmeetable_policy(
-    body: &toml_edit::DocumentMut,
-    policy_path: &std::path::Path,
-    next_step: &str,
-) -> Result<(), (&'static str, String)> {
-    use stellar_agent_core::policy::PolicyError;
-    refuse_unmeetable_criteria(body).map_err(|error| {
-        let detail = match error {
-            PolicyError::PolicyFileParseFailed { detail } => detail,
-            other => other.to_string(),
-        };
-        (
-            POLICY_BODY_INVALID,
-            format!(
-                "policy file {} cannot be signed: {detail}, then {next_step}. No file was written.",
-                policy_path.display()
-            ),
-        )
-    })
-}
-
 /// Checks the policy text and assigns its signing sequence, before any owner
 /// seed is read.
 ///
@@ -708,6 +759,7 @@ pub(super) fn prepare_policy(
     policy_path: &std::path::Path,
     window_path: &std::path::Path,
     advice: Option<&str>,
+    retry: &str,
 ) -> Result<PreparedPolicy, (&'static str, String)> {
     use stellar_agent_core::policy::{
         PolicyError,
@@ -726,7 +778,7 @@ pub(super) fn prepare_policy(
             POLICY_BODY_INVALID,
             format!(
                 "the V1 policy loader refuses the body of policy file {path} ({detail}); {}. No file was written.",
-                advice.unwrap_or("correct the policy, then sign again")
+                advice.unwrap_or(&format!("correct the policy, then {retry}"))
             ),
         )
     };
@@ -743,7 +795,7 @@ pub(super) fn prepare_policy(
             "sign_policy.canonicalization_failed",
             format!(
                 "policy file {path} holds a key outside the V1 policy schema ({e}); correct the \
-                 key, then sign again. No file was written."
+                 key, then {retry}. No file was written."
             ),
         )
     })?;
@@ -768,6 +820,15 @@ pub(super) fn prepare_policy(
     let mut sequence = None;
     let mut previous_sequence = None;
     let mut warnings = Vec::new();
+    if let (Some(file), Some(pinned)) = (
+        body.get("sequence").and_then(toml_edit::Item::as_integer),
+        pin,
+    ) && file < pinned
+    {
+        warnings.push(format!(
+            "These rules (sequence {file}) are older than the ones signed last (sequence {pinned}). Check the limits and recipients before signing."
+        ));
+    }
     let assigned = assign_signing_sequence(&mut body, pin).map_err(|refusal| match refusal {
         SequenceRefusal::Invalid => body_invalid(&"sequence must be in 1..=i64::MAX"),
         SequenceRefusal::Exhausted => (
@@ -795,7 +856,7 @@ pub(super) fn prepare_policy(
                     "policy file {path} is a version 1 body, which carries no sequence, and the \
                      installation's policy pin is at sequence {pinned}. Its signature cannot \
                      advance the pin, so an earlier signed file could be restored. Set \
-                     `version = 2`, then sign again. No file was written."
+                     `version = 2`, then {retry}. No file was written."
                 ),
             ));
         }
@@ -803,14 +864,25 @@ pub(super) fn prepare_policy(
     canonical_bytes(&prepared_raw).map_err(not_canonical)?;
     validate_unsigned_policy(&prepared_raw, name, &profile.network_passphrase)
         .map_err(|e| body_invalid(&e))?;
-    refuse_unmeetable_policy(&body, policy_path, "sign again")?;
+    refuse_unmeetable_criteria(&body).map_err(|error| {
+        let detail = match error {
+            PolicyError::PolicyFileParseFailed { detail } => detail,
+            other => other.to_string(),
+        };
+        (
+            POLICY_BODY_INVALID,
+            format!(
+                "policy file {path} cannot be signed: {detail}, then {retry}. No file was written."
+            ),
+        )
+    })?;
     if protected_minimum::required(&body, profile) {
         protected_minimum::validate(&body, profile, name).map_err(|e| {
             (
                 e.wire_code(),
                 format!(
                     "policy file {path} does not meet the minimum protected policy ({e}); correct \
-                     the policy, then sign again. No file was written."
+                     the policy, then {retry}. No file was written."
                 ),
             )
         })?;
@@ -820,7 +892,7 @@ pub(super) fn prepare_policy(
             e.wire_code(),
             format!(
                 "the protections of policy file {path} do not fit this profile ({e}); \
-                 correct the policy, then sign again. No file was written."
+                 correct the policy, then {retry}. No file was written."
             ),
         )
     };
@@ -1188,6 +1260,21 @@ pub(super) mod tests {
     use stellar_agent_core::policy::v1::verified::read_pin_without_creating;
 
     const PROFILE_NAME: &str = "sign-policy-test";
+
+    /// The recovery step applies to both first signatures and replacements.
+    pub(in crate::commands::profile) fn assert_confirmation_retry(message: &str, terminal: bool) {
+        let cause = if terminal {
+            "Could not read the answer from the terminal (terminal closed)."
+        } else {
+            "Signing requires a terminal on stdin and stderr."
+        };
+        assert_eq!(
+            message,
+            format!(
+                "{cause} Run the command again in a terminal or pass --yes to sign without a question."
+            )
+        );
+    }
 
     thread_local! {
         static WATCH_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1622,12 +1709,7 @@ pub(super) mod tests {
             assert_eq!(status, 1, "{error}");
             if read_failed {
                 assert_eq!(error["code"], "sign_policy.confirmation_required");
-                assert!(
-                    error["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("terminal closed")
-                );
+                assert_confirmation_retry(error["message"].as_str().unwrap(), true);
             } else {
                 assert_eq!(error["code"], "sign_policy.canceled");
                 assert_eq!(
@@ -1678,12 +1760,7 @@ pub(super) mod tests {
                     envelope["error"]["code"],
                     "sign_policy.confirmation_required"
                 );
-                assert!(
-                    envelope["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("--yes")
-                );
+                assert_confirmation_retry(envelope["error"]["message"].as_str().unwrap(), false);
                 assert!(out.is_empty());
             }
         }
@@ -1694,26 +1771,32 @@ pub(super) mod tests {
     async fn changes_during_confirmation_refuse_before_the_seed() {
         let _tty = test_tty(true, true);
         let _trap = SecretTrapGuard::arm();
-        for change in ["file", "profile", "owner", "pin"] {
+        for change in ["file", "profile", "deleted profile", "owner", "pin"] {
             let fixture = Fixture::with(provisioning_profile, &provisioning_body(false), true);
             fixture.pin(7, fixture.digest(), owner_public());
             let mut arguments = args(&fixture.path, "UNUSED");
             arguments.profile = Some("operator".into());
             arguments.yes = false;
-            let profile = std::cell::RefCell::new(fixture.profile.clone());
+            let profiles = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
+            let path = loader::save_to_dir("operator", &fixture.profile, &profiles).unwrap();
             let replacement = format!("{}\n# changed", fixture.contents());
             let pin = || read_pin_without_creating(&fixture.window, &fixture.profile).unwrap();
             let mut expected = pin();
             render::take_rendered_for_test();
             let status = run_with_dependencies(
                 &arguments,
-                |_| Ok(profile.borrow().clone()),
+                |name| loader::load_from_dir(name, &profiles, None),
                 || Ok(()),
                 &mut Vec::new(),
                 async |_| {
                     match change {
                         "file" => std::fs::write(&fixture.path, &replacement).unwrap(),
-                        "profile" => profile.borrow_mut().wallet.unlock_ttl_seconds += 1,
+                        "profile" => {
+                            let mut profile = fixture.profile.clone();
+                            profile.wallet.unlock_ttl_seconds += 1;
+                            loader::save_to_dir("operator", &profile, &profiles).unwrap();
+                        }
+                        "deleted profile" => std::fs::remove_file(&path).unwrap(),
                         "owner" => enroll_owner_pubkey("operator", &seed_material([42; 32]).1),
                         "pin" => {
                             fixture.pin(7, [9; 32], owner_public());
@@ -1728,7 +1811,12 @@ pub(super) mod tests {
             let error = &render::take_rendered_for_test()[0]["error"];
             assert_eq!(status, 1, "{change}");
             assert_eq!(
-                error["code"], "profile.policy_changed_during_edit",
+                error["code"],
+                if change == "deleted profile" {
+                    "validation.profile_not_found"
+                } else {
+                    "profile.policy_changed_during_edit"
+                },
                 "{change}: {error}"
             );
             assert!(error["details"]["preview"].is_object());
@@ -2460,6 +2548,14 @@ pub(super) mod tests {
             );
         }
         assert_eq!(pinned(), (3, digest));
+        let restored = sign().await;
+        assert_eq!(restored["sequence"], 4);
+        assert!(
+            restored["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("older than the ones signed last")
+        );
     }
 
     /// The pin lives in the keyring, so a process that moves the window-state
@@ -3904,9 +4000,11 @@ pub(super) mod tests {
         let window = directory.path().join("state.window");
         let policy = directory.path().join("policy.toml");
         let profile = profile_for("operator");
-        let (code, message) = prepare_policy(&body, &profile, "operator", &policy, &window, None)
-            .err()
-            .unwrap();
+        let (code, message) = prepare_policy(
+            &body, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "sign_policy.canonicalization_failed");
         assert!(
             message.contains("(policy file parse failed: not valid TOML: line 3, column "),
@@ -3975,7 +4073,10 @@ pub(super) mod tests {
         let body = "version = 2\nscope = \"profile:operator\"\nsequence = 7\n[[rules]]\n\
             match = {tool = \"stellar_balances\", chain = \"*\"}\ncriteria = []\n\
             decision = \"allow\"\n";
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            body, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.sequence, Some(8));
         assert_eq!(prepared.previous_sequence, Some(7));
         assert!(
@@ -3987,9 +4088,11 @@ pub(super) mod tests {
         );
         let absent = directory.path().join("absent").join("state.window");
         assert_eq!(
-            prepare_policy(body, &profile, "operator", &policy, &absent, None)
-                .unwrap()
-                .sequence,
+            prepare_policy(
+                body, &profile, "operator", &policy, &absent, None, SIGN_AGAIN
+            )
+            .unwrap()
+            .sequence,
             Some(8)
         );
         assert!(
@@ -4002,7 +4105,10 @@ pub(super) mod tests {
         assert_eq!(pin::read(&lock, &scope).unwrap(), PinState::Absent);
         pin::write_for_test(&lock, &scope, &Pin::new(10, [0; 32], [0; 32]).unwrap()).unwrap();
         drop(lock);
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            body, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.sequence, Some(11));
         assert_eq!(prepared.previous_sequence, Some(10));
         let lock =
@@ -4027,16 +4133,30 @@ pub(super) mod tests {
         let body = "version = 2\nscope = \"profile:operator\"\n[[rules]]\n\
             match = {tool = \"stellar_balances\", chain = \"*\"}\ncriteria = []\n\
             decision = \"allow\"\n";
-        let prepared = prepare_policy(body, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            body, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.sequence, Some(1));
         assert_eq!(prepared.previous_sequence, Some(0));
         let body = body.replace("version = 2", "version = 2\nsequence = 9223372036854775806");
-        let prepared = prepare_policy(&body, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            &body, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.sequence, Some(i64::MAX));
         assert_eq!(prepared.previous_sequence, Some(i64::MAX - 1));
-        let error = prepare_policy(&prepared.raw, &profile, "operator", &policy, &window, None)
-            .err()
-            .unwrap();
+        let error = prepare_policy(
+            &prepared.raw,
+            &profile,
+            "operator",
+            &policy,
+            &window,
+            None,
+            SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(
             error,
             (
@@ -4074,7 +4194,10 @@ pub(super) mod tests {
         )
         .build();
         let raw = policy_body("operator");
-        let prepared = prepare_policy(&raw, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            &raw, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.raw, raw);
         assert_eq!(prepared.sequence, None);
         assert!(prepared.warnings.iter().any(|w| w.contains("v2")));
@@ -4087,9 +4210,11 @@ pub(super) mod tests {
         )
         .unwrap();
         drop(lock);
-        let (code, message) = prepare_policy(&raw, &profile, "operator", &policy, &window, None)
-            .err()
-            .unwrap();
+        let (code, message) = prepare_policy(
+            &raw, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "policy.sequence_rollback");
         assert!(message.contains("policy pin is at sequence 1"), "{message}");
         assert!(message.ends_with("No file was written."), "{message}");
@@ -4277,10 +4402,11 @@ pub(super) mod tests {
         .build();
         let full = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
         let invalid = full.replace("max_calls = 10", "max_calls = -1");
-        let (code, message) =
-            prepare_policy(&invalid, &profile, "operator", &policy, &window, None)
-                .err()
-                .unwrap();
+        let (code, message) = prepare_policy(
+            &invalid, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "sign_policy.policy_body_invalid");
         let framing = format!(
             "the V1 policy loader refuses the body of policy file {} (",
@@ -4292,7 +4418,9 @@ pub(super) mod tests {
             "{message}"
         );
         let unmet = full.replace("ttl_secs = 3600", "ttl_secs = 86401");
-        let result = prepare_policy(&unmet, &profile, "operator", &policy, &window, None);
+        let result = prepare_policy(
+            &unmet, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        );
         assert!(result.is_err());
         if let Err(error) = result {
             assert_eq!(
@@ -4415,6 +4543,7 @@ pub(super) mod tests {
             &policy,
             &window,
             None,
+            SIGN_AGAIN,
         )
         .err()
         .unwrap();
@@ -5056,10 +5185,10 @@ pub(super) mod tests {
         }
     }
 
-    struct SecretTrapGuard;
+    pub(in crate::commands::profile) struct SecretTrapGuard;
 
     impl SecretTrapGuard {
-        fn arm() -> Self {
+        pub(in crate::commands::profile) fn arm() -> Self {
             SECRET_TRAP.set(true);
             Self
         }
@@ -5298,17 +5427,28 @@ pub(super) mod tests {
         let full = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
         let alias = alias_of_table(full);
 
-        let prepared_legacy =
-            prepare_policy(full, &profile, "operator", &policy, &window, None).unwrap();
-        let prepared_alias =
-            prepare_policy(&alias, &profile, "operator", &policy, &window, None).unwrap();
+        let prepared_legacy = prepare_policy(
+            full, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
+        let prepared_alias = prepare_policy(
+            &alias, &profile, "operator", &policy, &window, None, SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared_alias.sequence, prepared_legacy.sequence);
 
         let invalid_alias = alias.replace("max_calls = 10", "max_calls = -1");
-        let (code, _) =
-            prepare_policy(&invalid_alias, &profile, "operator", &policy, &window, None)
-                .err()
-                .unwrap();
+        let (code, _) = prepare_policy(
+            &invalid_alias,
+            &profile,
+            "operator",
+            &policy,
+            &window,
+            None,
+            SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "sign_policy.policy_body_invalid");
 
         let mut partial_legacy: toml_edit::DocumentMut = full.parse().unwrap();
@@ -5328,6 +5468,7 @@ pub(super) mod tests {
             &policy,
             &window,
             None,
+            SIGN_AGAIN,
         )
         .err()
         .unwrap();
@@ -5338,6 +5479,7 @@ pub(super) mod tests {
             &policy,
             &window,
             None,
+            SIGN_AGAIN,
         )
         .err()
         .unwrap();
@@ -5397,20 +5539,36 @@ pub(super) mod tests {
             &policy,
             &window,
             None,
+            SIGN_AGAIN,
         )
         .err()
         .unwrap();
         assert_eq!(code, "policy.protections_chain_mismatch");
 
         let with_chain = protected_testnet_unbound_body(Some("stellar:testnet"));
-        let prepared =
-            prepare_policy(&with_chain, &protected, "operator", &policy, &window, None).unwrap();
+        let prepared = prepare_policy(
+            &with_chain,
+            &protected,
+            "operator",
+            &policy,
+            &window,
+            None,
+            SIGN_AGAIN,
+        )
+        .unwrap();
         assert_eq!(prepared.sequence, Some(1));
 
-        let (std_code, _) =
-            prepare_policy(&with_chain, &standard, "operator", &policy, &window, None)
-                .err()
-                .unwrap();
+        let (std_code, _) = prepare_policy(
+            &with_chain,
+            &standard,
+            "operator",
+            &policy,
+            &window,
+            None,
+            SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(std_code, "policy.protections_table_on_standard");
     }
 
@@ -5429,9 +5587,11 @@ pub(super) mod tests {
         let path = dir.path().join("policy.toml");
         std::fs::write(&path, &body).unwrap();
 
-        let (code, _) = prepare_policy(&body, &protected, "operator", &path, &window, None)
-            .err()
-            .unwrap();
+        let (code, _) = prepare_policy(
+            &body, &protected, "operator", &path, &window, None, SIGN_AGAIN,
+        )
+        .err()
+        .unwrap();
         assert_eq!(code, "policy.protections_chain_mismatch");
 
         let _trap = SecretTrapGuard::arm();

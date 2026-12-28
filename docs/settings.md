@@ -62,8 +62,8 @@ it.
 ## Protections in the rules file
 
 `approve credential enroll` edits the installed rules. With `--origin-from PATH`,
-it uses that file for the approval address and adds the passkey there. For a separate
-file, run `profile sign-policy --file PATH` and replace the installed rules with it.
+it uses that file for the approval address and adds the passkey there. The answer
+names the command that signs the file.
 Editing installed rules blocks payments that need them until you sign again.
 
 These stand under `[protections]`, and only a mainnet or
@@ -72,6 +72,7 @@ rehearsal profile has them. See [Getting started](getting-started.md#6-create-yo
 | Setting | What it changes | Default |
 |---|---|---|
 | `approval_credentials` | The passkeys that can approve. Run `approve credential enroll` again for a spare, then sign. | None: nothing can be approved |
+| `authorization_ttl_seconds` | How long a protected authorization can be used, in seconds. Choose a value from 1 to 120. | 120 |
 | `cross_check_thresholds` | From which amount the second provider must confirm a payment, for each asset. `"1"` means every payment. For `native`, which is XLM, the smallest value is `"10000000000"`. | 1,000 XLM for XLM; `"1"` for other assets, set when you switch the protections on |
 | `classic_max_fee_per_op_stroops` | The highest fee, protected by your signature. The lower one of this and the one in the settings file counts. | Enrollment sets `10000` if absent. |
 | `approval_origin`, `approval_cert_spki_sha256` | The only address where you approve. See [Daily use](daily-use.md#on-a-mainnet-profile). | None: only on this computer |

@@ -124,7 +124,7 @@ pub(crate) fn write_preview_text(
 }
 
 pub(crate) struct SpendingPreview<'a> {
-    out: &'a mut dyn Write,
+    pub(crate) out: &'a mut dyn Write,
     shown: Option<Value>,
 }
 

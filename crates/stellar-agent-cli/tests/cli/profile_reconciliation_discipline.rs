@@ -123,10 +123,10 @@ const ALLOW_SET: &[AllowEntry] = &[
 
 /// Needles that name a direct profile-loader call.
 ///
-/// `load_from_dir` is deliberately absent: it takes an explicit directory and
-/// has zero production call sites in this crate (every occurrence is a test
-/// fixture). Adding it would make the rule fire on those fixtures without
-/// closing any production path.
+/// `load_from_dir` takes an explicit directory. The `enable-protections`
+/// command uses it to reload the profile after confirmation. `recheck_profile`
+/// reconciles the result. Counting this loader would also count test fixtures.
+///
 /// The needles are deliberately NON-OVERLAPPING. `loader::load(` is a suffix of
 /// every module-qualified form this crate uses (`profile_loader::load(`,
 /// `profile::loader::load(`, `stellar_agent_core::profile::loader::load(`), so

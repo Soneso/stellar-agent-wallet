@@ -701,7 +701,7 @@ impl Adapter for OfflineWorkerAdapter {
             platform::execute_offline_stage(context, stage, args, input)?;
             return Ok(serde_json::Value::Null);
         }
-        if stage == "initial_sign" && self.profiles.borrow().len() == 2 {
+        if stage == "enable" && self.profiles.borrow().len() == 2 {
             let name = self.profiles.borrow().last().unwrap().clone();
             let policy = std::fs::read_to_string(
                 loader::default_policy_dir()
@@ -713,7 +713,7 @@ impl Adapter for OfflineWorkerAdapter {
             assert_eq!(
                 body["protections"]["approval_cert_spki_sha256"].as_str(),
                 Some(hex::encode(self.approval_pin).as_str()),
-                "policy pin before initial_sign"
+                "policy pin before enable"
             );
         }
         if stage == "audit_key" {

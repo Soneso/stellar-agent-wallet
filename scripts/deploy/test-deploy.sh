@@ -1170,7 +1170,7 @@ provision Y cert remote-cert
 provision Y key remote-key
 provision Y policy policy-install
 provision Y secret profile sign-policy
-provision N none profile enable-mainnet
+provision N secret profile enable-mainnet
 mcp-launch Y none"
 
 CERT_PEM=$'-----BEGIN CERTIFICATE-----\nMIIBtest\n-----END CERTIFICATE-----\n'
@@ -1580,12 +1580,12 @@ case_wrapper_environment() {
     done
     for form in "cli-launch profile show" "mcp-launch" "provision profile rotate-nonce-key" \
       "provision profile enroll-owner-key" "provision profile enroll-signer" \
-      "provision profile bind-signer" "provision profile sign-policy" \
+      "provision profile bind-signer" "provision profile sign-policy" "provision profile enable-mainnet" \
       "provision provider-credential --role oracle"; do
       reset_platform "$platform"
       secret=""
       case "$form" in
-        *enroll-owner-key | *enroll-signer | *bind-signer | *sign-policy) secret="$MARKER-$platform" ;;
+        *enroll-owner-key | *enroll-signer | *bind-signer | *sign-policy | *enable-mainnet) secret="$MARKER-$platform" ;;
       esac
       feed_tty "$MARKER-$platform"
       set -f
@@ -1632,7 +1632,7 @@ case_secret_appears_in_no_argv_env_dump_log_or_file() {
   digest=$(sha "$MARKER")
   for platform in $PLATFORMS; do
     reset_platform "$platform"
-    for form in "profile enroll-owner-key" "profile enroll-signer" "profile bind-signer" "profile sign-policy"; do
+    for form in "profile enroll-owner-key" "profile enroll-signer" "profile bind-signer" "profile sign-policy" "profile enable-mainnet"; do
       : >"$STATE/calls.jsonl"
       feed_tty "$MARKER"
       set -f
@@ -4175,7 +4175,7 @@ case "$FORM" in
   "cli-launch profile enable-mainnet --state") has enabled || exit 3 ;;
   "cli-launch profile enable-mainnet --check")
     private
-    has signed_after_enable || fail unsigned_after_enable
+    has enabled && has signed || fail unsigned_after_enable
     : >"$STATE/checked"
     ;;
   "cli-launch approve credential enroll "*)
@@ -4242,18 +4242,13 @@ case "$FORM" in
     : >"$STATE/installed_policy"
     rm -f "$STATE/credential_policy"
     ;;
-  "provision profile sign-policy")
-    terminal
-    private
-    has credential_policy || fail signing_without_credential
-    echo "policy-preview/$MARKER" >&2
-    : >"$STATE/signed"
-    ! has enabled || : >"$STATE/signed_after_enable"
-    ;;
   "provision profile enable-mainnet")
     private
     ! has enabled || refuse 65 "mainnet is enabled, and this form runs only before enablement"
-    has credential_policy && has signed || fail enable_before_credential
+    terminal
+    has credential_policy || fail enable_before_credential
+    echo "policy-preview/$MARKER" >&2
+    : >"$STATE/signed"
     : >"$STATE/enabled"
     ;;
   "provision "*) private ;;
@@ -5226,8 +5221,8 @@ call_lines() {
 }
 
 # The trace steps of each phase, in recipe order.
-LOCAL_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers policy-install enroll sign-policy enable-mainnet sign-policy-again state check"
-SIGNED_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers remote-config remote-cert remote-key policy-install enroll sign-policy enable-mainnet sign-policy-again state check"
+LOCAL_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers policy-install enroll enable-mainnet state check"
+SIGNED_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers remote-config remote-cert remote-key policy-install enroll enable-mainnet state check"
 
 case_validation_recipe_orders() {
   local platform root script phase record steps want lock check signs enable installs digest
@@ -5249,16 +5244,15 @@ case_validation_recipe_orders() {
       want=$LOCAL_STEPS
       [ "$phase" = local ] || want=$SIGNED_STEPS
       [ "$steps" = "$want" ] || fail "$platform $phase trace: $steps"
-      # The lock runs only after the final check, and the second
-      # signature follows enablement.
+      # The lock runs only after the final check.
       lock=$(call_lines "$root" "cli-launch${TAB}keychain-lock")
       check=$(call_lines "$root" "cli-launch${TAB}profile${TAB}enable-mainnet${TAB}--check")
       [ -n "$lock" ] && [ -n "$check" ] && [ "${lock%% *}" -gt "$check" ] ||
         fail "$platform $phase locked at lines '$lock', checked at '$check'"
-      signs=$(call_lines "$root" "provision${TAB}profile${TAB}sign-policy")
+      signs=$(call_lines "$root" "provision${TAB}profile${TAB}sign-policy" || true)
       enable=$(call_lines "$root" "provision${TAB}profile${TAB}enable-mainnet")
-      [ "$(wc -w <<<"$signs" | tr -d ' ')" -eq 2 ] && [ "${signs%% *}" -lt "$enable" ] &&
-        [ "${signs##* }" -gt "$enable" ] || fail "$platform $phase signed at '$signs', enabled at '$enable'"
+      [ -z "$signs" ] && [ "$(wc -w <<<"$enable" | tr -d ' ')" -eq 1 ] ||
+        fail "$platform $phase signed at '$signs', enabled at '$enable'"
       installs=$(call_lines "$root" "provision${TAB}policy-install")
       [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 1 ] || fail "$platform $phase installed at '$installs'"
       [ "$(grep -cxF "$digest" "$root/calls.log")" -eq 1 ] || fail "$platform $phase did not install the prepared policy"
@@ -5281,7 +5275,7 @@ case_validation_prerequisite_failure() {
     expect_assessment "$record" provisioning-local failed
     grep -qx 'step enroll-signer: unexpected (exit 1)' "$(entry_file "$record" provisioning-local)" ||
       fail "no unexpected enroll-signer step: $(cat "$(entry_file "$record" provisioning-local)")"
-    for id in bind-signer providers policy-install enroll sign-policy check; do
+    for id in bind-signer providers policy-install enroll enable-mainnet check; do
       grep -qx "step $id: blocked" "$(entry_file "$record" provisioning-local)" || fail "step $id is not blocked"
     done
     dependent="keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal
@@ -5693,8 +5687,9 @@ case_validation_sensitive_output_never_saved() {
       run_validation "$script" "$root" "$phase" "$phase"
       [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC"
       case "$TTY_OUTPUT" in
-        *"policy-preview/$MARKER"*"policy-preview/$MARKER"*) ;;
-        *) fail "validate-$platform.sh $phase did not show both policy previews" ;;
+        *"policy-preview/$MARKER"*"policy-preview/$MARKER"*) fail "repeated preview" ;;
+        *"policy-preview/$MARKER"*) ;;
+        *) fail "validate-$platform.sh $phase did not show the policy preview" ;;
       esac
       # The single-use URLs of the ceremonies reach the terminal and no file.
       case "$TTY_OUTPUT" in
