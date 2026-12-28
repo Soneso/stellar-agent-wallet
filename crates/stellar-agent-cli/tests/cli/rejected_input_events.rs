@@ -425,14 +425,49 @@ fn counterparty_refresh_event_holds_no_home_domain() {
     assert_event_without_marker(&output, "counterparty refresh failed");
 }
 
-/// The approval reports of a name that resolves to no saved profile keep
-/// their counts, and the name stays out of the events, the envelope and the
-/// table. A saved profile keeps its name in the envelope and the table.
+/// An unsaved name without a store is refused. With a store, reports keep
+/// the counts. Only a saved name appears in the envelope and in the
+/// "No pending approvals" line.
 #[test]
 #[serial]
 fn approval_reports_hold_no_unsaved_profile() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
     save_profile(home.path(), "http://127.0.0.1:1");
+    let table = |profile| {
+        run(
+            home.path(),
+            &["approve", "list", "--profile", profile, "--output", "table"],
+            "pretty",
+        )
+    };
+    let assert_refused = |output: &Output| {
+        assert!(!output.status.success(), "{output:?}");
+        for text in [&output.stdout, &output.stderr] {
+            assert_no_marker_in_text(&String::from_utf8_lossy(text), MARKER);
+        }
+    };
+    for verb in ["list", "gc"] {
+        let output = run(
+            home.path(),
+            &["approve", verb, "--profile", MARKER],
+            "pretty",
+        );
+        assert_refused(&output);
+        assert_eq!(error_of(&output)["code"], "validation.profile_not_found");
+    }
+    let refused_table = table(MARKER);
+    assert_refused(&refused_table);
+    assert!(
+        refused_table
+            .stdout
+            .starts_with(b"Error: validation.profile_not_found"),
+        "{refused_table:?}"
+    );
+
+    let approvals_dir = home.path().join("approvals");
+    std::fs::create_dir_all(&approvals_dir).expect("approvals dir");
+    std::fs::write(approvals_dir.join(format!("{MARKER}.toml")), "").expect("store file");
+
     for (verb, message, count) in [
         ("list", "approval list completed", "pending_count"),
         ("gc", "approval gc completed", "evicted"),
@@ -463,13 +498,6 @@ fn approval_reports_hold_no_unsaved_profile() {
         );
         assert_eq!(data_of(&saved)["profile"], PROFILE);
     }
-    let table = |profile| {
-        run(
-            home.path(),
-            &["approve", "list", "--profile", profile, "--output", "table"],
-            "pretty",
-        )
-    };
     let output = table(MARKER);
     assert_event_without_marker(&output, "approval list completed");
     assert_eq!(

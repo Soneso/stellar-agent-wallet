@@ -12,7 +12,9 @@ use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
 use stellar_agent_core::profile::loader::list_profiles;
 use stellar_agent_core::profile::schema::default_approval_dir;
 
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
+use crate::common::{
+    ResolvedProfileName, resolve_profile_name, validate_path_component_ascii_safe,
+};
 
 pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     default_approval_dir().map_err(|_| {
@@ -26,18 +28,25 @@ pub(super) fn approval_store_path(profile_name: &str) -> Result<PathBuf, WalletE
     Ok(approval_store_dir()?.join(format!("{profile_name}.toml")))
 }
 
-/// The profile name of `approve gc` and `approve list`.
-///
-/// Both put the name into a path without the profile loader that validates it elsewhere. The check
-/// here stops a name that would leave the data directory.
+/// Refuses unsafe path components and explicit names known to have neither a saved
+/// profile nor an approval store. `approve gc` and `approve list` put the name into
+/// a path without the profile loader, which checks its form elsewhere.
 pub(super) fn store_profile_name(flag: Option<&str>) -> Result<String, WalletError> {
-    let name = resolve_profile_name(flag).name;
+    let ResolvedProfileName { name, source } = resolve_profile_name(flag);
     validate_path_component_ascii_safe(&name).map_err(|reason| {
         WalletError::Validation(ValidationError::ConfigInvalid {
             component: "profile",
             reason: format!("the profile name is not a valid profile name: {reason}"),
         })
     })?;
+    if source.is_explicit()
+        && list_profiles().is_ok_and(|saved| !saved.contains(&name))
+        && approval_store_path(&name)?
+            .try_exists()
+            .is_ok_and(|exists| !exists)
+    {
+        return Err(WalletError::Validation(ValidationError::ProfileNotFound));
+    }
     Ok(name)
 }
 
@@ -112,6 +121,26 @@ pub(crate) fn reopen_shown_entry(
         Some(digest),
     )?;
     Ok((store, entry))
+}
+
+/// Both explicit sources must fail before the store creates its directory or lock.
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test-only")]
+pub(super) async fn assert_unknown_profile_refused(run: impl AsyncFn(Option<String>) -> i32) {
+    let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+    let dir = default_approval_dir().expect("approval directory");
+    let env_name = "missing_env_profile";
+    for profile in [Some("missing_flag_profile".to_owned()), None] {
+        let _scoped = profile.is_none().then(|| {
+            stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                stellar_agent_core::profile::PROFILE_ENV_VAR,
+                Some(std::ffi::OsStr::new(env_name)),
+            )
+        });
+        assert_eq!(run(profile).await, 1);
+        fixture.assert_refusal(Some("validation.profile_not_found"), &[]);
+        assert!(!dir.try_exists().expect("inspect approval directory"));
+    }
 }
 
 #[cfg(test)]
