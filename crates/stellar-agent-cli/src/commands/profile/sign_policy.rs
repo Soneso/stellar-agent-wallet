@@ -37,7 +37,7 @@ use std::path::PathBuf;
 
 use super::policy_authoring::{
     PolicyPathSource, RESTART, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
-    raw_refusal, render_refusal, replaces_installed, write_notes,
+    raw_refusal, render_refusal, replaces_installed, write_note, write_notes,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -93,6 +93,8 @@ const CONFIRMATION_RETRY: &str =
     "Run the command again in a terminal or pass --yes to sign without a question.";
 /// An answer other than yes ends the ceremony without using the seed.
 const CANCELED: &str = "sign_policy.canceled";
+/// Keep the terminal notice and the JSON refusal identical.
+const CANCELED_MESSAGE: &str = "Nothing was signed. The file is unchanged.";
 
 #[derive(Debug, Args)]
 #[non_exhaustive]
@@ -424,10 +426,8 @@ pub(super) async fn confirm_and_sign(
             .map(|line| line.trim_end_matches(['\r', '\n']))
             != Some("yes")
         {
-            return Err(Envelope::err_raw(
-                CANCELED,
-                "Nothing was signed. The file is unchanged.",
-            ));
+            write_note(preview.out, format_args!("{CANCELED_MESSAGE}"));
+            return Err(Envelope::err_raw(CANCELED, CANCELED_MESSAGE));
         }
     }
     recheck.revalidate(&load_profile, &mut |path| std::fs::read_to_string(path))?;
@@ -1261,6 +1261,10 @@ pub(super) mod tests {
 
     const PROFILE_NAME: &str = "sign-policy-test";
 
+    /// Both commands show the same answer immediately after the question.
+    pub(in crate::commands::profile) const CANCELED_END: &str =
+        "Sign these rules? Type yes: Nothing was signed. The file is unchanged.\n";
+
     /// The recovery step applies to both first signatures and replacements.
     pub(in crate::commands::profile) fn assert_confirmation_retry(message: &str, terminal: bool) {
         let cause = if terminal {
@@ -1686,22 +1690,27 @@ pub(super) mod tests {
         let mut arguments = args(&fixture.path, "UNUSED");
         arguments.profile = Some("operator".into());
         arguments.yes = false;
-        for answer in [
-            Ok(Some("no")),
-            Ok(Some("YES")),
-            Ok(Some("yes ")),
-            Ok(Some(" yes")),
-            Ok(Some("\n")),
-            Ok(None),
-            Err(io::Error::other("terminal closed")),
+        // The header, summary, details, and question each take one write.
+        const NOTICE_WRITE: usize = 5;
+        for (answer, fail_from) in [
+            (Ok(Some("no")), None),
+            (Ok(Some("no")), Some(NOTICE_WRITE)),
+            (Ok(Some("YES")), None),
+            (Ok(Some("yes ")), None),
+            (Ok(Some(" yes")), None),
+            (Ok(Some("\n")), None),
+            (Ok(None), None),
+            (Err(io::Error::other("terminal closed")), None),
         ] {
+            let mut stderr = TestStderr::default();
+            stderr.fail_from = fail_from;
             let read_failed = answer.is_err();
             render::take_rendered_for_test();
             let status = run_with_dependencies(
                 &arguments,
                 |_| Ok(fixture.profile.clone()),
                 || Ok(()),
-                &mut Vec::new(),
+                &mut stderr,
                 async |_| answer.map(|line| line.map(str::to_owned)),
             )
             .await;
@@ -1712,6 +1721,12 @@ pub(super) mod tests {
                 assert_confirmation_retry(error["message"].as_str().unwrap(), true);
             } else {
                 assert_eq!(error["code"], "sign_policy.canceled");
+                if stderr.fail_from.is_some() {
+                    assert_eq!(stderr.writes, NOTICE_WRITE);
+                    assert!(stderr.buffer.text().ends_with(CONFIRM_PROMPT));
+                } else {
+                    assert!(stderr.buffer.text().ends_with(CANCELED_END));
+                }
                 assert_eq!(
                     error["message"],
                     "Nothing was signed. The file is unchanged."
@@ -2007,7 +2022,7 @@ pub(super) mod tests {
             .map(|line| render::signing_detail_for_terminal(line))
             .collect();
         let shown: Vec<_> = text
-            .strip_suffix(CONFIRM_PROMPT)
+            .strip_suffix(CANCELED_END)
             .unwrap()
             .lines()
             .skip_while(|line| !line.starts_with("scope = "))
