@@ -1261,7 +1261,7 @@ fn code_fits(code: &str) -> bool {
 
 /// The stable code of a failed transaction's complete base64 result XDR, or
 /// `None` when the result does not decode or its code exceeds its bound. Only
-/// the code is read, so the mapping gets no operations to name an asset.
+/// the code is read, so the mapping gets no envelope to name an account or asset.
 fn failure_code_of(result_xdr: &str) -> Option<String> {
     use stellar_xdr::{ReadXdr as _, TransactionResult};
     let result = TransactionResult::from_xdr_base64(

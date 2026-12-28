@@ -19,10 +19,11 @@ use std::time::Duration;
 
 use serde_json::json;
 use stellar_agent_core::error::{LedgerError, NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::observability::redact_strkey_first5_last5;
+use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::{
     SubmissionSignerKind, confirmation_trace, redact_tx_hash, submit_transaction_and_wait,
 };
-use stellar_agent_network::{StellarRpcClient, redact_strkey_first5_last5};
 use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
 use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
 use stellar_agent_test_support::{EchoIdResponder, rpc_request_count};
@@ -358,8 +359,8 @@ async fn get_failed_with_no_trust_xdr_returns_trustline_missing_destination() {
     assert!(
         matches!(
             err.inner(),
-            WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
-            if *account == expected
+            WalletError::Ledger(LedgerError::TrustlineMissing { account, asset })
+            if *account == expected && asset == "XLM"
         ),
         "NoTrust must yield TrustlineMissing(destination); got: {err:?}"
     );
@@ -434,8 +435,8 @@ async fn get_failed_with_src_no_trust_xdr_returns_trustline_missing_source() {
     assert!(
         matches!(
             err.inner(),
-            WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
-            if *account == expected
+            WalletError::Ledger(LedgerError::TrustlineMissing { account, asset })
+            if *account == expected && asset == "XLM"
         ),
         "SrcNoTrust must yield TrustlineMissing(source); got: {err:?}"
     );

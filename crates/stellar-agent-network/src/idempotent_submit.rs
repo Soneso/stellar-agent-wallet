@@ -337,7 +337,7 @@ pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
 }
 
 /// Settles a receipt whose sender did not finish, for example after a crash.
-/// `operations` are those of the envelope in `envelope_xdr`.
+/// `envelope` is the decoded `envelope_xdr`.
 ///
 /// One `getTransaction` read decides. A final status is recorded and returned.
 /// After `NOT_FOUND` the same signed bytes are sent again, unless `max_time`
@@ -1961,6 +1961,8 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer};
 
+        use crate::submit::destination_tests::{ISSUER, envelope_for_destinations, issued_payment};
+
         const FAKE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let (xdr, envelope_hash, _dir, store) = stale_pending_fixture(FAKE_HASH);
 
@@ -1993,31 +1995,7 @@ mod tests {
         let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
 
         let receipt = store.get(&envelope_hash).unwrap().unwrap();
-        let payment = stellar_xdr::Operation {
-            source_account: None,
-            body: stellar_xdr::OperationBody::Payment(stellar_xdr::PaymentOp {
-                destination: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([2; 32])),
-                asset: stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
-                    asset_code: stellar_xdr::AssetCode4(*b"USDC"),
-                    issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
-                        stellar_xdr::Uint256([9; 32]),
-                    )),
-                }),
-                amount: 1,
-            }),
-        };
-        let envelope = stellar_xdr::TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
-            tx: stellar_xdr::Transaction {
-                source_account: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([0; 32])),
-                fee: 0,
-                seq_num: stellar_xdr::SequenceNumber(0),
-                cond: stellar_xdr::Preconditions::None,
-                memo: stellar_xdr::Memo::None,
-                operations: vec![payment.clone()].try_into().unwrap(),
-                ext: stellar_xdr::TransactionExt::V0,
-            },
-            signatures: vec![].try_into().unwrap(),
-        });
+        let envelope = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
         let result = handle_stale_pending(
             &client,
             &store,
@@ -2043,7 +2021,7 @@ mod tests {
             err.to_string(),
             format!(
                 "insufficient balance of USDC:{}",
-                stellar_strkey::ed25519::PublicKey([9; 32])
+                stellar_strkey::ed25519::PublicKey(ISSUER)
             )
         );
         let finalised = store.get(&envelope_hash).unwrap().unwrap();

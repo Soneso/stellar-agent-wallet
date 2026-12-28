@@ -1,1 +1,1 @@
-- A refused payment now names the destination or source account (redacted) and the asset in its error, instead of `unknown`, when the wallet can read them from the submitted envelope.
+- When the network refuses a payment because a trustline or the destination account is missing, the error names the account in short form, and for a missing trustline also the asset. Thanks to @KBVKarthik.
