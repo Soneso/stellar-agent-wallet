@@ -1635,9 +1635,9 @@ mod tests {
         );
     }
 
-    /// A duplicate credential ID reports
-    /// `approve.operator_credential_already_enrolled`, and any other store
-    /// refusal `approve.operator_enroll_failed`.
+    /// `enroll_refusal` gives a duplicate credential ID and an invalid value
+    /// their own codes, and any other store refusal `internal.unexpected_state`
+    /// with `approve.operator_enroll_failed` in the message.
     #[test]
     fn enroll_refusals_name_their_detail_codes() {
         for (error, code, message) in [
