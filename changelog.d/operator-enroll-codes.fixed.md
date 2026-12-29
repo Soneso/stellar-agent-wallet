@@ -1,0 +1,1 @@
+- `approve operator enroll` now reports an enrolled credential and invalid values with their own error codes instead of an internal error. Thanks to @KBVKarthik.
