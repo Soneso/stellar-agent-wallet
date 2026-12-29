@@ -598,7 +598,8 @@ fn submission_progress_two_process_generations() {
             progress(&fx, 1).retry_eligible,
             "both processes read the predecessor"
         );
-        let handle = OperationHandle::of(&records(&fx.wire())[0]);
+        let wire = fx.wire();
+        let handle = OperationHandle::of(&records(&wire)[0], &wire);
         let mint = fx.operation_mint_request(&handle, tx(21), fx.policy(), vec![]);
         fx.begin_mint(&handle, &mint).unwrap();
         let coordinate = generation_entry_ref(&fx.profile);

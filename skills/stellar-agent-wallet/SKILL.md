@@ -70,9 +70,18 @@ This holds for `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and
    minutes: the wallet settles a payment only when its time limit has passed. Ask again
    after the `earliest_retry_ms` of the payment in `recovery`.
 
-If the nonce expires before the commit, prepare again with the same fields and the
-same `business_id`. An approval still counts while `envelope_xdr` stays the same. If
-it changed, the owner has to approve again.
+On a standard profile, if the nonce expires or the owner rotates the nonce key,
+prepare again with the same fields and the same `business_id`. An approval still
+counts while `envelope_xdr` stays the same. If it changed, the owner has to
+approve again.
+
+On a protected profile, a payment prepared under the signed rules can still
+commit by `business_id` without a nonce. Keep the same ID for a retry.
+
+If the wallet refuses with `operation.policy_resigned`, the rules changed before
+the first attempt. Prepare the action again with another `business_id`. For
+`operation.business_id_conflict`, check the original ID with
+`stellar_transaction_status` before considering another payment.
 
 If a preparation with a known `business_id` comes back without `envelope_xdr`, it
 reports what became of the earlier payment. There is nothing to commit.
@@ -104,10 +113,17 @@ the owner says that they have answered, or at most once a minute. Commit only wh
 profile, commit at once, because an approved payment must run within 15
 minutes.
 
+If `verification.reason` is `policy_resigned`, `enrolled_signer_mismatch`, or
+`attestation_invalid`, stop waiting and tell the owner. Check the original
+payment's status. If it has never been attempted and the owner still wants it,
+prepare it again with a new `business_id` on a protected profile.
+
 ### The owner rejected it
 
-The state is `rejected` or `revoked`. Stop, and ask what they want instead. Prepare
-the same payment again only if they tell you to.
+The state is `rejected` or `revoked`. If the answer also holds `outcome` or
+`open_attempt`, the payment may already be sent: follow
+[Nobody knows whether it was paid](#nobody-knows-whether-it-was-paid). Otherwise stop,
+and ask what they want instead. Prepare the same payment again only if they tell you to.
 
 ### A rule refused it
 
@@ -156,6 +172,9 @@ profile, the `business_id` alone works too.
 - `NOT_FOUND` or `UNKNOWN`: open, unless `recovery` says `NeverApplicable`. Follow
   `next_action`, and ask again after `earliest_retry_ms`, or later when it is missing. If
   it stays open, give the owner the hash and the `business_id`.
+- `operation.state` is `sending` or `sent_outcome_unknown`: an attempt is open, even
+  when `chain_status` is null or `recovery` says `NeverApplicable` for this hash. Ask
+  again later with the `business_id`. If it stays open, tell the owner.
 - `operation.unknown`: the wallet has no record under this name. That does not prove
   that nothing was paid.
 

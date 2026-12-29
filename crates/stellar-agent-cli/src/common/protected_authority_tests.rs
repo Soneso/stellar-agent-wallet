@@ -405,7 +405,7 @@ async fn cli_durable_state_envelopes() {
                 continue;
             };
             let message = if expected == "approval.revoked" {
-                "this approval has been revoked"
+                &stellar_agent_core::ApprovalFailure::revoked().to_string()
             } else {
                 "this approval was already spent on a submission"
             };

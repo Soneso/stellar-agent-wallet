@@ -51,7 +51,8 @@ const APPROVAL_EXECUTION_MAX_MS: u64 =
     stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
 /// The longest approval rule lifetime, in milliseconds.
 const APPROVAL_RULE_TTL_MAX_MS: u64 = 86_400_000;
-/// The most records kept after both of their windows ended. The oldest go first.
+/// The most approvals kept after both windows ended, not counting those whose
+/// operation has an open attempt. The oldest go first.
 const APPROVAL_CLOSED_MAX: usize = 256;
 /// The largest serialized record in bytes, with a receipt at its decoded bounds.
 const APPROVAL_RECORD_MAX: usize = 16_384;
@@ -314,10 +315,6 @@ impl WireApproval {
         self.consent
             .as_ref()
             .map_or(self.waiting_expires_at_ms, |c| c.execution_expires_at_ms)
-    }
-
-    fn both_ended(&self, now: u64) -> bool {
-        now >= self.waiting_expires_at_ms && now >= self.expiry()
     }
 
     pub(super) fn view(&self, now: u64) -> ApprovalView {
@@ -592,59 +589,50 @@ impl WindowSection for Approvals {
         Ok(wire.approvals.clone())
     }
 
-    /// Releases ended consent payloads, closes ended records and removes old ones. A
-    /// record inside its waiting or execution window always stays.
+    /// Clears the consent payload once the operation or the execution window ended,
+    /// sets the closing time, and removes old approvals. An approval stays while
+    /// its operation has an open attempt, so that the status can name that attempt.
     fn prune(wire: &mut WireFile, now: u64) {
         let Some(section) = &mut wire.approvals else {
             return;
         };
-        for record in &mut section.records {
-            let terminal = wire.operations.as_ref().and_then(|s| {
-                s.records
-                    .iter()
-                    .find(|op| op.id == record.operation_id)
-                    .filter(|op| op.state.is_terminal())
-                    .and_then(|op| op.closed_at_ms)
-                    .or_else(|| {
-                        s.tombstones
-                            .iter()
-                            .find(|op| op.id == record.operation_id)
-                            .map(|op| op.closed_at_ms)
-                    })
-            });
+        let mut closed = Vec::new();
+        section.records.retain_mut(|record| {
+            let operations = wire.operations.as_ref();
+            let operation =
+                operations.and_then(|s| s.records.iter().find(|op| op.id == record.operation_id));
+            let terminal = operation
+                .filter(|op| op.state.is_terminal())
+                .and_then(|op| op.closed_at_ms)
+                .or_else(|| {
+                    operations?
+                        .tombstones
+                        .iter()
+                        .find(|op| op.id == record.operation_id)
+                        .map(|op| op.closed_at_ms)
+                });
             if let Some(consent) = &mut record.consent
                 && (terminal.is_some() || now >= consent.execution_expires_at_ms)
             {
                 consent.payload = None;
             }
+            let windows_end = record.waiting_expires_at_ms.max(record.expiry());
             if record.closed_at_ms.is_none() {
-                record.closed_at_ms = terminal.or_else(|| {
-                    record
-                        .both_ended(now)
-                        .then_some(record.waiting_expires_at_ms.max(record.expiry()))
-                });
+                record.closed_at_ms =
+                    terminal.or_else(|| (now >= windows_end).then_some(windows_end));
             }
-        }
-        section.records.retain(|r| {
-            !r.both_ended(now)
-                || now.saturating_sub(
-                    r.waiting_expires_at_ms
-                        .max(r.expiry())
-                        .max(r.closed_at_ms.unwrap_or(0)),
-                ) < RETENTION_MS
+            if now < windows_end || operation.is_some_and(|op| op.state.has_open_attempt()) {
+                return true;
+            }
+            let end = windows_end
+                .max(record.closed_at_ms.unwrap_or_default())
+                .max(terminal.unwrap_or_default());
+            if now.saturating_sub(end) >= RETENTION_MS {
+                return false;
+            }
+            closed.push((end, record.id));
+            true
         });
-        let mut closed: Vec<_> = section
-            .records
-            .iter()
-            .filter(|r| r.both_ended(now))
-            .map(|r| {
-                (
-                    r.closed_at_ms
-                        .unwrap_or_else(|| r.waiting_expires_at_ms.max(r.expiry())),
-                    r.id,
-                )
-            })
-            .collect();
         closed.sort_unstable();
         let evict: HashSet<_> = closed
             .iter()
@@ -780,9 +768,7 @@ fn check_reusable(
     check_origin(wire, record, profile).map_err(refusal)?;
     match record.state {
         ApprovalState::Revoked => {
-            return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                detail: "the operation's approval has been revoked".to_owned(),
-            }));
+            return Err(WalletError::Approval(ApprovalFailure::revoked()));
         }
         ApprovalState::Consumed => {
             return Err(WalletError::Approval(ApprovalFailure::Consumed {
@@ -1856,8 +1842,9 @@ impl<'a> ApprovalStatus<'a> {
             .map(|r| r.view(now)))
     }
 
-    /// The stored state of each approval by nonce, from one verified read. It does not
-    /// tell an expired approval from a pending one.
+    /// The state for display and collection from one verified read. A record with
+    /// `consumed_at_ms` reports `Consumed` even after revocation. An expired
+    /// pending record still reports `Pending`. Use the record itself for authorization.
     ///
     /// # Errors
     ///
@@ -1871,10 +1858,30 @@ impl<'a> ApprovalStatus<'a> {
             .map(|wire| {
                 records(&wire)
                     .iter()
-                    .map(|record| (record.nonce.clone(), record.state))
+                    .map(|record| {
+                        let state = if record.consumed_at_ms.is_some() {
+                            ApprovalState::Consumed
+                        } else {
+                            record.state
+                        };
+                        (record.nonce.clone(), state)
+                    })
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    /// Revoked inbox entries in one durable snapshot, excluding approvals already used.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read errors of [`Self::states_by_nonce`].
+    pub fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WindowStoreError> {
+        Ok(self
+            .states_by_nonce()?
+            .into_iter()
+            .filter_map(|(nonce, state)| (state == ApprovalState::Revoked).then_some(nonce))
+            .collect())
     }
 
     /// The record with this id.
@@ -2207,11 +2214,11 @@ pub(super) fn continuation_cap(
     Ok(cap_of(record))
 }
 
-/// Whether `wire` holds a revoked record of the approval `nonce`.
-pub(super) fn is_revoked(wire: &WireFile, nonce: &str) -> bool {
+/// Authorizations link by nonce and operations by record ID.
+pub(super) fn is_revoked(wire: &WireFile, linked: impl Fn(&WireApproval) -> bool) -> bool {
     records(wire)
         .iter()
-        .any(|r| r.nonce == nonce && r.state == ApprovalState::Revoked)
+        .any(|r| r.state == ApprovalState::Revoked && linked(r))
 }
 
 /// Checks that the approval `nonce` authorizes `operation` at `now`, and returns the
@@ -2695,6 +2702,22 @@ pub(in crate::policy_state) mod tests {
                 .view(self.id())
                 .unwrap()
                 .unwrap()
+        }
+
+        /// Classic authority under the fixture policy without spending an approval.
+        pub(super) fn policy_authority(
+            &self,
+            request: &MintRequest,
+            governing_until_ms: u64,
+        ) -> MintAuthority {
+            MintAuthority::Policy(crate::policy_state::PolicyAuthorityBinding {
+                policy_digest: request.policy_digest,
+                policy_sequence: request.policy_sequence,
+                rule_index: 0,
+                evaluated_at_ms: self.witness.consent_at_ms(),
+                governing_until_ms,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
+            })
         }
 
         pub(in crate::policy_state) fn mint_request(&self) -> MintRequest {
@@ -4337,6 +4360,22 @@ pub(in crate::policy_state) mod tests {
         }
     }
 
+    /// One more closed record than the cap, ordered by close time.
+    pub(super) fn add_closed(
+        records: &mut Vec<WireApproval>,
+        template: &WireApproval,
+        first_close: u64,
+    ) {
+        for n in 0..=APPROVAL_CLOSED_MAX {
+            let mut r = template.clone();
+            r.id = Sha256::digest(n.to_be_bytes()).into();
+            r.nonce = format!("closed-{n}");
+            r.operation_id = OperationId::random();
+            r.closed_at_ms = Some(first_close + u64::try_from(n).unwrap());
+            records.push(r);
+        }
+    }
+
     #[test]
     #[serial(clock)]
     #[serial]
@@ -4347,12 +4386,11 @@ pub(in crate::policy_state) mod tests {
         let mut wire = fx.wire();
         let section = wire.approvals.as_mut().unwrap();
         section.records.clear();
-        for n in 0..=APPROVAL_CLOSED_MAX {
-            let mut r = template.clone();
-            r.id = Sha256::digest(n.to_be_bytes()).into();
-            r.closed_at_ms = Some(template.waiting_expires_at_ms + u64::try_from(n).unwrap());
-            section.records.push(r);
-        }
+        add_closed(
+            &mut section.records,
+            &template,
+            template.waiting_expires_at_ms,
+        );
         let oldest = section.records[0].id;
         let mut live = template.clone();
         live.id = [0xee; 32];

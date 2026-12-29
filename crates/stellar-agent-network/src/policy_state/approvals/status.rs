@@ -4,14 +4,15 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use stellar_agent_core::approval::{
-    ApprovalKind, AttestationBinding, PendingApproval,
+    ApprovalKind, AttestationBinding, ConsumedOutcome, PendingApproval,
     inspection::{
-        InspectionEntry, inspect_stored_approval, read_live_rejection, read_pending_approval,
+        Inspection, InspectionEntry, InspectionReason, inspect_stored_approval, load_policy,
+        read_live_rejection, read_pending_approval,
     },
     presence::approval_view_subject,
     subject::SubjectKind,
 };
-use stellar_agent_core::error::{ApprovalFailure, SubmissionError, WalletError};
+use stellar_agent_core::error::{ApprovalFailure, AuthError, SubmissionError, WalletError};
 use stellar_agent_core::policy::{pin::PinState, v1::PolicyStateStore};
 use stellar_agent_core::profile::schema::Profile;
 
@@ -97,9 +98,8 @@ impl<'a> ApprovalStatusSnapshot<'a> {
             Approvals::prune(wire, self.now_ms);
             if let Some(record) = records(wire).iter().find(|record| record.nonce == nonce) {
                 let expiry = record.expiry();
-                let waiting = record.state == ApprovalState::Pending
-                    && self.now_ms < expiry
-                    && record.consent.is_none();
+                let live = record.state == ApprovalState::Pending && self.now_ms < expiry;
+                let waiting = live && record.consent.is_none();
                 let rejection = waiting
                     .then(|| read_live_rejection(inbox, nonce, self.now_ms))
                     .flatten();
@@ -128,6 +128,16 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     view["attested_at_ms"] = consent.consent_at_ms.into();
                     view["execution_expires_at_ms"] = consent.execution_expires_at_ms.into();
                 }
+                let facts = ApprovalStatus::facts(record.clone(), self.profile);
+                let mut inspection = inspect_stored_approval(
+                    rejection
+                        .as_ref()
+                        .map_or(InspectionEntry::Durable(&facts), InspectionEntry::Pending),
+                    self.now_ms,
+                    self.name,
+                    self.profile,
+                    None,
+                );
                 if let Some(operation) = operations::records(wire)
                     .iter()
                     .find(|operation| operation.id == record.operation_id)
@@ -137,26 +147,48 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         .as_ref()
                         .map(operations::BusinessId::as_str)
                         .into();
-                    if matches!(
-                        operation.state,
-                        operations::OperationState::Sending
-                            | operations::OperationState::SentOutcomeUnknown
-                    ) && let Some(attempt) = operation.attempts.last()
+                    if live
+                        && rejection.is_none()
+                        && record.subject_kind == SubjectKind::IntentDigest
+                        && let Ok(intent) =
+                            crate::operation_entry::stored_classic_intent(&operation.intent)
                     {
-                        view["open_attempt"] = attempt.index.into();
-                    }
-                    if record.state == ApprovalState::Consumed {
-                        if let Some(operations::ExposureIdentity::Classic { tx_hash, .. }) =
-                            operation
-                                .attempts
-                                .last()
-                                .and_then(|attempt| attempt.exposure.as_ref())
-                                .map(|exposure| &exposure.identity)
-                        {
-                            view["tx_hash"] = stellar_agent_core::hex::encode(tx_hash).into();
-                            view["outcome"] = "unknown".into();
+                        let reason = if waiting
+                            && load_policy(self.name, self.profile).is_some_and(|policy| {
+                                intent.base().policy_digest() != &policy.digest()
+                            }) {
+                            Some(InspectionReason::PolicyResigned)
+                        } else {
+                            match stellar_agent_core::profile::check_enrolled_signer(
+                                self.name,
+                                self.profile,
+                                intent.base().source(),
+                            ) {
+                                Ok(()) => None,
+                                Err(AuthError::EnrolledSignerMismatch { .. }) => {
+                                    Some(InspectionReason::EnrolledSignerMismatch)
+                                }
+                                Err(_) => Some(InspectionReason::VerificationUnavailable),
+                            }
+                        };
+                        if let Some(reason) = reason {
+                            inspection = Some(Inspection {
+                                valid: false,
+                                reason,
+                            });
                         }
-                        result_fields(&mut view, operation.state, operation.result.as_ref());
+                    }
+                    if let Some(attempt) = operation.current_attempt() {
+                        if operation.state.has_open_attempt() {
+                            view["open_attempt"] = attempt.index.into();
+                        }
+                        // Older writers kept the previous attempt's result. A new
+                        // attempt has no result until a transition records one.
+                        if let Some(exposure) = &attempt.exposure {
+                            let mut result = operations::OperationResult::default();
+                            result.record_exposure(&exposure.identity);
+                            result_fields(&mut view, operation.state, &result);
+                        }
                     }
                 } else if let Some(operation) = wire.operations.as_ref().and_then(|section| {
                     section
@@ -169,20 +201,14 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         .as_ref()
                         .map(operations::BusinessId::as_str)
                         .into();
-                    if record.state == ApprovalState::Consumed {
-                        result_fields(&mut view, operation.state, operation.result.as_ref());
+                    // Older NotSent tombstones can retain the previous attempt's hash.
+                    if operation.state != operations::OperationState::NotSent
+                        && let Some(result) = &operation.result
+                    {
+                        result_fields(&mut view, operation.state, result);
                     }
                 }
-                let facts = ApprovalStatus::facts(record.clone(), self.profile);
-                verification(
-                    &mut view,
-                    rejection
-                        .as_ref()
-                        .map_or(InspectionEntry::Durable(&facts), InspectionEntry::Pending),
-                    self.now_ms,
-                    self.name,
-                    self.profile,
-                );
+                verification(&mut view, inspection);
                 return Ok(view);
             }
         }
@@ -194,20 +220,19 @@ impl<'a> ApprovalStatusSnapshot<'a> {
 fn result_fields(
     view: &mut Value,
     state: operations::OperationState,
-    result: Option<&operations::OperationResult>,
+    result: &operations::OperationResult,
 ) {
-    if let Some(hash) = result.and_then(|result| result.tx_hash) {
+    use operations::OperationState;
+    if let Some(hash) = result.tx_hash {
         view["tx_hash"] = stellar_agent_core::hex::encode(&hash).into();
-        view["outcome"] = if matches!(
-            state,
-            operations::OperationState::Succeeded | operations::OperationState::Failed
-        ) {
-            "confirmed"
-        } else {
-            "unknown"
-        }
-        .into();
+    } else if !result.payload_released {
+        return;
     }
+    let outcome = match state {
+        OperationState::Succeeded | OperationState::Failed => ConsumedOutcome::Confirmed,
+        _ => ConsumedOutcome::Unknown,
+    };
+    view["outcome"] = outcome.label().into();
 }
 
 /// Maps a failed window read to a refusal that shows no stored content.
@@ -294,22 +319,13 @@ fn pending_view(entry: &PendingApproval, now: u64, name: &str, profile: &Profile
     }
     verification(
         &mut view,
-        InspectionEntry::Pending(entry),
-        now,
-        name,
-        profile,
+        inspect_stored_approval(InspectionEntry::Pending(entry), now, name, profile, None),
     );
     view
 }
 
-fn verification(
-    view: &mut Value,
-    entry: InspectionEntry<'_>,
-    now: u64,
-    name: &str,
-    profile: &Profile,
-) {
-    view["verification"] = match inspect_stored_approval(entry, now, name, profile, None) {
+fn verification(view: &mut Value, inspection: Option<Inspection>) {
+    view["verification"] = match inspection {
         Some(inspection) => {
             json!({"supported": true, "valid": inspection.valid, "reason": inspection.reason})
         }

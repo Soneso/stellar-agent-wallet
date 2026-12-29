@@ -1776,6 +1776,9 @@ pub(crate) mod tests {
                 invoke(fixture.name(), &entry.approval_nonce, false).await.0,
                 0
             );
+            let key = &fixture.profile().attestation_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
             let attested = stored(&fixture, &entry.approval_nonce);
             let original = std::fs::read_to_string(fixture.store_path()).unwrap();
             let changed = original.replace(
@@ -1795,6 +1798,12 @@ pub(crate) mod tests {
             assert_eq!(
                 output["error"]["code"], "approval.already_attested",
                 "a consented repeat does not reverify the inbox attestation"
+            );
+            assert_eq!(
+                output["error"]["message"],
+                "this approval was already given; `stellar-agent approve status` shows whether it still counts. \
+                If its reason is `attestation_invalid`, check the status of the action first; when nothing was sent, \
+                the agent prepares it again, on a protected profile with another business_id"
             );
             assert_eq!(commits.get(), 0, "a consented repeat attempts no commit");
             assert_eq!(std::fs::read(window.path()).unwrap(), before);
@@ -3413,13 +3422,16 @@ pub(crate) mod tests {
     }
 
     /// The MCP preparation completes through bare approval and the browser listener.
+    /// Revoking after submission keeps the exposed hash and closes the request.
     #[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
     #[tokio::test]
     #[serial]
     async fn mcp_approve_browser_round_trip_records_before_signing() {
+        use super::super::status::tests::dispatch;
         use crate::common::protected_write_fixture::{
             DESTINATION, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
+        use stellar_agent_approval_ui::decision::ConsentRecording;
         use stellar_agent_mcp::server::WalletServer;
         // Each run names its own profile: the audit writer a recorded consent
         // registers for a profile name stays bound to that run's log path for
@@ -3507,6 +3519,33 @@ pub(crate) mod tests {
                     .load_current_compare_only()
                     .unwrap();
                 assert!(row.contains(&stellar_agent_core::hex::encode(&current.policy().digest())));
+
+                let hash = response["data"]["tx_hash"].as_str().unwrap();
+                let (rc, revoked) = dispatch(name, &["approve", "revoke", "--id", nonce]).await;
+                assert_eq!(rc, 0, "{revoked}");
+                assert_eq!(revoked["data"]["state"], "revoked");
+                let (rc, status) = dispatch(name, &["approve", "status", nonce]).await;
+                assert_eq!(rc, 0, "{status}");
+                assert_eq!(status["data"]["state"], "revoked");
+                assert_eq!(status["data"]["tx_hash"], hash, "{status}");
+                assert_eq!(status["data"]["outcome"], "unknown");
+                assert_eq!(status["data"]["open_attempt"], 1);
+
+                let (rc, refused) = dispatch(name, &["approve", "--id", nonce]).await;
+                assert_eq!(rc, 1, "{refused}");
+                assert_eq!(refused["error"]["code"], "approval.revoked", "{refused}");
+                assert_eq!(
+                    refused["error"]["message"],
+                    stellar_agent_core::ApprovalFailure::revoked().to_string()
+                );
+                let (rc, list) = dispatch(name, &["approve", "list", "--output", "json"]).await;
+                assert_eq!(rc, 0, "{list}");
+                assert_eq!(list["data"]["pending"], serde_json::json!([]), "{list}");
+                let spent = &list["data"]["resolved"][0];
+                assert_eq!(spent["approval_nonce"], nonce, "{list}");
+                assert!(spent.get("revoked").is_none(), "{spent}");
+                let inbox = super::super::consent_record::DurableConsents::new(name, &profile);
+                assert!(!inbox.revoked_nonces().unwrap().contains(nonce));
             } else {
                 assert_eq!(response["ok"], false, "{response}");
                 assert!(fixture.sent_envelopes().await.is_empty());

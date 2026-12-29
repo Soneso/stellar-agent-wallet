@@ -37,8 +37,10 @@ pub enum InspectionReason {
     VerificationUnavailable,
     /// The stored expiry or execution boundary has passed.
     Expired,
-    /// The receipt names another signature of the policy than the current one.
+    /// The stored intent or receipt names an earlier signature of the policy.
     PolicyResigned,
+    /// The stored intent names a different signer from the enrolled one.
+    EnrolledSignerMismatch,
     /// The current policy no longer lists the receipt's credential.
     CredentialRemoved,
     /// The attestation version or the kind does not belong to the subject kind.
@@ -154,7 +156,9 @@ impl<'a> InspectionContext<'a> {
     }
 }
 
-fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
+/// The current signed policy for a read-only approval inspection, if verifiable.
+#[must_use]
+pub fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
     let inputs = super::presence_policy::PresenceApprovalAuthority::for_profile(name)
         .ok()?
         .load_inputs()

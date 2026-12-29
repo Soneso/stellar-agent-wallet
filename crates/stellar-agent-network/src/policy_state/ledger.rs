@@ -1385,7 +1385,7 @@ impl MintAuthority {
 fn approval_revoked(wire: &WireFile, auth: &WireAuthorization) -> bool {
     auth.approval_nonce
         .as_deref()
-        .is_some_and(|nonce| super::approvals::is_revoked(wire, nonce))
+        .is_some_and(|nonce| super::approvals::is_revoked(wire, |record| record.nonce == nonce))
 }
 
 /// Compares the authority a transition presents with the recorded one: an

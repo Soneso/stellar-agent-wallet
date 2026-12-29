@@ -340,6 +340,16 @@ pub struct VerifiedConsent {
 /// take the window lock. The window lock is the policy-state lock: a request
 /// takes it before the pending store, and may already hold it.
 pub trait ConsentRecording: Send + Sync {
+    /// Revoked entries for display, excluding approvals already used.
+    /// Recorders without durable state have none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the durable store's read error.
+    fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WalletError> {
+        Ok(Default::default())
+    }
+
     /// Whether an authenticated durable record gives `nonce` a protected origin.
     /// It records nothing.
     ///
@@ -824,6 +834,33 @@ pub struct DecisionContext {
     grant_store_path_override: Option<PathBuf>,
 }
 
+/// Splits the inbox after the caller drops the pending store lock.
+/// A failed read leaves the display unchanged. Decisions check the record again.
+#[must_use]
+pub fn split_snapshot(
+    ctx: Option<&DecisionContext>,
+    snapshot: Vec<PendingApprovalView>,
+    include_expired: bool,
+) -> (Vec<PendingApprovalView>, Vec<PendingApprovalView>) {
+    let revoked = ctx
+        .and_then(|ctx| ctx.consent.as_ref())
+        .map(|recording| {
+            recording.revoked_nonces().unwrap_or_else(|error| {
+                tracing::debug!(code = error.code(), "could not read inbox revocations");
+                Default::default()
+            })
+        })
+        .unwrap_or_default();
+    snapshot
+        .into_iter()
+        .filter(|view| include_expired || !view.expired)
+        .map(|mut view| {
+            view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
+            view
+        })
+        .partition(PendingApprovalView::awaits_decision)
+}
+
 impl DecisionContext {
     /// What the page of the entry `nonce`, or the answer to a repeated decision,
     /// says about its consent.
@@ -1079,6 +1116,10 @@ impl DecisionContext {
 pub enum Outcome {
     /// The durable record after the revocation, or as it was when it needed none.
     Revocation(RevocationView),
+    /// The waiting action belongs to an earlier signature of the policy.
+    PolicyResigned,
+    /// The stored action belongs to a former signer.
+    EnrolledSignerMismatch,
     /// The durable store or its audit row refused the revocation.
     RevocationRefused(RevocationFailure),
     /// The approval is attested and, for a protected value entry, its durable
@@ -1240,8 +1281,15 @@ pub(crate) fn presence_refusal_failure(code: &str) -> Option<stellar_agent_core:
 #[must_use]
 pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
     use stellar_agent_core::ApprovalFailure as F;
-    let WalletError::Approval(failure) = error else {
-        return Outcome::Unavailable;
+    let failure = match error {
+        WalletError::Validation(
+            stellar_agent_core::error::ValidationError::OperationPolicyResigned,
+        ) => return Outcome::PolicyResigned,
+        WalletError::Auth(stellar_agent_core::error::AuthError::EnrolledSignerMismatch {
+            ..
+        }) => return Outcome::EnrolledSignerMismatch,
+        WalletError::Approval(failure) => failure,
+        _ => return Outcome::Unavailable,
     };
     match failure {
         F::NotFound { .. } => Outcome::NotFound,

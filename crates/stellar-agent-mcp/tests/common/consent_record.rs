@@ -22,6 +22,12 @@ impl TestConsents {
 }
 
 impl ConsentRecording for TestConsents {
+    fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WalletError> {
+        stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
+            .revoked_nonces()
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+    }
+
     fn has_protected_origin(&self, nonce: &str) -> Result<bool, WalletError> {
         ApprovalStatus::new(&self.store, &self.profile)
             .states_by_nonce()

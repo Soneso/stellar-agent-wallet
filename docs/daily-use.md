@@ -39,11 +39,25 @@ A waiting payment expires, normally after a day. On mainnet, an approved payment
 must run within 15 minutes. If it is too late, the agent asks again.
 
 `stellar-agent approve list --profile main` shows what waits, without a browser.
-To take back an approval on mainnet before the payment is sent:
+On a protected profile, it checks the spending window and lists revoked approvals
+under `resolved`. If it cannot check, the table says so and JSON includes
+`"revocations_checked": false`.
+
+To take back a waiting approval and free one of the 16 waiting places, run
 
 ```bash
 stellar-agent approve revoke --profile main --id APPROVAL_ID
 ```
+
+A revoke cannot cancel a payment already sent. Rotating the nonce key does not
+stop a protected payment either. The agent can still commit by business ID.
+Use `stellar-agent profile halt` to stop the profile.
+
+If you sign the rules again, check `stellar-agent approve status APPROVAL_ID --profile main`.
+A pending approval with reason `policy_resigned` cannot be given. If you rotated the
+attestation key, a given approval can show `attestation_invalid`. For an action
+that has never been sent or attempted, the agent must prepare it again with
+another business ID.
 
 ## Approve from another device
 

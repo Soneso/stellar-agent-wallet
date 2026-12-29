@@ -225,6 +225,10 @@ pub fn record_authorized_window_states(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WindowStoreError {
+    /// The owner revoked the operation's approval.
+    #[error("{}", stellar_agent_core::error::ApprovalFailure::revoked())]
+    OperationApprovalRevoked,
+
     /// An unresolved transaction owns this source and sequence.
     #[error("an unresolved transaction owns this source and sequence")]
     DuplicateSequence {
@@ -617,6 +621,9 @@ impl WindowStoreError {
                 detail: detail.label(),
             }
             .into(),
+            Self::OperationApprovalRevoked => stellar_agent_core::error::WalletError::Approval(
+                stellar_agent_core::error::ApprovalFailure::revoked(),
+            ),
             Self::AttemptOpen => SubmissionError::OperationAttemptOpen.into(),
             Self::AttemptLimit => SubmissionError::OperationAttemptLimit.into(),
             Self::RetryRefused => SubmissionError::RecoveryRetryRefused.into(),

@@ -411,7 +411,7 @@ const BACK_TO_INBOX_LINE: &str =
 /// A page that takes no decision: one sentence and `way_back`, which is empty
 /// or [`BACK_TO_INBOX_LINE`]. `heading`, `lead` and `way_back` are fixed texts,
 /// inserted unescaped.
-fn render_undecidable_page(
+pub(crate) fn render_undecidable_page(
     heading: &'static str,
     lead: &'static str,
     way_back: &'static str,
@@ -592,13 +592,7 @@ pub fn render_detail_page_with(
       <p class="caution" id="approve-note">Approve only if you expected this request. Nothing is signed until you decide.</p>"#,
             html_escape(approve_button_label(&view.summary))
         )
-    } else if !decisions
-        || view.attested
-        || matches!(
-            view.summary,
-            ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
-        )
-    {
+    } else if !decisions || view.attested || view.is_tombstone() {
         // A reject would change nothing on a settled entry.
         String::new()
     } else {
@@ -764,6 +758,11 @@ pub(crate) fn render_presence_consent_page(
 
 /// What the owner reads after a block, and on every later page of the request.
 pub(crate) const BLOCKED_MESSAGE: &str = "Blocked. This request can no longer be approved.";
+
+/// The page title covers every decision that closes a request.
+pub(crate) const SETTLED_TITLE: &str = "This request is settled";
+/// A settled approval alone cannot tell the owner whether a payment went through.
+pub(crate) const SETTLED_MESSAGE: &str = "It was already approved, rejected, or used. The action may already be sent, so check its status.";
 
 /// Adds the button that revokes the durable record of a pending entry.
 ///

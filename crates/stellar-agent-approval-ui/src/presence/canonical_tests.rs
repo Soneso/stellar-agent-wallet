@@ -6,6 +6,7 @@ use stellar_agent_core::approval::{
 
 struct Lookup {
     nonce: String,
+    refusal: Mutex<Option<fn() -> WalletError>>,
     intent: Mutex<Option<ClassicIntent>>,
     /// The approval store at `path`, which another request takes at the lookup
     /// that `hold_at` counts down to and keeps until the test drops it.
@@ -18,7 +19,7 @@ impl IntentLookup for Lookup {
     fn lookup(
         &self,
         nonce: &str,
-        _: &CurrentPresencePolicy,
+        current: &CurrentPresencePolicy,
     ) -> Result<Option<ClassicIntent>, WalletError> {
         if nonce != self.nonce {
             return Err(failure(Failure::PresenceChanged));
@@ -32,7 +33,17 @@ impl IntentLookup for Lookup {
             *self.held.lock().unwrap() =
                 Some(PendingApprovalStore::open(self.path.clone()).unwrap());
         }
-        Ok(self.intent.lock().unwrap().clone())
+        let intent = self.intent.lock().unwrap().clone();
+        if intent
+            .as_ref()
+            .is_some_and(|intent| intent.base().policy_digest() != &current.policy().digest())
+        {
+            return Err(stellar_agent_core::error::ValidationError::OperationPolicyResigned.into());
+        }
+        if let Some(refusal) = *self.refusal.lock().unwrap() {
+            return Err(refusal());
+        }
+        Ok(intent)
     }
 }
 
@@ -168,6 +179,7 @@ impl Routes {
             .insert(entry.clone(), now_ms().unwrap())
             .unwrap();
         let lookup = Arc::new(Lookup {
+            refusal: Mutex::new(None),
             nonce: entry.approval_nonce.clone(),
             intent: Mutex::new(Some(intent.clone())),
             path: fixture.store_path(),
@@ -711,4 +723,57 @@ async fn canonical_routes_refuse_missing_and_changed_intent() {
             }
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_resigned_policy_explains_the_refusal_on_the_page_and_challenge() {
+    use stellar_agent_core::error::{OPERATION_POLICY_RESIGNED_MESSAGE, ENROLLED_SIGNER_MISMATCH_MESSAGE};
+    for (code, message) in [
+        ("operation.policy_resigned", OPERATION_POLICY_RESIGNED_MESSAGE),
+        ("auth.enrolled_signer_mismatch", ENROLLED_SIGNER_MISMATCH_MESSAGE),
+    ] {
+        let mut h = Routes::new(false, false, 0);
+        let (_, html) = page_text(h.send(None, json!({})).await).await;
+        let page = crate::operator_enroll::test_support::island(&html, "presence-data").unwrap();
+        let view = json!({"consent_view_digest": page["consent_view_digest"]});
+        let (_, options) = h.post("challenge", view.clone()).await;
+        let assertion = h.assertion(&options);
+        if code == "operation.policy_resigned" {
+            h.fixture.sign_policy(&[&fixture_authenticator()]);
+        } else {
+            *h.lookup.refusal.lock().unwrap() = Some(|| {
+                stellar_agent_core::error::AuthError::EnrolledSignerMismatch {
+                    profile: "canonical-routes".into(),
+                    enrolled: "new".into(),
+                    derived: "old".into(),
+                }
+                .into()
+            });
+        }
+        let (status, html) = page_text(h.send(None, json!({})).await).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(message), "{html}");
+        for (route, request) in [("challenge", view), ("assertion", assertion)] {
+            let (status, body) = h.post(route, request).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], code);
+            assert_eq!(body["message"], message);
+            assert_eq!(body["status"], code.split_once('.').unwrap().1);
+        }
+        assert!(h.recording.calls().is_empty());
+    }
+
+    let h = Routes::new(false, false, 0);
+    *h.lookup.refusal.lock().unwrap() = Some(stellar_agent_core::approval::attest::consumed_error);
+    let response = h.send(None, json!({})).await;
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let (status, html) = page_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains(crate::templates::SETTLED_TITLE), "{html}");
+    assert!(html.contains(crate::templates::SETTLED_MESSAGE), "{html}");
+    assert!(!html.contains("prepare it again"), "{html}");
 }

@@ -9,8 +9,8 @@ use stellar_agent_core::error::{ValidationError, WalletError};
 
 use super::{
     BusinessId, ExposureIdentity, OperationId, OperationProvenance, OperationResult,
-    OperationState, OperationStatus, WireAttempt, WireOperation, now_ms, provenance, records,
-    tombstones,
+    OperationState, OperationStatus, WireAttempt, WireOperation, WireTombstone, now_ms, provenance,
+    records, tombstones,
 };
 use crate::policy_state::WindowStoreError;
 use crate::policy_state::approvals::ApprovalState;
@@ -59,8 +59,10 @@ pub struct StatusTarget {
     /// The named operation. `None` for a hash that no retained operation exposed; the
     /// status then still targets the hash.
     pub(crate) operation_id: Option<OperationId>,
-    /// The classic transaction hash that recovery and the chain read target;
-    /// `None` when the operation retains no exposed classic attempt.
+    /// The supplied hash or the classic hash selected by business id. An open
+    /// attempt targets only its own exposure. Without an open attempt, the latest
+    /// classic exposure is used. A business id alone targets no hash for a
+    /// tombstone or a record without a matching exposure.
     pub tx_hash: Option<String>,
     /// The stored provenance of the selected operation. `None` when no operation was
     /// selected.
@@ -239,8 +241,9 @@ impl OperationStatus<'_> {
     /// A business id selects its record, then its tombstone. A hash selects the record
     /// that exposed it in any attempt, or the tombstone whose result names it. With
     /// both, the hash must belong to the business id's operation. A business id alone
-    /// targets the latest exposed classic attempt of its record, and no hash for a
-    /// tombstone or a record without one.
+    /// targets only the open attempt's classic hash, if exposed. With no open
+    /// attempt it targets the latest exposed classic hash. A tombstone or a
+    /// record without a classic exposure gives no hash for a business id alone.
     ///
     /// # Errors
     ///
@@ -259,65 +262,67 @@ impl OperationStatus<'_> {
         let wire = self.read()?;
         let records = wire.as_ref().map_or(&[][..], records);
         let tombstones = wire.as_ref().map_or(&[][..], tombstones);
-        let (operation_id, exposed) = match &selectors.business_id {
-            Some(business_id) => {
-                if let Some(record) = records
-                    .iter()
-                    .find(|r| r.business_id.as_ref() == Some(business_id))
-                {
-                    let hashes: Vec<_> = record.attempts.iter().filter_map(classic_hash).collect();
-                    (record.id, hashes)
-                } else if let Some(tombstone) = tombstones
-                    .iter()
-                    .find(|t| t.business_id.as_ref() == Some(business_id))
-                {
-                    let hash = tombstone.result.as_ref().and_then(|result| result.tx_hash);
-                    (tombstone.id, hash.into_iter().collect())
-                } else {
-                    return Ok(Err(ValidationError::OperationUnknown.into()));
-                }
-            }
-            None => {
-                let operation_id = records
-                    .iter()
-                    .find(|r| {
-                        r.attempts
-                            .iter()
-                            .any(|a| hash.is_some() && classic_hash(a) == hash)
-                    })
-                    .map(|record| record.id)
-                    .or_else(|| {
-                        tombstones
-                            .iter()
-                            .find(|t| {
-                                hash.is_some() && t.result.as_ref().and_then(|r| r.tx_hash) == hash
-                            })
-                            .map(|tombstone| tombstone.id)
-                    });
-                return Ok(Ok(StatusTarget {
-                    operation_id,
-                    tx_hash: selectors.tx_hash.clone(),
-                    provenance: operation_id.and_then(|id| provenance::for_id(wire.as_ref(), id)),
-                }));
-            }
+        let exposes = |record: &WireOperation| {
+            hash.is_some() && record.attempts.iter().any(|a| classic_hash(a) == hash)
         };
-        let tx_hash = match (&selectors.tx_hash, hash) {
-            (Some(text), Some(hash)) if exposed.contains(&hash) => Some(text.clone()),
-            (Some(_), _) => {
-                return Ok(Err(ValidationError::StatusSelectors {
-                    detail: "tx_hash and business_id name different operations",
-                }
-                .into()));
-            }
-            (None, _) if records.iter().any(|r| r.id == operation_id) => exposed
-                .last()
-                .map(|hash| stellar_agent_core::hex::encode(hash)),
-            (None, _) => None,
+        let names = |tombstone: &WireTombstone| {
+            hash.is_some() && tombstone.result.as_ref().and_then(|r| r.tx_hash) == hash
         };
+        let Some(business_id) = &selectors.business_id else {
+            let found = records
+                .iter()
+                .find(|r| exposes(r))
+                .map(|r| (r.id, r.provenance))
+                .or_else(|| {
+                    tombstones
+                        .iter()
+                        .find(|t| names(t))
+                        .map(|t| (t.id, t.provenance))
+                });
+            return Ok(Ok(StatusTarget {
+                operation_id: found.map(|(id, _)| id),
+                tx_hash: selectors.tx_hash.clone(),
+                provenance: found.map(|(_, origin)| provenance::normalized(origin)),
+            }));
+        };
+        let (id, origin, target) = if let Some(record) = records
+            .iter()
+            .find(|r| r.business_id.as_ref() == Some(business_id))
+        {
+            let target = if selectors.tx_hash.is_some() {
+                hash.filter(|_| exposes(record))
+            } else {
+                match record.current_attempt() {
+                    Some(last) if record.state.has_open_attempt() || last.exposure.is_some() => {
+                        classic_hash(last)
+                    }
+                    Some(_) => record.attempts.iter().rev().find_map(classic_hash),
+                    None => None,
+                }
+            };
+            (record.id, record.provenance, target)
+        } else if let Some(tombstone) = tombstones
+            .iter()
+            .find(|t| t.business_id.as_ref() == Some(business_id))
+        {
+            (
+                tombstone.id,
+                tombstone.provenance,
+                hash.filter(|_| names(tombstone)),
+            )
+        } else {
+            return Ok(Err(ValidationError::OperationUnknown.into()));
+        };
+        if selectors.tx_hash.is_some() && target.is_none() {
+            return Ok(Err(ValidationError::StatusSelectors {
+                detail: "tx_hash and business_id name different operations",
+            }
+            .into()));
+        }
         Ok(Ok(StatusTarget {
-            operation_id: Some(operation_id),
-            tx_hash,
-            provenance: provenance::for_id(wire.as_ref(), operation_id),
+            operation_id: Some(id),
+            tx_hash: target.map(|hash| stellar_agent_core::hex::encode(&hash)),
+            provenance: Some(provenance::normalized(origin)),
         }))
     }
 

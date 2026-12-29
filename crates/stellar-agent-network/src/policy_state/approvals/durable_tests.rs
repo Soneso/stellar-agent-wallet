@@ -714,6 +714,7 @@ fn durable_witness_state_matrix() {
         "approval.expired",
         "the approval is outside its execution window",
     );
+    let revoked_message = stellar_agent_core::ApprovalFailure::revoked().to_string();
     for base in [&original, &released, &no_consent] {
         let revoked = changed(base, |r| {
             r.disposition = ApprovalDisposition::Revoked;
@@ -724,7 +725,7 @@ fn durable_witness_state_matrix() {
             Some(&revoked),
             at + 1_000_000,
             "approval.revoked",
-            "this approval has been revoked",
+            &revoked_message,
         );
     }
     fx.store
@@ -743,7 +744,7 @@ fn durable_witness_state_matrix() {
         Some(&revoked_consumed),
         at,
         "approval.revoked",
-        "this approval has been revoked",
+        &revoked_message,
     );
 }
 
@@ -1785,7 +1786,7 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
     refusal(
         fx.verify(&facts, &fx.fixture.decision(300_000), at),
         "approval.revoked",
-        "this approval has been revoked",
+        &stellar_agent_core::ApprovalFailure::revoked().to_string(),
     );
     let wire = parts.store.read_for_inspection(profile).unwrap().unwrap();
     let checked = check_record(

@@ -148,16 +148,20 @@ pub(crate) enum ProfileSubcommand {
     /// Changed rules count only once they are signed, so run this after every change to the rules
     /// file. The command refuses rules that the wallet could not use and a key that is not the
     /// enrolled owner. Once a protected profile has used the new rules, it no longer accepts an
-    /// earlier version.
+    /// earlier version. On a protected profile, an action prepared before this signature can
+    /// no longer be sent.
     SignPolicy(sign_policy::SignPolicyArgs),
     /// Replace the key that protects prepared transactions.
     ///
-    /// What the agent has prepared but not sent becomes invalid; it must prepare it again.
+    /// On a standard profile, what the agent has prepared but not sent becomes invalid; it must
+    /// prepare it again. A protected profile can still send it; `stellar-agent profile halt`
+    /// stops that.
     RotateNonceKey(rotate_nonce_key::RotateNonceKeyArgs),
     /// Replace the key that protects given approvals.
     ///
     /// An approval that you gave and that is not used yet can become invalid; the agent must then
-    /// ask again. Waiting approvals can still be answered.
+    /// ask again, on a protected profile with another business ID. Waiting approvals can still be
+    /// answered.
     RotateAttestationKey(rotate_attestation_key::RotateAttestationKeyArgs),
     /// Replace the key that signs the audit log.
     ///

@@ -257,10 +257,22 @@ fn canonical_business_id_conflicts_on_changed_facts() {
         }
         let changed = preparation(classic_intent(facts, changed).unwrap());
         let before = file_bytes(&fx);
-        assert!(
-            matches!(changed.lookup(&mut fx.recorder(), &id), Err(error) if error.code() == "operation.business_id_conflict"),
-            "lookup {field}"
-        );
+        let error = changed.lookup(&mut fx.recorder(), &id).unwrap_err();
+        if field == "policy" {
+            assert_eq!(error.code(), "operation.policy_resigned");
+            assert!(
+                error
+                    .message()
+                    .contains("prepare it again with another business_id")
+            );
+        } else {
+            assert_eq!(
+                error.code(),
+                "operation.business_id_conflict",
+                "lookup {field}"
+            );
+            assert!(error.message().contains("check the status"));
+        }
         assert_eq!(
             changed
                 .open(
@@ -729,6 +741,7 @@ fn canonical_pending_record_binds_intent_and_signed_interval() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn intent_handoff_authenticates_the_link() {
     use crate::operation_entry::{
@@ -736,17 +749,32 @@ fn intent_handoff_authenticates_the_link() {
     };
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    // Keep the consent as after its payload is released.
+    let consent = {
+        let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            FixedWall(T0 + 1),
+        ));
+        let mut approvals = crate::policy_state::approvals::tests::Fx::new(TTL_MS);
+        approvals.open();
+        let mut consent = approvals.consent().record.consent.unwrap();
+        consent.payload = None;
+        consent
+    };
     let mut fx = Fx::new();
+    fx.profile.mcp_signer_default.account = SOURCE.into();
     let (_, _, payload) = payloads().remove(0);
     let intent = classic_intent(base(), payload).unwrap();
-    let envelope = crate::operation_entry::intent_envelope(
-        &intent,
-        "Public Global Stellar Network ; September 2015",
-        1,
-        100,
-        T0 / 1000 + 60,
-    )
-    .unwrap();
+    let build = |intent: &ClassicIntent, sequence| {
+        crate::operation_entry::intent_envelope(
+            intent,
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            sequence,
+            100,
+            T0 / 1000 + 60,
+        )
+        .unwrap()
+    };
+    let envelope = build(&intent, 1);
     let OpenedEntry::Resume(handle) = preparation(intent.clone())
         .open(
             &mut fx.recorder(),
@@ -761,7 +789,7 @@ fn intent_handoff_authenticates_the_link() {
     };
     let mut entry = pending(&intent, &envelope);
     stage_pending(&mut entry, Some(&intent), 300_000).unwrap();
-    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], 120_000);
+    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], TTL_MS);
     crate::policy_state::ApprovalRecorder::new(&fx.store, &fx.profile, &mut fx.sink, "pending")
         .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval)
         .unwrap();
@@ -775,29 +803,40 @@ fn intent_handoff_authenticates_the_link() {
         Some(intent.clone())
     );
     let (_, _, claim) = payloads().remove(3);
-    let mut wrong_kind = entry.clone();
-    wrong_kind.kind = pending(&classic_intent(base(), claim).unwrap(), &envelope).kind;
-    assert!(
-        intent_for_consent(&fx.store, &fx.profile, &wrong_kind, &scope).is_err(),
-        "handoff refuses the wrong inbox kind"
-    );
+    let claim = classic_intent(base(), claim).unwrap();
+    let claim_kind = pending(&claim, &build(&claim, 1)).kind;
     let original = fx.wire();
-    let mut codes = Vec::new();
-    for case in [
-        "link",
-        "subject",
-        "slot-digest",
-        "record-digest",
-        "malformed",
-        "unknown",
-        "envelope",
-        "revoked",
-        "clock",
+    let mut consumed = original.clone();
+    consumed.operations.as_mut().unwrap().records[0].envelope_xdr = Some(build(&intent, 2));
+    let used = &mut consumed.approvals.as_mut().unwrap().records[0];
+    used.state = crate::policy_state::ApprovalState::Consumed;
+    used.consumed_at_ms = Some(consent.consent_at_ms);
+    used.consent = Some(consent);
+
+    // A broken link or record digest fails the authenticated load. Other
+    // mismatches reach the handoff's comparisons.
+    for (baseline, case, expected) in [
+        (&consumed, "kind", "approval.wrong_kind"),
+        (&consumed, "subject", "approval.wrong_kind"),
+        (&consumed, "clock", "approval.wrong_kind"),
+        (&original, "kind", "approval.wrong_kind"),
+        (&original, "link", "submission.record_unavailable"),
+        (&original, "subject", "approval.wrong_kind"),
+        (&original, "slot-digest", "approval.wrong_kind"),
+        (&original, "record-digest", "submission.record_unavailable"),
+        (&original, "malformed", "approval.wrong_kind"),
+        (&original, "unknown", "approval.wrong_kind"),
+        (&original, "envelope", "approval.wrong_kind"),
+        (&original, "revoked", "approval.revoked"),
+        (&original, "clock", "approval.wrong_kind"),
     ] {
-        let mut changed = original.clone();
+        let mut candidate = entry.clone();
+        let mut changed = baseline.clone();
         let operation = &mut changed.operations.as_mut().unwrap().records[0];
         let approval = &mut changed.approvals.as_mut().unwrap().records[0];
+        let state = approval.state;
         match case {
+            "kind" => candidate.kind = claim_kind.clone(),
             "link" => operation.approval_record_id = None,
             "subject" => approval.subject[0] ^= 1,
             "slot-digest" => {
@@ -843,35 +882,20 @@ fn intent_handoff_authenticates_the_link() {
             _ => unreachable!(),
         }
         fx.store.seal_unchecked_for_test(&fx.profile, &changed);
-        codes.push((
-            case,
-            intent_for_consent(&fx.store, &fx.profile, &entry, &scope)
+        assert_eq!(
+            intent_for_consent(&fx.store, &fx.profile, &candidate, &scope)
                 .unwrap_err()
                 .code(),
-        ));
-        fx.store.seal_unchecked_for_test(&fx.profile, &original);
+            expected,
+            "{state:?} {case}"
+        );
+        fx.store.seal_unchecked_for_test(&fx.profile, baseline);
         assert_eq!(
             intent_for_consent(&fx.store, &fx.profile, &entry, &scope).unwrap(),
             Some(intent.clone()),
-            "fresh authenticated read after {case}"
+            "fresh authenticated read after {state:?} {case}"
         );
     }
-    // A broken link or record digest fails the authenticated load; every
-    // other row loads and refuses at the handoff's own comparison.
-    assert_eq!(
-        codes,
-        vec![
-            ("link", "submission.record_unavailable"),
-            ("subject", "approval.wrong_kind"),
-            ("slot-digest", "approval.wrong_kind"),
-            ("record-digest", "submission.record_unavailable"),
-            ("malformed", "approval.wrong_kind"),
-            ("unknown", "approval.wrong_kind"),
-            ("envelope", "approval.wrong_kind"),
-            ("revoked", "approval.revoked"),
-            ("clock", "approval.wrong_kind"),
-        ]
-    );
     for changed in [
         CanonicalUse {
             chain_id: "stellar:testnet",
@@ -903,6 +927,26 @@ fn intent_handoff_authenticates_the_link() {
         None,
         "legacy absence stays distinct"
     );
+
+    // A policy-only attempt leaves the waiting approval unused.
+    let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![]);
+    let mut attempt = mint_attempt(&handle, &mint);
+    attempt.envelope = Some(AttemptEnvelope {
+        unsigned_envelope_sha256: crate::operation_entry::unsigned_envelope_sha256(&envelope),
+        xdr: envelope,
+    });
+    fx.recorder().begin_attempt(&handle, &attempt).unwrap();
+    assert_eq!(
+        fx.wire().approvals.unwrap().records[0].state,
+        crate::policy_state::ApprovalState::Pending
+    );
+    fx.profile.mcp_signer_default.account = crate::operation_entry::tests::DESTINATION.into();
+    assert_eq!(
+        intent_for_consent(&fx.store, &fx.profile, &entry, &scope)
+            .unwrap_err()
+            .code(),
+        "approval.consumed"
+    );
 }
 
 /// The one lookup of the CLI consent, the approval page and the completion
@@ -914,7 +958,7 @@ fn contract_consent_checks_the_entry_against_the_current_policy() {
     use crate::operation_entry::{consent_intent, pending_approval_facts, stage_pending};
     use stellar_agent_core::approval::{
         PendingApproval, fixtures,
-        protected_fixtures::{ProtectedConsentFixture, with_contract_payments},
+        protected_fixtures::{ProtectedConsentFixture, set_fixture_signer, with_contract_payments},
     };
     use stellar_agent_core::{profile::caip2::Caip2, sac_payment::SacPaymentContext};
     use stellar_xdr::{Limits, TransactionEnvelope, TransactionExt, WriteXdr as _};
@@ -952,7 +996,7 @@ fn contract_consent_checks_the_entry_against_the_current_policy() {
     ] {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let consent = ProtectedConsentFixture::new("ops");
+        let consent = ProtectedConsentFixture::with_profile("ops", set_fixture_signer);
         let body = consent.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],

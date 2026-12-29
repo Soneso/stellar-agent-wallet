@@ -128,10 +128,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     run.restart();
     let refused = run.commit_route(stale, true).await;
     assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(
-        refused["error"]["code"], "operation.business_id_conflict",
-        "re-signed policy: {refused}"
-    );
+    super::super::canonical_commit_tests::assert_resigned(&refused);
     assert_eq!(effects(&run), before, "the restarted server signs nothing");
     assert_eq!(
         durable(&run, &entry.approval_nonce).state,

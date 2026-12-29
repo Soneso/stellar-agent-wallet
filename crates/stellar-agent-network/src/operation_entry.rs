@@ -275,6 +275,13 @@ pub fn canonical_slot_intent(
     slot: &IntentSlot,
     admitted: &CanonicalUse<'_>,
 ) -> Result<ClassicIntent, CanonicalRefusal> {
+    let parsed = stored_classic_intent(slot)?;
+    check_canonical_scope(&parsed, admitted)?;
+    Ok(parsed)
+}
+
+/// Checks the stored representation and digest without requiring a current policy.
+pub(crate) fn stored_classic_intent(slot: &IntentSlot) -> Result<ClassicIntent, CanonicalRefusal> {
     let IntentSlot::Canonical {
         intent_digest,
         intent,
@@ -292,6 +299,13 @@ pub fn canonical_slot_intent(
     if parsed.digest().as_bytes() != intent_digest {
         return Err(CanonicalRefusal::StoredDigest);
     }
+    Ok(parsed)
+}
+
+fn check_canonical_scope(
+    parsed: &ClassicIntent,
+    admitted: &CanonicalUse<'_>,
+) -> Result<(), CanonicalRefusal> {
     let base = parsed.base();
     for (holds, part) in [
         (base.chain_id() == admitted.chain_id, CanonicalPart::Chain),
@@ -305,7 +319,22 @@ pub fn canonical_slot_intent(
             return Err(CanonicalRefusal::Mismatch(part));
         }
     }
-    Ok(parsed)
+    Ok(())
+}
+
+// Only a waiting record with no attempt proves that another ID cannot pay twice.
+fn canonical_refusal(
+    refusal: &CanonicalRefusal,
+    operation: Option<&OperationHandle>,
+    fallback: impl FnOnce() -> WalletError,
+) -> WalletError {
+    if matches!(refusal, CanonicalRefusal::Mismatch(CanonicalPart::Policy))
+        && operation.is_some_and(|handle| handle.state().is_waiting() && handle.attempts() == 0)
+    {
+        ValidationError::OperationPolicyResigned.into()
+    } else {
+        fallback()
+    }
 }
 
 /// Separates claim identities from every other digest.
@@ -755,8 +784,8 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 ///   account read.
 /// - `fees.percentile_exceeds_cap` for a fee above the intent's bound or a
 ///   current cap.
-/// - `simulation.divergence` when the stored intent does not fit the context or
-///   the policy.
+/// - `auth.enrolled_signer_mismatch` when the stored source differs from the enrolled signer.
+/// - `simulation.divergence` for other mismatches with the context or policy.
 /// - `protocol.xdr_codec_failed` for an account sequence without a successor.
 /// - The errors of the account, trustline, fee, clock, builder and oracle steps.
 pub async fn rebuild_canonical<C: crate::CheckedChain>(
@@ -764,7 +793,7 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     request: &CanonicalRebuildRequest<'_>,
 ) -> Result<CanonicalRebuild, WalletError> {
     use crate::cross_check::{ClassicInputs, TrustlineObservation};
-    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent, None)?;
     let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
         request.deadline,
@@ -828,6 +857,7 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     policy: &VerifiedPolicy,
     intent: &IntentSlot,
+    operation: Option<&OperationHandle>,
 ) -> Result<ClassicIntent, WalletError> {
     use crate::checked::{CheckedAuthorizationError, CheckedPrecondition};
     let scope = policy
@@ -843,15 +873,26 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
         )
         .into());
     }
-    canonical_slot_intent(
-        intent,
+    let divergence = || stellar_agent_core::error::NetworkError::IntentDivergence.into();
+    let parsed = stored_classic_intent(intent).map_err(|_| divergence())?;
+    if let Err(refusal) = check_canonical_scope(
+        &parsed,
         &CanonicalUse {
             chain_id: context.chain().caip2_str(),
             source: &context.profile().mcp_signer_default.account,
             policy_digest: policy.digest(),
         },
-    )
-    .map_err(|_| stellar_agent_core::error::NetworkError::IntentDivergence.into())
+    ) {
+        if matches!(refusal, CanonicalRefusal::Mismatch(CanonicalPart::Source)) {
+            stellar_agent_core::profile::check_enrolled_signer(
+                context.profile_name(),
+                context.profile(),
+                parsed.base().source(),
+            )?;
+        }
+        return Err(canonical_refusal(&refusal, operation, divergence));
+    }
+    Ok(parsed)
 }
 
 /// Builds an envelope from `account`, which the caller read after the readiness
@@ -863,8 +904,8 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
 ///
 /// # Errors
 ///
-/// - `simulation.divergence` when the stored intent or `account` belongs to
-///   another source, chain or policy.
+/// - `auth.enrolled_signer_mismatch` when the stored source differs from the enrolled signer.
+/// - `simulation.divergence` when the chain, policy, or supplied account disagrees.
 /// - `validation.classic_fee_cap_required` when the signed policy sets no cap.
 /// - `fees.percentile_exceeds_cap` for a fee above any cap.
 /// - `protocol.xdr_codec_failed` for a sequence without a successor.
@@ -876,7 +917,7 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     account: crate::account::AccountView,
     report: crate::operational::OperationalReport,
 ) -> Result<CanonicalProvisional<C>, WalletError> {
-    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent, None)?;
     if account.account_id != intent.base().source() {
         return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
     }
@@ -1025,6 +1066,7 @@ pub fn canonical_candidate_timing(
 ///
 /// # Errors
 ///
+/// `auth.enrolled_signer_mismatch` when the stored source differs from the enrolled signer.
 /// `simulation.divergence` for another profile, policy or intent than in the
 /// first stage and for a claim that differs. Also the refusals of
 /// [`canonical_candidate_timing`] and of the oracle check.
@@ -1036,7 +1078,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
 ) -> Result<CanonicalRebuild, WalletError> {
     use crate::cross_check::{AccountObservation, ClassicInputs};
     use stellar_agent_core::cross_check::CrossCheckValue;
-    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent, None)?;
     if provisional.profile != *context.profile() || provisional.intent != intent {
         return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
     }
@@ -1855,7 +1897,11 @@ pub fn consent_completion(
 ///
 /// # Errors
 ///
+/// `operation.policy_resigned` for a waiting action under earlier rules,
 /// `approval.wrong_kind` when the entry and its record disagree,
+/// `auth.enrolled_signer_mismatch` for a former signer before any use or attempt,
+/// `approval.consumed` for a former signer after use or an attempt, or for a
+/// used approval under a former policy,
 /// `approval.revoked`, the refusals of the store, and for a contract payment
 /// those of [`PendingApprovalView::sac_payment`].
 pub fn consent_intent(
@@ -2689,7 +2735,7 @@ pub(crate) mod tests {
                 ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
             };
             use stellar_agent_core::approval::protected_fixtures::{
-                ATTESTATION_KEY, ProtectedConsentFixture,
+                ATTESTATION_KEY, ProtectedConsentFixture, set_fixture_signer,
             };
             struct Rows;
             impl OperationAudit for Rows {
@@ -2697,7 +2743,11 @@ pub(crate) mod tests {
                     Ok(())
                 }
             }
-            let fixture = ProtectedConsentFixture::on_chain("publication-completion", chain);
+            let fixture = ProtectedConsentFixture::with_chain_profile(
+                "publication-completion",
+                chain,
+                set_fixture_signer,
+            );
             let policy = fixture.current_policy();
             let (entry, intent) = if canonical {
                 let (entry, intent) = fixture.intent_entry(kind, 300_000);
@@ -4046,16 +4096,18 @@ pub(crate) mod tests {
         );
 
         let other_policy = VerifiedPolicy::for_test([2; 32], engine);
-        assert_eq!(
-            require_retained_witnessed_claim(
-                &canonical_handle,
-                &fx.profile,
-                &other_policy,
-                Some(&matching)
-            )
-            .unwrap_err()
-            .code(),
-            "operation.business_id_conflict"
+        let error = require_retained_witnessed_claim(
+            &canonical_handle,
+            &fx.profile,
+            &other_policy,
+            Some(&matching),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "operation.policy_resigned");
+        assert!(
+            error
+                .message()
+                .contains("prepare it again with another business_id")
         );
     }
 
@@ -6466,12 +6518,17 @@ pub(crate) mod tests {
                 default_fee_source: request.default_fee_source.clone(),
                 ..request
             };
+            let expected = if part == "source" {
+                "auth.enrolled_signer_mismatch"
+            } else {
+                "simulation.divergence"
+            };
             assert_eq!(
                 rebuild_canonical(&context, &invalid)
                     .await
                     .unwrap_err()
                     .code(),
-                "simulation.divergence",
+                expected,
                 "{part}: refusal precedes readiness"
             );
             assert_eq!(
@@ -6480,7 +6537,7 @@ pub(crate) mod tests {
                     .err()
                     .unwrap()
                     .code(),
-                "simulation.divergence",
+                expected,
                 "{part}"
             );
             assert_eq!(
@@ -6488,7 +6545,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap_err()
                     .code(),
-                "simulation.divergence",
+                expected,
                 "{part}: finalization precedes oracle"
             );
         }
@@ -6628,6 +6685,18 @@ pub(crate) mod tests {
             };
             let code = match part {
                 "cap" => "fees.percentile_exceeds_cap",
+                "source" => {
+                    assert!(error.message().contains(SOURCE));
+                    "auth.enrolled_signer_mismatch"
+                }
+                "policy" => {
+                    assert!(
+                        error
+                            .message()
+                            .contains("prepare it again with another business_id")
+                    );
+                    "operation.policy_resigned"
+                }
                 _ => "simulation.divergence",
             };
             assert_eq!(error.code(), code, "{part}");

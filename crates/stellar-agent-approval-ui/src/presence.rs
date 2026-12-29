@@ -1223,13 +1223,33 @@ fn render_detail<G: ConsentSessionGate>(
     let trust_line = state.site.trust_line();
     let blocked = || Html(render_blocked_page(&state.identity, trust_line)).into_response();
     let (store, current, stored_intent) = match state.snapshot(nonce, Some(&admission)) {
-        // The intent lookup of the inbox refuses a revoked record.
-        Err(WalletError::Approval(Failure::Revoked { .. }))
-            if matches!(state.mode, Mode::Inbox(_)) =>
-        {
-            return Ok(blocked());
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let (title, message) = match crate::decision::entry_outcome(&error) {
+                Outcome::PolicyResigned => (
+                    "The rules were signed again",
+                    stellar_agent_core::error::OPERATION_POLICY_RESIGNED_MESSAGE,
+                ),
+                Outcome::EnrolledSignerMismatch => (
+                    "The enrolled signer changed",
+                    stellar_agent_core::error::ENROLLED_SIGNER_MISMATCH_MESSAGE,
+                ),
+                Outcome::AlreadyResolved { .. } => (
+                    crate::templates::SETTLED_TITLE,
+                    crate::templates::SETTLED_MESSAGE,
+                ),
+                Outcome::Revoked if matches!(state.mode, Mode::Inbox(_)) => return Ok(blocked()),
+                _ => return Err(error),
+            };
+            return Ok(Html(crate::templates::render_undecidable_page(
+                title,
+                message,
+                "",
+                &state.identity,
+                trust_line,
+            ))
+            .into_response());
         }
-        snapshot => snapshot?,
     };
     let intent = stored_intent.as_ref();
     let Some(view) = store

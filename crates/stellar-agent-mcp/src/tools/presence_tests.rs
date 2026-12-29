@@ -3892,9 +3892,8 @@ fn rows_of(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The commit arguments of `run` without an approval nonce.
-fn proof_free(run: &ClassicRun) -> serde_json::Value {
-    let mut args = run.args.clone();
+/// The commit arguments without an approval nonce.
+fn proof_free(mut args: serde_json::Value) -> serde_json::Value {
     let fields = args.as_object_mut().unwrap();
     fields.remove("approval_nonce");
     args
@@ -4032,7 +4031,7 @@ async fn require_approval_commit_without_proof_refuses_for_every_kind() {
             "{context}: {}",
             run.prepared
         );
-        let result = run.commit_with(proof_free(&run)).await;
+        let result = run.commit_with(proof_free(run.args.clone())).await;
         assert_eq!(
             result["error"]["code"], "policy.approval_required",
             "{context}: {result}"
@@ -4062,7 +4061,7 @@ async fn commit_requires_approval_when_either_name_requires_it() {
             let context = format!("{tool:?} {order}");
             let run =
                 ClassicRun::with(tool, |raw| allow_rules(&raw, &[allowed]), |_| {}, |_| {}).await;
-            let result = run.commit_with(proof_free(&run)).await;
+            let result = run.commit_with(proof_free(run.args.clone())).await;
             assert_eq!(
                 result["error"]["code"], "policy.approval_required",
                 "{context}: {result}"
@@ -4266,7 +4265,7 @@ mod durable_gate {
     use stellar_agent_network::checked::authority::{AuthorityRefusal, ProtectedAuthority};
     use stellar_agent_network::policy_state::approvals::facade_calls;
     use stellar_agent_network::policy_state::{
-        ApprovalRecorder, ApprovalStatus, BusinessId, OperationId, OperationStatus,
+        ApprovalStatus, BusinessId, OperationId, OperationStatus,
     };
 
     /// What the mainnet authority wrapper gives the payment commit of `run`
@@ -4413,20 +4412,160 @@ mod durable_gate {
         assert_classic_unsigned("gate only", &run, &run.entry);
     }
 
-    /// Revokes the durable record of `run`'s approval through the recorder.
-    fn revoke(run: &ClassicRun) {
-        let server = &run.f.server;
-        let profile = server.security_profile();
-        let record = ApprovalStatus::new(&server.window_store, profile)
-            .find_by_nonce(&run.entry.approval_nonce)
-            .unwrap()
-            .unwrap()
-            .record;
-        let (writer, _readiness) = server.write_audit().unwrap();
-        let mut writer = writer.lock().unwrap();
-        ApprovalRecorder::new(&server.window_store, profile, &mut *writer, "revoke")
-            .revoke(record.id)
+    fn revoke(f: &Fixture, nonce: &str) {
+        let id = durable_record(f, nonce).id;
+        f.server
+            .approval_step(|recorder| {
+                recorder
+                    .revoke(id)
+                    .map_err(stellar_agent_network::operation_entry::operation_refusal)
+            })
             .unwrap();
+    }
+
+    fn revoke_then_allow(f: &Fixture, nonce: &str, tools: &[&str]) {
+        revoke(f, nonce);
+        let next = f.raw.replace("sequence = 7", "sequence = 8");
+        Fixture::write_policy(&allow_rules(&next, tools));
+    }
+
+    fn assert_linked_refusal(
+        f: &Fixture,
+        result: &serde_json::Value,
+        expected_authorizations: usize,
+    ) {
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"]["code"], "approval.revoked", "{result}");
+        assert_eq!(
+            result["error"]["message"],
+            stellar_agent_core::ApprovalFailure::revoked().to_string()
+        );
+        assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let auth = authorizations(f);
+        assert_eq!(auth.len(), expected_authorizations);
+        for record in auth {
+            assert_eq!(record["state"], "invalidated");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn revoked_business_id_refuses_without_a_proof_or_envelope() {
+        for tool in Tool::ALL {
+            let run = ClassicRun::new(tool).await;
+            revoke(&run.f, &run.entry.approval_nonce);
+            crate::tools::canonical_commit_tests::assert_conflicts(&run, "revoked").await;
+            let args = crate::tools::canonical_commit_tests::nonce_free(&run);
+            let result = run.commit_with(proof_free(args)).await;
+            assert_linked_refusal(&run.f, &result, 0);
+            assert!(run.control.sent().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn revoked_x402_payment_refuses_even_when_policy_allows() {
+        use crate::tools::x402_authenticated_mainnet_tests::TOOL;
+
+        let mut run = AuthenticatedRun::new().await;
+        let nonce = run.prepare().await;
+        let mut args = run.args(HOME, Some(&nonce));
+        args.approval_nonce = None;
+        revoke_then_allow(&run.f, &nonce, &[TOOL]);
+        run.restart().unwrap();
+        let result = run.call(args).await;
+        assert_eq!(run.double.requests().await, 0);
+        assert!(signings().is_empty());
+        assert_linked_refusal(&run.f, &result, 0);
+        drop(run);
+
+        let mut run = X402Run::new().await;
+        let mut args = x402_args(&run.f, Some(&run.nonce));
+        args.approval_nonce = None;
+        revoke_then_allow(&run.f, &run.nonce, &["stellar_x402_create_payment"]);
+        run.restart().unwrap();
+        let result = run.pay_with(args).await;
+        assert_linked_refusal(&run.f, &result, 0);
+        assert!(result["data"].get("paymentSignature").is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn revoked_envelope_payment_refuses_even_when_policy_allows() {
+        let mut run = ClassicRun::new(Tool::Pay).await.pay_envelope_record().await;
+        revoke_then_allow(
+            &run.f,
+            &run.entry.approval_nonce,
+            &[Tool::Pay.prepare_name(), Tool::Pay.commit_name()],
+        );
+        run.restart().unwrap();
+        let result = run.commit_with(proof_free(run.args.clone())).await;
+        assert_linked_refusal(&run.f, &result, 1);
+        assert!(run.control.sent().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn consumed_intent_stays_visible_until_policy_or_signer_changes() {
+        use crate::tools::common::tests::{FrozenInstant, sent_deadline, stored_intent};
+        use stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot;
+
+        // The rebuilt envelope's deadline changes in whole seconds.
+        const COMMIT_DELAY_MS: u64 = 1_000;
+        for signer_changed in [false, true] {
+            let prepared_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = FrozenInstant::at(prepared_ms);
+            let mut run = ClassicRun::new(Tool::Pay).await;
+            let intent = stored_intent(&run.f.server, &run.args);
+            let prepared = sent_deadline(run.args["envelope_xdr"].as_str().unwrap());
+            clock.set(prepared_ms + COMMIT_DELAY_MS);
+            let result = run.commit().await;
+            assert_classic_accepted("consumed", &run, &result);
+            assert_ne!(sent_deadline(&run.control.sent()[0]), prepared);
+            let lookup = |run: &ClassicRun| {
+                let server = &run.f.server;
+                stellar_agent_network::operation_entry::consent_intent(
+                    &server.window_store,
+                    server.security_profile(),
+                    &run.entry,
+                    server.current_protected_policy().unwrap(),
+                )
+            };
+            assert_eq!(lookup(&run).unwrap(), Some(intent));
+            if signer_changed {
+                crate::tools::canonical_commit_tests::replace_signer(&mut run);
+            } else {
+                Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+                run.restart().unwrap();
+            }
+            let error = lookup(&run).unwrap_err();
+            assert_eq!(error.code(), "approval.consumed");
+            assert_eq!(
+                error.message(),
+                "this pending approval was already spent on a submission and cannot be attested"
+            );
+            let server = &run.f.server;
+            let status = ApprovalStatusSnapshot::read(
+                &server.window_store,
+                server.security_profile(),
+                &server.profile_name_for_approval(),
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            )
+            .unwrap()
+            .inspect(&run.entry.approval_nonce, &store_path(&run.f))
+            .unwrap();
+            assert_eq!(status["state"], "consumed", "{status}");
+            assert_eq!(status["outcome"], "unknown", "{status}");
+            assert_eq!(status["verification"]["reason"], "consumed", "{status}");
+        }
     }
 
     /// A revoked record renders the redacted `approval.revoked` envelope,
@@ -4439,7 +4578,7 @@ mod durable_gate {
     async fn mcp_durable_state_envelopes() {
         for case in ["revoked", "revoked and expired"] {
             let run = ClassicRun::new(Tool::Pay).await;
-            revoke(&run);
+            revoke(&run.f, &run.entry.approval_nonce);
             let outcome = pay_decision(&run).await;
             let clock = (case == "revoked and expired").then(|| {
                 stellar_agent_network::clock::set_now_ms_for_test(run.entry.expires_at_unix_ms + 1)
@@ -4459,7 +4598,8 @@ mod durable_gate {
                 "{case}: {value}"
             );
             assert_eq!(
-                value["error"]["message"], "this approval has been revoked",
+                value["error"]["message"],
+                stellar_agent_core::ApprovalFailure::revoked().to_string(),
                 "{case}: {value}"
             );
             assert!(value["error"]["details"].is_null(), "{case}: {value}");

@@ -31,7 +31,7 @@ You see: your agent reports an error code and a message:
 | `profile.halted` | The emergency stop is on. [Lift it](daily-use.md#stop-everything) or follow the [separate system user instructions](dedicated-user.md#every-day). |
 | `policy.approval_required` | The payment waits for you. [Approve it](daily-use.md#approve-a-payment). |
 | `network.witness_unavailable` | The second provider did not answer or is not set up, or the rules have no entry for this asset. The message then names the entry: add it under [`cross_check_thresholds`](settings.md#protections-in-the-rules-file), and sign. |
-| `approval.presence_policy_busy` | The wallet was busy with another command. If the payment still waits for you, approve it again. If not, let the agent try again. |
+| `approval.presence_policy_busy` | The wallet was busy with another command. If the payment still waits for you, approve it again. If not, ask the agent for its status. |
 | `simulation.divergence` | The two providers say different things. Wait and try again. If it stays, replace one of them. |
 | `account.unread` | The wallet does not know the balance of the account yet. Try again after the time in the message, or after five minutes if it names none. |
 | `account.floor_refused` | Too little XLM would stay in the account. Send some. |

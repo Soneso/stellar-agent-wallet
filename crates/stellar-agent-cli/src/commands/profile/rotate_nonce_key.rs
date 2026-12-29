@@ -1,5 +1,5 @@
 //! `profile rotate-nonce-key`: replaces the key that authenticates commit
-//! nonces, so that no nonce issued before can still commit.
+//! nonces. A protected commit by business ID needs no nonce.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;

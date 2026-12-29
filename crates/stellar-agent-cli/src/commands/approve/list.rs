@@ -1,4 +1,4 @@
-//! `approve list`: shows the pending approvals without a key and without a network call.
+//! `approve list`: shows local approvals and checks protected revocations in the spending window.
 //!
 //! Expired entries stay in the file until `approve gc`. The list hides them by default and still
 //! counts them in `expired_count`.
@@ -36,19 +36,15 @@ struct ListData {
     /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// Entries that are neither consumed nor rejected.
+    /// False when the command could not check for revocations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revocations_checked: Option<bool>,
+    /// Entries without a known decision to spend, reject, or revoke.
     pending: Vec<PendingApprovalView>,
-    /// Consumed and rejected entries.
+    /// Consumed, rejected, and revoked entries.
     resolved: Vec<PendingApprovalView>,
     /// Counts the hidden entries too.
     expired_count: usize,
-}
-
-fn is_tombstone(view: &PendingApprovalView) -> bool {
-    matches!(
-        view.summary,
-        ApprovalSummaryView::Consumed { .. } | ApprovalSummaryView::Rejected { .. }
-    )
 }
 
 pub(super) async fn run(args: ListArgs) -> i32 {
@@ -69,12 +65,31 @@ pub(super) async fn run(args: ListArgs) -> i32 {
         }
     };
 
-    let snapshot = store.snapshot(now_ms);
-    let expired_count = snapshot.iter().filter(|v| v.expired).count();
-    let (resolved, pending): (Vec<PendingApprovalView>, Vec<PendingApprovalView>) = snapshot
-        .into_iter()
-        .filter(|v| args.include_expired || !v.expired)
-        .partition(is_tombstone);
+    let mut listed = store.snapshot(now_ms);
+    drop(store);
+    let expired_count = listed.iter().filter(|v| v.expired).count();
+    listed.retain(|v| args.include_expired || !v.expired);
+    let states = if listed.iter().any(|view| !view.is_tombstone()) {
+        super::common::approval_states(&profile_name, false).and_then(|result| result.states)
+    } else {
+        Ok(Default::default())
+    };
+    let mut resolved = Vec::new();
+    let mut pending = Vec::new();
+    for mut view in listed {
+        use stellar_agent_network::policy_state::ApprovalState;
+        let state = states
+            .as_ref()
+            .ok()
+            .and_then(|states| states.get(&view.approval_nonce));
+        let tombstone = view.is_tombstone();
+        view.revoked = !tombstone && state == Some(&ApprovalState::Revoked);
+        if tombstone || view.revoked || state == Some(&ApprovalState::Consumed) {
+            resolved.push(view);
+        } else {
+            pending.push(view);
+        }
+    }
 
     tracing::debug!(
         pending_count = pending.len(),
@@ -85,19 +100,25 @@ pub(super) async fn run(args: ListArgs) -> i32 {
 
     let data = ListData {
         profile: super::common::saved_profile_name(profile_name.clone()),
+        revocations_checked: states.is_err().then_some(false),
         pending,
         resolved,
         expired_count,
     };
     print_success(&mut std::io::stdout(), data, args.output, |data| {
-        Ok(render_table(
-            data,
-            &profile_name,
-            now_ms,
-            args.include_expired,
-        ))
+        let mut table = render_table(data, &profile_name, now_ms, args.include_expired);
+        if let Err(error) = &states {
+            table.push_str(&format!(
+                "\n(revoked approvals are not marked: {})",
+                error.code()
+            ));
+        }
+        Ok(table)
     })
 }
+
+/// A durable spend and its later inbox tombstone have the same table label.
+const SPENT_LABEL: &str = "Spent";
 
 /// `store_name` names the store that was read. The command in the note needs it
 /// also when no saved profile has that name and `data.profile` is absent.
@@ -117,7 +138,13 @@ fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired:
         lines.push(String::new());
         lines.push("Resolved".to_owned());
         for view in &data.resolved {
-            lines.push(render_pending_row(view, now_ms));
+            if view.revoked {
+                lines.push(render_row(view, "Revoked", None));
+            } else if !view.is_tombstone() {
+                lines.push(render_row(view, SPENT_LABEL, None));
+            } else {
+                lines.push(render_pending_row(view, now_ms));
+            }
         }
     }
     if !include_expired && data.expired_count > 0 {
@@ -146,18 +173,16 @@ fn print_error(err: &WalletError, format: OutputFormat) {
 /// data and the reason comes from the policy, so neither may control the terminal.
 /// `now_ms` must be the time of the snapshot, or the row can contradict `view.expired`.
 fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
-    let nonce = escape_for_terminal(&view.approval_nonce);
     // Inconsistent entries name the original kind in words, spent entries use the label of the
     // pages. All others keep the kind name of the JSON output.
-    let kind = escape_for_terminal(match &view.summary {
+    let kind = match &view.summary {
         ApprovalSummaryView::Inconsistent {
             original_kind_name, ..
         } => ApprovalKind::shown_name(original_kind_name),
-        ApprovalSummaryView::Consumed { .. } => "Spent",
+        ApprovalSummaryView::Consumed { .. } => SPENT_LABEL,
         _ => view.kind_name,
-    });
-    let summary = escape_for_terminal(&render_summary_line(view));
-    let expiry = if view.expired {
+    };
+    let mut expiry = if view.expired {
         "(expired)".to_owned()
     } else {
         format!(
@@ -165,12 +190,27 @@ fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
             format_expires_in(view.expires_at_unix_ms, now_ms)
         )
     };
+    if view.attested {
+        expiry.insert_str(0, "approved  ");
+    }
+    render_row(view, kind, Some(expiry))
+}
+
+fn render_row(view: &PendingApprovalView, kind: &str, expiry: Option<String>) -> String {
+    let nonce = escape_for_terminal(&view.approval_nonce);
+    let kind = escape_for_terminal(kind);
+    let summary = escape_for_terminal(&render_summary_line(view));
     let reason = view
         .reason
         .as_deref()
         .map(|reason| format!("  reason: {}", escape_for_terminal(reason)))
         .unwrap_or_default();
-    format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}  {expiry}")
+    let mut row = format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}");
+    if let Some(expiry) = expiry {
+        row.push_str("  ");
+        row.push_str(&expiry);
+    }
+    row
 }
 
 /// Width of the kind column, in characters. It is wider than the longest kind name (22).
@@ -533,6 +573,93 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial(clock)]
+    #[serial]
+    async fn list_marks_revoked_approvals_and_reports_an_unreadable_window() {
+        use super::super::revoke::tests::Fixture;
+        use stellar_agent_approval_ui::decision::RevocationAccess;
+        use stellar_agent_core::timefmt::{MockClock, test_clock};
+
+        for (consented, used) in [(false, false), (true, false), (true, true)] {
+            let mut f = Fixture::new();
+            if consented {
+                f.consent();
+            }
+            if used {
+                f.store
+                    .mint_authorization(f.core.profile(), &f.mint())
+                    .unwrap();
+            }
+            let profile = Some(f.core.name().to_owned());
+            let nonce = &f.entry.approval_nonce;
+            f.access()
+                .revoke(nonce, stellar_agent_core::approval::Surface::Cli, None)
+                .unwrap();
+            let list = async |output, include_expired| {
+                take_rendered_raw_for_test();
+                assert_eq!(
+                    run(ListArgs {
+                        profile: profile.clone(),
+                        output,
+                        include_expired
+                    })
+                    .await,
+                    0
+                );
+                take_rendered_raw_for_test().pop().unwrap()
+            };
+            for expired in [false, true] {
+                let expiry = f.entry.expires_at_unix_ms;
+                let _clock = expired.then(|| {
+                    test_clock::install(std::sync::Arc::new(MockClock::new(move || Ok(expiry))))
+                });
+                let value: serde_json::Value =
+                    serde_json::from_str(&list(OutputFormat::Json, expired).await).unwrap();
+                let data = &value["data"];
+                assert_eq!(data["pending"], serde_json::json!([]), "{value}");
+                assert!(data.get("revocations_checked").is_none());
+                let row = &data["resolved"][0];
+                assert_eq!(row["approval_nonce"], *nonce);
+                assert_eq!(
+                    row.get("revoked"),
+                    (!used).then_some(&serde_json::Value::Bool(true))
+                );
+                assert_eq!(row["attested"], consented);
+                assert_eq!(row["expired"], expired);
+                let table = list(OutputFormat::Table, expired).await;
+                let label = if used { "Spent" } else { "Revoked" };
+                assert!(
+                    table.contains(&format!("Resolved\n{nonce}  {label}")),
+                    "{table}"
+                );
+                assert!(!table.contains("expires in"), "{table}");
+                assert!(!table.contains("(expired)"), "{table}");
+            }
+            let key = &f.core.profile().policy_window_state_key_id;
+            let lock = || {
+                stellar_agent_test_support::keyring_mock::inject_error(
+                    &key.service,
+                    &key.account,
+                    keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+                )
+                .unwrap()
+            };
+            lock();
+            let value: serde_json::Value =
+                serde_json::from_str(&list(OutputFormat::Json, false).await).unwrap();
+            assert_eq!(value["data"]["revocations_checked"], false, "{value}");
+            assert_eq!(value["data"]["pending"][0]["approval_nonce"], *nonce);
+            lock();
+            let table = list(OutputFormat::Table, false).await;
+            assert!(
+                table
+                    .ends_with("(revoked approvals are not marked: submission.record_unavailable)"),
+                "{table}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[serial]
     async fn list_run_populated_store_separates_pending_from_tombstones() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -595,6 +722,8 @@ mod tests {
             "expected resolved array: {data}"
         );
         let resolved = data["resolved"].as_array().unwrap();
+        assert_eq!(data["revocations_checked"], false, "missing profile");
+        assert!(resolved.iter().all(|row| row.get("revoked").is_none()));
         assert_eq!(pending.len(), 1, "only non-tombstone in pending: {data}");
         assert_eq!(pending[0]["approval_nonce"], pending_nonce);
         assert_eq!(pending[0]["kind_name"], "PaymentSimulated");
@@ -610,6 +739,34 @@ mod tests {
                 .any(|v| v["approval_nonce"] == consumed_nonce && v["kind_name"] == "Consumed")
         );
         assert_eq!(data["expired_count"], 0);
+
+        let standard = stellar_agent_core::profile::Profile::builder_testnet_named(
+            profile, "list", SOURCE_G, "nonce", profile,
+        )
+        .build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            profile,
+            &standard,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+        let trace = home.path().join("trace");
+        let _trace = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_TEST_INIT_TRACE",
+            Some(trace.as_os_str()),
+        );
+        assert_eq!(
+            run(ListArgs {
+                profile: Some(profile.into()),
+                output: OutputFormat::Json,
+                include_expired: false
+            })
+            .await,
+            0
+        );
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert!(rendered[0]["data"].get("revocations_checked").is_none());
+        assert!(!trace.exists(), "a standard list needs no keyring");
     }
 
     #[tokio::test]
@@ -720,7 +877,7 @@ mod tests {
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
@@ -763,6 +920,7 @@ mod tests {
 
         let pending_only = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![pending_view.clone()],
                 resolved: vec![],
@@ -776,6 +934,7 @@ mod tests {
 
         let both = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![pending_view],
                 resolved: vec![consumed_view.clone(), rejected_view],
@@ -798,6 +957,7 @@ mod tests {
 
         let resolved_only = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![],
                 resolved: vec![consumed_view],
@@ -819,6 +979,7 @@ mod tests {
 
         let unsaved_plural = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: None,
                 pending: vec![],
                 resolved: vec![],
@@ -963,6 +1124,7 @@ mod tests {
 
         let table = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![live_pending, expired_pending],
                 resolved: vec![
@@ -1015,6 +1177,7 @@ mod tests {
         ] {
             let rendered = render_table(
                 &ListData {
+                    revocations_checked: None,
                     profile: Some("default".to_owned()),
                     pending: vec![],
                     resolved: vec![],
@@ -1047,7 +1210,7 @@ mod tests {
         store.insert(entry, created_at_unix_ms).unwrap();
 
         let nine_minutes_later = created_at_unix_ms + 9 * 60 * 1_000;
-        let view = store
+        let mut view = store
             .snapshot(nine_minutes_later)
             .into_iter()
             .next()
@@ -1056,6 +1219,11 @@ mod tests {
         assert!(
             row.contains("1m00s"),
             "row must show ~1 remaining minute, not the full 10-minute TTL: {row}"
+        );
+        view.attested = true;
+        assert_eq!(
+            render_pending_row(&view, nine_minutes_later),
+            row.replace("(expires", "approved  (expires")
         );
     }
 

@@ -67,6 +67,15 @@ pub const ENABLEMENT_NONCE: &str = "mainnet-consent-fixture-nonce";
 /// The account the fixture policy allows payments to.
 pub const ALLOWED_DESTINATION: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
+/// The signer to pin for the fixture's classic envelopes and intents.
+const CLASSIC_SOURCE: stellar_strkey::ed25519::PublicKey =
+    stellar_strkey::ed25519::PublicKey([1; 32]);
+
+/// Pins the source shared by the classic and contract payment fixtures.
+pub fn set_fixture_signer(profile: &mut Profile) {
+    profile.mcp_signer_default.account = CLASSIC_SOURCE.to_string().to_string();
+}
+
 /// The issuer of the `USD` asset the fixture policy allows trust lines to.
 /// It differs from [`ALLOWED_DESTINATION`], so a test that retargets the
 /// payment destination in the policy text leaves the trust line rule valid.
@@ -600,7 +609,7 @@ impl ProtectedConsentFixture {
     /// Panics when the process UID cannot be read.
     #[must_use]
     pub fn payment(&self, ttl_ms: u64) -> PendingApproval {
-        let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+        let source = CLASSIC_SOURCE.to_string();
         super::fixtures::payment_pending(
             &source,
             ALLOWED_DESTINATION,
@@ -626,7 +635,7 @@ impl ProtectedConsentFixture {
     #[must_use]
     pub fn entry(&self, kind: super::witness::ApprovedKind, ttl_ms: u64) -> PendingApproval {
         use super::witness::ApprovedKind;
-        let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+        let source = CLASSIC_SOURCE.to_string();
         let uid = || super::process_uid_for_attestation().expect("process uid");
         match kind {
             ApprovedKind::Payment => self.payment(ttl_ms),
@@ -697,9 +706,7 @@ impl ProtectedConsentFixture {
         let intent = ClassicIntent::new(
             IntentBase::new(
                 self.profile.chain_id.caip2_str().to_owned(),
-                stellar_strkey::ed25519::PublicKey([1; 32])
-                    .to_string()
-                    .to_string(),
+                CLASSIC_SOURCE.to_string().to_string(),
                 self.current_policy().digest(),
                 100,
                 MemoFact::Text("approved".to_owned()),
@@ -729,9 +736,7 @@ impl ProtectedConsentFixture {
         if kind == ApprovedKind::Payment {
             return self.intent_payment(ttl_ms);
         }
-        let source = stellar_strkey::ed25519::PublicKey([1; 32])
-            .to_string()
-            .to_string();
+        let source = CLASSIC_SOURCE.to_string().to_string();
         let payload = match kind {
             ApprovedKind::Claim => Some(IntentPayload::Claim {
                 balance_id: super::fixtures::balance_ids([3; 32]).0,

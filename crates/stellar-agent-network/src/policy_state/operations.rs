@@ -71,7 +71,7 @@ pub(super) use provenance::{check_records_profile, check_scope, has_explicit_pro
 /// `validation.business_id_invalid`.
 const BUSINESS_ID_MAX: usize = 64;
 
-/// The most operations one profile keeps in `Prepared` or `AwaitingApproval`.
+/// The most waiting operations that can still start an attempt.
 /// A further new record refuses with `operation.capacity`, detail
 /// `waiting_operations`.
 const MAX_WAITING_OPERATIONS: usize = 16;
@@ -383,8 +383,13 @@ impl OperationState {
     }
 
     #[must_use]
-    fn is_waiting(self) -> bool {
+    pub(crate) fn is_waiting(self) -> bool {
         matches!(self, Self::Prepared | Self::AwaitingApproval)
+    }
+
+    /// An open attempt can still send or settle after its approval ends.
+    pub(super) fn has_open_attempt(self) -> bool {
+        matches!(self, Self::Sending | Self::SentOutcomeUnknown)
     }
 
     /// Whether a call under the operation's business id continues it: a waiting
@@ -1319,12 +1324,20 @@ pub struct OperationResult {
     /// The refusal or failure code, at most 64 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    /// Whether a signed x402 payload was released.
+    /// Whether a signed x402 payload was or may have been released.
     #[serde(default, skip_serializing_if = "is_false")]
     pub payload_released: bool,
 }
 
 impl OperationResult {
+    /// An exposed x402 signature can reach the service before release is recorded.
+    pub(super) fn record_exposure(&mut self, identity: &ExposureIdentity) {
+        match identity {
+            ExposureIdentity::Classic { tx_hash, .. } => self.tx_hash = Some(*tx_hash),
+            ExposureIdentity::X402 { .. } => self.payload_released = true,
+        }
+    }
+
     fn well_formed(&self) -> bool {
         self.error_code.as_deref().is_none_or(code_fits)
     }
@@ -1379,6 +1392,11 @@ pub(super) struct WireOperation {
 }
 
 impl WireOperation {
+    fn approval_revoked(&self, wire: &WireFile) -> bool {
+        self.approval_record_id
+            .is_some_and(|id| super::approvals::is_revoked(wire, |record| record.id == id))
+    }
+
     /// Records `commit` as a transition or exposure commit. A commit that
     /// already ends the list is not repeated.
     ///
@@ -1428,7 +1446,7 @@ impl WireOperation {
         Ok(())
     }
 
-    fn current_attempt(&self) -> Option<&WireAttempt> {
+    pub(super) fn current_attempt(&self) -> Option<&WireAttempt> {
         self.attempts.last()
     }
 
@@ -1448,13 +1466,30 @@ impl WireOperation {
         })
     }
 
-    fn tombstone(&self) -> WireTombstone {
+    pub(super) fn tombstone(&self) -> WireTombstone {
+        let mut result = self.result.clone();
+        if let Some(attempt) = self.current_attempt() {
+            if self.state == OperationState::NotSent {
+                // Older writers kept the previous attempt's non-inclusion hash
+                // when a retry expired before exposure.
+                if let Some(stored) = &mut result {
+                    stored.tx_hash = None;
+                    if *stored == OperationResult::default() {
+                        result = None;
+                    }
+                }
+            } else if let Some(exposure) = &attempt.exposure {
+                result
+                    .get_or_insert_default()
+                    .record_exposure(&exposure.identity);
+            }
+        }
         WireTombstone {
             id: self.id,
             business_id: self.business_id.clone(),
             provenance: self.provenance,
             state: self.state,
-            result: self.result.clone(),
+            result,
             intent_digest: self.intent.intent_digest(),
             slot_kind: self.intent.kind(),
             closed_at_ms: self.closed_at_ms.unwrap_or(self.updated_at_ms),
@@ -2721,7 +2756,7 @@ impl CapacityDetail {
             Self::FileSize => "file_size",
             Self::IntentSize => "intent_size",
             Self::RecordSize => "record_size",
-            Self::WaitingOperations => "waiting_operations",
+            Self::WaitingOperations => stellar_agent_core::error::WAITING_OPERATIONS,
         }
     }
 }
@@ -3259,13 +3294,15 @@ pub struct OperationHandle {
     attempts: u32,
     waiting_expires_at_ms: u64,
     execution_expires_at_ms: Option<u64>,
+    approval_revoked: bool,
 }
 
 impl OperationHandle {
-    fn of(record: &WireOperation) -> Self {
+    fn of(record: &WireOperation, wire: &WireFile) -> Self {
         Self {
             id: record.id,
             business_id: record.business_id.clone(),
+            approval_revoked: record.approval_revoked(wire),
             provenance: provenance::normalized(record.provenance),
             state: record.state,
             intent: record.intent.clone(),
@@ -3292,6 +3329,12 @@ impl OperationHandle {
     #[must_use]
     pub(crate) const fn provenance(&self) -> OperationProvenance {
         self.provenance
+    }
+
+    /// Whether the linked approval was revoked when the handle was issued.
+    #[must_use]
+    pub fn approval_revoked(&self) -> bool {
+        self.approval_revoked
     }
 
     /// The state when the handle was issued.
@@ -3745,34 +3788,24 @@ impl Session<'_> {
         prune_stale(&mut self.wire, self.now)
     }
 
-    fn retained(
-        &self,
-        business_id: &BusinessId,
-    ) -> Option<(SlotKind, Option<OperationKind>, [u8; 32], LookupOutcome)> {
+    fn retained(&self, business_id: &BusinessId) -> Option<(Option<OperationKind>, LookupOutcome)> {
         if let Some(record) = records(&self.wire)
             .iter()
             .find(|record| record.business_id.as_ref() == Some(business_id))
         {
             let found = if record.state.resumes() {
-                LookupOutcome::Resumable(OperationHandle::of(record))
+                LookupOutcome::Resumable(OperationHandle::of(record, &self.wire))
             } else {
                 LookupOutcome::Replay(OperationView::of_record(record))
             };
-            return Some((
-                record.intent.kind(),
-                Some(record.kind),
-                record.intent.intent_digest(),
-                found,
-            ));
+            return Some((Some(record.kind), found));
         }
         tombstones(&self.wire)
             .iter()
             .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
             .map(|tombstone| {
                 (
-                    tombstone.slot_kind,
                     None,
-                    tombstone.intent_digest,
                     LookupOutcome::Replay(OperationView::of_tombstone(tombstone)),
                 )
             })
@@ -3782,21 +3815,25 @@ impl Session<'_> {
         use OperationState as S;
         self.settle()?;
         if let Some(business_id) = &request.business_id
-            && let Some((slot, kind, digest, found)) = self.retained(business_id)
+            && let Some((kind, found)) = self.retained(business_id)
         {
+            let (slot, digest) = found.binding();
             if slot != request.intent.kind()
                 || kind.is_some_and(|kind| kind != request.kind)
                 || digest != request.intent.intent_digest()
             {
                 return Ok(OpenOutcome::Conflict);
             }
-            return Ok(match found {
-                LookupOutcome::Resumable(handle) => OpenOutcome::Resumable(handle),
-                LookupOutcome::Replay(view) => OpenOutcome::Replay(view),
-            });
+            return match found {
+                LookupOutcome::Resumable(handle) if handle.approval_revoked() => {
+                    Err(WindowStoreError::OperationApprovalRevoked)
+                }
+                LookupOutcome::Resumable(handle) => Ok(OpenOutcome::Resumable(handle)),
+                LookupOutcome::Replay(view) => Ok(OpenOutcome::Replay(view)),
+            };
         }
         let record = self.new_record(request)?;
-        let handle = OperationHandle::of(&record);
+        let handle = OperationHandle::of(&record, &self.wire);
         self.audit
             .transition(&record, None, None, S::Prepared.wire_name());
         section_mut(&mut self.wire).records.push(record);
@@ -3824,7 +3861,7 @@ impl Session<'_> {
         }
         let waiting = records(&self.wire)
             .iter()
-            .filter(|record| record.state.is_waiting())
+            .filter(|record| record.state.is_waiting() && !record.approval_revoked(&self.wire))
             .count();
         if waiting >= MAX_WAITING_OPERATIONS {
             return Err(capacity(CapacityDetail::WaitingOperations));
@@ -3921,9 +3958,19 @@ impl Session<'_> {
         use OperationState as S;
         let id = handle.id;
         provenance::check_attempt(handle, Some(&self.wire), self.profile)?;
-        self.sweep_and_adopt()?;
         let index = record_index(&self.wire, id)?;
         let record = &records(&self.wire)[index];
+        check_attempt_state(record, self.now)?;
+        if record.approval_revoked(&self.wire) {
+            return Err(WindowStoreError::OperationApprovalRevoked);
+        }
+        let previous_state = record.state;
+        self.sweep_and_adopt()?;
+        let record = &records(&self.wire)[index];
+        // Adoption can shorten the execution window to the linked authority's lifetime.
+        if record.state != previous_state {
+            check_attempt_state(record, self.now)?;
+        }
         if record.state.is_waiting()
             && record.waiting_expires_at_ms <= self.now
             && !super::approvals::keeps_waiting(
@@ -3946,7 +3993,6 @@ impl Session<'_> {
         {
             return Err(WindowStoreError::BusinessIdConflict);
         }
-        check_attempt_state(record, self.now)?;
         let from = record.state;
         if request_id.is_empty() || request_id.len() > REQUEST_ID_MAX {
             return Err(invalid("a request identifier exceeds its allowance"));
@@ -4131,6 +4177,7 @@ impl Session<'_> {
         }
         let send_by_ms = request.send_by_ms.min(auth.expires_ms);
         record.holds = holds;
+        record.result = None;
         record.attempts.push(WireAttempt {
             index: next,
             authorization_id: auth_id,
@@ -4343,7 +4390,7 @@ impl Session<'_> {
         }
         let from = record.state;
         if let Some(index) = current
-            && matches!(from, S::Sending | S::SentOutcomeUnknown)
+            && from.has_open_attempt()
         {
             let attempt = record.attempt_mut(index)?;
             attempt.outcome = Some(to);
@@ -4860,7 +4907,7 @@ impl Session<'_> {
 /// authorization.
 fn check_attempt_state(record: &WireOperation, now: u64) -> Result<(), WindowStoreError> {
     use OperationState as S;
-    if matches!(record.state, S::Sending | S::SentOutcomeUnknown) {
+    if record.state.has_open_attempt() {
         return Err(WindowStoreError::AttemptOpen);
     }
     if record.attempts.len() >= MAX_ATTEMPTS {
@@ -5452,6 +5499,7 @@ impl<'a> OperationRecorder<'a> {
     /// - `Invalid` when `request.business_id` disagrees with the retention mode,
     ///   the prepared decision or the profile name exceeds its allowance, or the
     ///   waiting interval of a canonical intent overflows.
+    /// - `approval.revoked` for a matching resumable record whose approval was revoked.
     /// - `operation.capacity` for a new record: detail `envelope_size`,
     ///   `intent_size`, `waiting_operations`, `file_size` or `record_size`.
     /// - `audit.append_failed` when an audit row cannot be appended; nothing is
@@ -5490,7 +5538,7 @@ impl<'a> OperationRecorder<'a> {
     ) -> Result<Option<LookupOutcome>, WindowStoreError> {
         self.run(None, |session| {
             session.settle()?;
-            Ok(session.retained(business_id).map(|(_, _, _, found)| found))
+            Ok(session.retained(business_id).map(|(_, found)| found))
         })
     }
 
@@ -5502,10 +5550,10 @@ impl<'a> OperationRecorder<'a> {
     /// 1. The mint's approval identity and the envelope size, before any read.
     /// 2. Under the lock, the record's provenance against the profile, then the
     ///    mint's own preconditions.
-    /// 3. After the sweep and adoption, a waiting record past its waiting expiry,
-    ///    unless retained intent consent still grants an execution window.
-    /// 4. Another envelope under an `Envelope` record, an open attempt, the attempt
-    ///    limit, the edge, and the execution expiry.
+    /// 3. An open attempt, the attempt limit, the edge, the execution expiry,
+    ///    and revocation of the operation's approval.
+    /// 4. After the sweep, the adopted authority's expiry or the waiting expiry
+    ///    unless consent still permits execution, then the envelope binding.
     /// 5. For a successor, its predecessor's checked and acknowledged
     ///    non-inclusion, and an unchanged policy.
     ///
@@ -5517,6 +5565,7 @@ impl<'a> OperationRecorder<'a> {
     /// # Errors
     ///
     /// - `operation.capacity` with detail `envelope_size`.
+    /// - `approval.revoked` when the owner revoked the operation's approval.
     /// - `network.protected_authorization_refused` with precondition `expired` for
     ///   a record past its waiting or execution window. `predecessor_mismatch` stands
     ///   for a mint linked to another attempt, and `policy_pin_mismatch` for a linked
@@ -5637,13 +5686,7 @@ impl<'a> OperationRecorder<'a> {
                 id,
                 Some(index),
                 OperationState::NotSent,
-                &TransitionEvidence {
-                    result: Some(OperationResult {
-                        error_code: Some("network.rpc_timeout".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
+                &tests::timeout_evidence(),
             )?;
             let attempt = section_mut(&mut session.wire).records[slot].attempt_mut(index)?;
             let auth_id = attempt.authorization_id;
@@ -7528,7 +7571,10 @@ impl<'a> OperationStatus<'a> {
             .iter()
             .find(|r| r.id == approval.operation_id)
             .ok_or_else(|| invalid("the approval and operation links disagree"))?;
-        Ok(Some((OperationHandle::of(operation), approval.clone())))
+        Ok(Some((
+            OperationHandle::of(operation, &wire),
+            approval.clone(),
+        )))
     }
 
     /// The attempts a recovery call works on: the oldest runnable ones up to
@@ -8502,6 +8548,18 @@ pub(crate) mod tests {
             })
         }
 
+        fn revoke(&mut self, operation: OperationId) {
+            let approval = self.record(operation).approval_record_id.unwrap();
+            super::super::approvals::ApprovalRecorder::new(
+                &self.store,
+                &self.profile,
+                &mut self.sink,
+                "revoke",
+            )
+            .revoke(approval)
+            .unwrap();
+        }
+
         /// Records a durable approval of `operation` on the fixture clock:
         /// its pending record and the operator's consent, through the
         /// producer facades, and returns its authority.
@@ -9266,12 +9324,18 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fx = Fx::new();
+        let mut fx = Fx::with_approvals();
         let a = fx.open_new(&request("order-1", canonical(1)));
         assert_eq!(a.state(), OperationState::Prepared);
         assert!(matches!(
             fx.open(&request("order-1", canonical(1))).unwrap(),
             OpenOutcome::Resumable(handle) if handle.id() == a.id()
+        ));
+        fx.approve(a.id());
+        fx.revoke(a.id());
+        assert!(matches!(
+            fx.open(&request("order-1", canonical(1))),
+            Err(WindowStoreError::OperationApprovalRevoked)
         ));
         for other in [canonical(2), x402([1; 32])] {
             let before = fx.generation();
@@ -9530,11 +9594,13 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fx = Fx::new();
+        let mut fx = Fx::with_approvals();
         let mut handles = Vec::new();
-        for n in 0..16_u8 {
+        for n in 0..u8::try_from(MAX_WAITING_OPERATIONS).unwrap() {
             handles.push(fx.open_new(&request(&format!("order-{n}"), canonical(n))));
         }
+        let handle = &handles[1];
+        fx.approve(handle.id());
         let before = fx.generation();
         let error = fx.open(&request("order-16", canonical(16))).unwrap_err();
         assert!(matches!(
@@ -9543,9 +9609,15 @@ pub(crate) mod tests {
                 detail: CapacityDetail::WaitingOperations
             }
         ));
-        assert_eq!(code(&error), "operation.capacity");
+        let full = crate::operation_entry::operation_refusal(error);
+        assert_eq!(full.code(), "operation.capacity");
+        assert_eq!(
+            full.message(),
+            "too many prepared actions of this profile wait (waiting_operations); \
+            send one, revoke one with `stellar-agent approve revoke`, or wait until one expires; nothing was recorded"
+        );
         assert_eq!(fx.generation(), before);
-        assert_eq!(records(&fx.wire()).len(), 16);
+        assert_eq!(records(&fx.wire()).len(), MAX_WAITING_OPERATIONS);
 
         fx.recorder()
             .transition(
@@ -9556,6 +9628,38 @@ pub(crate) mod tests {
             )
             .unwrap();
         fx.open_new(&request("order-16", canonical(16)));
+
+        revoke_and_refuse_policy_attempt(&mut fx, handle, 1);
+        fx.open_new(&request("order-17", canonical(17)));
+    }
+
+    fn revoke_and_refuse_policy_attempt(fx: &mut Fx, handle: &OperationHandle, next: u8) {
+        fx.revoke(handle.id());
+        let before = fx.generation();
+        let mint = fx.operation_mint_request(handle, tx(next), fx.policy(), vec![]);
+        let error =
+            crate::operation_entry::operation_refusal(fx.begin_mint(handle, &mint).unwrap_err());
+        assert_eq!(error.code(), "approval.revoked");
+        assert_eq!(
+            error.to_string(),
+            stellar_agent_core::ApprovalFailure::revoked().to_string()
+        );
+        assert_eq!(fx.generation(), before);
+    }
+
+    #[test]
+    #[serial]
+    fn revoked_approval_blocks_policy_retry_after_non_inclusion() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fx = Fx::with_approvals();
+        let handle = fx.open_new(&request("retry", canonical(1)));
+        let authority = fx.approve(handle.id());
+        fx.not_included_attempt_under(&handle, 1, authority);
+        let before = fx.record(handle.id());
+        assert_eq!(before.state, OperationState::NotIncluded);
+        revoke_and_refuse_policy_attempt(&mut fx, &handle, 2);
+        assert_eq!(fx.record(handle.id()), before);
     }
 
     #[test]
@@ -12296,11 +12400,21 @@ pub(crate) mod tests {
     ) -> AuthorizationId {
         let mint = fx.operation_mint_request(handle, tx(n), fx.policy(), holds);
         let started = fx.begin_mint(handle, &mint).unwrap();
-        fx.claim(&mint, started.minted.as_ref().unwrap());
+        claim_and_expose(fx, handle, &mint, &started, identity);
+        started.authorization_id
+    }
+
+    fn claim_and_expose(
+        fx: &mut Fx,
+        handle: &OperationHandle,
+        mint: &MintRequest,
+        started: &AttemptStarted,
+        identity: &ExposureIdentity,
+    ) {
+        fx.claim(mint, started.minted.as_ref().unwrap());
         fx.recorder()
             .expose(handle.id(), started.attempt_index, identity, None)
             .unwrap();
-        started.authorization_id
     }
 
     fn step(fx: &mut Fx, handle: &OperationHandle, attempt: Option<u32>, to: OperationState) {
@@ -12791,6 +12905,37 @@ pub(crate) mod tests {
         let now = fx.now();
         assert_eq!(fx.recorder().expire_due(now).unwrap(), 1);
         assert_eq!(fx.record(handle.id()).state, OperationState::NotSent);
+    }
+
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn begin_linked_refuses_an_expired_authority_after_adoption() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let mut open = request("order-1", linkable(1));
+        open.rule_ttl_ms = Some(APPROVAL_MS + TTL_MS);
+        let handle = fx.open_new(&open);
+        let linked = linked_mint(&fx, &handle, tx(1), fx.policy(), 1);
+        let minted = fx.store.mint_authorization(&fx.profile, &linked).unwrap();
+        let now = fx.auth(minted.id).authority_end_ms() + 1;
+        fx.clock.set(now);
+        assert!(minted.expires_at_ms < now && now < handle.waiting_expires_at_ms());
+
+        let before = file_bytes(&fx);
+        let error = begin_linked(&mut fx, &handle).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WindowStoreError::AuthorizationRefused {
+                    precondition: CheckedPrecondition::Expired
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(file_bytes(&fx), before);
     }
 
     /// A waiting record whose waiting expiry passed refuses a new attempt
@@ -14130,6 +14275,17 @@ pub(crate) mod tests {
         (handle, attempt)
     }
 
+    /// A timeout gives the attempt a stored error before recovery decides it.
+    pub(super) fn timeout_evidence() -> TransitionEvidence {
+        TransitionEvidence {
+            result: Some(OperationResult {
+                error_code: Some("network.rpc_timeout".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     /// Opens the next attempt of `handle` under a claimed mint of `binding`
     /// and exposes envelope `n`. The attempt reaches an unknown outcome with
     /// reservation records and a committed sequence release.
@@ -14165,7 +14321,7 @@ pub(crate) mod tests {
                 handle.id(),
                 Some(started.attempt_index),
                 OperationState::SentOutcomeUnknown,
-                &TransitionEvidence::default(),
+                &timeout_evidence(),
             )
             .unwrap();
         let id = envelope_id(n);
@@ -14198,24 +14354,25 @@ pub(crate) mod tests {
             }
         });
         fx.recorder()
-            .record_evidence(
-                handle.id(),
-                started.attempt_index,
-                &EvidenceInput {
-                    sequence_released: Some(SequenceReleaseInput {
-                        primary_ledger: 90,
-                        witness_ledger: 90,
-                        min_close_time_ms: T0,
-                    }),
-                    ..EvidenceInput::default()
-                },
-            )
+            .record_evidence(handle.id(), started.attempt_index, &matched_release(T0))
             .unwrap();
         OperationStatus::new(&fx.store, &fx.profile)
             .outcome_snapshot(Some(&[n ^ 0x80; 32]))
             .unwrap()
             .pop()
             .unwrap()
+    }
+
+    /// Matching endpoint evidence lets the fixture commit a checked non-inclusion.
+    pub(in crate::policy_state) fn matched_release(now: u64) -> EvidenceInput {
+        EvidenceInput {
+            sequence_released: Some(SequenceReleaseInput {
+                primary_ledger: 90,
+                witness_ledger: 90,
+                min_close_time_ms: now,
+            }),
+            ..EvidenceInput::default()
+        }
     }
 
     #[test]

@@ -179,11 +179,7 @@ async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
                 })
                 .await;
             if changed == "policy" {
-                let result = wire(&result.unwrap());
-                assert_eq!(
-                    result["error"]["code"], "operation.business_id_conflict",
-                    "{result}"
-                );
+                super::canonical_commit_tests::assert_resigned(&wire(&result.unwrap()));
             } else {
                 assert!(
                     matches!(&result, Err(error) if error.message.starts_with("chain_id mismatch:")),

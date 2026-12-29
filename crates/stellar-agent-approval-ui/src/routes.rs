@@ -235,8 +235,12 @@ enum SnapshotResult {
 
 /// Reads the entries of the store and closes it before returning, which releases
 /// its file lock.
-fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> SnapshotResult {
-    let store = match open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
+fn take_snapshot(ctx: &crate::DecisionContext, include_expired: bool) -> SnapshotResult {
+    let store = match open_with_retry(
+        &ctx.store_path,
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    ) {
         Ok(s) => s,
         Err(ApprovalError::WriterLocked) => return SnapshotResult::Busy,
         Err(e) => {
@@ -255,10 +259,7 @@ fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> Snapsho
     drop(store);
 
     let expired_count = snapshot.iter().filter(|v| v.expired).count();
-    let (pending, settled) = snapshot
-        .into_iter()
-        .filter(|v| include_expired || !v.expired)
-        .partition(PendingApprovalView::awaits_decision);
+    let (pending, settled) = crate::decision::split_snapshot(Some(ctx), snapshot, include_expired);
     SnapshotResult::Ok {
         pending,
         settled,
@@ -291,7 +292,7 @@ async fn inbox_get(
 
     let include_expired = inbox_includes_expired(raw_query.as_deref(), state.include_expired);
     let (pending, settled, expired_count, unavailable) =
-        match take_snapshot(&state.ctx.store_path, include_expired) {
+        match take_snapshot(&state.ctx, include_expired) {
             SnapshotResult::Ok {
                 pending,
                 settled,
@@ -322,7 +323,7 @@ async fn pending_json(
         return resp;
     }
     let include_expired = inbox_includes_expired(raw_query.as_deref(), false);
-    match take_snapshot(&state.ctx.store_path, include_expired) {
+    match take_snapshot(&state.ctx, include_expired) {
         SnapshotResult::Ok {
             pending,
             settled,
@@ -659,6 +660,21 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
         Outcome::Revoked => (
             StatusCode::OK,
             json!({"status": "revoked", "message": BLOCKED_MESSAGE}),
+        ),
+        Outcome::PolicyResigned => {
+            let error = stellar_agent_core::error::ValidationError::OperationPolicyResigned;
+            (
+                StatusCode::CONFLICT,
+                json!({"status": "policy_resigned", "error": error.code(), "message": error.to_string()}),
+            )
+        }
+        Outcome::EnrolledSignerMismatch => (
+            StatusCode::CONFLICT,
+            json!({
+                "status": "enrolled_signer_mismatch",
+                "error": stellar_agent_core::error::ENROLLED_SIGNER_MISMATCH_CODE,
+                "message": stellar_agent_core::error::ENROLLED_SIGNER_MISMATCH_MESSAGE,
+            }),
         ),
         Outcome::WrongKind => (
             StatusCode::CONFLICT,

@@ -67,6 +67,7 @@ fn admitted(intent: &ClassicIntent) -> CanonicalUse<'_> {
 ///
 /// # Errors
 ///
+/// `operation.policy_resigned` for a waiting action under earlier rules.
 /// `operation.business_id_conflict` when the record has no usable envelope, or
 /// its intent is invalid or names another chain, source or policy.
 /// `internal.unexpected_state` for an envelope that does not decode.
@@ -92,7 +93,7 @@ pub fn preparation_intent(
         },
     )
     .map(Some)
-    .map_err(|_| conflict())
+    .map_err(|error| canonical_refusal(&error, Some(handle), conflict))
 }
 
 /// Checks a stored claim intent against the ledger entry that `witness`
@@ -264,6 +265,7 @@ impl Preparation {
 ///
 /// # Errors
 ///
+/// `operation.policy_resigned` for a waiting action under earlier rules.
 /// `operation.business_id_conflict` when the id belongs to another request or
 /// the stored intent is invalid. A compacted claim refuses with it too, because
 /// its asset and amount are gone. Also the refusals of the intent and of the
@@ -312,7 +314,13 @@ pub fn lookup_canonical(
             )
         })
         .transpose()
-        .map_err(|_| conflict())?;
+        .map_err(|error| {
+            let operation = match &found {
+                LookupOutcome::Resumable(handle) => Some(handle),
+                LookupOutcome::Replay(_) => None,
+            };
+            canonical_refusal(&error, operation, conflict)
+        })?;
     let payload = match facts {
         IdentityFacts::Intent(payload) => payload,
         IdentityFacts::Claim {
@@ -354,7 +362,9 @@ pub fn lookup_canonical(
 /// # Errors
 ///
 /// `approval.wrong_kind` when the entry, the records and the intent disagree,
-/// `approval.revoked`, and the refusals of the store.
+/// `operation.policy_resigned` for a waiting action under earlier rules,
+/// `auth.enrolled_signer_mismatch` for a former signer before any use or attempt,
+/// `approval.revoked`, `approval.consumed`, and the refusals of the store.
 pub(crate) fn intent_for_consent(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -389,23 +399,46 @@ pub(crate) fn intent_for_consent(
     if record.state == crate::policy_state::ApprovalState::Revoked {
         return Err(WalletError::Approval(ApprovalFailure::revoked()));
     }
-    let intent = canonical_slot_intent(operation.intent(), scope).map_err(|_| invalid())?;
+    let consumed = record.state == crate::policy_state::ApprovalState::Consumed;
+    let intent = canonical_slot_intent(operation.intent(), scope).map_err(|error| {
+        if consumed && matches!(error, CanonicalRefusal::Mismatch(_)) {
+            stellar_agent_core::approval::attest::consumed_error()
+        } else {
+            canonical_refusal(&error, Some(&operation), invalid)
+        }
+    })?;
     let name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let challenge =
         presence_consent_subject(entry, &AttestationBinding::new(&name, scope.chain_id))?;
     if entry.subject_kind != SubjectKind::IntentDigest
         || record.subject_kind != SubjectKind::IntentDigest
+        || entry.kind.kind_name() != record.kind.kind_name()
         || record.kind != intent.approved_kind()
         || record.subject != *intent.digest().as_bytes()
         || record.created_at_ms != entry.created_at_unix_ms
         || record.waiting_expires_at_ms != entry.expires_at_unix_ms
-        || operation
+    {
+        return Err(invalid());
+    }
+    // A canonical commit replaces the prepared envelope with the one it sends.
+    if !consumed
+        && operation
             .envelope_xdr()
             .map(stellar_agent_core::approval::subject::approval_subject_classic)
             != Some(challenge)
     {
         return Err(invalid());
     }
+    stellar_agent_core::profile::check_enrolled_signer(&name, profile, intent.base().source())
+        .map_err(|error| match error {
+            // A submission may already have reached the ledger. Never suggest preparing it again.
+            stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
+                if consumed || operation.attempts() > 0 =>
+            {
+                stellar_agent_core::approval::attest::consumed_error()
+            }
+            other => WalletError::from(other),
+        })?;
     Ok(Some(intent))
 }
 

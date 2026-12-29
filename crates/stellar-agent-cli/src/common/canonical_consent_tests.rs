@@ -2165,3 +2165,102 @@ fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     assert_eq!(selected.created_at_unix_ms, winner.created_at_unix_ms);
     assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_resigned_policy_explains_a_waiting_approval_on_both_surfaces() {
+    use crate::commands::approve::{run, status::tests::surfaces};
+    use serde_json::json;
+    use std::sync::Arc;
+    use stellar_agent_mcp::server::WalletServer;
+
+    for kind in 0..4 {
+        let name = &format!("canonical-status-{kind}");
+        let (mut fixture, context, _) = confirmation_fixture(name);
+        let (intent, summary, handle) = staged(&fixture, &context, kind, MemoFact::None, 0);
+        let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+        fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        let (rc, pending) = surfaces(name, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{pending}");
+        assert_eq!(pending["data"]["state"], "pending");
+        assert_eq!(
+            pending["data"]["verification"],
+            json!({"supported":true,"valid":false,"reason":"policy_resigned"})
+        );
+        let rc = run::run(run::RunArgs {
+            id: Some(entry.approval_nonce),
+            profile: Some(name.into()),
+            yes: false,
+            open_by_operator: false,
+        })
+        .await;
+        let output = crate::common::render::take_rendered_for_test()
+            .pop()
+            .unwrap();
+        assert_eq!(rc, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"], "operation.policy_resigned",
+            "{output}"
+        );
+        assert_eq!(
+            output["error"]["message"],
+            "the rules were signed again after this action was prepared, so it can no longer be sent; prepare it again with another business_id"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
+    use crate::commands::approve::status::tests::surfaces;
+    use stellar_agent_mcp::server::WalletServer;
+    for approved in [false, true] {
+        let name = &format!("canonical-former-signer-{approved}");
+        let (fixture, context, _) = confirmation_fixture(name);
+        let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+        let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+        if approved {
+            let _driver = driver::install(driver::fixture_credential());
+            confirm_staged(&fixture, &context, &summary, &handle)
+                .await
+                .unwrap();
+        }
+        let mut profile = fixture.profile().clone();
+        profile.mcp_signer_default.account =
+            stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        stellar_agent_core::profile::loader::save_to_dir(
+            name,
+            &profile,
+            &fixture.home().join("profiles"),
+        )
+        .unwrap();
+        let refusal = stellar_agent_network::operation_entry::consent_intent(
+            &PersistedWindowStore::for_profile(name),
+            &profile,
+            &entry,
+            &fixture.current_policy(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code(), "auth.enrolled_signer_mismatch");
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            stellar_agent_core::policy::NoopPolicyEngine,
+        ));
+        let (rc, status) = surfaces(name, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{status}");
+        assert_eq!(
+            status["data"]["state"],
+            if approved { "attested" } else { "pending" }
+        );
+        assert_eq!(
+            status["data"]["verification"],
+            serde_json::json!({
+                "supported":true,"valid":false,"reason":"enrolled_signer_mismatch"
+            }),
+            "{status}"
+        );
+    }
+}

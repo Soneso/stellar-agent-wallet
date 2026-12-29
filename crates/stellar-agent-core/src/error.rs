@@ -639,7 +639,7 @@ impl ApprovalFailure {
     #[must_use]
     pub fn revoked() -> Self {
         Self::Revoked {
-            detail: "this approval has been revoked".to_owned(),
+            detail: "this approval has been revoked; the action may already be sent, so check its status first. If it was never sent and the owner still wants it, prepare it again with another business_id".to_owned(),
         }
     }
 
@@ -1789,6 +1789,10 @@ pub enum ValidationError {
     )]
     OperationBusinessIdConflict,
 
+    /// The signed policy changed before the first attempt of a waiting action.
+    #[error("{OPERATION_POLICY_RESIGNED_MESSAGE}")]
+    OperationPolicyResigned,
+
     /// The business ID names a closed operation that keeps too little to compare.
     ///
     /// The text is the one of [`Self::OperationBusinessIdConflict`]. A separate
@@ -2242,6 +2246,7 @@ impl ValidationError {
             Self::OperationBusinessIdConflict | Self::CompactedOperationConflict => {
                 "operation.business_id_conflict"
             }
+            Self::OperationPolicyResigned => "operation.policy_resigned",
             Self::OperationBusinessIdMismatch => "operation.business_id_mismatch",
             Self::StatusSelectors { .. } => "validation.usage_error",
             Self::OperationUnknown => "operation.unknown",
@@ -3036,6 +3041,23 @@ pub enum AuthError {
     },
 }
 
+/// Shared by the approval page and the refusal for an unattempted action.
+pub const OPERATION_POLICY_RESIGNED_MESSAGE: &str = "the rules were signed again after this action was prepared, so it can no longer be sent; \
+     prepare it again with another business_id";
+
+/// The browser can report the same refusal without either account.
+pub const ENROLLED_SIGNER_MISMATCH_CODE: &str = "auth.enrolled_signer_mismatch";
+
+/// The approval page does not disclose either account to the browser.
+pub const ENROLLED_SIGNER_MISMATCH_MESSAGE: &str = "the enrolled signer changed after this action was prepared, so it can no longer be sent; \
+     prepare it again with another business_id";
+
+/// The server must reload its signer when the saved and loaded profiles disagree.
+pub const DISK_DISAGREEMENT: &str = "disk_disagreement";
+
+/// Identifies the capacity limit that sending or revoking a waiting action can free.
+pub const WAITING_OPERATIONS: &str = "waiting_operations";
+
 fn format_enrolled_identity_unusable(
     profile: &str,
     reason: &str,
@@ -3043,6 +3065,11 @@ fn format_enrolled_identity_unusable(
     source_flag: Option<&str>,
 ) -> String {
     match reason {
+        DISK_DISAGREEMENT => format!(
+            "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
+             the saved profile names another signer than the loaded one: restart the MCP server, \
+             and remove any setting that overrides the signer"
+        ),
         "public_key_mismatch" | "fee_source_mismatch" => match enrolled {
             Some(address) => {
                 let flag = source_flag.map_or_else(String::new, |flag| format!(" with `{flag}`"));
@@ -3086,7 +3113,7 @@ impl AuthError {
             Self::KeyringConfigInvalid { .. } => "auth.keyring_config_invalid",
             Self::HardwareUserRefused => "auth.hardware_user_refused",
             Self::EnrolledSignerUnpinned { .. } => "auth.enrolled_signer_unpinned",
-            Self::EnrolledSignerMismatch { .. } => "auth.enrolled_signer_mismatch",
+            Self::EnrolledSignerMismatch { .. } => ENROLLED_SIGNER_MISMATCH_CODE,
             Self::EnrolledIdentityUnusable { .. } => "auth.enrolled_identity_unusable",
             Self::SignerKeyMismatch { .. } => "auth.signer_key_mismatch",
             Self::SignerKindMismatch { .. } => "auth.signer_kind_mismatch",
@@ -3495,9 +3522,12 @@ pub enum SubmissionError {
     },
 
     /// The spending window has no room for the operation. Nothing is recorded.
-    #[error(
-        "the operation exceeds the spending window's capacity ({detail}); nothing was recorded"
-    )]
+    #[error("{}", if *detail == WAITING_OPERATIONS {
+        format!("too many prepared actions of this profile wait ({detail}); send one, revoke one \
+                 with `stellar-agent approve revoke`, or wait until one expires; nothing was recorded")
+    } else {
+        format!("the operation exceeds the spending window's capacity ({detail}); nothing was recorded")
+    })]
     OperationCapacity {
         /// The limit: `envelope_size`, `file_size`, `intent_size`, `record_size` or
         /// `waiting_operations`.
@@ -4999,6 +5029,16 @@ mod tests {
             };
             let msg = err.to_string();
             assert!(msg.contains(reason), "{msg}");
+            if reason == "disk_disagreement" {
+                assert_eq!(err.code(), "auth.enrolled_identity_unusable");
+                assert!(
+                    msg.ends_with(
+                        "the saved profile names another signer than the loaded one: \
+                    restart the MCP server, and remove any setting that overrides the signer"
+                    ),
+                    "{msg}"
+                );
+            }
             assert!(!msg.contains("--repair-identity"), "{msg}");
             assert!(!msg.contains("bind-signer"), "{msg}");
         }
@@ -6099,7 +6139,7 @@ mod tests {
         assert_eq!(envelope["error"]["code"], "approval.revoked");
         assert_eq!(
             envelope["error"]["message"],
-            "this approval has been revoked"
+            "this approval has been revoked; the action may already be sent, so check its status first. If it was never sent and the owner still wants it, prepare it again with another business_id"
         );
         let tls = WalletError::Approval(ApprovalFailure::RemoteTlsUnavailable {
             detail: "cert_path is absent".to_owned(),

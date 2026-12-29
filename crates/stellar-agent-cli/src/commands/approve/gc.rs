@@ -13,7 +13,7 @@ use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
 use crate::common::help;
-use crate::common::{render, resolve_profile_name};
+use crate::common::render;
 
 #[derive(Debug, Args)]
 #[non_exhaustive]
@@ -87,24 +87,18 @@ fn add_protected_evidence(
     use stellar_agent_core::approval::{
         RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
     };
-    use stellar_agent_network::keyring::{
-        KeyringRuleApprovalSpentStore, init_platform_keyring_store,
-    };
-    use stellar_agent_network::policy_state::{PersistedWindowStore, approvals::ApprovalStatus};
+    use stellar_agent_network::keyring::KeyringRuleApprovalSpentStore;
 
-    let Ok(profile) =
-        crate::common::profile_access::load_profile_reconciled(&resolve_profile_name(Some(name)))
+    let Ok(super::common::ApprovalStates { profile, states }) =
+        super::common::approval_states(name, true)
     else {
         return;
     };
-    if init_platform_keyring_store().is_err() {
-        return;
-    }
+    let durable = states.ok();
     let spent = KeyringRuleApprovalSpentStore::new(&profile.attestation_key_id)
         .load()
         .and_then(|value| SpentSet::parse(value.as_deref()))
         .ok();
-    let windows = PersistedWindowStore::for_profile(name);
     let mpp = stellar_agent_mpp::MppAuthorizationStore::open_for_read(
         name,
         &profile,
@@ -112,9 +106,6 @@ fn add_protected_evidence(
     )
     .ok()
     .flatten();
-    let durable = ApprovalStatus::new(&windows, &profile)
-        .states_by_nonce()
-        .ok();
     let origins: std::collections::BTreeMap<_, _> = store
         .snapshot(0)
         .into_iter()
@@ -208,20 +199,20 @@ mod tests {
     use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
 
-    async fn protected_join_case(state: ApprovalState, collect: bool) {
+    async fn protected_join_case(state: ApprovalState, used: bool) {
         use stellar_agent_core::profile::caip2::Caip2;
         for (chain, disabled) in [
             (Caip2::Mainnet, false),
             (Caip2::Testnet, false),
             (Caip2::Testnet, true),
         ] {
-            durable_join_case(state, collect, chain, disabled).await;
+            durable_join_case(state, used, chain, disabled).await;
         }
     }
 
     async fn durable_join_case(
         state: ApprovalState,
-        collect: bool,
+        used: bool,
         chain: stellar_agent_core::profile::caip2::Caip2,
         disabled: bool,
     ) {
@@ -243,19 +234,16 @@ mod tests {
             stellar_agent_core::approval::witness::ApprovedKind::Payment,
         );
         fixture.consent();
-        match state {
-            ApprovalState::Pending => {}
-            ApprovalState::Consumed => {
-                fixture
-                    .store
-                    .mint_authorization(fixture.core.profile(), &fixture.mint())
-                    .unwrap();
-            }
-            ApprovalState::Revoked => {
-                ApprovalRecorder::new(&fixture.store, fixture.core.profile(), &mut Rows, "gc")
-                    .revoke(fixture.view().record.id)
-                    .unwrap();
-            }
+        if used {
+            fixture
+                .store
+                .mint_authorization(fixture.core.profile(), &fixture.mint())
+                .unwrap();
+        }
+        if state == ApprovalState::Revoked {
+            ApprovalRecorder::new(&fixture.store, fixture.core.profile(), &mut Rows, "gc")
+                .revoke(fixture.view().record.id)
+                .unwrap();
         }
         assert_eq!(fixture.view().record.state, state);
         if disabled {
@@ -293,23 +281,24 @@ mod tests {
                 .unwrap()
                 .get(nonce)
                 .is_none(),
-            collect
+            used
         );
     }
 
     macro_rules! protected_join {
-        ($name:ident, $state:ident, $collect:expr) => {
+        ($name:ident, $state:ident, $used:expr) => {
             #[tokio::test]
             #[serial_test::serial(clock)]
             #[serial]
             async fn $name() {
-                protected_join_case(ApprovalState::$state, $collect).await;
+                protected_join_case(ApprovalState::$state, $used).await;
             }
         };
     }
     protected_join!(join_protected_pending, Pending, false);
     protected_join!(join_protected_consumed, Consumed, true);
     protected_join!(join_protected_revoked, Revoked, false);
+    protected_join!(join_protected_used_then_revoked, Revoked, true);
 
     async fn mpp_join_case(status: AuthorizationStatus, collect: bool) {
         let entry = make_entry(DEFAULT_TTL_MS);

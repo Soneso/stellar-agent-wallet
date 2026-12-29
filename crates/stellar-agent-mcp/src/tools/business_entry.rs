@@ -961,6 +961,8 @@ impl WalletServer {
     /// The call's whole answer:
     ///
     /// - the replay of an operation that is already done;
+    /// - `auth.enrolled_signer_mismatch` for a source other than the enrolled signer;
+    /// - `operation.policy_resigned` for a waiting action under earlier rules;
     /// - `operation.business_id_conflict` for an id of another intent;
     /// - the refusals of [`WalletServer::write_admission`] and of the store.
     pub(super) fn canonical_prepare_entry(
@@ -973,6 +975,12 @@ impl WalletServer {
         facts: IdentityFacts,
     ) -> Result<ClassicOperation, CallToolResult> {
         let guard = self.write_admission(consumer)?;
+        stellar_agent_core::profile::check_enrolled_signer(
+            &self.profile_name_for_approval(),
+            self.security_profile(),
+            source,
+        )
+        .map_err(|error| refusal(&error.into()))?;
         let memo = operation_entry::memo_fact(memo);
         let base = IntentBaseFacts::new(
             self.security_profile(),
@@ -1315,8 +1323,11 @@ impl WalletServer {
     ///
     /// - the replay of an operation that is already done and matches;
     /// - `operation.business_id_mismatch` for an id without a record;
+    /// - `auth.enrolled_signer_mismatch` for a stored source other than the enrolled signer;
+    /// - `operation.policy_resigned` for a waiting action under earlier rules;
     /// - `operation.business_id_conflict` for other terms, or for a stored
     ///   intent that does not validate;
+    /// - `approval.revoked` for a matching resumable operation with a revoked approval;
     /// - the store's refusals.
     pub(super) fn canonical_commit_target(
         &self,
@@ -1388,8 +1399,19 @@ impl WalletServer {
         };
         let intent = operation_entry::preparation_intent(&handle, self.security_profile(), policy)
             .map_err(|error| refusal(&error))?
-            .filter(|intent| matches(intent))
             .ok_or_else(|| refused(WindowStoreError::BusinessIdConflict))?;
+        stellar_agent_core::profile::check_enrolled_signer(
+            &self.profile_name_for_approval(),
+            self.security_profile(),
+            intent.base().source(),
+        )
+        .map_err(|error| refusal(&error.into()))?;
+        if !matches(&intent) {
+            return Err(refused(WindowStoreError::BusinessIdConflict));
+        }
+        if handle.approval_revoked() {
+            return Err(refused(WindowStoreError::OperationApprovalRevoked));
+        }
         Ok(crate::tools::canonical_commit::CanonicalTarget {
             business_id,
             handle,

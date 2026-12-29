@@ -1750,7 +1750,10 @@ pub fn enrolled_signer(
         }),
     })?;
     if stored != merged_profile.mcp_signer_default {
-        return Err(identity_unusable(name, "disk_disagreement"));
+        return Err(identity_unusable(
+            name,
+            stellar_agent_core::error::DISK_DISAGREEMENT,
+        ));
     }
     if stored.is_signer_placeholder() {
         return Err(AuthError::EnrolledSignerUnpinned {

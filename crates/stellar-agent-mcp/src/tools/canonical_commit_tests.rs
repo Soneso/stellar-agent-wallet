@@ -59,7 +59,7 @@ fn expected_payload(tool: Tool, f: &Fixture) -> IntentPayload {
 
 /// The run's commit arguments without the preparation's envelope, process
 /// nonce and expiry.
-fn nonce_free(run: &ClassicRun) -> Value {
+pub(super) fn nonce_free(run: &ClassicRun) -> Value {
     let mut args = run.args.clone();
     for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
         args.as_object_mut().unwrap().remove(field);
@@ -650,7 +650,12 @@ async fn mcp_primary_success_sequence_counterexample() {
         b2_args["fee"] = json!("102");
         let b2_prep = wire(&Tool::Pay.prepare(&run.f.server, &b2_args).await);
         assert_eq!(b2_prep["ok"], true, "{b2_prep}");
-        let b2_refused = wire(&Tool::Pay.commit(&run.f.server, b2_args).await.unwrap());
+        let b2_refused = wire(
+            &Tool::Pay
+                .commit(&run.f.server, b2_args.clone())
+                .await
+                .unwrap(),
+        );
         assert_owner_only_pair_refusal(&b2_refused, &a_tx_hash, &[&b2_bid]);
         assert_eq!(run.seed_reads(), 1, "restarted B2 refused before signing");
         assert_eq!(run.control.sent().len(), 1, "restarted B2 sent nothing");
@@ -710,6 +715,7 @@ async fn mcp_primary_success_sequence_counterexample() {
         assert_eq!(b3_ok["ok"], true, "{b3_ok}");
         assert_eq!(run.seed_reads(), 2);
         assert_eq!(run.control.sent().len(), 2);
+        check_resigned_payments(&mut run, b2_args).await;
     }
 
     // Part 2 (Step 6b): separate fixture where paired post-expiry sequence-only
@@ -2426,12 +2432,31 @@ async fn the_rebuilt_deadline_is_the_last_whole_second_before_the_authority_end(
     }
 }
 
-/// Each of `changes` applied to the run's nonce-free commit refuses
+/// Changing any stored term of the run's nonce-free commit refuses
 /// `operation.business_id_conflict` and sends nothing.
-async fn assert_conflicts(run: &ClassicRun, changes: &[(&str, Value)], stage: &str) {
+pub(super) async fn assert_conflicts(run: &ClassicRun, stage: &str) {
+    let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+    let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+    let changes = match run.tool {
+        Tool::Pay => vec![
+            ("destination", json!(other)),
+            ("amount_in_stroops", json!("11")),
+            ("asset", json!(format!("USD:{issuer}"))),
+            ("memo_text", json!("other")),
+        ],
+        Tool::CreateAccount => vec![
+            ("destination", json!(other)),
+            ("starting_balance", json!("2 XLM")),
+        ],
+        Tool::Trustline => vec![("from", json!(other))],
+        Tool::Claim => vec![
+            ("source_account", json!(other)),
+            ("balance_id", json!("cd".repeat(32))),
+        ],
+    };
     for (field, value) in changes {
         let mut args = nonce_free(run);
-        args[*field] = value.clone();
+        args[field] = value;
         let refused = run.commit_with(args).await;
         assert_eq!(
             refused["error"]["code"], "operation.business_id_conflict",
@@ -2459,26 +2484,7 @@ async fn mcp_four_classics_restart_without_process_nonce() {
     for tool in Tool::ALL {
         let mut run = ClassicRun::new(tool).await;
         run.restart().unwrap();
-        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
-        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
-        let changes = match tool {
-            Tool::Pay => vec![
-                ("destination", json!(other)),
-                ("amount_in_stroops", json!("11")),
-                ("asset", json!(format!("USD:{issuer}"))),
-                ("memo_text", json!("other")),
-            ],
-            Tool::CreateAccount => vec![
-                ("destination", json!(other)),
-                ("starting_balance", json!("2 XLM")),
-            ],
-            Tool::Trustline => vec![("from", json!(other))],
-            Tool::Claim => vec![
-                ("source_account", json!(other)),
-                ("balance_id", json!("cd".repeat(32))),
-            ],
-        };
-        assert_conflicts(&run, &changes, "waiting").await;
+        assert_conflicts(&run, "waiting").await;
 
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
@@ -2513,7 +2519,7 @@ async fn mcp_four_classics_restart_without_process_nonce() {
             "{tool:?}: {replayed}"
         );
         assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
-        assert_conflicts(&run, &changes, "retained").await;
+        assert_conflicts(&run, "retained").await;
     }
 }
 
@@ -3835,6 +3841,116 @@ async fn canonical_pay_prepare_clock_failure_is_business_wallet_clock_error() {
     }
 }
 
+pub(super) fn assert_resigned(result: &Value) {
+    assert_eq!(
+        result["error"]["code"], "operation.policy_resigned",
+        "{result}"
+    );
+    assert_eq!(
+        result["error"]["message"],
+        "the rules were signed again after this action was prepared, so it can no longer be sent; prepare it again with another business_id"
+    );
+}
+
+/// Only the untouched payment may suggest a new ID, even if the first
+/// payment's attempt was later proved absent.
+async fn check_resigned_payments(run: &mut ClassicRun, waiting: Value) {
+    Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+    run.restart().unwrap();
+    let mut attempted = Tool::Pay.prepare_args(&run.f);
+    attempted["business_id"] = run.args["business_id"].clone();
+    for args in [attempted, waiting] {
+        let prepared = wire(&Tool::Pay.prepare(&run.f.server, &args).await);
+        let committed = run.commit_with(args.clone()).await;
+        for result in [prepared, committed] {
+            if args["business_id"] == run.args["business_id"] {
+                assert_eq!(
+                    result["error"]["code"], "operation.business_id_conflict",
+                    "{result}"
+                );
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("check the status"),
+                    "{result}"
+                );
+            } else {
+                assert_resigned(&result);
+            }
+        }
+        assert_eq!(run.control.count("sendTransaction"), 0);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_resigned_policy_preserves_the_non_inclusion_warning() {
+    let _wall = frozen_wallet_clock(stellar_agent_core::timefmt::now_unix_ms().unwrap());
+    let mut run = ClassicRun::allowed(Tool::Pay).await;
+    let waiting = Tool::Pay.prepare_args(&run.f);
+    let prepared = wire(&Tool::Pay.prepare(&run.f.server, &waiting).await);
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let first = run.commit_with(nonce_free(&run)).await;
+    assert_eq!(first["ok"], true, "{first}");
+    let _clock = decide_non_inclusion(&run, Tool::Pay, "before signing again").await;
+    check_resigned_payments(&mut run, waiting).await;
+}
+
+/// Binds a different signer and reloads the server with the saved profile.
+pub(super) fn replace_signer(run: &mut ClassicRun) -> String {
+    use stellar_agent_core::profile::loader::{default_profile_dir, save_to_dir};
+    // Distinct from the account that prepared the payment or claim.
+    const REPLACEMENT_SEED: [u8; 32] = [9; 32];
+    let new = stellar_agent_test_support::signed_envelope::account_id_for_seed(REPLACEMENT_SEED);
+    let name = run.f.server.profile_name_for_approval();
+    let profile = std::sync::Arc::make_mut(&mut run.f.server.profile);
+    profile.mcp_signer_default.account.clone_from(&new);
+    Fixture::bind_signer(profile, REPLACEMENT_SEED);
+    save_to_dir(&name, profile, &default_profile_dir().unwrap()).unwrap();
+    run.restart().unwrap();
+    new
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn prepare_and_commit_after_signer_change_name_the_new_account() {
+    for tool in [Tool::Pay, Tool::Claim] {
+        let mut run = ClassicRun::new(tool).await;
+        let new = replace_signer(&mut run);
+        let check = |result: Value| {
+            assert_eq!(
+                result["error"]["code"], "auth.enrolled_signer_mismatch",
+                "{tool:?}: {result}"
+            );
+            assert!(
+                result["error"]["message"].as_str().unwrap().contains(&new),
+                "{result}"
+            );
+        };
+        let before = super::common::tests::mainnet::ledger(&run.f);
+        check(wire(
+            &tool
+                .prepare(&run.f.server, &tool.prepare_args(&run.f))
+                .await,
+        ));
+        let mut args = nonce_free(&run);
+        check(run.commit_with(args.clone()).await);
+        if tool == Tool::Claim {
+            args.as_object_mut().unwrap().remove("source_account");
+        } else {
+            args["source"] = json!(new);
+        }
+        check(run.commit_with(args).await);
+        assert_eq!(super::common::tests::mainnet::ledger(&run.f), before);
+        assert_eq!(run.seed_reads(), 0);
+    }
+}
+
 /// A canonical record whose stored intent names another policy digest refuses
 /// at the record lookup, after the identity probe and before the rebuild's
 /// readiness and account reads: zero `getHealth`, `getLedgers` and
@@ -3844,59 +3960,20 @@ async fn canonical_pay_prepare_clock_failure_is_business_wallet_clock_error() {
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
-    use stellar_agent_core::approval::{ClassicIntent, IntentBase};
-    use stellar_agent_network::operation_entry::{self, OpenedEntry};
-    use stellar_agent_network::policy_state::{IntentSlot, OpenRequest};
     for tool in Tool::ALL {
-        let run = ClassicRun::new(tool).await;
-        let stored = stored_intent(&run.f.server, &run.args);
-        let base = stored.base();
-        let stale = ClassicIntent::new(
-            IntentBase::new(
-                base.chain_id().to_owned(),
-                base.source().to_owned(),
-                [9; 32],
-                base.fee_bound_stroops(),
-                base.memo().clone(),
-            )
-            .unwrap(),
-            stored.payload().clone(),
-        )
-        .unwrap();
-        assert_ne!(
-            stale.base().policy_digest(),
-            stored.base().policy_digest(),
-            "{tool:?}: the stored digest is stale"
-        );
-        let view = view(&run);
-        let fresh = super::common::tests::fresh_business_id();
-        let request = OpenRequest {
-            business_id: Some(BusinessId::parse(&fresh).unwrap()),
-            tool: view.tool.unwrap(),
-            kind: view.kind.unwrap(),
-            intent: IntentSlot::Canonical {
-                intent_digest: *stale.digest().as_bytes(),
-                intent: serde_json::to_value(&stale).unwrap(),
-            },
-            envelope_xdr: Some(run.args["envelope_xdr"].as_str().unwrap().to_owned()),
-            prepared_decision: None,
-            rule_ttl_ms: None,
-        };
-        let opened = run
-            .f
-            .server
-            .operation_step(|recorder| operation_entry::open_classic(recorder, &request))
-            .unwrap();
-        assert!(matches!(opened, OpenedEntry::Resume(_)), "{opened:?}");
+        let mut run = ClassicRun::new(tool).await;
+        Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+        run.restart().unwrap();
         let before = super::common::tests::mainnet::ledger(&run.f);
-        let mut args = nonce_free(&run);
-        args["business_id"] = json!(fresh);
-        let result = run.commit_with(args).await;
-        assert_eq!(result["ok"], false, "{tool:?}: {result}");
-        assert_eq!(
-            result["error"]["code"], "operation.business_id_conflict",
-            "{tool:?}: {result}"
-        );
+        let mut retry = tool.prepare_args(&run.f);
+        retry["business_id"] = run.args["business_id"].clone();
+        if tool == Tool::Pay {
+            retry["amount_in_stroops"] = json!("11");
+        }
+        let prepared = wire(&tool.prepare(&run.f.server, &retry).await);
+        assert_resigned(&prepared);
+        let result = run.commit_with(nonce_free(&run)).await;
+        assert_resigned(&result);
         assert_eq!(
             run.control.count("getNetwork"),
             1,

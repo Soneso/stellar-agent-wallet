@@ -136,6 +136,26 @@ pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
     ("<b>\u{202e}\u{1b}[2K", "<b>\u{202e}\u{1b}[2K"),
 ];
 
+/// Simulates a durable read after the server releases the inbox lock.
+///
+/// # Errors
+/// Returns the unavailable-policy error when the fixture has no revocation data.
+///
+/// # Panics
+/// Panics if the supplied inbox is still locked or cannot be opened.
+pub fn inbox_revocations(
+    inbox: Option<&std::path::Path>,
+    revoked: Option<&std::collections::BTreeSet<String>>,
+) -> Result<std::collections::BTreeSet<String>, crate::WalletError> {
+    if let Some(path) = inbox {
+        super::PendingApprovalStore::open(path.to_path_buf())
+            .expect("release the inbox before reading revocations");
+    }
+    revoked
+        .cloned()
+        .ok_or_else(|| crate::ApprovalFailure::PresencePolicyUnavailable.into())
+}
+
 /// Inserts one payment per state into the approval store at `path`: undecided,
 /// approved, rejected and spent. Returns the nonces in that order. Each payment
 /// carries `memo`, which a rejected or spent entry no longer shows.

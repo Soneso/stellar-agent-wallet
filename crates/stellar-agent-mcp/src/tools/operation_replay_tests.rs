@@ -442,14 +442,14 @@ async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
 }
 
 /// A claim of the same balance by another claimant under the business id of a
-/// retained claim refuses with `operation.business_id_conflict`. The claimant
+/// retained claim refuses with `auth.enrolled_signer_mismatch`. The claimant
 /// is the effective source, so the retry names another source account. Nothing
 /// is read past the probe and nothing signs, mints or sends.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
+async fn a_claim_by_another_claimant_refuses_before_the_business_id_lookup() {
     let id = fresh_business_id();
     let run = classic_run(Tool::Claim, &id).await;
     let committed = run.commit().await;
@@ -466,8 +466,14 @@ async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
     let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
     assert_eq!(result["ok"], false, "{result}");
     assert_eq!(
-        result["error"]["code"], "operation.business_id_conflict",
+        result["error"]["code"], "auth.enrolled_signer_mismatch",
         "{result}"
+    );
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(run.f.envelope.source())
     );
     assert_eq!(
         run.control.methods(),

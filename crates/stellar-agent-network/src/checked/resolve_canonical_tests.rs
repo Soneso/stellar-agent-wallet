@@ -1913,11 +1913,7 @@ fn revoked_consent_wins_over_stale_process_handle() {
     assert!(
         matches!(
             result,
-            Err(
-                crate::policy_state::WindowStoreError::AuthorizationRefused {
-                    precondition: P::Expired
-                }
-            )
+            Err(crate::policy_state::WindowStoreError::OperationApprovalRevoked)
         ),
         "locked begin observes the other process's revocation: {result:?}"
     );

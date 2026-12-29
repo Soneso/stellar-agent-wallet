@@ -3389,8 +3389,8 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                       policy: &'a VerifiedPolicy,
                       handle: &'a OperationHandle,
                       checks| {
-            let intent =
-                checked_rebuild_intent(context, policy, handle.intent()).map_err(Endpoint)?;
+            let intent = checked_rebuild_intent(context, policy, handle.intent(), Some(handle))
+                .map_err(Endpoint)?;
             let invalid = || Endpoint(NetworkError::IntentDivergence.into());
             let operation = match (intent.payload(), checks) {
                 (
