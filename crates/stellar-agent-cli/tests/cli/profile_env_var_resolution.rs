@@ -376,14 +376,15 @@ fn pool_list_uses_the_profile_named_by_the_environment_variable() {
 
     assert_eq!(run.code, 1, "an uninitialised pool exits 1: {json}");
     assert_eq!(
-        json["error"]["code"], "internal.unexpected_state",
+        json["error"]["code"], "validation.config_invalid",
         "the variable's profile must load and refuse on the pool config, not on the \
          profile lookup: {json}"
     );
     assert!(
         json["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("pool.not_initialised")),
+            .is_some_and(|m| m == "configuration invalid for 'pool': pool.not_initialised: \
+                the profile has no pool; create one with `stellar-agent pool init --profile NAME --size N`"),
         "the refusal must be the pool-not-initialised one: {json}"
     );
 }
@@ -403,7 +404,7 @@ fn pool_list_profile_flag_beats_the_environment_variable() {
     let json = run.json();
 
     assert_eq!(
-        json["error"]["code"], "internal.unexpected_state",
+        json["error"]["code"], "validation.config_invalid",
         "`--profile` must win over the variable: {json}"
     );
 }

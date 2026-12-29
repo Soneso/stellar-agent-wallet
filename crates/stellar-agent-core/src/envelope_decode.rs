@@ -203,7 +203,7 @@ pub fn payment_memo_shape(
             return Err(EnvelopeDecodeError::OperationKindMismatch {
                 tool,
                 expected: "Payment, PathPaymentStrictReceive, or PathPaymentStrictSend",
-                found: op_body_kind_name(other).to_owned(),
+                found: other.name().to_owned(),
             });
         }
     };
@@ -569,7 +569,7 @@ fn decode_pay_fields(
             return Err(EnvelopeDecodeError::OperationKindMismatch {
                 tool: PAY_COMMIT_TOOL,
                 expected: "Payment, PathPaymentStrictReceive, or PathPaymentStrictSend",
-                found: op_body_kind_name(other).to_owned(),
+                found: other.name().to_owned(),
             });
         }
     };
@@ -637,7 +637,7 @@ fn decode_create_account_args(
             return Err(EnvelopeDecodeError::OperationKindMismatch {
                 tool: CREATE_ACCOUNT_COMMIT_TOOL,
                 expected: "CreateAccount",
-                found: op_body_kind_name(other).to_owned(),
+                found: other.name().to_owned(),
             });
         }
     };
@@ -665,7 +665,7 @@ fn decode_change_trust_args(
             return Err(EnvelopeDecodeError::OperationKindMismatch {
                 tool: TRUSTLINE_COMMIT_TOOL,
                 expected: "ChangeTrust",
-                found: op_body_kind_name(other).to_owned(),
+                found: other.name().to_owned(),
             });
         }
     };
@@ -703,7 +703,7 @@ fn decode_claim_args(
             return Err(EnvelopeDecodeError::OperationKindMismatch {
                 tool: CLAIM_COMMIT_TOOL,
                 expected: "ClaimClaimableBalance",
-                found: op_body_kind_name(other).to_owned(),
+                found: other.name().to_owned(),
             });
         }
     };
@@ -985,7 +985,7 @@ pub fn classic_summary(
         EnvelopeDecodeError::OperationKindMismatch {
             tool,
             expected,
-            found: op_body_kind_name(body).to_owned(),
+            found: body.name().to_owned(),
         }
     };
 
@@ -1147,40 +1147,6 @@ pub fn strict_asset_code(bytes: &[u8]) -> Result<String, EnvelopeDecodeError> {
         return Err(EnvelopeDecodeError::AssetCodeInvalid);
     }
     Ok(code.iter().map(|b| char::from(*b)).collect())
-}
-
-/// Names the operation without its values, for an error text.
-fn op_body_kind_name(body: &stellar_xdr::OperationBody) -> &'static str {
-    use stellar_xdr::OperationBody;
-    match body {
-        OperationBody::CreateAccount(_) => "CreateAccount",
-        OperationBody::Payment(_) => "Payment",
-        OperationBody::PathPaymentStrictReceive(_) => "PathPaymentStrictReceive",
-        OperationBody::ManageSellOffer(_) => "ManageSellOffer",
-        OperationBody::CreatePassiveSellOffer(_) => "CreatePassiveSellOffer",
-        OperationBody::SetOptions(_) => "SetOptions",
-        OperationBody::ChangeTrust(_) => "ChangeTrust",
-        OperationBody::AllowTrust(_) => "AllowTrust",
-        OperationBody::AccountMerge(_) => "AccountMerge",
-        OperationBody::Inflation => "Inflation",
-        OperationBody::ManageData(_) => "ManageData",
-        OperationBody::BumpSequence(_) => "BumpSequence",
-        OperationBody::ManageBuyOffer(_) => "ManageBuyOffer",
-        OperationBody::PathPaymentStrictSend(_) => "PathPaymentStrictSend",
-        OperationBody::CreateClaimableBalance(_) => "CreateClaimableBalance",
-        OperationBody::ClaimClaimableBalance(_) => "ClaimClaimableBalance",
-        OperationBody::BeginSponsoringFutureReserves(_) => "BeginSponsoringFutureReserves",
-        OperationBody::EndSponsoringFutureReserves => "EndSponsoringFutureReserves",
-        OperationBody::RevokeSponsorship(_) => "RevokeSponsorship",
-        OperationBody::Clawback(_) => "Clawback",
-        OperationBody::ClawbackClaimableBalance(_) => "ClawbackClaimableBalance",
-        OperationBody::SetTrustLineFlags(_) => "SetTrustLineFlags",
-        OperationBody::LiquidityPoolDeposit(_) => "LiquidityPoolDeposit",
-        OperationBody::LiquidityPoolWithdraw(_) => "LiquidityPoolWithdraw",
-        OperationBody::InvokeHostFunction(_) => "InvokeHostFunction",
-        OperationBody::ExtendFootprintTtl(_) => "ExtendFootprintTtl",
-        OperationBody::RestoreFootprint(_) => "RestoreFootprint",
-    }
 }
 
 #[cfg(test)]

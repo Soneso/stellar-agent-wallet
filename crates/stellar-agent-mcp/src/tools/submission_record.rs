@@ -1159,6 +1159,7 @@ mod tests {
             Box::new(MainnetWriteForbidden),
             stellar_agent_core::error::SignedRequest {
                 ledger: Some(456),
+                tx_hash: None,
                 envelope_hash: Some(hash.clone()),
             },
         );

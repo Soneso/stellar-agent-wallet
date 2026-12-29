@@ -291,6 +291,7 @@ impl WalletError {
                 Box::new(self),
                 SignedRequest {
                     ledger,
+                    tx_hash: None,
                     envelope_hash: None,
                 },
             ),
@@ -1801,7 +1802,7 @@ pub enum ValidationError {
     )]
     OperationBusinessIdMismatch,
 
-    /// A status call names no operation, or two different ones.
+    /// A status call omits both selectors, supplies a malformed hash, or names two operations.
     #[error("{detail}")]
     StatusSelectors {
         /// The rule that the call breaks.
@@ -2262,6 +2263,8 @@ impl ValidationError {
 pub struct SignedRequest {
     /// The last ledger at which its authorization is valid.
     pub ledger: Option<u32>,
+    /// The hash of the transaction that the endpoint reported as failed.
+    pub tx_hash: Option<String>,
     /// The hash of the signed envelope, computed by the wallet.
     pub envelope_hash: Option<String>,
 }
@@ -2271,6 +2274,9 @@ impl SignedRequest {
     pub fn add_details(&self, details: &mut Option<serde_json::Value>) {
         if let Some(ledger) = self.ledger {
             insert_detail(details, "signature_expiration_ledger", ledger.into());
+        }
+        if let Some(hash) = &self.tx_hash {
+            insert_detail(details, "tx_hash", hash.clone().into());
         }
         if let Some(hash) = &self.envelope_hash {
             insert_detail(details, "envelope_hash", hash.clone().into());
@@ -3273,6 +3279,13 @@ pub enum LedgerError {
         account: String,
     },
 
+    /// The new limit cannot cover the balance and buying liabilities, or removal has no line.
+    #[error(
+        "the trustline limit is below the balance plus open buy offers, or there is no \
+         trustline to remove; to remove one, first move the whole balance away and cancel the offers"
+    )]
+    TrustlineLimitInvalid,
+
     /// An operation failed with a result that has no variant of its own.
     #[error("operation '{op}' failed with result code '{result_code}'")]
     OpFailed {
@@ -3293,6 +3306,7 @@ impl LedgerError {
             }
             Self::DestinationInvalid { .. } => "ledger.destination_invalid",
             Self::TrustlineMissing { .. } => "ledger.trustline_missing",
+            Self::TrustlineLimitInvalid => "ledger.trustline_limit_invalid",
             Self::OpFailed { .. } => "ledger.op_failed",
         }
     }
@@ -4465,6 +4479,7 @@ mod tests {
         use serde_json::json;
         let request = SignedRequest {
             ledger: Some(7),
+            tx_hash: None,
             envelope_hash: Some("ab".to_owned()),
         };
         for (before, after) in [
@@ -5155,6 +5170,10 @@ mod tests {
                     account: "GABCDE".to_owned(),
                 },
                 "ledger.trustline_missing",
+            ),
+            (
+                LedgerError::TrustlineLimitInvalid,
+                "ledger.trustline_limit_invalid",
             ),
             (
                 LedgerError::OpFailed {

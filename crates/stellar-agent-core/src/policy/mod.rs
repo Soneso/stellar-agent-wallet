@@ -1035,6 +1035,14 @@ pub enum PolicyError {
         detail: String,
     },
 
+    /// The protections table lacks all four installation bindings.
+    #[error(
+        "policy.protections_unbound: this rules file is not bound to this installation yet. \
+         \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_SEED\" \
+         binds and signs it"
+    )]
+    ProtectionsUnbound,
+
     /// The owner signature on the policy file does not verify.
     ///
     /// Verification cannot tell a changed file from a signature by another key,
@@ -1152,6 +1160,7 @@ impl PolicyError {
             Self::NotImplemented { .. } => "policy.engine_required",
             Self::PolicyFileLoadFailed { .. } => "policy.policy_file_load_failed",
             Self::PolicyFileParseFailed { .. } => "policy.policy_file_parse_failed",
+            Self::ProtectionsUnbound => "policy.protections_unbound",
             Self::OwnerSignatureInvalid { .. } => "policy.owner_signature_invalid",
             Self::MissingOwnerKey { .. } => "policy.missing_owner_key",
             Self::ScopeResolutionFailed { .. } => "policy.scope_resolution_failed",
@@ -1929,6 +1938,7 @@ mod tests {
                 PolicyError::NotImplemented { .. } => {}
                 PolicyError::PolicyFileLoadFailed { .. } => {}
                 PolicyError::PolicyFileParseFailed { .. } => {}
+                PolicyError::ProtectionsUnbound => {}
                 PolicyError::OwnerSignatureInvalid { .. } => {}
                 PolicyError::MissingOwnerKey { .. } => {}
                 PolicyError::ScopeResolutionFailed { .. } => {}
@@ -1969,6 +1979,7 @@ mod tests {
             PolicyError::PolicyFileLoadFailed {
                 detail: detail.to_owned(),
             },
+            PolicyError::ProtectionsUnbound,
             PolicyError::PolicyFileParseFailed {
                 detail: detail.to_owned(),
             },
@@ -2011,6 +2022,7 @@ mod tests {
             PolicyError::NotImplemented { .. } => "policy.engine_required",
             PolicyError::PolicyFileLoadFailed { .. } => "policy.policy_file_load_failed",
             PolicyError::PolicyFileParseFailed { .. } => "policy.policy_file_parse_failed",
+            PolicyError::ProtectionsUnbound => "policy.protections_unbound",
             PolicyError::OwnerSignatureInvalid { .. } => "policy.owner_signature_invalid",
             PolicyError::MissingOwnerKey { .. } => "policy.missing_owner_key",
             PolicyError::ScopeResolutionFailed { .. } => "policy.scope_resolution_failed",

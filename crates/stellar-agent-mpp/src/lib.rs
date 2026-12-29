@@ -60,10 +60,7 @@ pub use state::{
     AuthorizationRecord, AuthorizationStatus, HostObservation, LedgerOutcome,
     authorization_fingerprint,
 };
-pub use store::{
-    MppAuthorizationStore, MppStateReset, StaleCarry, absent_state_approval_lookup_error,
-    absent_state_lookup_error,
-};
+pub use store::{MppAuthorizationStore, MppStateReset, StaleCarry};
 
 /// The MPP payment method that the wallet supports.
 pub const STELLAR_METHOD: &str = "stellar";

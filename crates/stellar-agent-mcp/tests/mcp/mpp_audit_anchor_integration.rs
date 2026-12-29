@@ -2394,6 +2394,17 @@ async fn the_mpp_tools_send_the_primary_credential() {
     let id = charge["authorization_id"]
         .as_str()
         .expect("authorization_id");
+    let invalid = fixture
+        .server
+        .call_stellar_mpp_reconcile_transaction(id.to_owned(), "AB".repeat(32))
+        .await
+        .unwrap();
+    let (code, message, _) = crate::common::assert_business_envelope(&invalid);
+    assert_eq!(code, "mpp.transaction_hash_invalid");
+    assert_eq!(
+        message,
+        stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+    );
     let answer = reconcile(&fixture.server, id)
         .await
         .expect("no protocol error");

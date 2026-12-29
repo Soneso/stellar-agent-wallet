@@ -514,7 +514,7 @@ async fn idempotent_send_failure_reports_a_scrubbed_reason() {
     .await
     .expect_err("the endpoint answers the send with an error object");
 
-    super::assert_sent(&err, envelope.envelope_xdr());
+    super::assert_sent(&err, envelope.envelope_xdr(), None);
     let WalletError::Network(network) = err.inner() else {
         panic!("expected a network error, got {err:?}");
     };
@@ -557,7 +557,7 @@ async fn idempotent_unexpected_status_enters_the_reason_scrubbed() {
     .await
     .expect_err("the endpoint reports an unknown status");
 
-    super::assert_sent(&err, envelope.envelope_xdr());
+    super::assert_sent(&err, envelope.envelope_xdr(), None);
     let WalletError::Network(network) = err.inner() else {
         panic!("expected a network error, got {err:?}");
     };

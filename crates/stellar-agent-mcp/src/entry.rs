@@ -1129,6 +1129,7 @@ mod tests {
             PolicyError::StateLockIo {
                 kind: std::io::ErrorKind::PermissionDenied,
             },
+            PolicyError::ProtectionsUnbound,
             PolicyError::ProtectionsTableOnStandard,
             PolicyError::ProtectedMinimumUnmet {
                 requirement: "scope",

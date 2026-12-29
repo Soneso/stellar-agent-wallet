@@ -2,9 +2,9 @@
 
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 
-use super::operations::is_lower_hex;
+use super::WindowStoreError;
 use super::store::{ResetRecord, WIRE_VERSION_OPERATIONS, WireFile};
-use super::{SHA256_HEX_LEN, WindowStoreError};
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 
 /// The longest reset request identifier, in bytes.
 const RESET_REQUEST_ID_MAX_BYTES: usize = 128;

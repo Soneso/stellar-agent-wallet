@@ -1253,6 +1253,7 @@ mod tests {
                 "after intent authorization",
                 Some(&SignedRequest {
                     ledger: Some(1060),
+                    tx_hash: None,
                     envelope_hash: None,
                 }),
             );
@@ -1286,6 +1287,7 @@ mod tests {
                 "at terminal approval",
                 Some(&SignedRequest {
                     ledger: Some(1060),
+                    tx_hash: None,
                     envelope_hash: None,
                 }),
             );
@@ -1407,6 +1409,7 @@ mod tests {
                 "at payload release",
                 Some(&SignedRequest {
                     ledger: Some(1060),
+                    tx_hash: None,
                     envelope_hash: None,
                 }),
             );

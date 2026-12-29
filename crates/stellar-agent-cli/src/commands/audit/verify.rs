@@ -183,19 +183,18 @@ fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailur
             code: "validation.usage_error",
             message: "supply LOG_PATH or --profile NAME".to_owned(),
         })?;
-    #[cfg(unix)]
-    check_parent_owner(path).map_err(|detail| {
-        WalletError::Internal(
-            stellar_agent_core::error::InternalError::InvariantViolated { detail },
-        )
-    })?;
-    let inputs = if let Some((name, ref profile)) = loaded {
-        init_platform_keyring_store()?;
-        resolve_profile_inputs_with_profile(profile, name, path)?
-    } else {
-        ResolvedVerifyInputs::chain_only()
+    let verify = || {
+        #[cfg(unix)]
+        check_parent_owner(path)?;
+        let inputs = if let Some((name, ref profile)) = loaded {
+            init_platform_keyring_store()?;
+            resolve_profile_inputs_with_profile(profile, name, path)?
+        } else {
+            ResolvedVerifyInputs::chain_only()
+        };
+        verify_resolved(path, inputs)
     };
-    match (verify_resolved(path, inputs), &args.log_path, &args.profile) {
+    match (verify(), &args.log_path, &args.profile) {
         (
             Err(VerifyFailure::Wallet(
                 error @ WalletError::Validation(
@@ -207,7 +206,8 @@ fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailur
         ) => Err(VerifyFailure::Raw {
             code: error.code(),
             message: format!(
-                "the audit log of profile '{name}' does not exist; see {AUDIT_RECOVERY_GUIDE}"
+                "the audit log of profile '{name}' does not exist at {}; see {AUDIT_RECOVERY_GUIDE}",
+                path.display()
             ),
         }),
         (result, _, _) => result,
@@ -408,14 +408,20 @@ fn resolve_profile_inputs_with_profile(
 /// Refuses a log whose directory belongs to another user, who could replace the log or its
 /// sidecars.
 #[cfg(unix)]
-fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
+fn check_parent_owner(path: &std::path::Path) -> Result<(), VerifyFailure> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent = effective_parent(path)
-        .map_err(|_| "audit log path must not be a root or empty path".to_owned())?;
-
-    let meta = std::fs::metadata(parent)
-        .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;
+    let parent = effective_parent(path).map_err(|_| VerifyFailure::Raw {
+        code: "audit.path_contract",
+        message: "audit log path must not be a root or empty path".to_owned(),
+    })?;
+    let meta = std::fs::metadata(parent).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => verify_failure(&VerifyError::LogNotFound),
+        _ => VerifyFailure::Raw {
+            code: "audit.io_error",
+            message: format!("audit.io_error: cannot read parent directory metadata: {e}"),
+        },
+    })?;
 
     // `unsafe extern` covers the declaration of the C function, and `safe fn` states that calling
     // it is sound.
@@ -436,11 +442,14 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     let dir_uid = meta.uid();
 
     if invoking_uid != dir_uid {
-        return Err(format!(
-            "audit.path_owner_mismatch: parent directory of log file is owned by \
-             UID {dir_uid} but the invoking user is UID {invoking_uid}; \
-             refusing to verify a log whose directory is not owned by the current user"
-        ));
+        return Err(VerifyFailure::Raw {
+            code: "audit.path_owner_mismatch",
+            message: format!(
+                "audit.path_owner_mismatch: parent directory of log file is owned by \
+                 UID {dir_uid} but the invoking user is UID {invoking_uid}; \
+                 refusing to verify a log whose directory is not owned by the current user"
+            ),
+        });
     }
 
     Ok(())
@@ -500,9 +509,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn check_parent_owner_refuses_a_root_path() {
-        assert_eq!(
-            check_parent_owner(std::path::Path::new("/")),
-            Err("audit log path must not be a root or empty path".to_owned())
+        let error = verify_to_result(&VerifyArgs {
+            log_path: Some("/".into()),
+            profile: None,
+            output: OutputFormat::DEFAULT,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, VerifyFailure::Raw {code: "audit.path_contract", message}
+            if message == "audit log path must not be a root or empty path"),
+            "{error:?}"
         );
     }
 
@@ -1393,11 +1409,31 @@ mod tests {
         let profile = binding_profile(name, home.path());
         std::fs::remove_file(&profile.audit_log_path).unwrap();
         let args = saved_profile_args(home.path(), name, &profile);
-        let error = verify_to_result(&args).unwrap_err();
-        assert!(
-            matches!(&error, VerifyFailure::Raw {code: "audit.log_not_found", message} if message.contains(name) && message.contains("does not exist") && message.ends_with(AUDIT_RECOVERY_GUIDE)),
-            "{error:?}"
-        );
+        let missing = "missing-directory";
+        let absent = Profile::builder_testnet_named(missing, missing, "acct", "n", "a")
+            .audit_log_path(home.path().join("missing/audit.jsonl"))
+            .build();
+        for (args, path) in [
+            (args, &profile.audit_log_path),
+            (
+                saved_profile_args(home.path(), missing, &absent),
+                &absent.audit_log_path,
+            ),
+        ] {
+            let name = args.profile.as_deref().unwrap();
+            let error = verify_to_result(&args).unwrap_err();
+            let VerifyFailure::Raw { code, message } = error else {
+                panic!("unexpected verification failure: {error:?}");
+            };
+            assert_eq!(code, "audit.log_not_found");
+            assert_eq!(
+                message,
+                format!(
+                    "the audit log of profile '{name}' does not exist at {}; see {AUDIT_RECOVERY_GUIDE}",
+                    path.display()
+                )
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1417,7 +1453,7 @@ mod tests {
         let args = saved_profile_args(home.path(), name, &profile);
         let error = verify_to_result(&args).unwrap_err();
         assert!(
-            matches!(&error, VerifyFailure::Wallet(e) if e.message().contains("audit.path_owner_mismatch")),
+            matches!(&error, VerifyFailure::Raw { code: "audit.path_owner_mismatch", message } if message.starts_with("audit.path_owner_mismatch: parent directory of log file is owned by UID ")),
             "{error:?}"
         );
     }

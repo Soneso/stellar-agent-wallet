@@ -2223,20 +2223,21 @@ impl Run {
         entries
     }
 
+    async fn invoke_raw(&self, action: &str, args: Value) -> rmcp::model::CallToolResult {
+        self.f
+            .server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: TOOLSET.to_owned(),
+                action: action.to_owned(),
+                chain_id: Some("stellar:mainnet".to_owned()),
+                args,
+            })
+            .await
+            .unwrap()
+    }
+
     async fn invoke(&self, action: &str, args: Value) -> Value {
-        wire(
-            &self
-                .f
-                .server
-                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
-                    toolset: TOOLSET.to_owned(),
-                    action: action.to_owned(),
-                    chain_id: Some("stellar:mainnet".to_owned()),
-                    args,
-                })
-                .await
-                .unwrap(),
-        )
+        wire(&self.invoke_raw(action, args).await)
     }
 
     fn pending(&self) -> Vec<stellar_agent_core::approval::PendingApproval> {
@@ -7243,6 +7244,26 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         );
         assert!(run.control.sent().is_empty());
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn canonical_toolset_commit_names_missing_proof_fields() {
+    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    run.grant(DESTINATIONS[0].0);
+    let mut args = Tool::Pay.prepare_args(&run.f);
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    args["envelope_xdr"] = prepared["data"]["envelope_xdr"].clone();
+    let result = run.invoke_raw("stellar_pay_commit", args).await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        crate::tools::common::tests::mainnet::answer_text(&result),
+        "stellar_pay_commit: missing fields: nonce, expires_at_unix_ms"
+    );
+    assert!(run.control.sent().is_empty());
 }
 
 /// On a canonical record a toolset commit signs only an envelope of the

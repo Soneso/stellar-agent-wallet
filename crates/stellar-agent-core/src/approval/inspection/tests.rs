@@ -336,12 +336,8 @@ fn approval_status_context_precedence() {
         );
     }
     let valid_blob = entry.attestation_blob_b64.clone();
-    for malformed in [
-        None,
-        Some("éø".into()),
-        Some(URL_SAFE_NO_PAD.encode([1; 31])),
-    ] {
-        entry.attestation_blob_b64 = malformed;
+    for malformed in ["éø".into(), URL_SAFE_NO_PAD.encode([1; 31])] {
+        entry.attestation_blob_b64 = Some(malformed);
         assert_eq!(
             result(&entry, now, &fixture).reason,
             InspectionReason::AttestationInvalid,
@@ -367,7 +363,7 @@ fn approval_status_context_precedence() {
     let blob = entry.attestation_blob_b64.take();
     assert_eq!(
         result(&entry, now, &fixture).reason,
-        InspectionReason::AttestationInvalid
+        InspectionReason::NotAttested
     );
     entry.attestation_blob_b64 = blob;
     let receipt = entry.mainnet_presence.take();

@@ -55,6 +55,8 @@ pub enum MppErrorCode {
     ReceiptInvalid,
     /// A receipt or a ledger outcome contradicts the stored authorization.
     ReceiptConflict,
+    /// The transaction hash has the wrong length or alphabet.
+    TransactionHashInvalid,
     /// The ledger did not confirm the transaction as this charge.
     ReconciliationUnavailable,
 }
@@ -86,6 +88,7 @@ impl MppErrorCode {
             Self::CredentialTooLarge => "mpp.credential_too_large",
             Self::ReceiptInvalid => "mpp.receipt_invalid",
             Self::ReceiptConflict => "mpp.receipt_conflict",
+            Self::TransactionHashInvalid => "mpp.transaction_hash_invalid",
             Self::ReconciliationUnavailable => "mpp.reconciliation_unavailable",
         }
     }
@@ -183,7 +186,18 @@ impl MppError {
     pub const fn authorization_not_found() -> Self {
         Self::new(
             MppErrorCode::AuthorizationNotFound,
-            "no MPP authorization matches the supplied identifier",
+            "this profile has no MPP authorization with this ID; check the profile, and use the ID \
+             from the answer that prepared the payment. The payment may have been made all the same, \
+             so do not pay again before you know",
+        )
+    }
+
+    /// The refusal for a malformed transaction hash.
+    #[must_use]
+    pub const fn transaction_hash_invalid() -> Self {
+        Self::new(
+            MppErrorCode::TransactionHashInvalid,
+            stellar_agent_core::hex::TRANSACTION_HASH_INVALID,
         )
     }
 
@@ -293,6 +307,10 @@ mod tests {
             (MppErrorCode::ReceiptInvalid, "mpp.receipt_invalid"),
             (MppErrorCode::ReceiptConflict, "mpp.receipt_conflict"),
             (
+                MppErrorCode::TransactionHashInvalid,
+                "mpp.transaction_hash_invalid",
+            ),
+            (
                 MppErrorCode::ReconciliationUnavailable,
                 "mpp.reconciliation_unavailable",
             ),
@@ -317,7 +335,9 @@ mod tests {
         assert_eq!(error.code(), "mpp.authorization_not_found");
         assert_eq!(
             error.message(),
-            "no MPP authorization matches the supplied identifier"
+            "this profile has no MPP authorization with this ID; check the profile, and use the ID \
+             from the answer that prepared the payment. The payment may have been made all the same, \
+             so do not pay again before you know"
         );
     }
 

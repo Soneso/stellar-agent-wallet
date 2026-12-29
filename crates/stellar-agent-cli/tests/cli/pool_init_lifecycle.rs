@@ -527,6 +527,19 @@ async fn confirmed_initialization_finishes_without_a_second_send() {
     assert_eq!(seed(home.path()), before);
     assert_eq!(rpc.0.lock().unwrap().send_count, 1);
     assert_eq!(event_count(home.path(), "channel_pool_initialised"), 1);
+    let (code, refused) = start(home.path());
+    assert_eq!(code, 1, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "validation.config_invalid",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "configuration invalid for 'pool': pool.already_initialised: a pool master key already \
+         exists for this profile, and nothing was changed; if `stellar-agent pool list --profile NAME` \
+         shows a pool, use it. --force replaces the key, and the wallet can no longer reach the old \
+         accounts and their balance"
+    );
     // A completed pool resumes from the profile alone.
     let requests_before = rpc.0.lock().unwrap().methods.len();
     assert_eq!(resume(home.path()).0, 0);
@@ -577,9 +590,23 @@ async fn force_refuses_a_pending_initialization() {
 async fn failed_creation_retries_with_the_same_keys_and_a_distinct_receipt() {
     let (home, _server, rpc) = fixture().await;
     rpc.0.lock().unwrap().next_status = "FAILED";
-    assert_eq!(start(home.path()).0, 1);
+    let (exit, failed) = start(home.path());
+    assert_eq!(exit, 1);
     let checkpoint = profile(home.path()).pool_initialization.unwrap();
     let submission = checkpoint.submission.clone().unwrap();
+    let error = &failed["error"];
+    assert_eq!(error["code"], "internal.unexpected_state");
+    assert_eq!(
+        error["message"],
+        format!(
+            "unexpected internal state: pool.init_failed: sandwich submission failed: \
+         operation 'unknown' failed with result code 'TxFailed (no op results)'. {} \
+         Run `stellar-agent pool init --resume --profile {NAME}`.",
+            stellar_agent_core::error::signed_retry(None)
+        )
+    );
+    assert_eq!(error["details"]["tx_hash"], submission.tx_hash);
+    assert_eq!(error["details"]["envelope_hash"], submission.envelope_hash);
     let before = seed(home.path());
     assert_eq!(event_count(home.path(), "value_action_failed"), 0);
 

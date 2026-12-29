@@ -132,7 +132,7 @@ async fn get_transaction_requests(server: &MockServer) -> usize {
 }
 
 fn assert_undecodable_result_op_failed(err: &WalletError, envelope: &SignedTestEnvelope) {
-    super::assert_sent(err, envelope.envelope_xdr());
+    super::assert_sent(err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
     match err.inner() {
         WalletError::Ledger(LedgerError::OpFailed { op, result_code }) => {
             assert_eq!(op, "unknown");
@@ -236,7 +236,7 @@ async fn submit_and_wait_failed_with_valid_result_keeps_typed_mapping() {
     .await
     .expect_err("a FAILED answer is a failure");
 
-    super::assert_sent(&err, envelope.envelope_xdr());
+    super::assert_sent(&err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),

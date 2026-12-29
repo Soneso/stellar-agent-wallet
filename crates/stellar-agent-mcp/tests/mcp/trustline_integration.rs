@@ -1079,6 +1079,48 @@ const SOURCE_BALANCE: i64 = 100_000_000_000_000;
 /// The envelope fee of a one-operation trustline at the default profile fee.
 const TRUSTLINE_FEE: i64 = 100;
 
+fn commit_args(data: &serde_json::Value, from: &str) -> StellarTrustlineCommitArgs {
+    StellarTrustlineCommitArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: from.to_owned(),
+        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
+        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
+        envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
+        approval_nonce: None,
+        business_id: None,
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn trustline_commit_explains_an_invalid_limit() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    install_test_nonce_key(216);
+    let (rpc, source) = trustline_endpoint([0x4e; 32]).await;
+    crate::common::report_failed_transaction(
+        &rpc,
+        Some(stellar_agent_test_support::xdr_fixtures::invalid_trustline_limit_xdr()),
+    )
+    .await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+    let prepared = server
+        .call_stellar_trustline(trustline_args(&source))
+        .await
+        .unwrap();
+    let result = server
+        .call_stellar_trustline_commit(commit_args(&call_result_json(&prepared)["data"], &source))
+        .await
+        .unwrap();
+    crate::common::assert_failed_submission(
+        &rpc,
+        &result,
+        "ledger.trustline_limit_invalid",
+        stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT,
+    )
+    .await;
+}
+
 /// The source read requests the USDC trustline and the endpoint lists none,
 /// so the view answers that it is absent and the trustline opens one: the
 /// commit at the raised reserve plus fee signs and sends, and a commit one
@@ -1104,15 +1146,6 @@ async fn trustline_commit_counts_the_opened_reserve() {
         std::sync::Arc::new(crate::common::v1_engine_mock::minimum_reserve_engine(
             &tools, margin,
         ))
-    };
-    let commit_args = |data: &serde_json::Value, from: &str| StellarTrustlineCommitArgs {
-        chain_id: "stellar:testnet".to_owned(),
-        from: from.to_owned(),
-        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
-        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
-        envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
-        approval_nonce: None,
-        business_id: None,
     };
     let sent = |methods: Vec<String>| methods.iter().filter(|m| *m == "sendTransaction").count();
 
@@ -1265,11 +1298,17 @@ async fn a_bare_usdt_removal_and_a_negative_limit_refuse() {
     let (rpc, source) = trustline_endpoint([0x56; 32]).await;
     let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
     let mut args = trustline_args(&source);
-    args.asset = "USDT".to_owned();
-    args.limit_stroops = Some("0".to_owned());
-    let refused = server.call_stellar_trustline(args.clone()).await.unwrap();
-    let (code, _, _) = crate::common::assert_business_envelope(&refused);
-    assert_eq!(code, "trustline.denomination_refused");
+    for (asset, limit) in [(USDT, None), ("USDT", Some("0"))] {
+        args.asset = asset.to_owned();
+        args.limit_stroops = limit.map(str::to_owned);
+        let refused = server.call_stellar_trustline(args.clone()).await.unwrap();
+        let (code, message, _) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(code, "trustline.denomination_refused");
+        assert_eq!(
+            message,
+            stellar_agent_test_support::rejected_value::USDT_REFUSAL
+        );
+    }
     args.limit_stroops = Some("-1".to_owned());
     let refused = server.call_stellar_trustline(args).await.unwrap_err();
     assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);

@@ -364,18 +364,17 @@ async fn timelock_execute_of_a_never_scheduled_operation_holds_no_operation_id()
 fn pool_size_refusal_holds_no_size() {
     const REFUSED_SIZE: &str = "4242424";
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
-    let output = run(
-        home.path(),
-        &["pool", "init", "--size", REFUSED_SIZE],
-        "pretty",
-    );
-    assert_eq!(
-        error_of(&output)["message"],
-        "unexpected internal state: pool.size_out_of_range: pool size (--size) must be an \
+    for size in ["0", REFUSED_SIZE] {
+        let output = run(home.path(), &["pool", "init", "--size", size], "pretty");
+        assert_eq!(error_of(&output)["code"], "validation.config_invalid");
+        assert_eq!(
+            error_of(&output)["message"],
+            "configuration invalid for 'pool': pool.size_out_of_range: pool size (--size) must be an \
          integer from 1 through 19 so all transaction signatures fit"
-    );
-    for text in [&output.stdout, &output.stderr] {
-        assert_no_marker_in_text(&String::from_utf8_lossy(text), REFUSED_SIZE);
+        );
+        for text in [&output.stdout, &output.stderr] {
+            assert_no_marker_in_text(&String::from_utf8_lossy(text), REFUSED_SIZE);
+        }
     }
 }
 

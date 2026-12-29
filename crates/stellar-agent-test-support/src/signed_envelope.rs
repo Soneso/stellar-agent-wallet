@@ -923,6 +923,19 @@ pub fn envelope_hash(envelope_xdr: &str) -> String {
     hex(&Sha256::digest(envelope_xdr.as_bytes()))
 }
 
+/// Checks both identifiers of a failed transaction against the signed bytes.
+///
+/// # Panics
+///
+/// Panics for an invalid envelope or a missing or incorrect identifier.
+pub fn assert_failed_transaction_hashes(details: &Value, envelope_xdr: &str, passphrase: &str) {
+    assert_eq!(
+        details["tx_hash"],
+        transaction_hash_hex(envelope_xdr, passphrase)
+    );
+    assert_eq!(details["envelope_hash"], envelope_hash(envelope_xdr));
+}
+
 /// Returns [`transaction_hash_hex`] of the envelope in a `sendTransaction`
 /// request, for a mock that answers with the hash of what it received.
 ///

@@ -112,7 +112,7 @@ impl Envelope<()> {
     /// Builds an error envelope from the code and the message of `err`.
     ///
     /// When `err` follows a signed request, `details` holds the known
-    /// `signature_expiration_ledger` and `envelope_hash`.
+    /// `signature_expiration_ledger`, `envelope_hash`, and `tx_hash`.
     ///
     /// # Panics
     ///

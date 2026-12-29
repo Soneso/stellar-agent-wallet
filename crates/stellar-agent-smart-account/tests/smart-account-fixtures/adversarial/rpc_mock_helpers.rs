@@ -1243,6 +1243,7 @@ pub async fn assert_sent_request(
         error.signed_request(),
         Some(&stellar_agent_core::error::SignedRequest {
             ledger,
+            tx_hash: None,
             envelope_hash: Some(last_hash),
         })
     );

@@ -2242,8 +2242,7 @@ pub(crate) mod tests {
                 false,
             ),
         ];
-        // Only the timeout names the hash, so it also runs with the profile from
-        // the option and from the variable, which the named command repeats.
+        // The status command repeats the profile from the flag or the variable.
         let timeout = answers[0].clone();
         let named_runs = [
             (Some("treasury"), None, " --profile treasury"),
@@ -2306,7 +2305,7 @@ pub(crate) mod tests {
             assert_eq!(value["error"]["code"], code, "{method}: {value}");
             assert_eq!(!envelopes.is_empty(), sent, "{method}: {requested:?}");
             let details = &value["error"]["details"];
-            let hash = (code == "submission.tx_timeout")
+            let hash = matches!(code, "submission.tx_timeout" | "ledger.op_failed")
                 .then(|| transaction_hash_hex(&envelopes[0], TESTNET_PASSPHRASE));
             assert_eq!(details["tx_hash"].as_str(), hash.as_deref(), "{method}");
             let next = hash.map_or_else(
@@ -2315,6 +2314,10 @@ pub(crate) mod tests {
             );
             assert_failure_keeps_the_key(method, &value, sent.then_some(next.as_str()));
             if sent {
+                assert_eq!(
+                    details["envelope_hash"],
+                    stellar_agent_test_support::signed_envelope::envelope_hash(&envelopes[0])
+                );
                 assert_eq!(funded_account(&envelopes[0]), details["account_id"]);
             }
         }

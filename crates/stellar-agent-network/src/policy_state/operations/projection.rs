@@ -20,24 +20,29 @@ use crate::policy_state::store::WireFile;
 /// The selectors of one status call, checked for shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSelectors {
-    /// The transaction hash. The caller has checked that it is 64 lowercase hex
-    /// characters.
+    /// The transaction hash in lowercase hexadecimal.
     pub(crate) tx_hash: Option<String>,
     /// The business id of the operation.
     pub business_id: Option<BusinessId>,
 }
 
 impl StatusSelectors {
-    /// Checks that at least one selector is present and parses the business id.
+    /// Checks the transaction hash before parsing the business id.
     ///
     /// # Errors
     ///
-    /// `validation.usage_error` without either selector, and the
+    /// `validation.usage_error` without either selector or for a malformed hash, and the
     /// [`BusinessId::parse`] codes for a malformed business id.
     pub fn parse(tx_hash: Option<&str>, business_id: Option<&str>) -> Result<Self, WalletError> {
         if tx_hash.is_none() && business_id.is_none() {
             return Err(ValidationError::StatusSelectors {
                 detail: "name a transaction hash, a business_id, or both",
+            }
+            .into());
+        }
+        if tx_hash.is_some_and(|hash| !crate::submission_flow::is_tx_hash(hash)) {
+            return Err(ValidationError::StatusSelectors {
+                detail: stellar_agent_core::hex::TRANSACTION_HASH_INVALID,
             }
             .into());
         }

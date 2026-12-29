@@ -109,12 +109,46 @@ fn audit_verify_table_prints_fields_and_refusals() -> Result<(), Box<dyn std::er
     tamper(&path)?;
     let mut refusals = vec![(path.as_path(), "audit.chain_broken")];
     if cfg!(unix) {
-        refusals.push((Path::new("/"), "internal.invariant_violated"));
+        refusals.push((Path::new("/"), "audit.path_contract"));
     }
     for (path, code) in refusals {
         assert_table_refusal(
             |format| verify(dir.path(), path, format).unwrap_or_else(|e| panic!("{e}")),
             code,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_verify_reports_parent_metadata_failures() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+    let parent = dir.path().join("parent");
+    let path = parent.join("child/audit.jsonl");
+    for (code, text) in [
+        (
+            "audit.log_not_found",
+            "log_path must name an existing audit log file",
+        ),
+        (
+            "audit.io_error",
+            "audit.io_error: cannot read parent directory metadata:",
+        ),
+    ] {
+        if code == "audit.io_error" {
+            // A file in the path makes metadata fail even for a privileged test runner.
+            std::fs::write(&parent, [])?;
+        }
+        let output = verify(dir.path(), &path, "json")?.output()?;
+        assert_eq!(output.status.code(), Some(1));
+        let env: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(env["error"]["code"], code, "{env}");
+        assert!(
+            env["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with(text)),
+            "{env}"
         );
     }
     Ok(())

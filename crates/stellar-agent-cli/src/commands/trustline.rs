@@ -902,10 +902,14 @@ pub(crate) mod tests {
         let testnet = stellar_agent_core::profile::caip2::Caip2::Testnet;
         let refused = |asset: &str, limit| {
             let refusal = resolve_trustline_asset(asset, change(limit), testnet).unwrap_err();
-            assert_eq!(
-                refusal.error.unwrap().code,
-                "trustline.denomination_refused"
-            );
+            let error = refusal.error.unwrap();
+            assert_eq!(error.code, "trustline.denomination_refused");
+            if asset == USDT || asset == "USDT" {
+                assert_eq!(
+                    error.message,
+                    stellar_agent_test_support::rejected_value::USDT_REFUSAL
+                );
+            }
         };
         for asset in [USDT, EURAU_LOOKALIKE] {
             refused(asset, None);
@@ -1624,6 +1628,44 @@ pub(crate) mod tests {
         let code =
             run_with_dependencies(&args, move |_| Ok(loaded.clone()), || Ok(()), &mut out).await;
         (code, crate::common::render::single_json_document(&out))
+    }
+
+    fn invalid_limit_result(
+        method: &str,
+        _: usize,
+        body: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        (method == "getTransaction").then(|| {
+            serde_json::json!({
+                "status": "FAILED", "txHash": body["params"]["hash"],
+                "latestLedger": 1006, "oldestLedger": 1,
+                "resultXdr": stellar_agent_test_support::xdr_fixtures::invalid_trustline_limit_xdr()
+            })
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standard_trustline_explains_an_invalid_limit() {
+        let from = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x5d; 32]);
+        let server = crate::test_rpc::ClassicRpc::testnet(&[&from, ONE_ENVELOPE_ISSUER])
+            .with_script(invalid_limit_result)
+            .serve()
+            .await;
+        let (code, envelope) = readiness_run("trustline-limit", &server).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "trustline.submit_failed",
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["message"],
+            format!(
+                "{}. {}",
+                stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT,
+                stellar_agent_core::error::signed_retry(None)
+            )
+        );
     }
 
     /// A trustline checks the endpoint's identity, then its health and the
@@ -3711,20 +3753,27 @@ pub(crate) mod tests {
                             "oldestLedger": 1, "resultXdr": "AAAAAAAAAGT////7AAAAAA=="})
                     })
                 }))
-                .oracle(ledger(true, 0).with_script(|method, _, body| {
-                    (method == "getTransaction").then(|| {
-                        serde_json::json!({"status": "FAILED", "txHash": body["params"]["hash"],
-                            "latestLedger": 1006, "oldestLedger": 1,
-                            "resultXdr": "AAAAAAAAAGT////3AAAAAA=="})
-                    })
-                }))
+                .oracle(ledger(true, 0).with_script(super::invalid_limit_result))
                 .build()
                 .await;
 
             let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
-            assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
+            assert_eq!(
+                run.code(),
+                "ledger.trustline_limit_invalid",
+                "{}",
+                run.envelope
+            );
+            assert_eq!(
+                run.message(),
+                format!(
+                    "{}. {}",
+                    stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT,
+                    stellar_agent_core::error::signed_retry(None)
+                )
+            );
             assert_eq!(fixture.sent_envelopes().await.len(), 1);
             assert_eq!(
                 fixture

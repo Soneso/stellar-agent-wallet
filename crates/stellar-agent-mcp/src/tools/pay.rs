@@ -930,7 +930,7 @@ impl WalletServer {
         guard: &crate::server::ClassicWriteGuard<'_>,
         pay: &'a PayCommit<'a>,
         business_id: BusinessId,
-        toolset: bool,
+        toolset: Option<super::business_entry::EnvelopeFields<'a>>,
     ) -> Result<PaymentCommit<'a>, ToolError> {
         let PayCommit {
             args,
@@ -943,18 +943,16 @@ impl WalletServer {
         validate_payment_destination(&args.destination, "destination")
             .map_err(ToolError::Protocol)?;
         let memo = args.commit_memo()?;
-        let proof = if toolset {
-            let (Some(envelope), Some(nonce), Some(expires_at_ms)) = (
-                args.envelope_xdr.as_deref(),
-                args.nonce.as_deref(),
-                args.expires_at_unix_ms,
-            ) else {
-                return Err(crate::server::argument_refusal(COMMIT_TOOL).into());
+        let proof = if let Some(fields) = toolset {
+            let Some(proof @ (envelope, _, _)) = fields.proof() else {
+                return Err(
+                    crate::server::missing_fields_refusal(COMMIT_TOOL, &fields.missing()).into(),
+                );
             };
             pay.policy_args(envelope)?.map_err(|error| {
                 super::common::business_error_result("simulation.divergence", error.to_string())
             })?;
-            Some((envelope, nonce, expires_at_ms))
+            Some(proof)
         } else {
             None
         };
@@ -1962,7 +1960,7 @@ impl WalletServer {
             fields,
         ) {
             CommitRoute::Canonical(guard, id) => {
-                self.stored_payment(guard, &pay, id, toolset.is_some())
+                self.stored_payment(guard, &pay, id, toolset.as_ref().map(|_| fields))
                     .await
             }
             CommitRoute::Answer(error) => Err(error),

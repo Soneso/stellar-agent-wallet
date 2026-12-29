@@ -1079,6 +1079,7 @@ fn assert_submitted_request(error: &SaError, envelope_hash: &str) {
         error.signed_request(),
         Some(&stellar_agent_core::error::SignedRequest {
             ledger: Some(1100),
+            tx_hash: None,
             envelope_hash: Some(envelope_hash.to_owned()),
         })
     );
@@ -1488,6 +1489,7 @@ async fn check_timelock(verb: &str, topic: &str) {
                 error.signed_request(),
                 Some(&stellar_agent_core::error::SignedRequest {
                     ledger: Some(1100),
+                    tx_hash: None,
                     envelope_hash: None,
                 })
             );

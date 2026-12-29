@@ -17,6 +17,35 @@
 pub use crate::echo_id_responder::EchoIdResponder;
 use crate::echo_id_responder::KeyedLedgerEntriesResponder;
 
+/// The result of a transaction whose only operation failed with an invalid trustline limit.
+///
+/// # Panics
+///
+/// Panics if the XDR library cannot encode a single operation result.
+#[must_use]
+pub fn invalid_trustline_limit_xdr() -> String {
+    use stellar_xdr::{
+        ChangeTrustResult, OperationResult, OperationResultTr, TransactionResult,
+        TransactionResultExt, TransactionResultResult, WriteXdr as _,
+    };
+    // One classic operation at the minimum base fee, in stroops.
+    const FEE_CHARGED: i64 = 100;
+    let failed = OperationResult::OpInner(OperationResultTr::ChangeTrust(
+        ChangeTrustResult::InvalidLimit,
+    ));
+    TransactionResult {
+        fee_charged: FEE_CHARGED,
+        result: TransactionResultResult::TxFailed(
+            vec![failed]
+                .try_into()
+                .unwrap_or_else(|_| panic!("one operation fits")),
+        ),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .unwrap_or_else(|e| panic!("encode transaction result: {e}"))
+}
+
 /// Returns a muxed contract address (`W...`, CAP-84), which the wallet has to
 /// recognize as a destination.
 #[must_use]

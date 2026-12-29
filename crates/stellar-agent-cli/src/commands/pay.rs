@@ -10870,7 +10870,23 @@ pub(crate) mod tests {
                 .build()
                 .await;
             let run = run(&fixture, &memo_args(&fixture)).await;
-            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+            let sent = fixture.sent_envelopes().await;
+            assert_eq!(sent.len(), 1);
+            if run.code() == "ledger.op_failed" {
+                let error = &run.envelope["error"];
+                assert_eq!(
+                    error["message"],
+                    format!(
+                        "operation 'unknown' failed with result code 'TxInsufficientFee'. {}",
+                        stellar_agent_core::error::signed_retry(None)
+                    )
+                );
+                stellar_agent_test_support::signed_envelope::assert_failed_transaction_hashes(
+                    &error["details"],
+                    &sent[0],
+                    &fixture.profile().network_passphrase,
+                );
+            }
             assert_eq!(fixture.pending_reservations(), 1, "the reservation stands");
             run
         }

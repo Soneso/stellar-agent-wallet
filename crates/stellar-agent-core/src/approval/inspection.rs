@@ -28,6 +28,8 @@ pub enum InspectionReason {
     Rejected,
     /// The durable approval was revoked.
     Revoked,
+    /// The entry holds no attestation.
+    NotAttested,
     /// The proof, or a fact it binds, does not verify.
     AttestationInvalid,
     /// Evidence, the attestation key or the current policy cannot be read, or
@@ -245,6 +247,7 @@ fn precheck<'a>(
 ) -> Result<Option<Proof<'a>>, Inspection> {
     use InspectionReason as R;
     let invalid = || Inspection::because(R::AttestationInvalid);
+    let not_attested = || Inspection::because(R::NotAttested);
     let proof = match entry {
         InspectionEntry::Pending(entry) => {
             match entry.kind {
@@ -255,6 +258,9 @@ fn precheck<'a>(
             }
             if entry.expires_at_unix_ms < entry.created_at_unix_ms {
                 return Err(invalid());
+            }
+            if entry.attestation_blob_b64.is_none() {
+                return Err(not_attested());
             }
             let attestation = entry.decoded_attestation_blob().ok_or_else(invalid)?;
             if entry
@@ -315,7 +321,7 @@ fn precheck<'a>(
             if record.expires_at_ms < record.created_at_ms {
                 return Err(invalid());
             }
-            let consent = record.consent.as_ref().ok_or_else(invalid)?;
+            let consent = record.consent.as_ref().ok_or_else(not_attested)?;
             let payload = consent
                 .payload
                 .as_ref()

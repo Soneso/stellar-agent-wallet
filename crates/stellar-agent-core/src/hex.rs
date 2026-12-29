@@ -6,6 +6,10 @@ use thiserror::Error;
 /// Hex digits of a SHA-256 digest: 32 bytes (FIPS 180-4).
 pub const SHA256_HEX_LEN: usize = 64;
 
+/// Transaction references use the canonical lowercase encoding of a SHA-256 digest.
+pub const TRANSACTION_HASH_INVALID: &str =
+    "the transaction hash must be 64 lowercase hex characters";
+
 /// Why a text is not the expected hex. It holds lengths and positions, never
 /// input bytes.
 #[derive(Debug, Error, PartialEq, Eq)]

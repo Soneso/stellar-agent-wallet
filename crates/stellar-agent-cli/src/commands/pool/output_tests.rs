@@ -351,7 +351,7 @@ async fn pool_output_json_unchanged() {
         assert_error_in_both_formats(
             &list_output(OutputFormat::Json).await,
             list_output(OutputFormat::Table).await,
-            "internal.unexpected_state",
+            "validation.config_invalid",
         );
     }
 

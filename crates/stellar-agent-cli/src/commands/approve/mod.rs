@@ -50,6 +50,9 @@ enum ApproveSubcommand {
     List(list::ListArgs),
 
     /// Show one approval without using it.
+    ///
+    /// While nobody has decided, `state` is `pending`, and `verification.valid` is `false`
+    /// with the reason `not_attested`.
     Status(status::StatusArgs),
 
     /// Show the waiting approvals in the browser and answer them there.

@@ -25,8 +25,8 @@ pub enum ResolveError {
     ///
     /// A removal that names the issuer is not refused.
     #[error(
-        "USDT-on-Stellar-lookalike-risk: asset must name a permitted denomination; use a \
-         supported bare code or an explicit CODE:ISSUER."
+        "USDT-on-Stellar-lookalike-risk: the wallet opens no USDT trustline, whatever the \
+         issuer; to remove one, name it as CODE:ISSUER."
     )]
     UsdtRefused,
 
@@ -394,8 +394,7 @@ mod tests {
             let (err, logs) = refusal_and_logs(input);
             assert_eq!(
                 err.to_string(),
-                "USDT-on-Stellar-lookalike-risk: asset must name a permitted denomination; use a \
-                 supported bare code or an explicit CODE:ISSUER."
+                stellar_agent_test_support::rejected_value::USDT_REFUSAL
             );
             assert_eq!(format!("{err:?}"), "UsdtRefused");
             assert!(logs.contains("USDT trustline refused"), "{logs}");

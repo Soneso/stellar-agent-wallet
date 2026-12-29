@@ -4669,6 +4669,7 @@ mod tests {
                 "after intent authorization",
                 Some(&SignedRequest {
                     ledger: Some(1060),
+                    tx_hash: None,
                     envelope_hash: None,
                 }),
             ),
@@ -4705,6 +4706,7 @@ mod tests {
                     withheld_at,
                     Some(&SignedRequest {
                         ledger: Some(1060),
+                        tx_hash: None,
                         envelope_hash: None,
                     }),
                 ),
@@ -4724,6 +4726,7 @@ mod tests {
                 release_decision(ReleaseFailure::TerminalApproval).withheld_at,
                 Some(&SignedRequest {
                     ledger: Some(1060),
+                    tx_hash: None,
                     envelope_hash: None,
                 }),
             ),
@@ -4735,6 +4738,7 @@ mod tests {
             release_decision(ReleaseFailure::TerminalApproval).withheld_at,
             Some(&SignedRequest {
                 ledger: Some(1060),
+                tx_hash: None,
                 envelope_hash: None,
             }),
         ));

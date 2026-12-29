@@ -177,7 +177,7 @@ async fn the_toolset_commit_approval_status_reports_without_consuming() {
     for (state, verification) in [
         (
             "pending",
-            json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
+            json!({"supported": true, "valid": false, "reason": "not_attested"}),
         ),
         (
             "attested",

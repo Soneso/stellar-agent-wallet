@@ -4939,14 +4939,7 @@ pub(super) mod tests {
             .unwrap();
         if !bound {
             let table = doc["mainnet"].as_table_like_mut().unwrap();
-            for field in [
-                "profile",
-                "endpoint_host",
-                "oracle_host",
-                "installation_nonce_sha256",
-            ] {
-                table.remove(field);
-            }
+            stellar_agent_core::approval::protected_fixtures::remove_installation_binding(table);
         }
         doc.to_string()
     }
@@ -5052,9 +5045,9 @@ pub(super) mod tests {
                     assert_eq!(status, 1);
                     assert_eq!(after, body);
                     if nonce == "present" {
-                        assert_eq!(output["error"]["code"], "policy.policy_file_parse_failed");
+                        assert_eq!(output["error"]["code"], "policy.protections_unbound");
                         assert!(output["error"]["message"].as_str().unwrap().contains(
-                            "policy file parse failed: installation_nonce_sha256 must be a string"
+                            stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND
                         ));
                     } else {
                         assert_eq!(
@@ -5330,13 +5323,21 @@ pub(super) mod tests {
                 assert_eq!(
                     output["error"]["code"],
                     if installed {
-                        "policy.policy_file_parse_failed"
+                        "policy.protections_unbound"
                     } else {
                         "policy.protections_chain_mismatch"
                     },
                     "{output}"
                 );
                 let message = output["error"]["message"].as_str().unwrap();
+                if installed {
+                    assert!(
+                        message.contains(
+                            stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND
+                        )
+                    );
+                    assert_eq!(message.matches("policy.protections_unbound").count(), 1);
+                }
                 assert!(
                     message.starts_with(&format!(
                         "the protections of policy file {} do not fit this profile (",
@@ -5414,14 +5415,7 @@ pub(super) mod tests {
         let table = doc.remove("mainnet").unwrap();
         doc.insert("protections", table);
         let protections = doc["protections"].as_table_like_mut().unwrap();
-        for key in [
-            "profile",
-            "endpoint_host",
-            "oracle_host",
-            "installation_nonce_sha256",
-        ] {
-            protections.remove(key);
-        }
+        stellar_agent_core::approval::protected_fixtures::remove_installation_binding(protections);
         if let Some(chain) = chain {
             protections.insert("chain", toml_edit::value(chain));
         }

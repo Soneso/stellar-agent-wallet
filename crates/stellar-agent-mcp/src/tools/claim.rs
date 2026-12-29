@@ -441,7 +441,10 @@ impl WalletServer {
         ) {
             CommitRoute::Canonical(guard, business_id) => {
                 let Some(raw) = args.balance_id.as_deref() else {
-                    return Ok(crate::server::argument_refusal("stellar_claim_commit"));
+                    return Ok(crate::server::missing_fields_refusal(
+                        "stellar_claim_commit",
+                        &["balance_id"],
+                    ));
                 };
                 let id = match BalanceId::parse(raw) {
                     Ok(id) => id,

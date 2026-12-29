@@ -545,6 +545,7 @@ pub(crate) async fn commit_sponsored_staged(
     // fails.
     let mut request = stellar_agent_core::error::SignedRequest {
         ledger: Some(expiration_ledger),
+        tx_hash: None,
         envelope_hash: None,
     };
     match finish_after_send(prepared, rpc, &resim_envelope, signed_entries, &mut request).await {

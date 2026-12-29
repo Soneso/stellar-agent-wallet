@@ -28,8 +28,7 @@ use stellar_agent_core::{
 };
 use stellar_agent_mpp::{
     ApprovalDisposition, ChallengeInput, MppAuthorizationStore, MppError, MppErrorCode,
-    ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
-    absent_state_approval_lookup_error, absent_state_lookup_error, authorization_status,
+    ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc, authorization_status,
     mpp_value_effects, parse_receipt, persist_prepared_authorization, prepare_sponsored,
     reconcile_transaction, select_and_validate,
     service::{
@@ -346,7 +345,7 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         ) {
             Ok(Some(state)) => state,
             // The same answer as for a store without this approval.
-            Ok(None) => return render_error(&absent_state_approval_lookup_error(approval_id)),
+            Ok(None) => return render_error(&MppError::authorization_not_found()),
             Err(error) => return render_error(&error),
         };
         let record = match state.load_by_approval_nonce(approval_id) {
@@ -609,7 +608,7 @@ fn status(args: &MppStatusArgs) -> i32 {
     ) {
         Ok(Some(state)) => state,
         // The same answer as for an unknown id in an existing store.
-        Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
+        Ok(None) => return render_error(&MppError::authorization_not_found()),
         Err(error) => return render_error(&error),
     };
     let now_unix = (now_ms / 1_000).cast_signed();
@@ -662,7 +661,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         stellar_agent_core::audit_log::BindingCheck::Enforce,
     ) {
         Ok(Some(state)) => state,
-        Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
+        Ok(None) => return render_error(&MppError::authorization_not_found()),
         Err(error) => return render_error(&error),
     };
     let now_unix = (now_ms / 1_000).cast_signed();
@@ -725,7 +724,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
     let reference = match read_selected_input(args.reference_file.as_deref(), MAX_REFERENCE_BYTES) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(value) => value.trim().to_owned(),
-            Err(_) => return render_error(&reconciliation_error()),
+            Err(_) => return render_error(&MppError::transaction_hash_invalid()),
         },
         Err(error) => return render_error(&error),
     };
@@ -735,7 +734,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         stellar_agent_core::audit_log::BindingCheck::Enforce,
     ) {
         Ok(Some(state)) => state,
-        Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
+        Ok(None) => return render_error(&MppError::authorization_not_found()),
         Err(error) => return render_error(&error),
     };
     let rpc = match context.primary_client() {
@@ -998,13 +997,6 @@ fn render_wallet_error(command: &str, error: &WalletError) -> i32 {
 
 const fn receipt_error() -> MppError {
     MppError::new(MppErrorCode::ReceiptInvalid, "invalid MPP receipt")
-}
-
-const fn reconciliation_error() -> MppError {
-    MppError::new(
-        MppErrorCode::ReconciliationUnavailable,
-        "ledger reconciliation could not verify the MPP transaction",
-    )
 }
 
 impl MppArgs {
@@ -2663,6 +2655,17 @@ pub(in crate::commands) mod tests {
         let (id, now) = (record.authorization_id(), record.updated_at());
         state.claim_ready(id, now).expect("claim");
         state.mark_indeterminate(id, now).expect("interrupted");
+
+        assert_eq!(
+            reconcile_by_file(&case, NAME, &record, &"AB".repeat(32)).await,
+            1
+        );
+        let invalid = last_rendered();
+        assert_eq!(invalid["error"]["code"], "mpp.transaction_hash_invalid");
+        assert_eq!(
+            invalid["error"]["message"],
+            stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+        );
 
         assert_eq!(reconcile_by_file(&case, NAME, &record, &hash).await, 0);
         assert_eq!(last_rendered()["data"]["outcome"], "settled");

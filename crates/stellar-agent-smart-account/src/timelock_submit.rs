@@ -2525,6 +2525,7 @@ mod tests {
             fn assert_simulation_request(error: &SaError, ledger: Option<u32>) -> &SaError {
                 let request = ledger.map(|ledger| stellar_agent_core::error::SignedRequest {
                     ledger: Some(ledger),
+                    tx_hash: None,
                     envelope_hash: None,
                 });
                 assert_eq!(error.signed_request(), request.as_ref());

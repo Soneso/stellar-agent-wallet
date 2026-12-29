@@ -255,6 +255,7 @@ async fn cached_failed_receipt_returned_without_rpc_call() {
     .await;
 
     let err = result.expect_err("cached Failed receipt must produce Err");
+    assert!(err.signed_request().is_none());
     // A cached Failed receipt is a recorded, non-retryable outcome: it must be
     // categorized as Submission (NOT Network/retryable) and preserve the wire
     // code the receipt recorded.

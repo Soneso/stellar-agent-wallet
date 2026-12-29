@@ -5,6 +5,24 @@
 
 use crate::log_capture::RedactionStrictSubscriber;
 
+/// Both status and MPP lookups require the same transaction hash format.
+pub const TRANSACTION_HASH_INVALID: &str =
+    "the transaction hash must be 64 lowercase hex characters";
+
+/// A signed policy awaiting installation needs the binding command.
+pub const PROTECTIONS_UNBOUND: &str = "policy.protections_unbound: this rules file is not bound to this installation yet. \
+     \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_SEED\" \
+     binds and signs it";
+
+/// Both trustline surfaces distinguish a forbidden opening from a removal by issuer.
+pub const USDT_REFUSAL: &str = "USDT-on-Stellar-lookalike-risk: the wallet opens no USDT trustline, \
+    whatever the issuer; to remove one, name it as CODE:ISSUER.";
+
+/// The ledger gives the same result for a low limit and removal of an absent line.
+pub const INVALID_TRUSTLINE_LIMIT: &str = "the trustline limit is below the balance plus open buy \
+    offers, or there is no trustline to remove; to remove one, first move the whole balance away and \
+    cancel the offers";
+
 /// Returns a valid secret seed (`S...`), to pass where the wallet expects a
 /// public value. An operator can paste a seed there by mistake.
 #[cfg(feature = "test-helpers")]

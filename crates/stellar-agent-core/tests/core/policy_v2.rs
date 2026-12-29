@@ -820,14 +820,7 @@ fn protected_testnet_profile() -> Profile {
 fn unbound_body(raw: &str, table_name: &str) -> String {
     let mut doc = raw.parse::<DocumentMut>().unwrap();
     let table = doc[table_name].as_table_like_mut().unwrap();
-    for key in [
-        "profile",
-        "endpoint_host",
-        "oracle_host",
-        "installation_nonce_sha256",
-    ] {
-        table.remove(key);
-    }
+    stellar_agent_core::approval::protected_fixtures::remove_installation_binding(table);
     doc.to_string()
 }
 
@@ -4541,39 +4534,38 @@ fn runtime_binding_requirements_unchanged() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use stellar_agent_core::policy::v1::verified::{check_owner_enrollment, validate_profile_body};
     for source in [FULL, REMOTE] {
-        for removed in [
-            vec!["profile"],
-            vec!["endpoint_host"],
-            vec!["oracle_host"],
-            vec!["installation_nonce_sha256"],
-            vec![
-                "profile",
-                "endpoint_host",
-                "oracle_host",
-                "installation_nonce_sha256",
-            ],
+        for missing in [
+            Some("profile"),
+            Some("endpoint_host"),
+            Some("oracle_host"),
+            Some("installation_nonce_sha256"),
+            None,
         ] {
             let (dir, profile, key) = fixture();
             let mut body = source.parse::<DocumentMut>().unwrap();
             let table = body["mainnet"].as_table_like_mut().unwrap();
-            for field in &removed {
+            if let Some(field) = missing {
                 table.remove(field);
+            } else {
+                stellar_agent_core::approval::protected_fixtures::remove_installation_binding(
+                    table,
+                );
             }
             let invalid = body.to_string();
             let strict = validate_profile_body(&body, &profile).unwrap_err();
-            assert_eq!(strict.wire_code(), "policy.policy_file_parse_failed");
-            let missing = if removed.contains(&"installation_nonce_sha256") {
-                "installation_nonce_sha256"
+            if let Some(field) = missing {
+                assert_eq!(strict.wire_code(), "policy.policy_file_parse_failed");
+                assert_eq!(
+                    strict.to_string(),
+                    format!("policy file parse failed: {field} must be a string")
+                );
             } else {
-                removed[0]
-            };
-            assert_eq!(
-                strict.to_string(),
-                PolicyError::PolicyFileParseFailed {
-                    detail: format!("{missing} must be a string"),
-                }
-                .to_string()
-            );
+                assert_eq!(strict.wire_code(), "policy.protections_unbound");
+                assert_eq!(
+                    strict.to_string(),
+                    stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND
+                );
+            }
             for present in [false, true] {
                 if present {
                     load(dir.path(), source, &profile, &key, PinMode::Advance).unwrap();

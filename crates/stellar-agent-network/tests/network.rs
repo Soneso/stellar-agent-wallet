@@ -81,11 +81,16 @@ mod window_admission;
 #[path = "network/window_reconcile.rs"]
 mod window_reconcile;
 
-fn assert_sent(error: &stellar_agent_core::WalletError, envelope_xdr: &str) {
+fn assert_sent(
+    error: &stellar_agent_core::WalletError,
+    envelope_xdr: &str,
+    failed_tx_hash: Option<&str>,
+) {
     assert_eq!(
         error.signed_request(),
         Some(&stellar_agent_core::error::SignedRequest {
             ledger: None,
+            tx_hash: failed_tx_hash.map(str::to_owned),
             envelope_hash: Some(stellar_agent_test_support::signed_envelope::envelope_hash(
                 envelope_xdr
             )),
@@ -105,7 +110,7 @@ fn assert_outcome_unknown(
 ) {
     use stellar_agent_core::error::{SubmissionError, WalletError};
 
-    assert_sent(error, envelope.envelope_xdr());
+    assert_sent(error, envelope.envelope_xdr(), None);
     let WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) = error.inner() else {
         panic!("expected TxTimeout, got {error:?}");
     };

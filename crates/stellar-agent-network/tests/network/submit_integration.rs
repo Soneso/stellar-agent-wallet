@@ -273,7 +273,7 @@ async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
         "getTransaction FAILED must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -354,7 +354,7 @@ async fn get_failed_with_no_trust_xdr_returns_trustline_missing_destination() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     let expected = redact_strkey_first5_last5(envelope.destination());
     assert!(
         matches!(
@@ -430,7 +430,7 @@ async fn get_failed_with_src_no_trust_xdr_returns_trustline_missing_source() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     let expected = redact_strkey_first5_last5(envelope.source());
     assert!(
         matches!(
@@ -505,7 +505,7 @@ async fn get_failed_with_no_destination_yields_destination_invalid() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -575,7 +575,7 @@ async fn get_failed_with_op_bad_auth_yields_op_failed_bad_auth() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -646,7 +646,7 @@ async fn get_failed_with_op_no_account_yields_op_failed_no_account() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -717,7 +717,7 @@ async fn get_failed_with_empty_ops_yields_op_failed_no_ops() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -794,7 +794,7 @@ async fn get_failed_with_tx_success_result_maps_to_defensive_op_failed() {
         "FAILED status with TxSuccess result must return Err (defensive); got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(err.inner(), WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code.contains("FAILED_with_TxSuccess_result")),
@@ -1201,7 +1201,7 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
         "TransactionSubmissionFailed must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, None);
     assert!(
         matches!(
             err.inner(),
@@ -1290,7 +1290,7 @@ async fn get_failed_fee_bump_inner_rejected_carries_inner_result_code() {
         "FAILED fee-bump must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     let (inner_result_code, inner_tx_hash_redacted) = match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
@@ -1383,7 +1383,7 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
@@ -1529,7 +1529,7 @@ async fn get_failed_outer_tx_bad_seq_yields_sequence_number_stale() {
     .await;
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -1597,7 +1597,7 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
         "FAILED with null resultXdr must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     // Must NOT be a transport error (RpcUnreachable); it must be a ledger or submission code.
     assert_ne!(
         err.code(),

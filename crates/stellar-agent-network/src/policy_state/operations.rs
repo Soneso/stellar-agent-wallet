@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::schema::{EvidenceKind, OperationEvidenceRow};
 use stellar_agent_core::audit_log::{AuditEntry, PolicyDecision};
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 use stellar_agent_core::policy::pin::{self, PinScope};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::profile::caip2::Caip2;
@@ -719,13 +720,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     stellar_agent_core::hex::encode(&Sha256::digest(bytes))
 }
 
-pub(super) fn is_lower_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 impl BoundedText {
     fn bound(raw: &str, max: usize) -> Self {
         if serialized_text_len(raw) <= max {
@@ -753,7 +747,7 @@ impl BoundedText {
 
     fn fits(&self, max: usize) -> bool {
         if self.truncated {
-            is_lower_hex(&self.text, 64)
+            is_lower_hex(&self.text, SHA256_HEX_LEN)
         } else {
             serialized_text_len(&self.text) <= max
         }

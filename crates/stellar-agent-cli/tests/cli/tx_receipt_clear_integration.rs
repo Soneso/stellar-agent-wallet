@@ -516,7 +516,7 @@ async fn tx_status_table_prints_fields_and_refusals() {
     assert_table_refusal(
         home.path(),
         &["tx", "status", "malformed", "--profile", PROFILE],
-        "validation.address_invalid",
+        "validation.usage_error",
     );
 
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -547,7 +547,13 @@ async fn tx_receipt_clear_table_prints_fields_and_refusals() {
     assert_table_refusal(
         home.path(),
         &["tx", "receipt", "clear", "malformed"],
-        "validation.address_invalid",
+        "validation.usage_error",
+    );
+    let (code, refusal) = run_cli(home.path(), &["tx", "receipt", "clear", "malformed"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        refusal["error"]["message"],
+        "ENVELOPE_HASH must be 64 lowercase hex characters"
     );
     assert_table_refusal(home.path(), &clear, "submission.not_clearable");
 
