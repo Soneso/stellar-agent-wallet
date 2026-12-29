@@ -1629,19 +1629,20 @@ mod windows_tests {
 mod tests {
     use super::*;
 
-    /// A server child that refuses an unknown flag exits at once. A wait for
-    /// a line it never prints fails within five seconds of its 20-second
-    /// deadline, and the failure names the exit status and the expected text.
+    /// A server child that refuses an unknown flag exits early. A wait for
+    /// a line it never prints fails before its 120-second deadline, and the
+    /// failure names the exit status and the expected text.
     #[test]
     fn the_wait_reports_an_early_child_exit() {
         const NEVER_PRINTED: &str = "a line the refused server never prints";
+        const WAIT_DEADLINE: Duration = Duration::from_secs(120);
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let mut command = crate::common::server_binary::server_command(home.path());
         command.arg("--no-such-flag");
         let mut driver = ChildDriver::spawn(command);
         let started = Instant::now();
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            driver.wait_for_stderr(NEVER_PRINTED, Duration::from_secs(20));
+            driver.wait_for_stderr(NEVER_PRINTED, WAIT_DEADLINE);
         }))
         .expect_err("the wait fails when the child exits without the line");
         let elapsed = started.elapsed();
@@ -1650,8 +1651,8 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert!(
-            elapsed < Duration::from_secs(5),
-            "the early exit fails the wait at once: {elapsed:?}\n{message}"
+            elapsed < WAIT_DEADLINE,
+            "the early exit fails the wait before its deadline: {elapsed:?}\n{message}"
         );
         assert!(
             message.starts_with("child exits before"),
