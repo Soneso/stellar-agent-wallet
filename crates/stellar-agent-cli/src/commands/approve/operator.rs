@@ -1640,37 +1640,37 @@ mod tests {
     /// refusal `approve.operator_enroll_failed`.
     #[test]
     fn enroll_refusals_name_their_detail_codes() {
-    for (error, code, message) in [
-        (
-            ApprovalError::DuplicateCredentialId {
-                credential_id_redacted: "abcde...vwxyz".to_owned(),
-            },
-            "approve.operator_credential_already_enrolled",
-            "a credential with this id is already enrolled for this profile",
-        ),
-        (
-            ApprovalError::Invalid {
-                reason: "distinctive reason text".to_owned(),
-            },
-            "approve.operator_credential_invalid",
-            "distinctive reason text",
-        ),
-        (
-            ApprovalError::WriterLocked,
-            "internal.unexpected_state",
-            "unexpected internal state: approve.operator_enroll_failed: approval store is locked by another writer (approval.writer_locked)",
-        ),
-    ] {
-        crate::common::render::take_rendered_for_test();
-        assert_eq!(enroll_refusal(&error), 1);
-        let rendered = crate::common::render::take_rendered_for_test();
-        assert_eq!(rendered[0]["error"]["code"], code, "{rendered:?}");
-        assert_eq!(
-            rendered[0]["error"]["message"].as_str().unwrap(),
-            message,
-            "{rendered:?}"
-        );
-    }
+        for (error, code, message) in [
+            (
+                ApprovalError::DuplicateCredentialId {
+                    credential_id_redacted: "abcde...vwxyz".to_owned(),
+                },
+                "approve.operator_credential_already_enrolled",
+                "a credential with this id is already enrolled for this profile",
+            ),
+            (
+                ApprovalError::Invalid {
+                    reason: "distinctive reason text".to_owned(),
+                },
+                "approve.operator_credential_invalid",
+                "distinctive reason text",
+            ),
+            (
+                ApprovalError::WriterLocked,
+                "internal.unexpected_state",
+                "unexpected internal state: approve.operator_enroll_failed: approval store is locked by another writer (approval.writer_locked)",
+            ),
+        ] {
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(enroll_refusal(&error), 1);
+            let rendered = crate::common::render::take_rendered_for_test();
+            assert_eq!(rendered[0]["error"]["code"], code, "{rendered:?}");
+            assert_eq!(
+                rendered[0]["error"]["message"].as_str().unwrap(),
+                message,
+                "{rendered:?}"
+            );
+        }
     }
 
     /// `run_remove` edits the store of the profile it resolves: `--profile`
