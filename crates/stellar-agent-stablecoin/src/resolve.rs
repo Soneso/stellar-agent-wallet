@@ -1,8 +1,8 @@
 //! Resolves the asset that a caller names for a trustline to a code and an issuer.
 //!
-//! A bare code takes its issuer from the pin table. Only trustlines accept bare
-//! codes. The asset parser of `pay` must not adopt them, because the pin table is
-//! no source for payment routing.
+//! A bare code takes its issuer from the pin table. Payments use the same table
+//! through [`crate::pins::expand_pinned_code`], but the refusals here are for
+//! trustlines only.
 
 use stellar_agent_core::asset_id::validate_classic_code;
 use stellar_agent_core::observability::redact_strkey_first5_last5;

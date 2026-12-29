@@ -772,8 +772,7 @@ impl<'a> ClassicCommit<'a> {
 pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.divergence",
-        "re-built envelope does not match presented envelope_xdr; \
-         re-simulate to obtain a fresh envelope",
+        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have sent it, ask stellar_transaction_status first. Otherwise commit with the values of the preparation, or prepare again when the account has changed since",
     )
 }
 
@@ -935,7 +934,7 @@ pub(super) mod bounds_test_support {
             if code == "simulation.divergence" {
                 assert_eq!(
                     message,
-                    "re-built envelope does not match presented envelope_xdr; re-simulate to obtain a fresh envelope"
+                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have sent it, ask stellar_transaction_status first. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
                 );
             }
             if let Some(label) = label {

@@ -26,7 +26,8 @@
 //! check the failure. A caller that logs the error must first shorten the ID to
 //! its first five and last five characters. `LedgerError::TrustlineMissing` and
 //! `LedgerError::DestinationInvalid` already hold the short form when the network
-//! refused a sent payment. `LedgerError::PaymentUnderfunded` names the issuer in full.
+//! refused a sent payment. Balance checks and `LedgerError::PaymentUnderfunded`
+//! name the issuer in full.
 //! The messages of `DefiAdapterError` already hold shortened addresses.
 
 use std::borrow::Cow;
@@ -3261,9 +3262,9 @@ pub enum LedgerError {
     ///
     /// A result of the network names no amount and gives
     /// [`Self::PaymentUnderfunded`].
-    #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
+    #[error("insufficient balance of {asset}: have {have}, need {need}")]
     InsufficientBalance {
-        /// The asset.
+        /// The checked asset, `XLM` or `CODE:ISSUER`.
         asset: String,
         /// The available amount.
         have: String,
@@ -3281,7 +3282,7 @@ pub enum LedgerError {
         asset.as_deref().unwrap_or("the payment's asset")
     )]
     PaymentUnderfunded {
-        /// The asset of the wallet's own payment, `XLM` or `CODE:Gissuer`. `None`
+        /// The asset of the wallet's own payment, `XLM` or `CODE:ISSUER`. `None`
         /// when the asset cannot be identified.
         asset: Option<String>,
     },
@@ -3298,8 +3299,8 @@ pub enum LedgerError {
     /// An account has no trustline for the asset.
     #[error("account '{account}' is missing a trustline for asset '{asset}'")]
     TrustlineMissing {
-        /// The asset, with its issuer in short form or as a placeholder when the
-        /// network refused a sent payment.
+        /// A balance check gives `CODE:ISSUER`. A network refusal after submission
+        /// gives a short issuer or a placeholder.
         asset: String,
         /// The account, in short form or as a placeholder when the network
         /// refused a sent payment.

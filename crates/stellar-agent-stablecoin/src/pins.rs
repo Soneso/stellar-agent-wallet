@@ -1,8 +1,8 @@
 //! Issuer pins for stablecoins, and the denylist of known lookalikes.
 //!
 //! A pin states which account is the canonical issuer of a code on a network. It
-//! says nothing about the issuer's flags. Those can change, so the caller reads
-//! them live for [`crate::flags::clawback_gate`].
+//! says nothing about the issuer's flags. Trustline requests read the flags
+//! live for [`crate::flags::clawback_gate`]. Payments do not.
 
 use stellar_agent_core::profile::caip2::Caip2;
 
@@ -51,6 +51,19 @@ pub(super) const KNOWN_LOOKALIKES: &[LookalikeEntry] = &[
     },
 ];
 
+/// Ends the message that refuses the asset of a payment.
+pub const PAYMENT_ASSET_HINT: &str = "; accepted forms: XLM, USDC, EURC, or CODE:ISSUER";
+
+/// Replaces a bare pinned code, in any case, with `CODE:ISSUER` for `network`.
+///
+/// Every other text stays unchanged, and the asset parser of the caller judges it.
+pub fn expand_pinned_code(asset: &mut String, network: Caip2) {
+    let code = asset.to_ascii_uppercase();
+    if let Some(issuer) = pinned_issuer(&code, network) {
+        *asset = format!("{code}:{issuer}");
+    }
+}
+
 /// Returns the pinned issuer of `code` on `network`.
 ///
 /// The match is exact and every pinned code is in uppercase. Pass the code in
@@ -92,6 +105,45 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn payment_codes_use_only_the_profile_pins() {
+        for (network, usdc, eurc, other) in [
+            (
+                Caip2::Testnet,
+                USDC_TESTNET_ISSUER,
+                EURC_TESTNET_ISSUER,
+                USDC_MAINNET_ISSUER,
+            ),
+            (
+                Caip2::Mainnet,
+                USDC_MAINNET_ISSUER,
+                EURC_MAINNET_ISSUER,
+                USDC_TESTNET_ISSUER,
+            ),
+        ] {
+            let expand = |text: &str| {
+                let mut asset = text.to_owned();
+                expand_pinned_code(&mut asset, network);
+                asset
+            };
+            for code in ["USDC", "usdc"] {
+                assert_eq!(expand(code), format!("USDC:{usdc}"));
+            }
+            assert_eq!(expand("EURC"), format!("EURC:{eurc}"));
+            for text in [
+                "UNKNOWN",
+                "USDT",
+                "USDC:",
+                "XLM",
+                "native",
+                &format!("USDC:{other}"),
+                &format!("USDT:{other}"),
+            ] {
+                assert_eq!(expand(text), text);
+            }
+        }
+    }
 
     #[test]
     fn pinned_issuer_usdc_mainnet() {

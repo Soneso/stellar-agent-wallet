@@ -65,9 +65,9 @@ pub(crate) const BUILD_ONLY: &str =
     "Print the unsigned transaction and stop; standard testnet only";
 
 pub(crate) const SIGN_ONLY: &str =
-    "Sign this transaction, print it and stop; standard testnet only";
+    "Sign this transaction as it is, print it and stop; standard testnet only";
 
-pub(crate) const SUBMIT_ONLY: &str = "Send this signed transaction; standard testnet only";
+pub(crate) const SUBMIT_ONLY: &str = "Send this signed transaction as it is; standard testnet only";
 
 pub(crate) const VAULT: &str = "C address of the vault";
 

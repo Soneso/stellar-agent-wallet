@@ -49,7 +49,9 @@ use stellar_agent_network::{
     account::AccountFlagsView,
     checked::{authority::ProtectedAuthority, restriction::ToolsetRestriction},
     fees::ClassicFeeChoice,
-    operation_entry::{envelope_result_destinations, require_sequence_successor},
+    operation_entry::{
+        envelope_result_amount_asset, envelope_result_destinations, require_sequence_successor,
+    },
     parse_memo_fields,
     payment::{
         Binding, CommitTerms, Operation, PayPreparation, PaymentSimulation, PreparationError,
@@ -92,7 +94,7 @@ pub struct StellarPayArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<String>,
 
-    /// `XLM`, or `CODE:G...` with the address of the issuer.
+    /// `XLM`, Circle's `USDC` or `EURC`, or any other as `CODE:G...` with the address of the issuer.
     pub asset: String,
 
     #[doc = "Text memo from the owner, at most 28 bytes of UTF-8. Control characters and invisible \
@@ -299,7 +301,11 @@ pub(super) fn parse_asset_and_amount(
 ) -> Result<(Asset, StellarAmount), rmcp::ErrorData> {
     let asset = Asset::parse(asset).map_err(|error| {
         rmcp::ErrorData::invalid_params(
-            crate::tools::common::asset_refusal_text("invalid asset", &error),
+            format!(
+                "{}{}",
+                crate::tools::common::asset_refusal_text("invalid asset", &error),
+                stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT
+            ),
             None,
         )
     })?;
@@ -1606,9 +1612,10 @@ impl WalletServer {
     /// outer rule before any approval or nonce is published.
     pub(super) async fn stellar_pay_impl(
         &self,
-        args: StellarPayArgs,
+        mut args: StellarPayArgs,
         toolset: Option<ToolsetPreparationContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        stellar_agent_stablecoin::pins::expand_pinned_code(&mut args.asset, self.context.chain_id);
         if let Some(result) = self.write_entry_refusal("stellar_pay", None) {
             return Ok(result);
         }
@@ -1915,9 +1922,10 @@ impl WalletServer {
     #[allow(clippy::too_many_lines)]
     pub(super) async fn stellar_pay_commit_impl(
         &self,
-        args: StellarPayCommitArgs,
+        mut args: StellarPayCommitArgs,
         toolset: Option<ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        stellar_agent_stablecoin::pins::expand_pinned_code(&mut args.asset, self.context.chain_id);
         if let Some(result) = self.write_entry_refusal(COMMIT_TOOL, None) {
             return Ok(result);
         }
@@ -2500,8 +2508,14 @@ impl WalletServer {
                         "ledger": result.ledger,
                     });
                     if kind == OperationKind::Pay {
-                        let destinations =
-                            envelope_result_destinations(&envelope, candidate.sac_payment.as_ref());
+                        let payment = candidate.sac_payment.as_ref();
+                        if let Some((amount, asset)) =
+                            envelope_result_amount_asset(&envelope, payment)
+                        {
+                            view["amount_stroops"] = json!(amount.to_string());
+                            view["asset"] = json!(asset);
+                        }
+                        let destinations = envelope_result_destinations(&envelope, payment);
                         if let (Some(view), Ok(serde_json::Value::Object(fields))) = (
                             view.as_object_mut(),
                             serde_json::to_value(DestinationFields(destinations)),

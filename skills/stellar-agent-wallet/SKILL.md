@@ -42,12 +42,13 @@ Then get what the tools need:
   `stellar:mainnet`, you move real money.
 - `stellar_sep43_get_address` returns the wallet's account, the `source` of the
   payment.
-- For USDC, `stellar_pay` needs the code with the issuer. Anyone can create another
-  asset with the same name, so use only these:
+- `stellar_pay` and `stellar_pay_commit` take Circle's USDC and EURC by the code alone.
+  `stellar_balances` needs the issuer of USDC:
   - mainnet: `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`
   - testnet: `USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`
 
-  For any other issued asset, get the issuer from the owner.
+  For any other issued asset, get the issuer from the owner: anyone can create an asset
+  with the same name.
 
 ## Move money in four steps
 

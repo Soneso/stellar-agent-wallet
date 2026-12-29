@@ -404,7 +404,10 @@ async fn stellar_pay_commit_allow_engine_no_attestation_gate() {
         code, "simulation.divergence",
         "under Allow the attestation gate passes and the rebuild refuses: {text}"
     );
-    assert!(text.contains("re-built envelope"), "{text}");
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

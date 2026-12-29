@@ -100,7 +100,9 @@ use crate::common::signer_ceremony::{
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
-use stellar_agent_network::operation_entry::envelope_result_destinations;
+use stellar_agent_network::operation_entry::{
+    envelope_result_amount_asset, envelope_result_destinations,
+};
 use stellar_agent_network::policy_state::OperationView;
 
 /// License notice that `--use-oz-relayer` prints before it refuses.
@@ -136,6 +138,18 @@ struct PayResult {
     ledger: Option<u32>,
 
     stage: String,
+
+    /// The amount in stroops, present only for a single payment operation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "stellar_agent_core::wire_stroops::i64_opt"
+    )]
+    amount_stroops: Option<i64>,
+
+    /// The full asset, present only for a single payment operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
 
     /// The complete destinations of the envelope's payment operations:
     /// `destination` when they share one, `destinations` when they differ,
@@ -258,7 +272,7 @@ pub(crate) struct PayArgs {
     #[arg(value_name = "AMOUNT")]
     pub amount: String,
 
-    /// Asset to send: `native`, `XLM` or `CODE:ISSUER`.
+    /// Asset to send: `XLM` or `native`, Circle's `USDC` or `EURC`, or any other as `CODE:ISSUER`.
     #[arg(value_name = "ASSET", default_value = "native")]
     asset: String,
 
@@ -407,7 +421,12 @@ pub(crate) async fn run_admitted(
         "pay: profile resolved"
     );
 
-    let payment = args.payment();
+    let mut asset = args.asset.clone();
+    stellar_agent_stablecoin::pins::expand_pinned_code(&mut asset, context.chain_id);
+    let payment = Payment {
+        asset: &asset,
+        ..args.payment()
+    };
     let result = run_payment(
         &args.flags(),
         Request::Pay(&payment),
@@ -427,7 +446,22 @@ pub(crate) async fn run_admitted(
             render_table,
         ),
         Err(error) => {
-            print_error(&payment_error(error, "pay"), args.output);
+            let invalid_asset = matches!(
+                &error,
+                PaymentError::Wallet(WalletError::Validation(
+                    ValidationError::AssetInvalid { .. }
+                ))
+            );
+            let mut reply = payment_error(error, "pay");
+            if invalid_asset
+                && stellar_agent_network::Asset::parse(&asset).is_err()
+                && let Some(detail) = &mut reply.error
+            {
+                detail
+                    .message
+                    .push_str(stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT);
+            }
+            print_error(&reply, args.output);
             1
         }
     }
@@ -435,7 +469,12 @@ pub(crate) async fn run_admitted(
 
 impl PayArgs {
     fn result(&self, mode: Mode<&str>, payment: PaymentResult) -> PayResult {
+        let (amount_stroops, asset) =
+            envelope_result_amount_asset(&payment.envelope_xdr, payment.sac_payment.as_ref())
+                .unzip();
         PayResult {
+            amount_stroops,
+            asset,
             destinations: DestinationFields(envelope_result_destinations(
                 &payment.envelope_xdr,
                 payment.sac_payment.as_ref(),
@@ -687,6 +726,13 @@ fn render_table(result: &PayResult) -> std::io::Result<String> {
     ));
     if let Some(cross_check) = &result.cross_check {
         lines.push(cross_check.text_line());
+    }
+    if let (Some(amount), Some(asset)) = (result.amount_stroops, &result.asset) {
+        lines.push(format!(
+            "Amount: {} {}",
+            stellar_agent_core::amount::format_amount(i128::from(amount)),
+            sanitize_for_table(asset)
+        ));
     }
     lines.extend(destination_lines(&result.destinations));
     if let Some(business_id) = &result.business_id {
@@ -2705,6 +2751,8 @@ pub(crate) mod tests {
         assert_eq!(tx_fee_from_envelope_xdr(&built.envelope_xdr), 250);
 
         let result = PayResult {
+            amount_stroops: None,
+            asset: None,
             destinations: DestinationFields::default(),
             envelope_xdr: built.envelope_xdr,
             tx_hash: None,
@@ -2728,6 +2776,8 @@ pub(crate) mod tests {
         // field-omitted JSON would fail with "missing field
         // `selected_fee_per_op_stroops`".
         let result = PayResult {
+            amount_stroops: None,
+            asset: None,
             destinations: DestinationFields::default(),
             envelope_xdr: "AAAA".to_owned(),
             tx_hash: None,
@@ -2751,6 +2801,8 @@ pub(crate) mod tests {
     #[test]
     fn pay_result_cross_check_field_shape() {
         let mut result = PayResult {
+            amount_stroops: None,
+            asset: None,
             destinations: DestinationFields::default(),
             envelope_xdr: "AAAA".to_owned(),
             tx_hash: Some("ab".repeat(32)),
@@ -2923,9 +2975,23 @@ pub(crate) mod tests {
         let mut args = minimal_args();
         args.source = Some(SOURCE_G.to_owned());
         args.destination = DEST_G.to_owned();
+        args.build_only = true;
+        args.asset = "USDT".into();
+        args.rpc_url = Some(server.uri());
+        assert_eq!(
+            run_with_dependencies(&args, absent_profile_file, || Ok(())).await,
+            1
+        );
+        let refused = crate::test_rpc::last_rendered();
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert_eq!(
+            refused["error"]["code"], "validation.asset_invalid",
+            "{refused}"
+        );
+        assert!(message.ends_with(stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT));
+        assert!(!message.contains("USDT"));
         args.asset = format!("TST:{DEST_G}");
         args.amount = "100 TST".to_owned();
-        args.rpc_url = Some(server.uri());
         let built = build_with_client(
             &flag_context(&args),
             &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
@@ -4842,7 +4908,15 @@ pub(crate) mod tests {
                     run_with_dependencies(&args, absent_profile_file, || Ok(())).await,
                     1
                 );
-                assert_eq!(crate::test_rpc::last_rendered()["error"]["code"], INVALID);
+                let reply = crate::test_rpc::last_rendered();
+                assert_eq!(reply["error"]["code"], INVALID);
+                assert!(
+                    !reply["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT),
+                    "{reply}"
+                );
             }
         }
         assert!(
@@ -4958,7 +5032,18 @@ pub(crate) mod tests {
             fn(&str) -> Result<Profile, stellar_agent_core::profile::loader::ProfileLoadError>;
         let _isolation = zero_config();
         let signer = EnvSigner::new([0x65; 32], "PAY_CONTRACT_RECIPIENT_SK");
-        let server = ClassicRpc::testnet(&[&signer.g, DEST_G]).serve().await;
+        let (key, line) = crate::test_rpc::trustline_xdr(
+            &signer.g,
+            "USDC",
+            stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER,
+            100_000_000,
+            i64::MAX,
+            1,
+        );
+        let server = ClassicRpc::testnet(&[&signer.g, DEST_G])
+            .with_entry(key, line)
+            .serve()
+            .await;
         let contract = format!("{}", stellar_strkey::Contract([2; 32]));
         let muxed = stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string();
         let usd = IntentAsset::Issued {
@@ -5206,7 +5291,9 @@ pub(crate) mod tests {
         }
 
         let stage = async |change: &dyn Fn(&mut PayArgs)| {
-            let args = request(change);
+            let mut args = request(change);
+            args.asset = "USDC".into();
+            args.amount = "1 USDC".into();
             let (code, signers) =
                 signers_resolved_by(run_with_dependencies(&args, absent_profile_file, || Ok(())))
                     .await;
@@ -5276,14 +5363,25 @@ pub(crate) mod tests {
             let sent = sent_envelopes(rpc).await.len();
             (code, last_rendered(), signers, sent)
         };
-        for (asset, amount, fee, bid) in [
-            ("XLM", "1 XLM", None, 100),
-            ("XLM", "2 XLM", Some("auto"), 100),
-            ("XLM", "3 XLM", Some("101"), 101),
-            (&format!("USD:{issuer}") as &str, "4 USD", None, 100),
+        let pinned = stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
+        let (pin_key, pin_line) =
+            trustline_xdr(&signer.g, "USDC", pinned, 100_000_000, i64::MAX, 1);
+        for (asset, amount, stroops, fee, bid) in [
+            ("USDC", "5 USDC", "50000000", None, 100),
+            ("XLM", "1 XLM", "10000000", None, 100),
+            ("XLM", "2 XLM", "20000000", Some("auto"), 100),
+            ("XLM", "3 XLM", "30000000", Some("101"), 101),
+            (
+                &format!("USD:{issuer}") as &str,
+                "4 USD",
+                "40000000",
+                None,
+                100,
+            ),
         ] {
             let rpc = ClassicRpc::testnet(&[&signer.g])
                 .with_entry(line_key.clone(), line.clone())
+                .with_entry(pin_key.clone(), pin_line.clone())
                 .serve()
                 .await;
             let name = &format!(
@@ -5314,7 +5412,11 @@ pub(crate) mod tests {
             expected.extend(["sendTransaction", "getTransaction"]);
             assert_eq!(methods(&rpc).await, expected, "{amount}");
             let envelope = &sent_envelopes(&rpc).await[0];
-            let asset = stellar_agent_network::Asset::parse(asset).unwrap();
+            let full = format!("USDC:{pinned}");
+            let expected = if asset == "USDC" { &full } else { asset };
+            assert_eq!(paid["data"]["asset"], expected);
+            assert_eq!(paid["data"]["amount_stroops"], stroops);
+            let asset = stellar_agent_network::Asset::parse(expected).unwrap();
             let context = stellar_agent_network::payment::contract_context(
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
                 Some(&asset),
@@ -11551,9 +11653,9 @@ pub(crate) mod tests {
             ),
         ];
 
-        /// The pay rule for the pinned trustline asset in place of native.
-        fn issued_pay_rule() -> String {
-            pay_rule("allow", "").replace("\"native\"", &format!("\"{TRUSTLINE_ASSET}\""))
+        /// The pay rule for one issued asset in place of native.
+        fn issued_pay_rule(asset: &str) -> String {
+            pay_rule("allow", "").replace("\"native\"", &format!("\"{asset}\""))
         }
 
         /// `rule` and its copy for the staged commit tool the staged gate
@@ -11564,16 +11666,28 @@ pub(crate) mod tests {
         }
 
         /// A testnet fixture whose primary reports the agent, the
-        /// destination, and the agent's trustline to the pinned asset.
+        /// destination, and two USDC trustlines with different issuers.
         async fn testnet_fixture(name: &'static str, rules: Vec<String>) -> ProtectedWriteFixture {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             let (code, issuer) = TRUSTLINE_ASSET.split_once(':').unwrap();
             let (key, entry) =
                 crate::test_rpc::trustline_xdr(&agent, code, issuer, 500_000_000, i64::MAX, 1);
+            let (pin_key, pin_line) = crate::test_rpc::trustline_xdr(
+                &agent,
+                "USDC",
+                stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER,
+                500_000_000,
+                i64::MAX,
+                1,
+            );
             Spec::new(name)
                 .testnet()
-                .primary(ClassicRpc::testnet(&[&agent, DESTINATION]).with_entry(key, entry))
+                .primary(
+                    ClassicRpc::testnet(&[&agent, DESTINATION])
+                        .with_entry(key, entry)
+                        .with_entry(pin_key, pin_line),
+                )
                 .rules(rules)
                 .build()
                 .await
@@ -11675,6 +11789,39 @@ pub(crate) mod tests {
             assert_eq!(debits[0]["status"], "exposure");
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn pay_short_code_obeys_the_issuer_and_cap() {
+            let pinned = format!(
+                "USDC:{}",
+                stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER
+            );
+            for (name, rule, code) in [
+                (
+                    "other-issuer",
+                    issued_pay_rule(TRUSTLINE_ASSET),
+                    "policy.deny.asset_not_allowlisted",
+                ),
+                (
+                    "over-cap",
+                    issued_pay_rule(&pinned).replace("1000000000\"", "1\""),
+                    "policy.deny.per_tx_cap_exceeded",
+                ),
+            ] {
+                let fixture = testnet_fixture(name, vec![rule]).await;
+                let mut args = testnet_args(&fixture);
+                args.asset = "USDC".into();
+                args.amount = "1 USDC".into();
+                let refused = run(&fixture, &args).await;
+                assert_eq!(
+                    refused.envelope["error"]["code"], code,
+                    "{}",
+                    refused.envelope
+                );
+                assert!(fixture.sent_envelopes().await.is_empty());
+            }
+        }
+
         /// The CLI staged submit and the full run each record a payment leg
         /// hashing the complete G, M0, and maximum-ID destination, native
         /// and issued, with the literal digest and redaction.
@@ -11694,10 +11841,20 @@ pub(crate) mod tests {
             for (index, [staged_name, full_name]) in names.into_iter().enumerate() {
                 let issued = index >= 3;
                 let destination = &destination_forms()[index % 3];
+                let pinned = format!(
+                    "USDC:{}",
+                    stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER
+                );
+                let short = issued && destination == DESTINATION;
+                let descriptor = if short {
+                    pinned.as_str()
+                } else {
+                    TRUSTLINE_ASSET
+                };
                 let (rules, asset, asset_text) = if issued {
                     (
-                        with_commit_rule(issued_pay_rule()),
-                        TRUSTLINE_ASSET,
+                        with_commit_rule(issued_pay_rule(descriptor)),
+                        descriptor,
                         "1 USDC",
                     )
                 } else {
@@ -11706,7 +11863,7 @@ pub(crate) mod tests {
                 let with_destination = |fixture: &ProtectedWriteFixture| {
                     let mut args = testnet_args(fixture);
                     args.destination = destination.clone();
-                    args.asset = if issued { TRUSTLINE_ASSET } else { "native" }.to_owned();
+                    args.asset = if short { "USDC" } else { asset }.to_owned();
                     args.amount = asset_text.to_owned();
                     args
                 };
@@ -11718,6 +11875,10 @@ pub(crate) mod tests {
                 let built = run(&fixture, &build).await;
                 assert_eq!(built.code, 0, "{staged_name}: {}", built.envelope);
                 let mut sign = with_destination(&fixture);
+                if short {
+                    sign.asset = "XLM".into();
+                    sign.amount = "2 XLM".into();
+                }
                 sign.sign_only = Some(
                     built.envelope["data"]["envelope_xdr"]
                         .as_str()
@@ -11750,6 +11911,18 @@ pub(crate) mod tests {
                 assert_eq!(full.code, 0, "{full_name}: {}", full.envelope);
                 assert_eq!(full.envelope["data"]["destination"], destination.as_str());
                 assert_hashed_leg(&fixture, full_name, destination, "10000000", asset);
+                let expected = if issued { asset } else { "XLM" };
+                for run in [&built, &signed, &submitted, &full] {
+                    let data = &run.envelope["data"];
+                    assert_eq!(data["amount_stroops"], "10000000");
+                    assert_eq!(data["asset"], expected);
+                    let result: PayResult = serde_json::from_value(data.clone()).unwrap();
+                    assert!(
+                        render_table(&result)
+                            .unwrap()
+                            .contains(&format!("Amount: 1 {expected}\nDestination: {destination}"))
+                    );
+                }
             }
         }
 
@@ -11768,7 +11941,7 @@ pub(crate) mod tests {
             ] {
                 let asset = if issued { TRUSTLINE_ASSET } else { "native" };
                 let mut spec = Spec::new(name).rules(vec![if issued {
-                    issued_pay_rule()
+                    issued_pay_rule(asset)
                 } else {
                     pay_rule("allow", "")
                 }]);
@@ -11792,7 +11965,7 @@ pub(crate) mod tests {
                 let fixture = spec.build().await;
                 let mut args = protected_args(&fixture);
                 args.destination = destination.to_owned();
-                args.asset = asset.to_owned();
+                args.asset = if issued { "USDC" } else { asset }.to_owned();
                 args.amount = if issued { "1 USDC" } else { "1 XLM" }.to_owned();
                 let run = run(&fixture, &args).await;
                 assert_sent_payment_terms(&fixture, &run.envelope, destination, asset).await;
@@ -11872,6 +12045,11 @@ pub(crate) mod tests {
             let submitted = run(&fixture, &submit).await;
             assert_eq!(submitted.code, 0, "{name}: {}", submitted.envelope);
             assert_eq!(fixture.sent_envelopes().await.len(), 1, "{name}");
+            for result in [&signed, &submitted] {
+                let data = &result.envelope["data"];
+                assert!(data.get("amount_stroops").is_none(), "{}", result.envelope);
+                assert!(data.get("asset").is_none(), "{}", result.envelope);
+            }
             [signed, submitted]
         }
 

@@ -319,7 +319,10 @@ async fn pay_commit_policy_engine_sees_xdr_destination_not_caller_destination() 
         code, "simulation.divergence",
         "the call passes the gate and fails at the rebuild: {text}"
     );
-    assert!(text.contains("re-built envelope"), "{text}");
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
+    );
     let evaluated = engine.arguments_for("stellar_pay_commit");
     assert_eq!(
         evaluated.len(),
@@ -387,5 +390,8 @@ async fn pay_commit_hash_memo_xdr_reaches_the_rebuild() {
         .expect("hash-memo XDR reaches the rebuild, surfaced as Ok(is_error) envelope");
     let (code, _msg, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "simulation.divergence", "{text}");
-    assert!(text.contains("re-built envelope"), "{text}");
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
+    );
 }

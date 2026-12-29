@@ -158,7 +158,7 @@ struct Row<'a> {
     mcp: bool,
     policy: &'static [&'static str],
     before_witness: &'static [&'static str],
-    answer: Option<(&'static str, &'a str)>,
+    answer: &'a [(&'static str, &'a str)],
     records_before_witness: bool,
     replay: &'static [&'static str],
     sign: &'static [&'static str],
@@ -175,6 +175,12 @@ const MEMO: &str = "getLedgerEntries: destination memo_required";
 const DEST: &str = "getLedgerEntries: destination";
 const PAY_CHECK: &str = "getLedgerEntries: source, destination, destination memo_required";
 const CLAIM_CHECK: &str = "getLedgerEntries: source, balance";
+// Both surfaces report the single 1 XLM payment in stroops.
+const PAY_ANSWER: &[(&str, &str)] = &[
+    ("destination", DESTINATION),
+    ("amount_stroops", "10000000"),
+    ("asset", "XLM"),
+];
 const CLI_REPLAY: &[&str] = &[NETWORK, HEALTH, LEDGERS];
 const SIGN: &[&str] = &[HEALTH, LEDGERS, SOURCE, NETWORK, SOURCE];
 
@@ -230,7 +236,7 @@ async fn checked_classic_rows() {
                 mcp: false,
                 policy: &[HEALTH, LEDGERS, SOURCE, MEMO, DEST],
                 before_witness: &[],
-                answer: Some(("destination", DESTINATION)),
+                answer: PAY_ANSWER,
                 records_before_witness: true,
                 replay: CLI_REPLAY,
                 sign: SIGN,
@@ -240,7 +246,7 @@ async fn checked_classic_rows() {
                 mcp: false,
                 policy: &[HEALTH, LEDGERS, BALANCE, SOURCE],
                 before_witness: &[],
-                answer: Some(("balance_id_hex72", &balance_hex)),
+                answer: &[("balance_id_hex72", &balance_hex)],
                 records_before_witness: false,
                 replay: CLI_REPLAY,
                 sign: &[HEALTH, LEDGERS, SOURCE, NETWORK, SOURCE, BALANCE],
@@ -250,7 +256,7 @@ async fn checked_classic_rows() {
                 mcp: false,
                 policy: &[HEALTH, LEDGERS, SOURCE],
                 before_witness: &[],
-                answer: Some(("account_id", NEW_ACCOUNT)),
+                answer: &[("account_id", NEW_ACCOUNT)],
                 records_before_witness: true,
                 replay: CLI_REPLAY,
                 sign: SIGN,
@@ -262,13 +268,13 @@ async fn checked_classic_rows() {
                 mcp: false,
                 policy: &[ISSUER_READ, TRUST],
                 before_witness: &[LINE],
-                answer: Some(("code", "USDC")),
+                answer: &[("code", "USDC")],
                 records_before_witness: true,
                 replay: &[NETWORK, HEALTH, LEDGERS, ISSUER_READ, TRUST],
                 sign: &[HEALTH, LEDGERS, SOURCE, LINE, NETWORK, TRUST],
             },
             // MCP prepares a nonce then commits. Replay only checks the network.
-            // Pay echoes the destination and first witnesses at commit.
+            // Pay first witnesses at commit and returns the destination, amount, and asset.
             Row {
                 op: Pay,
                 mcp: true,
@@ -276,7 +282,7 @@ async fn checked_classic_rows() {
                 before_witness: &[
                     MEMO, NETWORK, HEALTH, LEDGERS, DEST, MEMO, HEALTH, LEDGERS, SOURCE,
                 ],
-                answer: Some(("destination", DESTINATION)),
+                answer: PAY_ANSWER,
                 records_before_witness: true,
                 replay: &[NETWORK],
                 sign: &[HEALTH, LEDGERS, NETWORK, SOURCE],
@@ -287,7 +293,7 @@ async fn checked_classic_rows() {
                 mcp: true,
                 policy: &[BALANCE, SOURCE],
                 before_witness: &[],
-                answer: None,
+                answer: &[],
                 records_before_witness: false,
                 replay: &[NETWORK],
                 sign: &[
@@ -301,7 +307,7 @@ async fn checked_classic_rows() {
                 mcp: true,
                 policy: &[SOURCE],
                 before_witness: &[NETWORK, HEALTH, LEDGERS, HEALTH, LEDGERS, SOURCE],
-                answer: None,
+                answer: &[],
                 records_before_witness: true,
                 replay: &[NETWORK],
                 sign: &[HEALTH, LEDGERS, NETWORK, SOURCE],
@@ -320,7 +326,7 @@ async fn checked_classic_rows() {
                     TRUST,
                     LINE,
                 ],
-                answer: None,
+                answer: &[],
                 records_before_witness: true,
                 replay: &[NETWORK],
                 sign: &[HEALTH, LEDGERS, NETWORK, TRUST],
@@ -846,8 +852,8 @@ async fn checked_case(
         return 1;
     }
     let data = &result["data"];
-    if let Some((field, value)) = row.answer {
-        assert_eq!(data[field], value);
+    for &(field, value) in row.answer {
+        assert_eq!(data[field], value, "{name}: {field}");
     }
     if mcp {
         let fields = data.as_object().unwrap();
@@ -862,7 +868,7 @@ async fn checked_case(
                 "next_step"
             ]
             .into_iter()
-            .chain(row.answer.map(|(field, _)| field))
+            .chain(row.answer.iter().map(|&(field, _)| field))
             .collect(),
             "{name}"
         );

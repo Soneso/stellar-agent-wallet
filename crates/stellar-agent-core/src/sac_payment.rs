@@ -328,7 +328,9 @@ impl VerifiedSacPayment {
         self.amount
     }
 
-    pub(crate) fn asset_text(&self) -> String {
+    /// Returns the verified asset as `XLM` or `CODE:ISSUER`.
+    #[must_use]
+    pub fn asset_text(&self) -> String {
         match &self.context.asset {
             IntentAsset::Native => "XLM".to_owned(),
             IntentAsset::Issued { code, issuer } => format!("{code}:{issuer}"),

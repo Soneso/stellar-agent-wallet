@@ -23,7 +23,7 @@ This one command prepares, signs, and sends, so check
 recipient, amount, and memo with the owner before it:
 
 ```bash
-stellar-agent pay G... "5 USDC" USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN --source G... --profile main --business-id invoice-2041
+stellar-agent pay G... "5 USDC" USDC --source G... --profile main --business-id invoice-2041
 ```
 
 If the rules ask for an approval, the command waits until the owner approves in the

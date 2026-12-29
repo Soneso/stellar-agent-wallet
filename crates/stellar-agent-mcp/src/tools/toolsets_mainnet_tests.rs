@@ -872,7 +872,7 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         true,
     )
     .await;
-    run.issued_entries();
+    run.issued_entries("USD", &issuer);
     run.grant_asset(DESTINATIONS[0].0, "XLM");
     run.grant_asset(DESTINATIONS[0].0, &issued_asset);
     let mut cases = Vec::new();
@@ -1810,7 +1810,7 @@ async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
                 true,
             )
             .await;
-            run.issued_entries();
+            run.issued_entries("USD", &issuer);
             let destination = DESTINATIONS[usize::from(label == "mux-id")].0;
             run.grant_asset(destination, &asset);
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -2160,16 +2160,15 @@ impl Run {
         .unwrap()
     }
 
-    fn issued_entries(&self) {
+    fn issued_entries(&self, code: &str, issuer: &str) {
         use stellar_agent_test_support::xdr_fixtures::{
             trustline_entry_xdr, trustline_ledger_key_xdr,
         };
         self.edit_source(|account| account.num_sub_entries += 1);
         let mut entries = self.control.entries.lock().unwrap().clone().unwrap();
-        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
         entries.push(serde_json::json!({
-            "key": trustline_ledger_key_xdr(self.f.envelope.source(), "USD", &issuer),
-            "xdr": trustline_entry_xdr(self.f.envelope.source(), "USD", &issuer, 1_000_000),
+            "key": trustline_ledger_key_xdr(self.f.envelope.source(), code, issuer),
+            "xdr": trustline_entry_xdr(self.f.envelope.source(), code, issuer, 1_000_000),
             "lastModifiedLedgerSeq": 100
         }));
         *self.control.entries.lock().unwrap() = Some(entries.clone());
@@ -5176,7 +5175,7 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             let grant = run.grant_asset(DESTINATIONS[0].0, if issued { &asset } else { "XLM" });
             let grant_bytes = std::fs::read(&run.grants).unwrap();
@@ -5621,7 +5620,7 @@ async fn public_classic_payments_share_contract_named_accounting_in_both_route_o
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             run.f
                 .server
@@ -5735,7 +5734,7 @@ async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             let mut entries = run
                 .control
@@ -6970,7 +6969,7 @@ async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
                 doc.to_string()
             }).await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             run.grant_asset(DESTINATIONS[0].0, if issued { &asset } else { "XLM" });
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -8266,4 +8265,31 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(b3_ok["ok"], true, "{b3_ok}");
     assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 2);
     assert_eq!(run.control.sent().len(), 2);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, clock)]
+#[serial_test::serial]
+async fn pay_short_code_commits_by_business_id_against_the_mainnet_cap() {
+    use stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER;
+    let asset = format!("USDC:{USDC_MAINNET_ISSUER}");
+    let run = Run::with_policy_enforced(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| allow_issued(&raw, &asset),
+    )
+    .await;
+    run.issued_entries("USDC", USDC_MAINNET_ISSUER);
+    let mut args = Tool::Pay.prepare_args(&run.f);
+    args["asset"] = "USDC".into();
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        prepared["data"]["simulation"]["operation"]["asset"]["issuer"],
+        USDC_MAINNET_ISSUER
+    );
+    let committed = run.commit_route(args, false).await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(recorded_amount(&run, &asset), (10, 1));
 }

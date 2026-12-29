@@ -1778,10 +1778,11 @@ async fn mcp_muxed_submission_receipt_keeps_original_address() {
 #[tokio::test]
 #[serial]
 async fn mcp_payment_audit_leg_hashes_the_complete_destination() {
+    use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
     use stellar_agent_test_support::xdr_fixtures::{trustline_entry_xdr, trustline_ledger_key_xdr};
     let trustline = (
-        trustline_ledger_key_xdr(&source_g(), "USDC", RESULT_ISSUER),
-        trustline_entry_xdr(&source_g(), "USDC", RESULT_ISSUER, 10_000_000_000),
+        trustline_ledger_key_xdr(&source_g(), "USDC", USDC_TESTNET_ISSUER),
+        trustline_entry_xdr(&source_g(), "USDC", USDC_TESTNET_ISSUER, 10_000_000_000),
     );
     for issued in [false, true] {
         for (destination, expected, redacted) in [
@@ -1803,7 +1804,7 @@ async fn mcp_payment_audit_leg_hashes_the_complete_destination() {
         ] {
             let fx = Fixture::new();
             let rpc = endpoint(
-                &[RESULT_G.to_owned(), RESULT_ISSUER.to_owned()],
+                &[RESULT_G.to_owned(), USDC_TESTNET_ISSUER.to_owned()],
                 vec![trustline.clone()],
                 &[],
             )
@@ -1821,10 +1822,24 @@ async fn mcp_payment_audit_leg_hashes_the_complete_destination() {
             ));
             let mut args = pay_args(destination);
             if issued {
-                args.asset = format!("USDC:{RESULT_ISSUER}");
+                args.asset = format!("USDC:{USDC_TESTNET_ISSUER}");
                 args.amount = Some(serde_json::from_str(r#""10 USDC""#).unwrap());
             }
+            let full_asset = args.asset.clone();
+            if issued && destination == RESULT_G {
+                args.asset = "USDC".into();
+            }
             let data = prepare(&server, &args).await;
+            if issued {
+                let asset = &data["simulation"]["operation"]["asset"];
+                assert_eq!(asset["code"], "USDC");
+                assert_eq!(asset["issuer"], USDC_TESTNET_ISSUER);
+                args.asset = if destination == RESULT_G {
+                    full_asset.clone()
+                } else {
+                    "USDC".into()
+                };
+            }
             let committed = server
                 .call_stellar_pay_commit(commit_args(&args, &data))
                 .await
@@ -1842,7 +1857,7 @@ async fn mcp_payment_audit_leg_hashes_the_complete_destination() {
             assert!(!legs.is_empty(), "{destination}: a payment leg: {rows:?}");
             for leg in legs {
                 assert_eq!(leg["amount"], "100000000");
-                assert_eq!(leg["asset"], args.asset);
+                assert_eq!(leg["asset"], full_asset);
                 assert_eq!(leg["action"], "payment", "{destination}");
                 assert_eq!(
                     leg["destination_sha256"], expected,
@@ -1896,7 +1911,15 @@ async fn issuer_refuses_as_a_base_account(id: u64) {
         .unwrap_err();
     for error in [&prepare, &commit] {
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert_eq!(error.message, muxed_issuer_text("invalid asset"), "M{id}");
+        assert_eq!(
+            error.message,
+            format!(
+                "{}{}",
+                muxed_issuer_text("invalid asset"),
+                stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT
+            ),
+            "M{id}"
+        );
         assert!(!error.message.contains(&issuer));
     }
     let balances = server
@@ -1948,7 +1971,7 @@ async fn issuer_refuses_as_a_base_account(id: u64) {
             .await
             .unwrap_err()
             .message,
-        "invalid asset: validation.asset_invalid"
+        "invalid asset: validation.asset_invalid; accepted forms: XLM, USDC, EURC, or CODE:ISSUER"
     );
     assert!(
         rpc.received_requests().await.unwrap().is_empty(),
@@ -2145,6 +2168,7 @@ fn public_payment_server(
     approvals: &std::path::Path,
     grants: &std::path::Path,
     toolsets: &std::path::Path,
+    destination: &str,
     asset: &str,
 ) -> WalletServer {
     let server = gated_server(fx, rpc, approvals, grants, toolsets);
@@ -2166,7 +2190,7 @@ fn public_payment_server(
         "1.0.0".into(),
         "0".repeat(64),
         "sign-payment".into(),
-        RESULT_G.into(),
+        destination.into(),
         asset.into(),
         1,
         100_000_000,
@@ -2203,13 +2227,14 @@ async fn public_payment_call(
 }
 
 fn matrix_asset(issued: bool) -> (String, Vec<(String, String)>) {
+    use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
     use stellar_agent_test_support::xdr_fixtures::{trustline_entry_xdr, trustline_ledger_key_xdr};
     if issued {
         (
-            format!("USDC:{RESULT_ISSUER}"),
+            format!("USDC:{USDC_TESTNET_ISSUER}"),
             vec![(
-                trustline_ledger_key_xdr(&source_g(), "USDC", RESULT_ISSUER),
-                trustline_entry_xdr(&source_g(), "USDC", RESULT_ISSUER, 10_000_000_000),
+                trustline_ledger_key_xdr(&source_g(), "USDC", USDC_TESTNET_ISSUER),
+                trustline_entry_xdr(&source_g(), "USDC", USDC_TESTNET_ISSUER, 10_000_000_000),
             )],
         )
     } else {
@@ -2220,7 +2245,7 @@ fn matrix_asset(issued: bool) -> (String, Vec<(String, String)>) {
 fn matrix_args(destination: &str, issued: bool) -> StellarPayArgs {
     let mut args = pay_args(destination);
     if issued {
-        args.asset = format!("USDC:{RESULT_ISSUER}");
+        args.asset = "USDC".into();
         args.amount = Some(serde_json::from_str(r#""10 USDC""#).unwrap());
     }
     args
@@ -2240,6 +2265,85 @@ fn matrix_commit_wire(args: &StellarPayCommitArgs) -> serde_json::Value {
         "envelope_xdr": args.envelope_xdr, "nonce": args.nonce,
         "expires_at_unix_ms": args.expires_at_unix_ms,
     })
+}
+
+#[tokio::test]
+#[serial]
+async fn toolset_pay_short_code_matches_the_full_grant() {
+    use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
+    for destination in [
+        RESULT_G.to_owned(),
+        format!("{}", stellar_strkey::Contract([2; 32])),
+    ] {
+        let fx = Fixture::new();
+        let (asset, entries) = matrix_asset(true);
+        assert_eq!(asset, format!("USDC:{USDC_TESTNET_ISSUER}"));
+        let rpc = endpoint(&[RESULT_G.into(), USDC_TESTNET_ISSUER.into()], entries, &[]).await;
+        let approvals = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let grants = root.path().join("grants.toml");
+        let server = public_payment_server(
+            &fx,
+            &rpc,
+            approvals.path(),
+            &grants,
+            root.path(),
+            &destination,
+            &asset,
+        );
+        let args = matrix_args(&destination, true);
+        let prepared = public_payment_call(&server, "stellar_pay", matrix_pay_wire(&args)).await;
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let commit = commit_args(&args, &prepared["data"]);
+        let paid =
+            public_payment_call(&server, "stellar_pay_commit", matrix_commit_wire(&commit)).await;
+        assert_eq!(paid["ok"], true, "{paid}");
+        assert_eq!(paid["data"]["asset"], asset);
+        assert_eq!(paid["data"]["amount_stroops"], "100000000");
+        assert_eq!(bodies(&rpc, "sendTransaction").await.len(), 1);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn pay_short_code_never_selects_another_held_issuer() {
+    use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
+    use stellar_agent_test_support::xdr_fixtures::{trustline_entry_xdr, trustline_ledger_key_xdr};
+    let fx = Fixture::new();
+    let other = (
+        trustline_ledger_key_xdr(&source_g(), "USDC", RESULT_ISSUER),
+        trustline_entry_xdr(&source_g(), "USDC", RESULT_ISSUER, 10_000_000_000),
+    );
+    let rpc = endpoint(&[RESULT_G.into(), RESULT_ISSUER.into()], vec![other], &[]).await;
+    let approvals = tempfile::tempdir().unwrap();
+    let server = fx.server(&rpc, approvals.path());
+    let mut args = matrix_args(RESULT_G, true);
+    assert_eq!(
+        refusal_code(server.call_stellar_pay(args.clone()).await),
+        "ledger.trustline_missing"
+    );
+    assert!(read_keys(&rpc).await.contains(&trustline_ledger_key_xdr(
+        &source_g(),
+        "USDC",
+        USDC_TESTNET_ISSUER
+    )));
+    assert!(sent_payments(&rpc).await.is_empty());
+    assert_eq!(fx.take_signer_reads(), 0);
+    args.asset = format!("USDC:{RESULT_ISSUER}");
+    let prepared = prepare(&server, &args).await;
+    let mut changed = commit_args(&args, &prepared);
+    changed.asset = "USDC".into();
+    let result = server.call_stellar_pay_commit(changed).await.unwrap();
+    let reply = json_of(&result);
+    assert_eq!(reply["error"]["code"], "simulation.divergence");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("commit with the values of the preparation"),
+        "{reply}"
+    );
+    assert!(sent_payments(&rpc).await.is_empty());
 }
 
 #[tokio::test]
@@ -2284,6 +2388,7 @@ async fn public_toolset_destination_read_failures_keep_their_codes_at_both_bound
                     approvals.path(),
                     &grants,
                     root.path(),
+                    RESULT_G,
                     &asset,
                 );
                 let bad = public_payment_server(
@@ -2292,6 +2397,7 @@ async fn public_toolset_destination_read_failures_keep_their_codes_at_both_bound
                     approvals.path(),
                     &grants,
                     root.path(),
+                    RESULT_G,
                     &asset,
                 );
                 let mut args = matrix_args(destination, issued);
@@ -2368,14 +2474,22 @@ async fn public_toolset_sep29_uses_the_full_destination_for_native_and_issued() 
             let approvals = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let grants = root.path().join("grants.toml");
-            let server =
-                public_payment_server(&fx, &rpc, approvals.path(), &grants, root.path(), &asset);
+            let server = public_payment_server(
+                &fx,
+                &rpc,
+                approvals.path(),
+                &grants,
+                root.path(),
+                RESULT_G,
+                &asset,
+            );
             let before_flag = public_payment_server(
                 &fx,
                 &unflagged,
                 approvals.path(),
                 &grants,
                 root.path(),
+                RESULT_G,
                 &asset,
             );
             let mut args = matrix_args(destination, issued);

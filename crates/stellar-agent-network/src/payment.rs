@@ -660,7 +660,7 @@ pub(crate) fn check_payment_spendable(
     let wanted = AssetView::credit(code, issuer);
     let Some(line) = source.balances.iter().find(|line| line.asset == wanted) else {
         return Err(stellar_agent_core::LedgerError::TrustlineMissing {
-            asset: code.clone(),
+            asset: wanted.full_name(),
             account: source.account_id.clone(),
         }
         .into());
@@ -3828,11 +3828,22 @@ mod tests {
                 vec![line("USD", "OTHER", "5.0000000")],
                 missing,
             ),
+            (
+                "only another issuer has enough",
+                vec![
+                    line("USD", "OTHER", "5.0000000"),
+                    line("USD", "ISSUER", "0.0000000"),
+                ],
+                Some("ledger.insufficient_balance"),
+            ),
         ] {
             let mut source = make_view("100.0000000", 2);
             source.balances.extend(lines);
             let checked =
                 check_payment_spendable(&source, &usd, StellarAmount::from_stroops(50_000_000), 0);
+            if let Err(error) = &checked {
+                assert!(error.to_string().contains("USD:ISSUER"), "{case}: {error}");
+            }
             assert_eq!(checked.err().map(|error| error.code()), refusal, "{case}");
         }
     }

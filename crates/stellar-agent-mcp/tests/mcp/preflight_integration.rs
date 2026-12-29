@@ -443,7 +443,10 @@ async fn pay_nonnative_preflight_trustline_missing() {
         .and_then(|content| content.as_text())
         .map(|text| text.text.clone())
         .unwrap_or_default();
-    assert!(text.contains("for asset 'USDC'"), "{text}");
+    assert!(
+        text.contains(&format!("for asset 'USDC:{USDC_ISSUER_G}'")),
+        "{text}"
+    );
     assert_tool_error(result, "ledger.trustline_missing");
 }
 
