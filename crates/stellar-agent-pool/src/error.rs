@@ -62,7 +62,10 @@ pub enum PoolError {
     ///
     /// For callers that look a pool up in a profile. No function of this crate
     /// returns it.
-    #[error("pool.not_initialised: run `pool init --size N` first")]
+    #[error(
+        "pool.not_initialised: the profile has no pool; create one with \
+         `stellar-agent pool init --profile NAME --size N`"
+    )]
     NotInitialised,
 
     /// The profile already has a pool master seed.
@@ -71,8 +74,9 @@ pub enum PoolError {
     /// accounts become unreachable. For callers that create the seed. No
     /// function of this crate returns it.
     #[error(
-        "pool.already_initialised: a pool master key already exists for this profile; \
-         use --force to overwrite (this orphans existing funded channels)"
+        "pool.already_initialised: a pool master key already exists for this profile, and \
+         nothing was changed; if `stellar-agent pool list --profile NAME` shows a pool, use it. \
+         --force replaces the key, and the wallet can no longer reach the old accounts and their balance"
     )]
     AlreadyInitialised,
 

@@ -10,7 +10,7 @@ use std::io::Write;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, WalletError};
+use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_pool::PoolError;
 
 use crate::common::render::{
@@ -51,9 +51,18 @@ pub(crate) async fn run(args: &PoolArgs) -> i32 {
 }
 
 fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
-    WalletError::Internal(InternalError::UnexpectedState {
-        detail: error.to_string(),
-    })
+    match error {
+        PoolError::SizeOutOfRange | PoolError::NotInitialised | PoolError::AlreadyInitialised => {
+            ValidationError::ConfigInvalid {
+                component: "pool",
+                reason: error.to_string(),
+            }
+            .into()
+        }
+        _ => WalletError::Internal(InternalError::UnexpectedState {
+            detail: error.to_string(),
+        }),
+    }
 }
 
 /// Writes an error and returns exit code 1. A table shows control characters as escapes, while

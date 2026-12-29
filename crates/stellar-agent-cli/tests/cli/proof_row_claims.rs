@@ -1921,7 +1921,7 @@ async fn every_mcp_row_reports_its_inbox_approval_without_consuming_it() {
             (
                 "pending",
                 false,
-                json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
+                json!({"supported": true, "valid": false, "reason": "not_attested"}),
             ),
             (
                 "attested",

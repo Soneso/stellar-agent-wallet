@@ -3461,11 +3461,11 @@ pub(super) mod tests {
             .seed_panics()
             .on_read(2, move || nonce_state(&profile, "present"));
         let outcome = drive(&args_for("operator", &account(7), &[]), seams).await;
-        outcome.refused("policy.policy_file_parse_failed");
+        outcome.refused("policy.protections_unbound");
         assert!(
             outcome
                 .message()
-                .contains("policy file parse failed: installation_nonce_sha256 must be a string"),
+                .contains(stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND),
             "{}",
             outcome.message()
         );

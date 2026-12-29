@@ -185,7 +185,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     if !stellar_agent_network::submission_flow::is_tx_hash(&args.envelope_hash) {
         print_error(
             &Envelope::err_raw(
-                "validation.address_invalid",
+                "validation.usage_error",
                 "ENVELOPE_HASH must be 64 lowercase hex characters",
             ),
             args.output,

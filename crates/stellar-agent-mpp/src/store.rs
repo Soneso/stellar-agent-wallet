@@ -62,10 +62,7 @@ use crate::{
     error::{MppError, MppErrorCode, replay_error},
     limits::MAX_CHALLENGE_LIFETIME_SECS,
     receipt::PaymentReceipt,
-    state::{
-        AUTHORIZATION_ID_HEX_LEN, AUTHORIZATION_ID_PREFIX, AuthorizationRecord,
-        AuthorizationStatus, HostObservation, LedgerOutcome, validate_approval_nonce,
-    },
+    state::{AuthorizationRecord, AuthorizationStatus, HostObservation, LedgerOutcome},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -398,7 +395,7 @@ impl MppAuthorizationStore {
     ///
     /// It returns `Ok(None)` only when neither the key nor the state file exists and
     /// the committed counter is missing or zero. The caller then answers with
-    /// [`absent_state_lookup_error`] or [`absent_state_approval_lookup_error`].
+    /// [`MppError::authorization_not_found`].
     ///
     /// A file of version 1 is taken over as in [`Self::open_for_prepare`].
     ///
@@ -758,9 +755,8 @@ impl MppAuthorizationStore {
     /// # Errors
     ///
     /// Returns `mpp.authorization_not_found` when there is none, and
-    /// `mpp.state_unavailable` for a malformed identifier or when the store fails.
+    /// `mpp.state_unavailable` when the store fails.
     pub fn load(&self, authorization_id: &str) -> Result<AuthorizationRecord, MppError> {
-        validate_authorization_id(authorization_id)?;
         let lock = self.acquire_lock()?;
         let wire = self.read_verified(&lock)?;
         wire.records
@@ -795,12 +791,11 @@ impl MppAuthorizationStore {
     /// # Errors
     ///
     /// Returns `mpp.authorization_not_found` when there is none, and
-    /// `mpp.state_unavailable` for a malformed nonce or when the store fails.
+    /// `mpp.state_unavailable` when the store fails.
     pub fn load_by_approval_nonce(
         &self,
         approval_nonce: &str,
     ) -> Result<AuthorizationRecord, MppError> {
-        validate_approval_nonce(approval_nonce)?;
         let lock = self.acquire_lock()?;
         let wire = self.read_verified(&lock)?;
         let mut matching = wire
@@ -1028,7 +1023,7 @@ impl MppAuthorizationStore {
     /// - `mpp.authorization_not_found` when there is no such authorization
     /// - `mpp.authorization_replayed` when no credential was released, or the
     ///   authorization is closed
-    /// - `mpp.state_unavailable` for a malformed identifier or when the store fails
+    /// - `mpp.state_unavailable` when the store fails
     pub fn record_receipt(
         &self,
         authorization_id: &str,
@@ -1084,7 +1079,7 @@ impl MppAuthorizationStore {
     /// - `mpp.authorization_replayed` when the charge was never signed
     /// - `mpp.receipt_conflict` for ledger 0, or when the stored outcome contradicts
     ///   `outcome`
-    /// - `mpp.state_unavailable` for a malformed identifier, or when the store fails
+    /// - `mpp.state_unavailable` when the store fails
     ///   or lacks the record
     pub fn record_ledger_outcome(
         &self,
@@ -1165,7 +1160,6 @@ impl MppAuthorizationStore {
     where
         F: FnOnce(&mut AuthorizationRecord) -> Result<(), MppError>,
     {
-        validate_authorization_id(authorization_id)?;
         self.mutate(|wire| {
             let record = wire
                 .records
@@ -1772,39 +1766,6 @@ fn reject_symlink(path: &Path) -> Result<(), MppError> {
     Ok(())
 }
 
-fn validate_authorization_id(value: &str) -> Result<(), MppError> {
-    let Some(hex_suffix) = value.strip_prefix(AUTHORIZATION_ID_PREFIX) else {
-        return Err(MppError::state_unavailable());
-    };
-    if hex_suffix.len() != AUTHORIZATION_ID_HEX_LEN
-        || !hex_suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(MppError::state_unavailable());
-    }
-    Ok(())
-}
-
-/// Returns the refusal for an identifier when the profile has no store.
-///
-/// A malformed identifier gets the same error as from a store, so the answer does
-/// not show whether one exists.
-#[must_use]
-pub fn absent_state_lookup_error(authorization_id: &str) -> MppError {
-    validate_authorization_id(authorization_id)
-        .err()
-        .unwrap_or_else(MppError::authorization_not_found)
-}
-
-/// Does what [`absent_state_lookup_error`] does for an approval nonce.
-#[must_use]
-pub fn absent_state_approval_lookup_error(approval_nonce: &str) -> MppError {
-    validate_approval_nonce(approval_nonce)
-        .err()
-        .unwrap_or_else(MppError::authorization_not_found)
-}
-
 /// Store tests.
 ///
 /// # Keyring serialization
@@ -1959,58 +1920,6 @@ pub(crate) mod tests {
 
     fn state_key_coordinates(profile_name: &str) -> KeyringEntryRef {
         KeyringEntryRef::default_mpp_state_key(profile_name)
-    }
-
-    /// A malformed identifier classifies the same way with and without a store.
-    ///
-    /// The adapters answer an identifier lookup on a profile with no MPP state
-    /// without ever constructing a store, so they must apply the same input
-    /// validation the store applies. If they did not, a caller could learn
-    /// whether a profile has ever minted MPP state by sending one malformed
-    /// identifier and reading which code came back.
-    #[test]
-    #[serial_test::serial]
-    fn a_malformed_identifier_classifies_identically_with_and_without_a_store() {
-        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let directory = TempDir::new().expect("tempdir");
-        let store = test_store(directory.path().join("state"), [7; 32]);
-
-        for malformed in ["", "mpp_short", "mpp_G0000000000000000000000000000000"] {
-            assert_eq!(
-                absent_state_lookup_error(malformed).code(),
-                store
-                    .load(malformed)
-                    .expect_err("a malformed identifier is refused")
-                    .code(),
-                "the storeless answer for {malformed:?} must match the store's"
-            );
-            assert_eq!(absent_state_lookup_error(malformed).code(), STATE_CODE);
-        }
-        for malformed in [
-            "",
-            "short",
-            "way_too_long_approval_nonce",
-            "bad nonce value 12345!",
-        ] {
-            assert_eq!(
-                absent_state_approval_lookup_error(malformed).code(),
-                store
-                    .load_by_approval_nonce(malformed)
-                    .expect_err("a malformed nonce is refused")
-                    .code(),
-                "the storeless answer for {malformed:?} must match the store's"
-            );
-            assert_eq!(
-                absent_state_approval_lookup_error(malformed).code(),
-                STATE_CODE
-            );
-        }
-
-        assert_eq!(absent_state_lookup_error(UNKNOWN_ID).code(), NOT_FOUND_CODE);
-        assert_eq!(
-            absent_state_approval_lookup_error("approval_nonce_value12").code(),
-            NOT_FOUND_CODE
-        );
     }
 
     /// No key and no file is the profile's first run, not a failure: the read
@@ -3644,15 +3553,13 @@ pub(crate) mod tests {
         assert!(debug.contains("key: \"[redacted]\""));
         assert!(!debug.contains("07070707"));
         assert!(MppAuthorizationStore::for_profile("../hostile/profile", [8; 32]).is_ok());
-        // A malformed identifier is refused before any lookup: it is an input
-        // fault, not an authorization the store happens not to hold.
         for invalid in ["", "mpp_short", "mpp_G0000000000000000000000000000000"] {
             assert_eq!(
                 store
                     .load(invalid)
                     .expect_err("a malformed identifier is refused")
                     .code(),
-                "mpp.state_unavailable"
+                NOT_FOUND_CODE
             );
         }
 
@@ -3688,7 +3595,7 @@ pub(crate) mod tests {
                 .load_by_approval_nonce("short")
                 .expect_err("a malformed nonce is refused")
                 .code(),
-            "mpp.state_unavailable"
+            NOT_FOUND_CODE
         );
         assert_eq!(
             store

@@ -28,7 +28,7 @@ use stellar_agent_network::policy_state::{
     BusinessId, OperationProjection, PersistedWindowStore, StatusSelectors,
 };
 use stellar_agent_network::submission_flow::{
-    self, ReceiptStatusProjection, StatusFailure, StatusRequest, is_tx_hash,
+    self, ReceiptStatusProjection, StatusFailure, StatusRequest,
 };
 
 use crate::common::help;
@@ -104,20 +104,6 @@ struct StatusData {
 /// Returns `0` when the lookup completes, whatever the chain reports. Returns `1` on a refusal and
 /// when the answer cannot be printed.
 pub(crate) async fn run(args: &StatusArgs) -> i32 {
-    if args
-        .tx_hash
-        .as_deref()
-        .is_some_and(|hash| !is_tx_hash(hash))
-    {
-        print_error(
-            &Envelope::err_raw(
-                "validation.address_invalid",
-                "HASH must be 64 lowercase hex characters",
-            ),
-            args.output,
-        );
-        return 1;
-    }
     let selectors =
         match StatusSelectors::parse(args.tx_hash.as_deref(), args.business_id.as_deref()) {
             Ok(selectors) => selectors,
@@ -801,7 +787,8 @@ pub(crate) mod tests {
                 Some("\u{0}\u{1F600}"),
                 "validation.business_id_invalid",
             ),
-            (Some(&*"AB".repeat(32)), None, "validation.address_invalid"),
+            (Some(&*"AB".repeat(32)), None, "validation.usage_error"),
+            (Some("short"), Some("has space"), "validation.usage_error"),
             (Some(&*hash), Some("Order-8"), "validation.usage_error"),
         ] {
             let ((code, cli), (failed, mcp)) =
@@ -814,6 +801,14 @@ pub(crate) mod tests {
                 (failed, &mcp["error"]["code"]),
                 (true, &serde_json::json!(expected))
             );
+            if tx_hash.is_some_and(|value| value != hash) {
+                for view in [&cli, &mcp] {
+                    assert_eq!(
+                        view["error"]["message"],
+                        stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+                    );
+                }
+            }
         }
 
         for (tx_hash, business_id) in [
@@ -1149,7 +1144,7 @@ pub(crate) mod tests {
             (
                 Some(malformed.as_str()),
                 None,
-                Some("validation.address_invalid"),
+                Some("validation.usage_error"),
             ),
             (
                 None,

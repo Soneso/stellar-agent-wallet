@@ -131,9 +131,9 @@ pub struct ReconciliationResult {
 ///
 /// # Errors
 ///
-/// - `mpp.reconciliation_unavailable` when the hash is not 64 lowercase hex
-///   characters, the endpoint has no complete answer, the transaction is not
-///   this charge, or a stored receipt names another transaction
+/// - `mpp.transaction_hash_invalid` when the hash is not 64 lowercase hex characters
+/// - `mpp.reconciliation_unavailable` when the endpoint has no complete answer,
+///   the transaction is not this charge, or a stored receipt names another transaction
 /// - `network.rpc_credential_refused` when the endpoint refuses the credential
 /// - the errors of [`MppAuthorizationStore::load`]
 /// - the other errors of [`MppAuthorizationStore::record_ledger_outcome`]
@@ -144,8 +144,9 @@ pub async fn reconcile_transaction(
     now_unix: i64,
     rpc: &(dyn ReconciliationRpc + Send + Sync),
 ) -> Result<ReconciliationResult, MppError> {
-    let hash = parse_hash(transaction_hash)?;
     let record = state_store.load(authorization_id)?;
+    let hash = stellar_agent_core::hex::decode_lower_hex32(transaction_hash)
+        .map_err(|_| MppError::transaction_hash_invalid())?;
     let observation = rpc.transaction(&hash).await?;
     // Ledger 0 exists on no network, so it counts as a missing ledger.
     let ledger = observation
@@ -358,16 +359,6 @@ fn verify_address_signature(
         .map_err(|_error| unavailable())?
         .verify_strict(&digest, &Signature::from_bytes(&signature))
         .map_err(|_error| unavailable())
-}
-
-fn parse_hash(value: &str) -> Result<[u8; 32], MppError> {
-    if !stellar_agent_core::hex::is_lower_hex(value, stellar_agent_core::hex::SHA256_HEX_LEN) {
-        return Err(unavailable());
-    }
-    hex::decode(value)
-        .map_err(|_error| unavailable())?
-        .try_into()
-        .map_err(|_bytes: Vec<u8>| unavailable())
 }
 
 /// The uniform refusal when an answer does not prove the charge.

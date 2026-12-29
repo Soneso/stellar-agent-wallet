@@ -362,7 +362,7 @@ async fn assert_ambiguous_exit<F, Fut>(
     drop(inert);
 
     let error = result.unwrap_err();
-    super::assert_sent(&error, envelope.envelope_xdr());
+    super::assert_sent(&error, envelope.envelope_xdr(), None);
     match error.inner() {
         WalletError::Network(NetworkError::RpcUnreachable { reason: got, .. }) => {
             assert!(

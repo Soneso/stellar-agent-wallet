@@ -3203,6 +3203,51 @@ mod tests {
             ("passed".to_owned(), None)
         );
     }
+
+    #[test]
+    #[serial]
+    fn signed_rules_awaiting_enablement_refuse_the_check_and_engine_load() {
+        let _home = crate::test_rpc::zero_config();
+        let mut fixture = Fixture::seeded(Fixture::profile());
+        fixture.args.check = true;
+        fixture.sign(&unbound_body(false));
+        let output = fixture.run().unwrap();
+        let remedy = stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND;
+        assert_eq!(output["valid"], false);
+        assert_eq!(
+            check_code(&output, "verified_policy"),
+            Some("policy.protections_unbound")
+        );
+        assert_eq!(
+            check_of(&output, "verified_policy"),
+            ("failed".into(), Some(remedy.into()))
+        );
+
+        let dir = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("operator.toml");
+        std::fs::copy(fixture.path(), &path).unwrap();
+        let failure = crate::commands::policy_engine::load_policy_engine(
+            "pay",
+            &fixture.profile.policy.engine,
+            &fixture.profile,
+            "operator",
+        )
+        .err()
+        .expect("unbound rules must refuse the load");
+        let error = Envelope::<()>::from(failure).error.unwrap();
+        assert_eq!(error.code, "policy.engine_unavailable");
+        assert_eq!(
+            error.message,
+            format!(
+                "policy.engine is 'v1' but the policy file at {} failed to load/verify ({remedy}); \
+                 pay refuses (fail closed)",
+                path.display()
+            )
+        );
+        assert_eq!(fixture.pin(), PinState::Absent);
+    }
+
     #[test]
     #[serial]
     fn check_without_a_verified_policy_evaluates_no_requirement() {
@@ -4953,14 +4998,7 @@ mod tests {
         };
         let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
         let table = doc["mainnet"].as_table_like_mut().unwrap();
-        for field in [
-            "profile",
-            "endpoint_host",
-            "oracle_host",
-            "installation_nonce_sha256",
-        ] {
-            table.remove(field);
-        }
+        stellar_agent_core::approval::protected_fixtures::remove_installation_binding(table);
         doc.to_string()
     }
 
@@ -5264,6 +5302,7 @@ mod tests {
                     &fixture.profile,
                 )
                 .unwrap_err();
+                assert_eq!(strict.wire_code(), "policy.policy_file_parse_failed");
                 let body = doc.to_string();
                 std::fs::write(fixture.path(), &body).unwrap();
                 if present {
@@ -6836,14 +6875,9 @@ mod tests {
         for (table_key, other_key) in [("mainnet", "protections"), ("protections", "mainnet")] {
             let mut fixture = Fixture::new();
             let mut body: toml_edit::DocumentMut = FULL.parse().unwrap();
-            for key in [
-                "profile",
-                "endpoint_host",
-                "oracle_host",
-                "installation_nonce_sha256",
-            ] {
-                body["mainnet"].as_table_like_mut().unwrap().remove(key);
-            }
+            stellar_agent_core::approval::protected_fixtures::remove_installation_binding(
+                body["mainnet"].as_table_like_mut().unwrap(),
+            );
             body["sequence"] = toml_edit::value(7);
             if table_key == "protections" {
                 let table = body.remove("mainnet").unwrap();

@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_rpc_client::GetLedgersResponse;
 
-use super::SHA256_HEX_LEN;
-use super::operations::is_lower_hex;
 use super::recovery_run::RecoveryStopReason as Reason;
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 
 /// The stored progress of one scan. `digest` chains each accepted ledger and close
 /// time to the exposure and the start, and `end` is the ledger that ended it.

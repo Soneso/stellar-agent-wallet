@@ -888,7 +888,7 @@ async fn winner_path_failed_with_decodable_xdr_finalises_failed_code() {
     );
 
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),
@@ -1647,7 +1647,7 @@ async fn failed_arm_records_real_typed_code_not_op_failed() {
 
     // The ledger error of the payment, not a read failure.
     use stellar_agent_core::error::{LedgerError, WalletError};
-    super::assert_sent(&err, signed_xdr);
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
             err.inner(),

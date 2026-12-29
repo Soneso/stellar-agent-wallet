@@ -2962,9 +2962,10 @@ async fn nonce_free_commits_resolve_their_business_id() {
             let mut args = run.args.clone();
             args.as_object_mut().unwrap().remove("balance_id");
             let result = run.commit_raw(args).await.unwrap();
+            assert_eq!(result.is_error, Some(true));
             assert_eq!(
                 super::common::tests::mainnet::answer_text(&result),
-                "stellar_claim_commit: the arguments have a missing field or a field of the wrong type or value"
+                "stellar_claim_commit: missing fields: balance_id"
             );
         }
         for (id, code) in [
@@ -3144,8 +3145,7 @@ async fn transport_call(
 
 /// An envelope record on mainnet keeps the envelope contract. Over the
 /// transport, a commit that omits its envelope, protocol nonce or nonce
-/// expiry answers the tool's fixed argument refusal, the result a payment
-/// commit without them gives; nothing is sent and the record stays as it
+/// expiry names each missing field. Nothing is sent and the record stays as it
 /// was. A present empty envelope refuses `simulation.divergence`, and a
 /// present empty nonce or zero expiry the uniform nonce refusal.
 #[tokio::test]
@@ -3177,21 +3177,29 @@ async fn envelope_records_keep_the_nonce_contract() {
             "{tool:?}"
         );
         assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
-        for field in ["nonce", "envelope_xdr", "expires_at_unix_ms"] {
+        for missing in [
+            "nonce",
+            "envelope_xdr",
+            "expires_at_unix_ms",
+            "envelope_xdr, nonce, expires_at_unix_ms",
+        ] {
             let mut args = complete.clone();
-            args.as_object_mut().unwrap().remove(field).unwrap();
+            for field in missing.split(", ") {
+                args.as_object_mut().unwrap().remove(field).unwrap();
+            }
             let response = transport_call(&run.f.server, tool.commit_name(), args).await;
             let result = &response["result"];
-            assert_eq!(result["isError"], true, "{tool:?} {field}: {response}");
+            assert_eq!(result["isError"], true, "{tool:?} {missing}: {response}");
             assert_eq!(
                 result["content"][0]["text"],
-                format!(
-                    "{}: the arguments have a missing field or a field of the wrong type or value",
-                    tool.commit_name()
-                ),
-                "{tool:?} {field}: {response}"
+                format!("{}: missing fields: {missing}", tool.commit_name()),
+                "{tool:?} {missing}: {response}"
             );
-            assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?} {field}");
+            assert_eq!(
+                run.control.count("sendTransaction"),
+                0,
+                "{tool:?} {missing}"
+            );
         }
         for (field, value, code) in [
             ("envelope_xdr", json!(""), "simulation.divergence"),

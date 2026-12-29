@@ -27,8 +27,8 @@ use stellar_agent_core::audit_log::{
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{
-    AuthError, InternalError, IoSource, NetworkError, PROFILE_BUSY_REASON, SubmissionError,
-    ValidationError, WalletError,
+    AuthError, InternalError, IoSource, NetworkError, PROFILE_BUSY_REASON, SignedRequest,
+    SubmissionError, ValidationError, WalletError,
 };
 use stellar_agent_core::file_lock::HeldFileLock;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -426,7 +426,7 @@ where
                     .and_then(|state| state.submission.as_ref())
                     .filter(|submission| submission.send_started)
             {
-                sent = Some(submission.envelope_hash.clone());
+                sent = Some(sent_request(submission));
             }
             ensure_cli_write_supported(&profile, &resolved.name)?;
             Ok(profile)
@@ -448,15 +448,17 @@ where
     }
     .await;
     result.map_err(|error| match sent {
-        Some(hash) => WalletError::AfterSignedRequest(
-            Box::new(error),
-            stellar_agent_core::error::SignedRequest {
-                ledger: None,
-                envelope_hash: Some(hash),
-            },
-        ),
+        Some(request) => WalletError::AfterSignedRequest(Box::new(error), request),
         _ => error,
     })
+}
+
+fn sent_request(submission: &PoolInitSubmission) -> SignedRequest {
+    SignedRequest {
+        ledger: None,
+        tx_hash: None,
+        envelope_hash: Some(submission.envelope_hash.clone()),
+    }
 }
 
 async fn initialize(
@@ -465,7 +467,7 @@ async fn initialize(
     profile: Profile,
     context: NetworkContext,
     name: &str,
-    sent: &mut Option<String>,
+    sent: &mut Option<SignedRequest>,
 ) -> Result<serde_json::Value, WalletError> {
     if profile.pool_initialization.is_some() && !args.resume {
         return Err(unavailable(format!(
@@ -696,7 +698,7 @@ async fn initialize(
         let error = match error {
             PoolError::Wallet(wallet) => {
                 if let WalletError::AfterSignedRequest(_, request) = &wallet {
-                    *sent = request.envelope_hash.clone();
+                    *sent = Some(request.clone());
                 }
                 let reason = if sent.is_some() {
                     wallet.signed_request_message()
@@ -715,10 +717,7 @@ async fn initialize(
         .pending
         .into_inner()
         .map_err(|_| unavailable("pool checkpoint mutex is poisoned"))?;
-    *sent = pending
-        .submission
-        .as_ref()
-        .map(|submission| submission.envelope_hash.clone());
+    *sent = pending.submission.as_ref().map(sent_request);
     pending.completion_ledger = Some(result.ledger);
     persist(name, &master, &pending)?;
     complete(
@@ -1100,6 +1099,7 @@ mod tests {
             Box::new(map_init_error(failure(), None)),
             stellar_agent_core::error::SignedRequest {
                 ledger: None,
+                tx_hash: None,
                 envelope_hash: None,
             },
         );

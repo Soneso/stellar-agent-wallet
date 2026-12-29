@@ -193,7 +193,10 @@ async fn approval_status_cli_mcp_parity() {
     let mut expired = entry.clone();
     expired.created_at_unix_ms = 1;
     expired.expires_at_unix_ms = 2;
+    let undecided = expired.clone();
     attest(&mut expired, &profile);
+    let mut malformed = attested.clone();
+    malformed.attestation_blob_b64 = Some("invalid!".into());
     let mut rejected = entry.clone();
     rejected.created_at_unix_ms = 1;
     rejected.expires_at_unix_ms = 2;
@@ -207,7 +210,9 @@ async fn approval_status_cli_mcp_parity() {
         outcome: ConsumedOutcome::Confirmed,
     };
     for (stored, state, reason) in [
-        (&entry, "pending", "attestation_invalid"),
+        (&entry, "pending", "not_attested"),
+        (&undecided, "expired", "not_attested"),
+        (&malformed, "attested", "attestation_invalid"),
         (&attested, "attested", "ok"),
         (&expired, "expired", "expired"),
         (&rejected, "rejected", "rejected"),
@@ -609,6 +614,17 @@ async fn approval_status_durable_cli_mcp_parity() {
             )
             .unwrap()
             .record;
+        inbox.remove(&entry.approval_nonce).unwrap();
+        drop(inbox);
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        let (rc, pending) = surfaces(NAME, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{pending}");
+        assert_eq!(pending["data"]["state"], "pending");
+        assert_eq!(
+            pending["data"]["verification"],
+            json!({"supported":true,"valid":false,"reason":"not_attested"})
+        );
         recorder
             .record_consent(
                 record.id,
@@ -625,10 +641,6 @@ async fn approval_status_durable_cli_mcp_parity() {
                 },
             )
             .unwrap();
-        inbox.remove(&entry.approval_nonce).unwrap();
-        drop(inbox);
-        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
-        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
         let before = crate::common::test_support::tree(fixture.home());
         let (rc, result) = surfaces(NAME, &server, &entry.approval_nonce).await;
         assert_eq!(rc, 0);

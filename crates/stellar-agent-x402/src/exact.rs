@@ -142,6 +142,7 @@ impl PaymentTransmission {
     pub fn request(&self) -> Option<stellar_agent_core::error::SignedRequest> {
         Some(stellar_agent_core::error::SignedRequest {
             ledger: Some(*self.ledger.get()?),
+            tx_hash: None,
             envelope_hash: self.envelope_hash.get().cloned(),
         })
     }

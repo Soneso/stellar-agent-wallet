@@ -434,7 +434,11 @@ async fn handle_stale_pending(
                         },
                     )
                 })?;
-            Err(err)
+            Err(crate::submit::mark_signed_material(
+                err,
+                envelope_hash,
+                Some(&receipt.tx_hash),
+            ))
         }
         "NOT_FOUND" => {
             let now_unix = current_unix_secs();
@@ -983,7 +987,11 @@ where
                         "submit_with_retention_poll: finalize(Failed) failed"
                     );
                 }
-                return Err(err);
+                return Err(crate::submit::mark_signed_material(
+                    err,
+                    envelope_hash,
+                    Some(&tx_hash_hex),
+                ));
             }
 
             "NOT_FOUND" => {
@@ -1983,7 +1991,8 @@ mod tests {
             .and(path("/"))
             .respond_with(EchoIdResponder::new(json!({
                 "status": "FAILED",
-                "txHash": FAKE_HASH,
+                // The lookup must use the receipt even when the answer names another hash.
+                "txHash": envelope_hash,
                 "ledger": null,
                 "createdAt": "1700000000",
                 "envelopeXdr": null,
@@ -2020,10 +2029,14 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "insufficient balance of USDC:{}",
-                stellar_strkey::ed25519::PublicKey(ISSUER)
+                "insufficient balance of USDC:{}. {}",
+                stellar_strkey::ed25519::PublicKey(ISSUER),
+                stellar_agent_core::error::signed_retry(None)
             )
         );
+        let request = err.signed_request().unwrap();
+        assert_eq!(request.tx_hash.as_deref(), Some(FAKE_HASH));
+        assert_eq!(request.envelope_hash.as_ref(), Some(&envelope_hash));
         let finalised = store.get(&envelope_hash).unwrap().unwrap();
         assert!(
             matches!(
@@ -2837,6 +2850,7 @@ mod tests {
             error.signed_request(),
             Some(&stellar_agent_core::error::SignedRequest {
                 ledger: None,
+                tx_hash: None,
                 envelope_hash: Some(receipt.envelope_hash.clone()),
             })
         );

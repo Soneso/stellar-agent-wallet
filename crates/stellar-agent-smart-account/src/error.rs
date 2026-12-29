@@ -3207,6 +3207,7 @@ impl SaError {
                 Box::new(self),
                 stellar_agent_core::error::SignedRequest {
                     ledger,
+                    tx_hash: None,
                     envelope_hash: None,
                 },
             ),

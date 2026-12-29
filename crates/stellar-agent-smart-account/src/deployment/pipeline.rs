@@ -402,6 +402,7 @@ impl DeployClients {
                 Box::new(error),
                 stellar_agent_core::error::SignedRequest {
                     ledger: None,
+                    tx_hash: None,
                     envelope_hash: hash,
                 },
             ),

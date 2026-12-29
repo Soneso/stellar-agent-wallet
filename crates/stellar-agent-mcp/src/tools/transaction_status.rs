@@ -29,7 +29,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::policy_state::{OperationProjection, StatusSelectors};
-use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
+use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest};
 
 use super::help;
 use crate::server::WalletServer;
@@ -95,16 +95,6 @@ impl WalletServer {
             return error.into_result();
         }
 
-        if args
-            .tx_hash
-            .as_deref()
-            .is_some_and(|hash| !is_tx_hash(hash))
-        {
-            return Ok(business_error_result(
-                "validation.address_invalid",
-                "tx_hash must be 64 lowercase hex characters",
-            ));
-        }
         let selectors =
             match StatusSelectors::parse(args.tx_hash.as_deref(), args.business_id.as_deref()) {
                 Ok(selectors) => selectors,

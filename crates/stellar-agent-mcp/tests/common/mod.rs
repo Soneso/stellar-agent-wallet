@@ -550,6 +550,50 @@ pub fn business_envelope_details(result: &CallToolResult) -> Option<serde_json::
 // Timeout harness
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Overrides the confirmation poll of the Testnet submission fixtures.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub async fn report_failed_transaction(rpc: &wiremock::MockServer, result_xdr: Option<String>) {
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method":"getTransaction"}),
+    ))
+    .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+        serde_json::json!({
+            "status":"FAILED", "latestLedger":1006, "oldestLedger":1, "resultXdr":result_xdr
+        }),
+    ))
+    .with_priority(1)
+    .mount(rpc)
+    .await;
+}
+
+/// Checks a tool's failure and looks up the identifiers from the bytes it sent.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub async fn assert_failed_submission(
+    rpc: &wiremock::MockServer,
+    result: &CallToolResult,
+    expected_code: &str,
+    reason: &str,
+) {
+    let (code, message, _) = assert_business_envelope(result);
+    assert_eq!(code, expected_code);
+    assert_eq!(
+        message,
+        format!(
+            "{reason}. {}",
+            stellar_agent_core::error::signed_retry(None)
+        )
+    );
+    let requests = stellar_agent_test_support::rpc_requests(rpc).await;
+    let signed = stellar_agent_test_support::sent_envelopes(&requests)
+        .next()
+        .expect("sent transaction");
+    stellar_agent_test_support::signed_envelope::assert_failed_transaction_hashes(
+        &business_envelope_details(result).expect("failure details"),
+        signed,
+        TESTNET_PASSPHRASE,
+    );
+}
+
 /// A mocked endpoint that accepts every send and never confirms it.
 ///
 /// This is the shape the durable record exists for: the transaction was taken

@@ -1,0 +1,1 @@
+- Breaking: `stellar-agent-mpp` no longer exports `absent_state_lookup_error` and `absent_state_approval_lookup_error`. Use `MppError::authorization_not_found`. An exhaustive match on `MppErrorCode` or `InspectionReason` needs an arm for `TransactionHashInvalid` or `NotAttested`.

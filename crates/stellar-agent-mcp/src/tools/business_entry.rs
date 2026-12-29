@@ -76,6 +76,25 @@ pub(super) struct EnvelopeFields<'a> {
     pub(super) expires_at_unix_ms: Option<u64>,
 }
 
+impl<'a> EnvelopeFields<'a> {
+    pub(super) fn proof(self) -> Option<(&'a str, &'a str, u64)> {
+        Some((self.envelope_xdr?, self.nonce?, self.expires_at_unix_ms?))
+    }
+
+    pub(super) fn missing(self) -> Vec<&'static str> {
+        [
+            self.envelope_xdr.is_none().then_some("envelope_xdr"),
+            self.nonce.is_none().then_some("nonce"),
+            self.expires_at_unix_ms
+                .is_none()
+                .then_some("expires_at_unix_ms"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
 /// How a classic commit proceeds. See [`WalletServer::commit_route`].
 pub(super) enum CommitRoute<'a, 'g> {
     /// The id names a canonical record.
@@ -1221,12 +1240,7 @@ impl WalletServer {
                 return CommitRoute::Canonical(guard, id);
             }
         }
-        if let EnvelopeFields {
-            envelope_xdr: Some(envelope_xdr),
-            nonce: Some(nonce),
-            expires_at_unix_ms: Some(expires_at_unix_ms),
-        } = fields
-        {
+        if let Some((envelope_xdr, nonce, expires_at_unix_ms)) = fields.proof() {
             return CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
@@ -1234,7 +1248,12 @@ impl WalletServer {
             };
         }
         let answer = |result| CommitRoute::Answer(super::common::ToolError::Business(result));
-        let omitted = || answer(crate::server::argument_refusal(tool));
+        let omitted = || {
+            answer(crate::server::missing_fields_refusal(
+                tool,
+                &fields.missing(),
+            ))
+        };
         if guard.is_none() {
             return omitted();
         }

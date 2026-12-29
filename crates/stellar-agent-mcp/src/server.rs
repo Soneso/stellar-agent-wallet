@@ -217,9 +217,20 @@ fn unknown_field_result(
 }
 
 /// Refuses a missing field or a wrong value without quoting the value.
-pub(crate) fn argument_refusal(tool: &str) -> rmcp::model::CallToolResult {
+fn argument_refusal(tool: &str) -> rmcp::model::CallToolResult {
     rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
         "{tool}: the arguments have a missing field or a field of the wrong type or value"
+    ))])
+}
+
+/// Names only fields known to be absent, without reflecting any input values.
+pub(crate) fn missing_fields_refusal(
+    tool: &str,
+    fields: &[&'static str],
+) -> rmcp::model::CallToolResult {
+    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+        "{tool}: missing fields: {}",
+        fields.join(", ")
     ))])
 }
 

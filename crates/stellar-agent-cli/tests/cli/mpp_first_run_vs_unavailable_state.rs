@@ -13,14 +13,6 @@
 //! audit trail. The exit code alone cannot tell the two refusals apart: both
 //! exit 1.
 //!
-//! # What is not pinned here
-//!
-//! `stellar_mpp_charge_commit`, the MCP twin of `charge authorize
-//! --approval-id`, reaches its store only behind a minted, unexpired
-//! process-bound nonce, so no process-level fixture can drive it to the store
-//! open. Its first-run behaviour follows from the shared classifier every
-//! other identifier-lookup site uses, which the library tests pin directly.
-//!
 //! # Hermetic fixtures
 //!
 //! `STELLAR_AGENT_HOME` redirects every data-root-derived path — the profile
@@ -68,7 +60,7 @@ const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
 /// A well-formed approval identifier no store in this suite holds.
 const UNKNOWN_APPROVAL_ID: &str = "approval_nonce_value12";
 
-/// An identifier of the wrong shape, refused before any lookup.
+/// An identifier that cannot name a stored record.
 const MALFORMED_ID: &str = "mpp_not-a-valid-identifier";
 
 /// The prune reason, written to the child's stdin verbatim (no trailing
@@ -243,10 +235,6 @@ fn state_path(home: &Path) -> PathBuf {
 }
 
 fn status_args() -> Vec<&'static str> {
-    status_args_for(UNKNOWN_ID)
-}
-
-fn status_args_for(authorization_id: &str) -> Vec<&str> {
     vec![
         "mpp",
         "authorization",
@@ -254,7 +242,7 @@ fn status_args_for(authorization_id: &str) -> Vec<&str> {
         "--profile",
         PROFILE,
         "--authorization-id",
-        authorization_id,
+        UNKNOWN_ID,
     ]
 }
 
@@ -396,6 +384,37 @@ fn a_reconcile_reference_is_bounded_at_128_bytes() {
     }
 }
 
+fn assert_unknown_lookups(home: &Path) {
+    for (args, input) in [
+        (status_args(), None),
+        (resume_args(PROFILE), None),
+        (receipt_args(PROFILE), Some(RECEIPT_JSON.as_bytes())),
+        (reconcile_args(PROFILE), Some(b"bad hash".as_slice())),
+    ] {
+        let mut malformed = args.clone();
+        let id = malformed
+            .iter_mut()
+            .find(|value| matches!(**value, UNKNOWN_ID | UNKNOWN_APPROVAL_ID))
+            .unwrap();
+        *id = MALFORMED_ID;
+        for args in [args, malformed] {
+            let run = run_cli(home, &args, input);
+            assert_eq!(run.code, 1, "{args:?}");
+            assert_eq!(run.code_field(), NOT_FOUND_CODE, "{args:?}: {}", run.stdout);
+            assert_eq!(
+                run.message_field(),
+                stellar_agent_mpp::MppError::authorization_not_found().message()
+            );
+        }
+    }
+    let invalid = run_cli(home, &reconcile_args(PROFILE), Some(&[0xff]));
+    assert_eq!(invalid.code_field(), "mpp.transaction_hash_invalid");
+    assert_eq!(
+        invalid.message_field(),
+        stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+    );
+}
+
 /// A profile that has never prepared a charge: the lookup reports an unknown
 /// authorization and housekeeping succeeds with nothing pruned.
 ///
@@ -407,60 +426,7 @@ fn a_profile_with_no_mpp_state_reports_not_found_and_prunes_nothing() {
     let home = fresh_home();
     mint_audit_key(home.path());
 
-    let status = run_cli(home.path(), &status_args(), None);
-    assert_eq!(
-        status.code_field(),
-        NOT_FOUND_CODE,
-        "`authorization status` must report an unknown authorization; stdout={} stderr={}",
-        status.stdout,
-        status.stderr
-    );
-    assert_eq!(status.code, 1);
-    // The message, not only the code: this refusal is emitted from a path that
-    // holds no store handle, and the MCP twin asserts the same constructor's
-    // text, so cross-surface byte-identity is what makes them one contract.
-    assert_eq!(
-        status.message_field(),
-        stellar_agent_mpp::MppError::authorization_not_found().message(),
-        "stdout={}",
-        status.stdout
-    );
-
-    // The resume path takes an approval identifier rather than an
-    // authorization one and reaches the store before it reads any input.
-    let resume = run_cli(home.path(), &resume_args(PROFILE), None);
-    assert_eq!(
-        resume.code_field(),
-        NOT_FOUND_CODE,
-        "`charge authorize --approval-id` must report an unknown authorization; \
-         stdout={} stderr={}",
-        resume.stdout,
-        resume.stderr
-    );
-
-    let receipt = run_cli(
-        home.path(),
-        &receipt_args(PROFILE),
-        Some(RECEIPT_JSON.as_bytes()),
-    );
-    assert_eq!(
-        receipt.code_field(),
-        NOT_FOUND_CODE,
-        "`receipt record` must report an unknown authorization; stdout={} stderr={}",
-        receipt.stdout,
-        receipt.stderr
-    );
-
-    // A malformed identifier is an input fault on every store state, so it must
-    // not be answered with the code that means "no such authorization" — that
-    // difference would let a caller probe whether the profile has MPP state.
-    let malformed = run_cli(home.path(), &status_args_for(MALFORMED_ID), None);
-    assert_eq!(
-        malformed.code_field(),
-        STATE_UNAVAILABLE_CODE,
-        "a malformed identifier must classify as input, not as a lookup miss; stdout={}",
-        malformed.stdout
-    );
+    assert_unknown_lookups(home.path());
 
     let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
@@ -563,47 +529,7 @@ fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
     mint_audit_key(home.path());
     mint_mpp_state_key(home.path());
 
-    let status = run_cli(home.path(), &status_args(), None);
-    assert_eq!(
-        status.code_field(),
-        NOT_FOUND_CODE,
-        "an identifier the store does not hold is not a broken store; stdout={} stderr={}",
-        status.stdout,
-        status.stderr
-    );
-
-    // `receipt record` looks its identifier up through a mutation, not through
-    // `load`. It answered the state code here while the first-run path answered
-    // "not found", which made one user error read two ways depending on store
-    // state the caller cannot see — and told the caller which state that was.
-    let receipt = run_cli(
-        home.path(),
-        &receipt_args(PROFILE),
-        Some(RECEIPT_JSON.as_bytes()),
-    );
-    assert_eq!(
-        receipt.code_field(),
-        NOT_FOUND_CODE,
-        "`receipt record` must answer an unknown identifier the same way on every store \
-         state; stdout={} stderr={}",
-        receipt.stdout,
-        receipt.stderr
-    );
-    assert_eq!(
-        receipt.message_field(),
-        stellar_agent_mpp::MppError::authorization_not_found().message(),
-        "stdout={}",
-        receipt.stdout
-    );
-
-    let malformed = run_cli(home.path(), &status_args_for(MALFORMED_ID), None);
-    assert_eq!(
-        malformed.code_field(),
-        STATE_UNAVAILABLE_CODE,
-        "a malformed identifier must classify the same way here as on a profile with no \
-         state; stdout={}",
-        malformed.stdout
-    );
+    assert_unknown_lookups(home.path());
 
     let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(

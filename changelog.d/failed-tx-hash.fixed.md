@@ -1,0 +1,1 @@
+- When a sent transaction failed on the ledger, `error.details.tx_hash` names it, so the status check finds it. Smart account commands, `trade`, and `vault` still give only `envelope_hash`.

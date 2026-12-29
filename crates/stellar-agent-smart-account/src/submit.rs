@@ -643,6 +643,7 @@ pub(crate) fn signed_envelope_request(
 ) -> stellar_agent_core::error::SignedRequest {
     stellar_agent_core::error::SignedRequest {
         ledger: Some(ledger),
+        tx_hash: None,
         envelope_hash: Some(stellar_agent_network::envelope_hash_hex(signed_xdr)),
     }
 }

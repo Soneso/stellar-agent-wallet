@@ -152,9 +152,6 @@ pub use store::{
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 
-/// Hex-encoded length of a 32-byte SHA-256 digest (FIPS 180-4).
-const SHA256_HEX_LEN: usize = 64;
-
 /// Records the value of an external settlement in the window. The caller signs
 /// or releases the payment only after this returned `Ok`, so a payment the window
 /// cannot count is never authorized.

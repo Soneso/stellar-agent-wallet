@@ -1609,7 +1609,7 @@ pub struct StatusRequest<'a> {
     pub profile: &'a Profile,
     /// The profile's store name.
     pub profile_name: &'a str,
-    /// The transaction hash. The caller validates it with [`is_tx_hash`].
+    /// The transaction hash in lowercase hexadecimal.
     pub tx_hash: &'a str,
     /// The profile's spending-window store.
     pub window: &'a PersistedWindowStore,
@@ -2241,10 +2241,8 @@ async fn status_lookup(
 
 /// Whether `value` is 64 lowercase hexadecimal characters.
 pub fn is_tx_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
+    is_lower_hex(value, SHA256_HEX_LEN)
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use stellar_agent_core::audit_log::schema::{
 use stellar_agent_core::error::{
     AuthError, InternalError, NetworkError, ValidationError, WalletError,
 };
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 use stellar_agent_core::policy::DenyReason;
 use stellar_agent_core::policy::pin::{self, PinError, PinScope, PinState};
 use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -5487,7 +5488,7 @@ fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, 
                 serde_json::from_str(&value).map_err(|_| WindowStoreError::Keyring {
                     detail: "the generation value must be a valid generation commitment".to_owned(),
                 })?;
-            if !operations::is_lower_hex(&committed.body_sha256, super::SHA256_HEX_LEN) {
+            if !is_lower_hex(&committed.body_sha256, SHA256_HEX_LEN) {
                 return Err(WindowStoreError::Keyring {
                     detail: "generation commitment digest is invalid".to_owned(),
                 });

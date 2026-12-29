@@ -267,24 +267,48 @@ async fn selected_startup_verifies_the_installation_binding() {
         }
         let chain = profile.chain_id.caip2_str();
         body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
-        let signature = sign(&digest(&canonical_bytes(&body).unwrap()), &key);
         let dir = default_policy_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("operator.toml"),
-            format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(pk),
-                stellar_agent_core::hex::encode(&signature)
-            ),
-        )
-        .unwrap();
+        let path = dir.join("operator.toml");
+        let signed =
+            stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &key);
+        let mut unbound = signed.parse::<toml_edit::DocumentMut>().unwrap();
+        stellar_agent_core::approval::protected_fixtures::remove_installation_binding(
+            unbound["mainnet"].as_table_like_mut().unwrap(),
+        );
+        let selected =
+            |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
+        for tampered in [true, false] {
+            let text = if tampered {
+                unbound.to_string()
+            } else {
+                unbound.remove("signature");
+                stellar_agent_core::approval::protected_fixtures::signed_policy_text(
+                    &unbound.to_string(),
+                    &key,
+                )
+            };
+            std::fs::write(&path, text).unwrap();
+            let Err(BuildRegistryError::PolicyFileLoadFailed { source, .. }) =
+                selected(ProfileNameSource::Flag)
+            else {
+                panic!("startup must refuse the policy");
+            };
+            if tampered {
+                assert_eq!(source.wire_code(), "policy.owner_signature_invalid");
+            } else {
+                assert_eq!(source.wire_code(), "policy.protections_unbound");
+                assert_eq!(
+                    source.to_string(),
+                    stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND
+                );
+            }
+        }
+        std::fs::write(&path, signed).unwrap();
         drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
         let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
         let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
         entry.set_password(nonce).unwrap();
-        let selected =
-            |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
         let refusal = |binding| {
             BuildRegistryError::PolicyEngineError {
                 detail: ValidationError::ProtectionsEnablementInvalid { binding }.to_string(),

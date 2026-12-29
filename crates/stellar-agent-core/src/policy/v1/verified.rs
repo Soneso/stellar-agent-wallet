@@ -179,6 +179,14 @@ fn parse_protections(
     parse_protections_fields(doc, profile, false)
 }
 
+/// Only provisioning accepts a table with none of the installation bindings.
+pub(crate) const INSTALLATION_BINDINGS: &[&str] = &[
+    "profile",
+    "endpoint_host",
+    "oracle_host",
+    "installation_nonce_sha256",
+];
+
 fn parse_protections_fields(
     doc: &DocumentMut,
     profile: &Profile,
@@ -214,16 +222,13 @@ fn parse_protections_fields(
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| parse_error(format!("{key} must be a u32")))
     };
-    let unbound = allow_unbound
-        && [
-            "profile",
-            "endpoint_host",
-            "oracle_host",
-            "installation_nonce_sha256",
-        ]
+    let unbound = INSTALLATION_BINDINGS
         .iter()
         .all(|key| table.get(key).is_none());
     let bindings = if unbound {
+        if !allow_unbound {
+            return Err(PolicyError::ProtectionsUnbound);
+        }
         None
     } else {
         let nonce = text("installation_nonce_sha256")?;

@@ -350,7 +350,7 @@ impl WalletServer {
             Ok(Some(state)) => state,
             // A profile that has never prepared a charge holds no
             // authorization under any identifier.
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let record = match state.load(&args.authorization_id) {
@@ -545,7 +545,7 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let record = match state.record_receipt(&args.authorization_id, &receipt, now_unix) {
@@ -628,7 +628,7 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let rpc = match self.context.primary_client() {
@@ -700,7 +700,7 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         match authorization_status(&state, &args.authorization_id, now_unix) {
@@ -808,16 +808,6 @@ fn mpp_error_result(error: &MppError) -> CallToolResult {
 
 fn mpp_state_error() -> CallToolResult {
     mpp_error_result(&MppError::state_unavailable())
-}
-
-/// The refusal for an identifier of a profile that has never prepared a charge.
-///
-/// It comes from the store's shared classifier, so a malformed or unknown
-/// identifier gets the same code whether or not the profile holds MPP state.
-fn mpp_absent_state_lookup_error(authorization_id: &str) -> CallToolResult {
-    mpp_error_result(&stellar_agent_mpp::absent_state_lookup_error(
-        authorization_id,
-    ))
 }
 
 fn mpp_approval_error() -> CallToolResult {
@@ -1108,12 +1098,6 @@ pub(crate) mod tests {
 
     // ─────────────────────────────────────────────────────────────────────────
     // First run vs a store that exists and cannot be used
-    //
-    // `stellar_mpp_charge_commit` is the one identifier-lookup tool these pins
-    // do not cover: it reaches its store only behind a minted, unexpired
-    // process-bound nonce, which no fixture here can supply. Its behaviour
-    // follows from the shared classifier the other three sites use, pinned
-    // directly in `stellar-agent-mpp`.
     // ─────────────────────────────────────────────────────────────────────────
 
     /// The profile every test below serves under.
@@ -1122,7 +1106,7 @@ pub(crate) mod tests {
     /// A well-formed identifier no store in this suite holds.
     pub(crate) const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
 
-    /// An identifier of the wrong shape, refused before any lookup.
+    /// An identifier that cannot name a stored record.
     const MALFORMED_ID: &str = "mpp_not-a-valid-identifier";
 
     /// A receipt that parses, so `stellar_mpp_record_receipt` reaches its store
@@ -1165,10 +1149,99 @@ pub(crate) mod tests {
         home.join("mpp").join(format!("{stem}.state"))
     }
 
+    async fn assert_unknown_lookups(server: &WalletServer) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let key = &server.profile.mcp_nonce_key_alias;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .expect("nonce entry")
+            .set_password(&URL_SAFE_NO_PAD.encode([7; 32]))
+            .expect("nonce key");
+        for id in [UNKNOWN_ID, MALFORMED_ID] {
+            let now = stellar_agent_network::clock::now_ms().expect("clock");
+            let expires_at_unix_ms = now + DEFAULT_NONCE_TTL_MS;
+            let commit = async |nonce| {
+                server
+                    .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
+                        authorization_id: id.to_owned(),
+                        nonce,
+                        expires_at_unix_ms,
+                    }))
+                    .await
+                    .expect("commit response")
+            };
+            let refused = commit(String::new()).await;
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
+            assert_eq!(code, "nonce.invalid");
+            assert_eq!(message, "invalid commit nonce");
+            let nonce = mint_nonce(
+                &server.nonce_mint,
+                &server.tool_catalogue,
+                id.as_bytes(),
+                now,
+                expires_at_unix_ms,
+                COMMIT_TOOL,
+                Caip2::Testnet.caip2_str(),
+            )
+            .await
+            .expect("nonce task")
+            .expect("minted nonce");
+            let results = [
+                (COMMIT_TOOL, commit(nonce.to_base64()).await),
+                (
+                    "stellar_mpp_authorization_status",
+                    server
+                        .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
+                            authorization_id: id.to_owned(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+                (
+                    "stellar_mpp_record_receipt",
+                    server
+                        .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
+                            authorization_id: id.to_owned(),
+                            receipt: parseable_receipt(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+                (
+                    "stellar_mpp_reconcile_transaction",
+                    server
+                        .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+                            authorization_id: id.to_owned(),
+                            transaction_hash: "bad hash".to_owned(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+            ];
+
+            for (tool, result) in results {
+                let (code, message, _text) =
+                    crate::tools::common::assert_business_envelope(&result);
+                assert_eq!(
+                    code,
+                    MppErrorCode::AuthorizationNotFound.as_str(),
+                    "{tool} must report an unknown authorization, not a broken store"
+                );
+                assert_eq!(code, "mpp.authorization_not_found", "{tool}");
+                assert_eq!(
+                    message,
+                    "this profile has no MPP authorization with this ID; check the profile, and use the ID \
+                     from the answer that prepared the payment. The payment may have been made all the same, \
+                     so do not pay again before you know",
+                    "{tool} must carry the shared refusal text"
+                );
+            }
+        }
+    }
+
     /// Every identifier-lookup tool answers a profile that has never prepared a
     /// charge with `mpp.authorization_not_found`, not with the state refusal.
     ///
-    /// The mock keyring store is installed and empty, so the state key is
+    /// The mock keyring holds only the nonce key, so the state key is
     /// provably absent rather than unreadable for an environmental reason, and
     /// a keyring-less runner cannot make this pass for the wrong cause.
     ///
@@ -1191,52 +1264,7 @@ pub(crate) mod tests {
         keyring_mock::install().expect("mock keyring store");
         let server = first_run_server();
 
-        let results = [
-            (
-                "stellar_mpp_authorization_status",
-                server
-                    .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-            (
-                "stellar_mpp_record_receipt",
-                server
-                    .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                        receipt: parseable_receipt(),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-            (
-                "stellar_mpp_reconcile_transaction",
-                server
-                    .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                        transaction_hash: "b".repeat(64),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-        ];
-
-        for (tool, result) in results {
-            let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(
-                code,
-                MppErrorCode::AuthorizationNotFound.as_str(),
-                "{tool} must report an unknown authorization, not a broken store"
-            );
-            assert_eq!(code, "mpp.authorization_not_found", "{tool}");
-            assert_eq!(
-                message,
-                MppError::authorization_not_found().message(),
-                "{tool} must carry the shared refusal text"
-            );
-        }
+        assert_unknown_lookups(&server).await;
         assert!(
             !state_path(home.path()).exists(),
             "a read must not create the state file"
@@ -1274,36 +1302,7 @@ pub(crate) mod tests {
         .expect("mint the state key and initial counter");
         let server = first_run_server();
 
-        let status = server
-            .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                authorization_id: UNKNOWN_ID.to_owned(),
-            }))
-            .await
-            .expect("business error");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&status);
-        assert_eq!(code, "mpp.authorization_not_found");
-
-        let receipt = server
-            .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                authorization_id: UNKNOWN_ID.to_owned(),
-                receipt: parseable_receipt(),
-            }))
-            .await
-            .expect("business error");
-        let (code, message, _text) = crate::tools::common::assert_business_envelope(&receipt);
-        assert_eq!(code, "mpp.authorization_not_found");
-        assert_eq!(message, MppError::authorization_not_found().message());
-
-        // A malformed identifier stays an input fault on every store state; a
-        // different answer here would let a caller probe for MPP state.
-        let malformed = server
-            .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                authorization_id: MALFORMED_ID.to_owned(),
-            }))
-            .await
-            .expect("business error");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&malformed);
-        assert_eq!(code, "mpp.state_unavailable");
+        assert_unknown_lookups(&server).await;
 
         // Proof the minted key was actually used: a lookup through a real
         // store takes the store lock, which establishes the store directory,

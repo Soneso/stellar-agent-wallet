@@ -802,14 +802,14 @@ async fn only_the_rule_commit_takes_an_approval_attestation() {
 }
 
 /// Off mainnet every classic commit requires its envelope, protocol nonce
-/// and nonce expiry. A commit that omits one answers the same fixed tool
-/// result on all four tools; a present empty envelope refuses
+/// and nonce expiry. A commit that omits one names the missing field
+/// on all four tools; a present empty envelope refuses
 /// `simulation.divergence`. A payment commit with a present empty nonce or a
 /// zero expiry beside an envelope that does not decode keeps that refusal
 /// too.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_classic_commit_without_its_envelope_fields_answers_the_fixed_refusal() {
+async fn a_classic_commit_names_the_missing_envelope_field() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let account = stellar_agent_test_support::signed_envelope::account_id_for_seed([5; 32]);
@@ -845,9 +845,7 @@ async fn a_classic_commit_without_its_envelope_fields_answers_the_fixed_refusal(
             assert_eq!(result["isError"], true, "{tool} {field}: {response}");
             assert_eq!(
                 result["content"][0]["text"],
-                format!(
-                    "{tool}: the arguments have a missing field or a field of the wrong type or value"
-                ),
+                format!("{tool}: missing fields: {field}"),
                 "{tool} {field}: {response}"
             );
         }

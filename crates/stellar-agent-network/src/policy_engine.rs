@@ -243,6 +243,7 @@ mod tests {
     #[test]
     fn policy_engine_build_error_does_not_double_wire_code() {
         let self_prefixed = [
+            PolicyError::ProtectionsUnbound,
             PolicyError::ResetConsentReplayed,
             PolicyError::EngineSelectionUnsigned { selection: "noop" },
             PolicyError::ProtectionsTableOnStandard,

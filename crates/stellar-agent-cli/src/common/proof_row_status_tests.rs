@@ -298,7 +298,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
             verb,
             "verification",
             &data["verification"],
-            &json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
+            &json!({"supported": true, "valid": false, "reason": "not_attested"}),
         );
         checks.eq(verb, "reusable", &data["reusable"], &json!(false));
         checks.holds(

@@ -985,6 +985,7 @@ async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
         error.signed_request(),
         Some(&stellar_agent_core::error::SignedRequest {
             ledger: None,
+            tx_hash: None,
             envelope_hash: Some(envelope_hash_hex(&envelope)),
         })
     );

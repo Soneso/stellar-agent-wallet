@@ -1347,10 +1347,24 @@ async fn send_and_confirm(
 /// Wraps a failure that follows signed material of the operation. The message then
 /// advises a status check before a retry and never says that nothing was sent.
 pub(crate) fn after_signed_material(error: WalletError, envelope_hash: &str) -> WalletError {
+    if error.signed_request().is_some() {
+        return error;
+    }
+    mark_signed_material(error, envelope_hash, None)
+}
+
+/// Only a confirmed failure supplies the local transaction hash here.
+/// Other outcomes can carry their own lookup details.
+pub(crate) fn mark_signed_material(
+    error: WalletError,
+    envelope_hash: &str,
+    failed_tx_hash: Option<&str>,
+) -> WalletError {
     WalletError::AfterSignedRequest(
         Box::new(error),
         stellar_agent_core::error::SignedRequest {
             ledger: None,
+            tx_hash: failed_tx_hash.map(str::to_owned),
             envelope_hash: Some(envelope_hash.to_owned()),
         },
     )
@@ -1864,7 +1878,7 @@ async fn settle_failed_answer(
         )
         .await;
     }
-    err
+    mark_signed_material(err, &intent.envelope_hash, Some(&intent.tx_hash))
 }
 
 /// Runs the submit path's oracle verifier against `oracle` for the
@@ -2346,9 +2360,9 @@ pub(crate) fn map_failed_record(
 /// fee bump gives only the name of its code and a shortened hash.
 ///
 /// `envelope` is the one that the wallet sent, never one of an answer. A result
-/// names no account and no asset, so the payment at the same index of the
-/// envelope supplies them. A fee bump supplies only the asset of an underfunded
-/// payment. Without a payment at that index, the error holds placeholders.
+/// can omit the operation name, so the operation at the same index supplies
+/// it. A payment there can also supply the account and asset. Inside a fee bump,
+/// the envelope supplies the operation name and any underfunded payment asset.
 pub(crate) fn map_failed_result(
     result: Option<&TransactionResult>,
     envelope: Option<&TransactionEnvelope>,
@@ -2562,18 +2576,24 @@ fn map_operation_result(
                 }),
             }
         }
-        OperationResult::OpBadAuth => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: "op_bad_auth".to_owned(),
-        }),
-        OperationResult::OpNoAccount => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: "op_no_account".to_owned(),
-        }),
-        other => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: format!("{other:?}"),
-        }),
+        OperationResult::OpInner(OperationResultTr::ChangeTrust(
+            stellar_xdr::ChangeTrustResult::InvalidLimit,
+        )) => WalletError::Ledger(LedgerError::TrustlineLimitInvalid),
+        other => {
+            let name = match other {
+                OperationResult::OpInner(result) => result.name(),
+                _ => operation.map_or("unknown", |sent| sent.body.name()),
+            };
+            let result_code = match other {
+                OperationResult::OpBadAuth => "op_bad_auth".to_owned(),
+                OperationResult::OpNoAccount => "op_no_account".to_owned(),
+                _ => format!("{other:?}"),
+            };
+            WalletError::Ledger(LedgerError::OpFailed {
+                op: name.to_owned(),
+                result_code,
+            })
+        }
     }
 }
 
@@ -2784,6 +2804,47 @@ mod failed_result_tests {
             payment(PaymentResult::Underfunded),
         ]);
         assert_eq!(two_failures.code(), "ledger.trustline_missing");
+    }
+
+    #[test]
+    fn failed_operation_uses_the_result_then_the_sent_body() {
+        let sent = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
+        let change = |result| OperationResult::OpInner(OperationResultTr::ChangeTrust(result));
+        let invalid = tx_failed(vec![change(ChangeTrustResult::InvalidLimit)]);
+        assert_eq!(invalid.code(), "ledger.trustline_limit_invalid");
+        assert_eq!(
+            invalid.message(),
+            stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT
+        );
+
+        for (result, envelope, name, code) in [
+            (
+                change(ChangeTrustResult::NoIssuer),
+                Some(&sent),
+                "ChangeTrust",
+                "OpInner(ChangeTrust(NoIssuer))",
+            ),
+            (
+                OperationResult::OpBadAuth,
+                Some(&sent),
+                "Payment",
+                "op_bad_auth",
+            ),
+            (OperationResult::OpBadAuth, None, "unknown", "op_bad_auth"),
+            (
+                OperationResult::OpNoAccount,
+                Some(&sent),
+                "Payment",
+                "op_no_account",
+            ),
+        ] {
+            let error = tx_failed_of(vec![result], envelope);
+            assert_eq!(error.code(), "ledger.op_failed");
+            assert_eq!(
+                error.message(),
+                format!("operation '{name}' failed with result code '{code}'")
+            );
+        }
     }
 
     #[test]
@@ -5280,6 +5341,7 @@ mod tests {
             result: Result<SubmissionResult, WalletError>,
         ) {
             let error = result.expect_err("an unresolved submission");
+            assert_eq!(error.signed_request().unwrap().tx_hash, None);
             match error.inner() {
                 WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
                     assert_eq!(tx_hash, &case.envelope.tx_hash_hex());

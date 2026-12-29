@@ -228,6 +228,13 @@ pub fn policy_body_with_origin(
     )
 }
 
+/// Removes the installation bindings to model a policy before enablement.
+pub fn remove_installation_binding(table: &mut dyn toml_edit::TableLike) {
+    for field in crate::policy::v1::verified::INSTALLATION_BINDINGS {
+        table.remove(field);
+    }
+}
+
 /// `body` signed by `owner`, as the policy file holds it.
 ///
 /// # Panics

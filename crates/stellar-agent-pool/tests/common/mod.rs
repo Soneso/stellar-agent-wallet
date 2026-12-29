@@ -57,6 +57,7 @@ impl RecorderFixture {
             error.signed_request(),
             Some(&SignedRequest {
                 ledger: None,
+                tx_hash: None,
                 envelope_hash: Some(receipt.envelope_hash.clone()),
             })
         );
