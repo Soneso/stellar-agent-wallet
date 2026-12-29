@@ -1,0 +1,1 @@
+- Loading a profile file at schema version 1 now fails with an error that names `stellar-agent profile migrate <name>`. Thanks to @newchannelid432-code.

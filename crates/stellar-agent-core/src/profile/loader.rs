@@ -40,6 +40,7 @@ use figment::{
     providers::{Env, Format, Serialized, Toml},
 };
 
+use super::migrate::V1_SCHEMA_VERSION;
 use super::name::{shell_word, validate_path_component_ascii_safe};
 use super::protections::{
     PROTECTED_SCHEMA_VERSION, ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION,
@@ -370,6 +371,13 @@ pub enum ProfileLoadError {
         supported: u32,
     },
 
+    /// A profile file uses schema version 1 and must be migrated first.
+    #[error(
+        "the profile file is at schema version 1; \
+         run `stellar-agent profile migrate <name>` and try again"
+    )]
+    MigrationRequired,
+
     /// A mainnet file sets `protections = "standard"`.
     #[error(
         "profile '{name}': a mainnet profile always carries mainnet protections; \
@@ -628,6 +636,7 @@ impl ProfileLoadError {
             | Self::ProtectedRequiresExplicitProfile { .. }
             | Self::InvalidName { .. }
             | Self::VersionUnsupported { .. }
+            | Self::MigrationRequired
             | Self::MainnetRequiresProtections { .. }
             | Self::ProtectionsVersionMismatch { .. }
             | Self::MainnetRpcUrlRequired { .. }
@@ -887,6 +896,9 @@ fn stored_identity(
         .extract()
         .map_err(extraction_error)?;
 
+    if raw.version == V1_SCHEMA_VERSION {
+        return Err(ProfileLoadError::MigrationRequired);
+    }
     if !matches!(
         raw.version,
         STANDARD_SCHEMA_VERSION | PROTECTED_SCHEMA_VERSION
@@ -3575,6 +3587,7 @@ mod tests {
                 position: "line 1, column 1".into(),
             },
             ProfileLoadError::VersionUnsupported { supported: 3 },
+            ProfileLoadError::MigrationRequired,
             ProfileLoadError::MainnetRequiresProtections {
                 name: "p".to_owned(),
             },
@@ -5313,14 +5326,19 @@ mod tests {
     }
 
     #[test]
-    fn load_version_1_fails_fast_with_unsupported() {
+    fn load_version_1_names_the_migration() {
         // v1 profiles must be migrated first; the loader rejects them directly.
         let toml = version_only_profile_toml(1);
         let (dir, name) = write_profile(&toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
-            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
-            "expected VersionUnsupported for v1 profile, got {err}"
+            matches!(err, ProfileLoadError::MigrationRequired),
+            "expected MigrationRequired for v1 profile, got {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "the profile file is at schema version 1; \
+             run `stellar-agent profile migrate <name>` and try again"
         );
     }
 
