@@ -725,9 +725,11 @@ async fn commit_replayed_nonce_returns_replayed() {
         .unwrap();
     assert_ne!(retry.is_error, Some(true), "{}", call_result_text(&retry));
     let replay = server.call_stellar_claim_commit(args).await.unwrap();
+    let (code, message, _) = crate::common::assert_business_envelope(&replay);
+    assert_eq!(code, "nonce.replayed");
     assert_eq!(
-        crate::common::assert_business_envelope(&replay).0,
-        "nonce.replayed"
+        message,
+        "this nonce was already used. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Prepare again only when nothing was sent"
     );
 }
 

@@ -5290,46 +5290,52 @@ pub(crate) mod tests {
             assert_eq!(keyring.get(), 0, "{case} refuses before the keyring");
         }
 
-        let stage = async |change: &dyn Fn(&mut PayArgs)| {
-            let mut args = request(change);
-            args.asset = "USDC".into();
-            args.amount = "1 USDC".into();
-            let (code, signers) =
-                signers_resolved_by(run_with_dependencies(&args, absent_profile_file, || Ok(())))
+        let mut expected = Vec::new();
+        for (asset, amount) in [("native", "1 XLM"), ("USDC", "1 USDC")] {
+            let stage = async |change: &dyn Fn(&mut PayArgs)| {
+                let mut args = request(change);
+                args.asset = asset.into();
+                args.amount = amount.into();
+                let (code, signers) =
+                    signers_resolved_by(run_with_dependencies(&args, absent_profile_file, || {
+                        Ok(())
+                    }))
                     .await;
-            (code, last_rendered(), signers)
-        };
-        let xdr = |rendered: &serde_json::Value| {
-            rendered["data"]["envelope_xdr"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        let (code, built, signers) = stage(&|a| a.build_only = true).await;
-        assert_eq!((code, signers), (0, 0), "{built}");
-        let unsigned = xdr(&built);
-        let (code, signed, signers) = stage(&|a| a.sign_only = Some(unsigned.clone())).await;
-        assert_eq!((code, signers), (0, 1), "{signed}");
-        let signed = xdr(&signed);
-        let (code, again, signers) = stage(&|a| a.sign_only = Some(signed.clone())).await;
-        assert_eq!((code, signers), (1, 0), "{again}");
-        assert_eq!(again["error"]["code"], INVALID, "a second signature");
-        // An envelope that is only sent needs no free place for a signature.
-        let TransactionEnvelope::Tx(mut full) =
-            TransactionEnvelope::from_xdr_base64(&signed, Limits::none()).unwrap()
-        else {
-            panic!("the payment is a V1 envelope");
-        };
-        full.signatures = vec![full.signatures[0].clone(); MAX_TRANSACTION_SIGNATURES as usize]
-            .try_into()
-            .unwrap();
-        let full = TransactionEnvelope::Tx(full)
-            .to_xdr_base64(Limits::none())
-            .unwrap();
-        // The transport receives the text of the caller, not a new encoding.
-        let (code, sent, signers) = stage(&|a| a.submit_only = Some(full.clone())).await;
-        assert_eq!((code, signers), (0, 0), "{sent}");
-        assert_eq!(sent_envelopes(&server).await, [full]);
+                (code, last_rendered(), signers)
+            };
+            let xdr = |rendered: &serde_json::Value| {
+                rendered["data"]["envelope_xdr"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let (code, built, signers) = stage(&|a| a.build_only = true).await;
+            assert_eq!((code, signers), (0, 0), "{built}");
+            let unsigned = xdr(&built);
+            let (code, signed, signers) = stage(&|a| a.sign_only = Some(unsigned.clone())).await;
+            assert_eq!((code, signers), (0, 1), "{signed}");
+            let signed = xdr(&signed);
+            let (code, again, signers) = stage(&|a| a.sign_only = Some(signed.clone())).await;
+            assert_eq!((code, signers), (1, 0), "{again}");
+            assert_eq!(again["error"]["code"], INVALID, "a second signature");
+            // An envelope that is only sent needs no free place for a signature.
+            let TransactionEnvelope::Tx(mut full) =
+                TransactionEnvelope::from_xdr_base64(&signed, Limits::none()).unwrap()
+            else {
+                panic!("the payment is a V1 envelope");
+            };
+            full.signatures = vec![full.signatures[0].clone(); MAX_TRANSACTION_SIGNATURES as usize]
+                .try_into()
+                .unwrap();
+            let full = TransactionEnvelope::Tx(full)
+                .to_xdr_base64(Limits::none())
+                .unwrap();
+            // The transport receives the text of the caller, not a new encoding.
+            let (code, sent, signers) = stage(&|a| a.submit_only = Some(full.clone())).await;
+            assert_eq!((code, signers), (0, 0), "{sent}");
+            expected.push(full);
+        }
+        assert_eq!(sent_envelopes(&server).await, expected);
     }
 
     /// A standard testnet payment to a C address simulates once, signs once and

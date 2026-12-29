@@ -2407,11 +2407,7 @@ mod tests {
         let ledger = details["signature_expiration_ledger"]
             .as_u64()
             .expect("expiration ledger");
-        assert!(
-            reply
-                .message
-                .contains(&format!("expiration ledger {ledger}"))
-        );
+        assert!(reply.message.contains(&format!("(ledger {ledger})")));
         assert!(details["envelope_hash"].is_string());
         assert_eq!(
             state
@@ -3097,11 +3093,7 @@ mod tests {
         let ledger = details["signature_expiration_ledger"]
             .as_u64()
             .expect("expiration ledger");
-        assert!(
-            reply
-                .message
-                .contains(&format!("expiration ledger {ledger}"))
-        );
+        assert!(reply.message.contains(&format!("(ledger {ledger})")));
         assert_eq!(error.code(), "mpp.simulation_failed");
         assert_eq!(events, vec![("resimulation", true, true)]);
         assert_eq!(

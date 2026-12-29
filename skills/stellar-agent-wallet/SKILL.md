@@ -72,9 +72,11 @@ This holds for `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and
    after the `earliest_retry_ms` of the payment in `recovery`.
 
 On a standard profile, if the nonce expires or the owner rotates the nonce key,
-prepare again with the same fields and the same `business_id`. An approval still
-counts while `envelope_xdr` stays the same. If it changed, the owner has to
-approve again.
+prepare again with the same fields and the same `business_id`. If you have already
+tried to commit, the payment may be sent: follow
+[Nobody knows whether it was paid](#nobody-knows-whether-it-was-paid) instead.
+An approval still counts while `envelope_xdr` stays the same. If it changed,
+the owner has to approve again.
 
 On a protected profile, a payment prepared under the signed rules can still
 commit by `business_id` without a nonce. Keep the same ID for a retry.
@@ -160,10 +162,12 @@ This means a timeout, a lost answer, or an error with `error.details.tx_hash`. N
 pay again, not even with a new `business_id`. The first payment can still arrive, and
 then the owner pays twice.
 
-If the code is `submission.tx_already_submitted`, your call sent nothing. The hash can
-belong to another payment that blocks yours, so its success is not yours. Tell the
-owner that your payment has not gone out. Wait until the other one is settled, then ask
-them before you prepare again.
+If the code is `submission.tx_already_submitted`, your call sent nothing. The hash
+belongs to an earlier transaction: your own first try at this payment, or another
+one that blocks it. Give the owner the hash, and let them compare it in a public
+Stellar explorer. If it is this payment, its `chain_status` decides, as below. If it
+is another one, tell the owner that your payment has not gone out, wait until the
+other one is settled, and ask them before you prepare again.
 
 In every other case, ask `stellar_transaction_status` with the hash. On a protected
 profile, the `business_id` alone works too.

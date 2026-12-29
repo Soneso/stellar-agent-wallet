@@ -539,14 +539,6 @@ impl WalletServer {
         ) {
             Ok(entry) => Ok(Ok(entry)),
             Err(operation_entry::ApprovalWinnerError::Inbox(error)) => Ok(Err(error)),
-            Err(operation_entry::ApprovalWinnerError::Durable(WalletError::Approval(
-                ApprovalFailure::NotFound { .. },
-            ))) => Err(WalletError::Approval(ApprovalFailure::NotFound {
-                detail:
-                    "the operation's approval entry is gone; prepare the operation again under \
-                         a new business_id"
-                        .to_owned(),
-            })),
             Err(operation_entry::ApprovalWinnerError::Durable(error)) => Err(error),
         }
     }
@@ -2396,10 +2388,7 @@ mod tests {
                 };
                 let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
                 assert_eq!(code, "approval.not_found");
-                assert_eq!(
-                    message,
-                    "the operation's approval entry is gone; prepare the operation again under a new business_id"
-                );
+                assert_eq!(message, ApprovalFailure::entry_gone().to_string());
             }
             if kind == ApprovedKind::Payment {
                 let record = ApprovalStatus::new(&server.window_store, server.security_profile())

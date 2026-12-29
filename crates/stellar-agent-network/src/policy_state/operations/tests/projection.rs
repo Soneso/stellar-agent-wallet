@@ -276,7 +276,7 @@ fn status_selection_during_a_retry() {
 }
 
 /// The selectors resolve from one read: a business id targets its latest
-/// exposed hash, a hash of an earlier attempt agrees with its business id, a
+/// exposed hash unless an open attempt has none, a hash of an earlier attempt agrees with its business id, a
 /// hash of another operation refuses, an unknown or differently cased id is
 /// unknown, a hash alone finds its operation or none, and an operation
 /// without an exposed hash or a tombstone targets no hash.

@@ -858,7 +858,7 @@ impl WalletServer {
                 return Ok(commit_path_error_result("payment nonce lookup failed"));
             };
             if prepared.consumed {
-                return Ok(super::common::nonce_replayed_error_result());
+                return Ok(super::common::nonce_replayed_error_result(COMMIT_TOOL));
             }
             if target.is_some_and(|id| id != prepared.handle.id()) {
                 return Ok(super::common::ledger_err_result(
@@ -1218,7 +1218,7 @@ impl WalletServer {
         if consumed {
             let now = now_unix_ms().map_err(|error| super::common::policy_clock_result(&error))?;
             if now < expires {
-                return Err(super::common::nonce_replayed_error_result());
+                return Err(super::common::nonce_replayed_error_result(COMMIT_TOOL));
             }
         }
         self.canonical_envelope(business_id, envelope)

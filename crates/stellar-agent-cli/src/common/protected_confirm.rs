@@ -871,13 +871,6 @@ fn linked_durable_start(
 
 fn cli_winner_refusal(error: ApprovalWinnerError) -> WalletError {
     match error {
-        stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(
-            WalletError::Approval(ApprovalFailure::NotFound { .. }),
-        ) => WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "the operation's approval entry is gone; prepare the operation \
-                     again under a new --business-id"
-                .to_owned(),
-        }),
         stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(error) => error,
         stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(
             ApprovalError::RecoveryInconsistent,
@@ -3125,11 +3118,7 @@ pub(crate) mod tests {
             panic!("a retry whose linked entry is gone refuses")
         };
         assert_eq!(gone.code(), "approval.not_found");
-        assert!(
-            gone.to_string()
-                .contains("prepare the operation again under a new --business-id"),
-            "the refusal names its remedy: {gone}"
-        );
+        assert_eq!(gone.to_string(), ApprovalFailure::entry_gone().to_string());
     }
 
     /// A ceremony under an operation opens one record whose facts are the

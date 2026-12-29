@@ -643,8 +643,7 @@ fn deadline_invalid(label: &str) -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.deadline_invalid",
         format!(
-            "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for \
-             a fresh envelope"
+            "envelope_xdr carries no valid on-chain deadline ({label}). {CHECK_EARLIER_COMMIT} Otherwise simulate again for a fresh envelope"
         ),
     )
 }
@@ -767,12 +766,17 @@ impl<'a> ClassicCommit<'a> {
     }
 }
 
+// A standard profile cannot look up a lost hash by business ID.
+const CHECK_EARLIER_COMMIT: &str = "If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known.";
+
 /// The refusal of a presented envelope that no longer fits the account's
 /// sequence or the caller's terms.
 pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.divergence",
-        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have sent it, ask stellar_transaction_status first. Otherwise commit with the values of the preparation, or prepare again when the account has changed since",
+        format!(
+            "this call sent nothing, because its values or the account no longer match the prepared transaction. {CHECK_EARLIER_COMMIT} Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+        ),
     )
 }
 
@@ -934,14 +938,14 @@ pub(super) mod bounds_test_support {
             if code == "simulation.divergence" {
                 assert_eq!(
                     message,
-                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have sent it, ask stellar_transaction_status first. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
                 );
             }
             if let Some(label) = label {
                 assert_eq!(
                     message,
                     format!(
-                        "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for a fresh envelope"
+                        "envelope_xdr carries no valid on-chain deadline ({label}). If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise simulate again for a fresh envelope"
                     )
                 );
             }
@@ -3759,7 +3763,10 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     }
     if let Err(err) = NonceMint::check_not_expired(expires_at_unix_ms, now) {
         tracing::debug!(error = %err, "nonce expired before the replay window lock");
-        return Err(ToolError::Business(nonce_verification_error_result(&err)));
+        return Err(ToolError::Business(nonce_verification_error_result(
+            &err,
+            Some(tool_name),
+        )));
     }
     // Eviction bounds the memory of the window. It keeps a nonce for a day after
     // its expiry, so a clock that steps back by less cannot revive it.
@@ -3768,7 +3775,7 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
         nonce_mint.record_verified_nonce(&mut replay_window_guard, nonce, expires_at_unix_ms)
     {
         tracing::debug!(error = %replay_err, "nonce replay check failed");
-        return Err(ToolError::Business(nonce_replayed_error_result()));
+        return Err(ToolError::Business(nonce_replayed_error_result(tool_name)));
     }
 
     Ok(now)
@@ -3811,18 +3818,38 @@ pub(super) async fn verify_nonce_hmac(
     .map_err(|error| ToolError::Protocol(nonce_task_error(&error)))?
     .map_err(|err| {
         tracing::debug!(error = %err, "nonce HMAC/expiry verification failed");
-        ToolError::Business(nonce_verification_error_result(&err))
+        ToolError::Business(nonce_verification_error_result(&err, Some(tool_name)))
     })
+}
+
+// In MPP the service can still submit a charge even if the account has not changed.
+fn nonce_retry_message(tool_name: Option<&str>, cause: &str, retry: &str) -> String {
+    if tool_name == Some(stellar_agent_mpp::service::COMMIT_TOOL) {
+        format!(
+            "{cause} Ask stellar_mpp_authorization_status with authorization_id first. \
+             Prepare the same challenge again for a new nonce only in {}",
+            super::help::unclaimed_status!()
+        )
+    } else {
+        format!("{cause} {CHECK_EARLIER_COMMIT} {retry}")
+    }
 }
 
 /// Renders a nonce refusal. An expired nonce and a wrong HMAC give the same code
 /// and message, so a caller cannot learn that a forged nonce failed. The cause
 /// goes to the debug log.
-fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolResult {
+fn nonce_verification_error_result(
+    err: &NonceError,
+    tool_name: Option<&str>,
+) -> rmcp::model::CallToolResult {
     match err {
         NonceError::Expired | NonceError::HmacMismatch => business_error_result(
-            "nonce.expired",
-            "nonce expired or invalid; re-simulate to obtain a fresh nonce",
+            err.wire_code(),
+            nonce_retry_message(
+                tool_name,
+                "the nonce has expired or does not fit this commit.",
+                "Otherwise prepare again for a new nonce",
+            ),
         ),
         other => business_error_result(other.wire_code(), other.to_string()),
     }
@@ -3839,7 +3866,7 @@ pub(super) fn nonce_mint_error_result(
 ) -> rmcp::model::CallToolResult {
     match err {
         NonceError::ReservedKeyCoordinate(_) | NonceError::KeyMatchesOwnerPublicKey => {
-            nonce_verification_error_result(err)
+            nonce_verification_error_result(err, None)
         }
         _ => other.unwrap_or_else(|| business_error_result("nonce.mint_failed", err.to_string())),
     }
@@ -3850,13 +3877,17 @@ pub(super) fn nonce_mint_error_result(
 /// of the envelope failed. The cause goes to the debug log.
 pub(super) fn commit_path_error_result(err: impl std::fmt::Display) -> rmcp::model::CallToolResult {
     tracing::debug!(error = %err, "commit-path error collapsed");
-    nonce_verification_error_result(&NonceError::Expired)
+    nonce_verification_error_result(&NonceError::Expired, None)
 }
 
-pub(super) fn nonce_replayed_error_result() -> rmcp::model::CallToolResult {
+pub(super) fn nonce_replayed_error_result(tool_name: &str) -> rmcp::model::CallToolResult {
     business_error_result(
-        "nonce.replayed",
-        "this nonce has already been used; re-simulate to obtain a fresh nonce",
+        NonceError::Replayed.wire_code(),
+        nonce_retry_message(
+            Some(tool_name),
+            "this nonce was already used.",
+            "Prepare again only when nothing was sent",
+        ),
     )
 }
 
@@ -7474,17 +7505,19 @@ pub(crate) mod tests {
             .expect("result must carry a text content block")
     }
 
+    /// Queue lookup and nonce verification must give the same refusal.
+    pub(in crate::tools) const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce";
+
     #[test]
     fn nonce_expired_and_hmac_mismatch_have_identical_wire_message() {
-        let expired = nonce_verification_error_result(&NonceError::Expired);
-        let hmac_mismatch = nonce_verification_error_result(&NonceError::HmacMismatch);
-        let expected_message = "nonce expired or invalid; re-simulate to obtain a fresh nonce";
+        let expired = nonce_verification_error_result(&NonceError::Expired, None);
+        let hmac_mismatch = nonce_verification_error_result(&NonceError::HmacMismatch, None);
 
         let (e_is_err, e_code, e_msg) = error_envelope_parts(&expired);
         let (h_is_err, h_code, h_msg) = error_envelope_parts(&hmac_mismatch);
         assert!(e_is_err && h_is_err, "both must set is_error = true");
         assert_eq!(e_code, "nonce.expired");
-        assert_eq!(e_msg, expected_message);
+        assert_eq!(e_msg, EXPIRED_NONCE_MESSAGE);
         assert_eq!(
             (e_code, e_msg),
             (h_code, h_msg),
@@ -7495,7 +7528,7 @@ pub(crate) mod tests {
     #[test]
     fn memo_commit_errors_match_nonce_expired_wire_message() {
         let nonce_expired =
-            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired));
+            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired, None));
         let memo_invalid =
             error_envelope_parts(&commit_path_error_result("validation.memo_invalid_type"));
         assert_eq!(memo_invalid, nonce_expired);
@@ -7504,7 +7537,7 @@ pub(crate) mod tests {
     #[test]
     fn commit_envelope_build_failure_matches_nonce_hmac_wire_response() {
         let nonce_expired =
-            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired));
+            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired, None));
         let envelope_build = error_envelope_parts(&commit_path_error_result(
             "envelope_build_error: synthetic failure",
         ));
@@ -7514,7 +7547,7 @@ pub(crate) mod tests {
     #[test]
     fn commit_oracle_build_failure_matches_nonce_hmac_wire_response() {
         let nonce_expired =
-            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired));
+            error_envelope_parts(&nonce_verification_error_result(&NonceError::Expired, None));
         let oracle_build = error_envelope_parts(&commit_path_error_result(
             "oracle_build_error: synthetic failure",
         ));
@@ -7562,7 +7595,7 @@ pub(crate) mod tests {
             );
 
             let (is_err, env_code, env_message) =
-                error_envelope_parts(&nonce_verification_error_result(&err));
+                error_envelope_parts(&nonce_verification_error_result(&err, None));
             assert!(is_err, "non-collapsed nonce error must set is_error = true");
             assert_eq!(
                 env_code, code,
@@ -7585,12 +7618,13 @@ pub(crate) mod tests {
             .unwrap_err();
 
         assert!(matches!(replay_err, NonceError::Replayed));
-        let (is_err, code, message) = error_envelope_parts(&nonce_replayed_error_result());
+        let (is_err, code, message) =
+            error_envelope_parts(&nonce_replayed_error_result("stellar_pay_commit"));
         assert!(is_err, "replay error must set is_error = true");
         assert_eq!(code, "nonce.replayed");
         assert_eq!(
             message,
-            "this nonce has already been used; re-simulate to obtain a fresh nonce"
+            "this nonce was already used. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Prepare again only when nothing was sent"
         );
     }
 
@@ -9236,7 +9270,7 @@ pub(crate) mod tests {
         let envelope = redacted_wallet_error_envelope(&err);
         let wire = envelope.to_json_compact().unwrap();
 
-        assert!(wire.contains("expiration ledger 456"));
+        assert!(wire.contains("(ledger 456)"));
         assert!(!wire.contains(&account_id), "full strkey leaked: {wire}");
         assert!(
             wire.contains("GAQAA...QSTVY"),

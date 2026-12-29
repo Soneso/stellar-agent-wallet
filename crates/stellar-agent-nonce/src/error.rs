@@ -123,8 +123,8 @@ impl NonceError {
     /// A tool may answer with a code of its own when minting fails.
     ///
     /// `Expired` and `HmacMismatch` share `nonce.expired`, so the code does not
-    /// tell a caller whether the tag matched. The remedy is the same: simulate
-    /// again. A caller that adds a message must use one text for both.
+    /// tell a caller whether the tag matched. A caller must use one message for both
+    /// and check any earlier commit before preparing again.
     ///
     /// # Examples
     ///

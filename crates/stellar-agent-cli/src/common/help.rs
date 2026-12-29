@@ -52,7 +52,8 @@ pub(crate) const TIMEOUT: &str =
 /// `BusinessId::parse` checks the characters.
 pub(crate) const BUSINESS_ID: &str = "Your own name for this operation: 1 to 64 printable ASCII \
      characters, no spaces. Required on a protected profile, where a repeat continues the \
-     operation or prints its state; the exit code is then 1 until the operation has succeeded";
+     operation or prints its state; the exit code is then 1 until the operation has succeeded. \
+     Other profiles only echo it: there it prevents no second payment";
 
 pub(crate) const SECRET_ENV: &str = "Name of the environment variable that holds the secret key, \
      never the key itself; standard testnet only";

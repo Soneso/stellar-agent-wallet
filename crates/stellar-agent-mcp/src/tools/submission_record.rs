@@ -1341,7 +1341,7 @@ mod tests {
         let result = submission_error_result(&error, SIGNED_XDR);
         let (code, message, text) = super::super::common::assert_business_envelope(&result);
         assert_eq!(code, "submission.record_unavailable");
-        assert!(message.contains("expiration ledger 456") && !message.contains("nothing was sent"));
+        assert!(message.contains("(ledger 456)") && !message.contains("nothing was sent"));
         let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
             reply["error"]["details"]["envelope_hash"],

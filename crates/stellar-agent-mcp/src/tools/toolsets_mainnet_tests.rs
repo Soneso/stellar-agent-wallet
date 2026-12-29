@@ -3677,7 +3677,7 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
                 assert_eq!(result["error"]["code"], "nonce.expired", "{case}: {result}");
                 assert_eq!(
                     result["error"]["message"],
-                    "nonce expired or invalid; re-simulate to obtain a fresh nonce",
+                    crate::tools::common::tests::EXPIRED_NONCE_MESSAGE,
                     "{case}: queue lookup keeps the ordinary commit refusal"
                 );
                 assert!(run.pending().is_empty(), "{case}: nothing is queued");
