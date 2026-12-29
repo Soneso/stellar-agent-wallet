@@ -10875,7 +10875,6 @@ pub(crate) mod tests {
                 profile_edit: impl FnOnce(&mut Profile),
                 record_keys: bool,
             ) -> Self {
-                use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
                 let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
                 assert!(
                     dir.path()
@@ -10992,30 +10991,7 @@ pub(crate) mod tests {
                 .unwrap();
                 let key_changes = record_keys
                     .then(|| stellar_agent_test_support::keyring_mock::record_mutations().unwrap());
-                let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
-                let owner_key =
-                    stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes())
-                        .to_string();
-                put(&profile.policy_owner_key_id, &owner_key);
-                put(&KeyringEntryRef::default_owner_key("operator"), &owner_key);
-                put(
-                    &profile.mcp_signer_default,
-                    &stellar_strkey::Unredacted(&stellar_strkey::ed25519::PrivateKey([42; 32]))
-                        .to_string(),
-                );
-                put(
-                    &signer_identity_entry_ref(&profile.mcp_signer_default),
-                    &SignerIdentityRecord::signed_for_test(
-                        ed25519_dalek::SigningKey::from_bytes(&[42; 32])
-                            .verifying_key()
-                            .to_bytes(),
-                        "operator",
-                        &profile,
-                        &owner,
-                    )
-                    .render()
-                    .unwrap(),
-                );
+                Self::bind_signer(&profile, [42; 32]);
                 for key in [
                     &profile.policy_window_state_key_id,
                     &profile.audit_log_hash_chain_key_id,
@@ -11087,6 +11063,34 @@ pub(crate) mod tests {
                     _home: home,
                     _dir: dir,
                 }
+            }
+
+            pub(crate) fn bind_signer(profile: &Profile, seed: [u8; 32]) {
+                use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
+                let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+                let owner_key =
+                    stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes())
+                        .to_string();
+                put(&profile.policy_owner_key_id, &owner_key);
+                put(&KeyringEntryRef::default_owner_key("operator"), &owner_key);
+                put(
+                    &profile.mcp_signer_default,
+                    &stellar_strkey::Unredacted(&stellar_strkey::ed25519::PrivateKey(seed))
+                        .to_string(),
+                );
+                put(
+                    &signer_identity_entry_ref(&profile.mcp_signer_default),
+                    &SignerIdentityRecord::signed_for_test(
+                        ed25519_dalek::SigningKey::from_bytes(&seed)
+                            .verifying_key()
+                            .to_bytes(),
+                        "operator",
+                        profile,
+                        &owner,
+                    )
+                    .render()
+                    .unwrap(),
+                );
             }
 
             pub(crate) fn write_policy(raw: &str) {

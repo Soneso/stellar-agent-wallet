@@ -6821,23 +6821,12 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
 
         let legacy_fixture = Fixture::new();
-        let mut legacy_doc: toml_edit::DocumentMut = FULL.parse().unwrap();
-        for key in [
-            "profile",
-            "endpoint_host",
-            "oracle_host",
-            "installation_nonce_sha256",
-        ] {
-            legacy_doc["mainnet"]
-                .as_table_like_mut()
-                .unwrap()
-                .remove(key);
-        }
-        legacy_fixture.sign(&legacy_doc.to_string());
+        let legacy = unbound_body(false);
+        legacy_fixture.sign(&legacy);
         let legacy_output = legacy_fixture.run().unwrap();
 
         let alias_fixture = Fixture::new();
-        let alias = alias_doc(&legacy_doc.to_string());
+        let alias = alias_doc(&legacy);
         alias_fixture.sign(&alias.to_string());
         let alias_output = alias_fixture.run().unwrap();
 

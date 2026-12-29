@@ -326,6 +326,8 @@ pub(crate) struct RecordingConsent {
     pub(crate) refuse: std::sync::atomic::AtomicBool,
     pub(crate) missing_record: std::sync::atomic::AtomicBool,
     pub(crate) revoked: std::sync::atomic::AtomicBool,
+    pub(crate) inbox_path: Option<std::path::PathBuf>,
+    pub(crate) revoked_nonces: std::collections::BTreeSet<String>,
     pub(crate) revocation_calls: std::sync::atomic::AtomicUsize,
     pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
     pub(crate) origin_protected: std::sync::atomic::AtomicBool,
@@ -344,6 +346,18 @@ impl RecordingConsent {
     }
 }
 impl crate::decision::ConsentRecording for RecordingConsent {
+    fn revoked_nonces(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, stellar_agent_core::WalletError> {
+        let unavailable = self
+            .origin_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst);
+        fixtures::inbox_revocations(
+            self.inbox_path.as_deref(),
+            (!unavailable).then_some(&self.revoked_nonces),
+        )
+    }
+
     fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
         self.revocation_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -896,7 +910,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "c14a2cdaa6f41c74ea200d651bd8df97dc6cdd22927c4424b370795f01fac28f",
+        "99c1395f9c979c8d20fc3bd594ab27d73811845892ae82953d34708536fe5432",
     ),
     (
         "mainnet-presence.js",
@@ -2000,32 +2014,58 @@ async fn inbox_sinks_list_settled_entries_apart_from_waiting_ones() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let h = Harness::new("inbox-settled");
-    let cookie = h.bootstrap().await;
-    let [waiting, settled @ ..] =
-        fixtures::insert_payment_per_state(&h.store_path, Some("memo\u{202e}"));
+    let mut h = Harness::new("inbox-settled");
+    let payments = fixtures::insert_payment_per_state(&h.store_path, Some("memo\u{202e}"));
+    let [waiting, settled @ ..] = payments.clone();
     let [inconsistent, passkey] = fixtures::insert_unapprovable(&h.store_path);
+    let consent = Arc::new(RecordingConsent {
+        inbox_path: Some(h.store_path.clone()),
+        revoked_nonces: payments.into(),
+        ..RecordingConsent::default()
+    });
+    let ctx = Arc::try_unwrap(h.state.ctx).ok().unwrap();
+    h.state.ctx = Arc::new(ctx.with_consent_recording(consent.clone()));
+    let cookie = h.bootstrap().await;
+    for unavailable in [true, false] {
+        consent
+            .origin_unavailable
+            .store(unavailable, std::sync::atomic::Ordering::SeqCst);
 
-    let response = h.router().oneshot(cookie_get("/inbox", &cookie)).await;
-    let island = json_island(&body_text(response.unwrap()).await, "pending-data");
-    assert_eq!(island["unavailable"], false);
-    let response = h
-        .router()
-        .oneshot(cookie_get("/pending.json", &cookie))
-        .await;
-    let body = body_text(response.unwrap()).await;
-    assert!(!body.contains('\u{202e}'), "{body}");
-    let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        poll["settled"][0]["summary"]["memo"]["value"],
-        r"memo\u{202e}"
-    );
-    for data in [&island, &poll] {
+        let response = h.router().oneshot(cookie_get("/inbox", &cookie)).await;
+        let island = json_island(&body_text(response.unwrap()).await, "pending-data");
+        assert_eq!(island["unavailable"], false);
+        let response = h
+            .router()
+            .oneshot(cookie_get("/pending.json", &cookie))
+            .await;
+        let body = body_text(response.unwrap()).await;
+        assert!(!body.contains('\u{202e}'), "{body}");
+        let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            nonces_of(&data["pending"]),
-            [&waiting, &inconsistent, &passkey]
+            poll["settled"][0]["summary"]["memo"]["value"],
+            r"memo\u{202e}"
         );
-        assert_eq!(nonces_of(&data["settled"]), settled);
+        for data in [&island, &poll] {
+            if unavailable {
+                assert_eq!(
+                    nonces_of(&data["pending"]),
+                    [&waiting, &inconsistent, &passkey]
+                );
+                assert_eq!(nonces_of(&data["settled"]), settled);
+                assert!(data["settled"][0].get("revoked").is_none());
+            } else {
+                assert_eq!(nonces_of(&data["pending"]), [&inconsistent, &passkey]);
+                let resolved = nonces_of(&data["settled"]);
+                assert_eq!(resolved[0], waiting);
+                assert_eq!(resolved[1..], settled);
+                assert_eq!(data["settled"][0]["revoked"], true);
+                assert_eq!(data["settled"][1]["revoked"], true);
+                assert_eq!(data["settled"][1]["attested"], true);
+                for tombstone in &data["settled"].as_array().unwrap()[2..] {
+                    assert!(tombstone.get("revoked").is_none(), "{tombstone}");
+                }
+            }
+        }
     }
 }
 

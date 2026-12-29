@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use stellar_agent_core::audit_log::{AuditWriterRegistry, inspect_outbox};
 
 use crate::commands::accounts::create::tests::protected_full as create;
+use crate::commands::approve::status::tests::dispatch;
 use crate::commands::claim::tests::protected_full as claim;
 use crate::commands::pay::tests::protected_full as pay;
 use crate::commands::trustline::tests::protected_full as trustline;
@@ -152,25 +153,6 @@ fn present(fixture: &mut ProtectedWriteFixture, flags: u8) {
     ));
 }
 
-/// Runs `stellar-agent <words>` through the parsed command's dispatch and
-/// returns its exit code and envelope.
-async fn dispatch(words: &[&str]) -> (i32, Value) {
-    use clap::Parser as _;
-    let parsed =
-        crate::Cli::try_parse_from(std::iter::once("stellar-agent").chain(words.iter().copied()))
-            .unwrap();
-    crate::common::render::take_rendered_for_test();
-    let code = match parsed.command {
-        crate::Commands::Approve(args) => crate::commands::approve::dispatch(args).await,
-        crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
-        _ => panic!("not a status command: {words:?}"),
-    };
-    let envelope = crate::common::render::take_rendered_for_test()
-        .pop()
-        .unwrap();
-    (code, envelope)
-}
-
 /// Every file of the data root with its bytes (lock files by length).
 fn data_root() -> Vec<(std::path::PathBuf, crate::common::test_support::TreeEntry)> {
     crate::common::test_support::tree(
@@ -282,8 +264,8 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         let nonce = entries[0].approval_nonce.clone();
 
         let before = data_root();
-        let (code, first) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-        let (_, second) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (code, first) = dispatch(name, &["approve", "status", &nonce]).await;
+        let (_, second) = dispatch(name, &["approve", "status", &nonce]).await;
         let data = &first["data"];
         checks.eq(verb, "status exit", &json!(code), &json!(0));
         checks.eq(verb, "state", &data["state"], &json!("pending"));
@@ -315,7 +297,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         present(&mut fixture, 5);
         let (code, sent) = verb.run(&fixture, &business_id).await;
         checks.eq(verb, "consuming run", &json!(code), &json!(0));
-        let (_, after) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (_, after) = dispatch(name, &["approve", "status", &nonce]).await;
         checks.eq(
             verb,
             "state after",
@@ -352,7 +334,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         let entries = fixture.pending_entries();
         assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
         let nonce = entries[0].approval_nonce.clone();
-        let (_, valid) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (_, valid) = dispatch(name, &["approve", "status", &nonce]).await;
         checks.eq(
             verb,
             "attested state",
@@ -406,15 +388,7 @@ async fn every_cli_row_reports_its_operation_and_next_step() {
         );
         let tx_hash = sent["error"]["details"]["tx_hash"].clone();
 
-        let (code, view) = dispatch(&[
-            "tx",
-            "status",
-            "--business-id",
-            &business_id,
-            "--profile",
-            name,
-        ])
-        .await;
+        let (code, view) = dispatch(name, &["tx", "status", "--business-id", &business_id]).await;
         let operation = &view["data"]["operation"];
         checks.eq(verb, "status exit", &json!(code), &json!(0));
         checks.eq(

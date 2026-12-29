@@ -872,8 +872,8 @@ enum SnapshotResult {
 
 /// Splits the unexpired entries of the store by whether they await a decision.
 /// The store lock is released on return.
-fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
-    let store = match open_store(store_path) {
+fn take_snapshot(ctx: &crate::RemoteContext) -> SnapshotResult {
+    let store = match open_store(&ctx.store_path) {
         Ok(s) => s,
         Err(ApprovalError::WriterLocked) => return SnapshotResult::Busy,
         Err(_) => return SnapshotResult::Unavailable,
@@ -884,10 +884,11 @@ fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     };
     let snapshot = store.snapshot(now_ms);
     drop(store);
-    let (pending, settled) = snapshot
-        .into_iter()
-        .filter(|v| !v.expired)
-        .partition(PendingApprovalView::awaits_decision);
+    let (pending, settled) = stellar_agent_approval_ui::decision::split_snapshot(
+        ctx.decision.as_deref(),
+        snapshot,
+        false,
+    );
     SnapshotResult::Ok { pending, settled }
 }
 
@@ -899,7 +900,7 @@ async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) ->
         }
         Err(resp) => return resp,
     }
-    let (pending, settled, unavailable) = match take_snapshot(&state.ctx.store_path) {
+    let (pending, settled, unavailable) = match take_snapshot(&state.ctx) {
         SnapshotResult::Ok {
             mut pending,
             mut settled,
@@ -925,7 +926,7 @@ async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap)
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
     }
-    match take_snapshot(&state.ctx.store_path) {
+    match take_snapshot(&state.ctx) {
         SnapshotResult::Ok {
             mut pending,
             mut settled,
@@ -1304,6 +1305,7 @@ mod tests {
     const HOST: &str = "wallet.test.internal:8443";
 
     struct Fixture {
+        records: Arc<TestRecords>,
         dir: TempDir,
         state: RemoteServeState,
         authenticator: SoftwareAuthenticator,
@@ -1384,8 +1386,19 @@ mod tests {
         key
     }
 
-    struct NoDurableRecords;
-    impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords {
+    struct TestRecords {
+        inbox_path: std::path::PathBuf,
+        revoked: StdMutex<Option<std::collections::BTreeSet<String>>>,
+    }
+    impl stellar_agent_approval_ui::decision::ConsentRecording for TestRecords {
+        fn revoked_nonces(
+            &self,
+        ) -> Result<std::collections::BTreeSet<String>, stellar_agent_core::WalletError> {
+            stellar_agent_core::approval::fixtures::inbox_revocations(
+                Some(&self.inbox_path),
+                self.revoked.lock().unwrap().as_ref(),
+            )
+        }
         fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
             Ok(())
         }
@@ -1445,6 +1458,10 @@ mod tests {
         ));
         let profile_dir = dir.path().join("profiles");
         write_profile(&profile_dir, std::slice::from_ref(&credential_id));
+        let records = Arc::new(TestRecords {
+            inbox_path: store_path.clone(),
+            revoked: StdMutex::new(Some(Default::default())),
+        });
         let ctx = DecisionContext::new(
             stellar_agent_core::approval::ApprovalContext::from_profile(PROFILE, &served_profile()),
             store_path,
@@ -1453,7 +1470,7 @@ mod tests {
             stellar_agent_approval_ui::decision::shared_writer(audit_writer),
             Some(grant_path),
         )
-        .with_consent_recording(Arc::new(NoDurableRecords));
+        .with_consent_recording(records.clone());
 
         let state = RemoteServeState {
             listener: None,
@@ -1481,6 +1498,7 @@ mod tests {
         };
 
         Fixture {
+            records,
             dir,
             state,
             authenticator,
@@ -2786,8 +2804,8 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = fixture("inbox-settled");
         let store_path = fx.state.ctx.store_path.clone();
-        let [waiting, settled @ ..] =
-            fixtures::insert_payment_per_state(&store_path, Some("memo\u{202e}"));
+        let payments = fixtures::insert_payment_per_state(&store_path, Some("memo\u{202e}"));
+        let [waiting, settled @ ..] = payments.clone();
         let [inconsistent, passkey] = fixtures::insert_unapprovable(&store_path);
         let router = build_router(fx.state.ctx.decision.clone().unwrap());
         let cookie = login(&router, &fx.state, &fx.authenticator).await;
@@ -2809,28 +2827,45 @@ mod tests {
                 .collect()
         };
 
-        for scope in [None, Some(waiting.clone()), Some(settled[0].clone())] {
-            let served = |nonce: &&String| scope.as_ref().is_none_or(|only| only == *nonce);
-            fx.state.selected_nonce = scope.as_deref().map(Into::into);
-            let island = data_island(&get(&fx.state, "/inbox").await, "pending-data");
-            assert_eq!(island["unavailable"], false);
-            let body = get(&fx.state, "/pending.json").await;
-            assert!(!body.contains('\u{202e}'), "{body}");
-            let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
-            for data in [&island, &poll] {
-                let expected: Vec<_> = [&waiting, &inconsistent, &passkey]
-                    .into_iter()
-                    .filter(served)
-                    .collect();
-                assert_eq!(
-                    nonces(&data["pending"]).iter().collect::<Vec<_>>(),
-                    expected
-                );
-                let expected: Vec<_> = settled.iter().filter(served).collect();
-                assert_eq!(
-                    nonces(&data["settled"]).iter().collect::<Vec<_>>(),
-                    expected
-                );
+        for revoked in [false, true] {
+            *fx.records.revoked.lock().unwrap() = revoked.then(|| payments.clone().into());
+            for scope in [None, Some(waiting.clone()), Some(settled[0].clone())] {
+                let served = |nonce: &&String| scope.as_ref().is_none_or(|only| only == *nonce);
+                fx.state.selected_nonce = scope.as_deref().map(Into::into);
+                let island = data_island(&get(&fx.state, "/inbox").await, "pending-data");
+                assert_eq!(island["unavailable"], false);
+                let body = get(&fx.state, "/pending.json").await;
+                assert!(!body.contains('\u{202e}'), "{body}");
+                let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
+                for data in [&island, &poll] {
+                    let expected: Vec<_> = [&waiting, &inconsistent, &passkey]
+                        .into_iter()
+                        .filter(|nonce| !revoked || *nonce != &waiting)
+                        .filter(served)
+                        .collect();
+                    assert_eq!(
+                        nonces(&data["pending"]).iter().collect::<Vec<_>>(),
+                        expected
+                    );
+                    let expected: Vec<_> = revoked
+                        .then_some(&waiting)
+                        .into_iter()
+                        .chain(&settled)
+                        .filter(served)
+                        .collect();
+                    for (entry, &nonce) in data["settled"].as_array().unwrap().iter().zip(&expected)
+                    {
+                        assert_eq!(
+                            entry.get("revoked").and_then(serde_json::Value::as_bool),
+                            (revoked && (nonce == &waiting || nonce == &settled[0]))
+                                .then_some(true)
+                        );
+                    }
+                    assert_eq!(
+                        nonces(&data["settled"]).iter().collect::<Vec<_>>(),
+                        expected
+                    );
+                }
             }
         }
 

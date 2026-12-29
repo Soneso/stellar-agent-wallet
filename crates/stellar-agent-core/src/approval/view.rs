@@ -54,6 +54,10 @@ pub struct PendingApprovalView {
     /// approving a gate records a grant and then tries to remove the entry.
     pub attested: bool,
 
+    /// The durable record marks this entry revoked. Spent and rejected entries keep their decision.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
+
     /// What the entry would do.
     pub summary: ApprovalSummaryView,
 
@@ -677,19 +681,23 @@ fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
 }
 
 impl PendingApprovalView {
+    /// Returns whether the inbox entry records a spend or a rejection.
+    #[must_use]
+    pub fn is_tombstone(&self) -> bool {
+        matches!(
+            self.summary,
+            ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
+        )
+    }
+
     /// Whether the entry still waits for its owner: it is not expired, holds no
-    /// consent, and is neither rejected nor spent.
+    /// consent, and has no rejection, revocation, or spend.
     ///
     /// An inconsistent or passkey entry waits too, although no approval page can
     /// approve it: its owner still has to act on it.
     #[must_use]
     pub fn awaits_decision(&self) -> bool {
-        !self.expired
-            && !self.attested
-            && !matches!(
-                self.summary,
-                ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
-            )
+        !self.expired && !self.attested && !self.revoked && !self.is_tombstone()
     }
 
     /// Builds the view of a contract payment with the fee cap the operator
@@ -1004,6 +1012,7 @@ impl PendingApprovalView {
             reason: entry.reason.clone(),
             expired: entry.is_expired(now_unix_ms),
             attested,
+            revoked: false,
             summary,
             sac_fee_consent: None,
         }

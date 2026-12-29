@@ -59,6 +59,35 @@ pub(super) fn open_profile_store(profile_name: &str) -> Result<PendingApprovalSt
     .map_err(|e| approval_store_open_error(&e))
 }
 
+/// Collection can still use independent evidence if only the window read fails.
+pub(super) struct ApprovalStates {
+    pub profile: stellar_agent_core::profile::schema::Profile,
+    pub states: Result<
+        std::collections::BTreeMap<String, stellar_agent_network::policy_state::ApprovalState>,
+        WalletError,
+    >,
+}
+
+pub(super) fn approval_states(
+    name: &str,
+    include_standard: bool,
+) -> Result<ApprovalStates, WalletError> {
+    use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore};
+
+    let profile =
+        crate::common::profile_access::load_profile_reconciled(&resolve_profile_name(Some(name)))
+            .map_err(|error| error.to_wallet_error())?;
+    let states = if include_standard || profile.protection_requirements().is_protected() {
+        stellar_agent_network::keyring::init_platform_keyring_store()?;
+        ApprovalStatus::new(&PersistedWindowStore::for_profile(name), &profile)
+            .states_by_nonce()
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+    } else {
+        Ok(Default::default())
+    };
+    Ok(ApprovalStates { profile, states })
+}
+
 pub(super) fn approval_now_unix_ms() -> Result<u64, WalletError> {
     stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
         WalletError::Approval(ApprovalFailure::ClockError {

@@ -55,7 +55,7 @@ use crate::tools::sep10_double::{
     strkey,
 };
 
-const TOOL: &str = "stellar_x402_authenticated_payment";
+pub(super) const TOOL: &str = "stellar_x402_authenticated_payment";
 
 fn muxed_payee(contract: bool, id: u64) -> (String, stellar_xdr::ScAddress) {
     if contract {

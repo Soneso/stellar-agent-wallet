@@ -6,7 +6,6 @@
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::Parser;
 use serde_json::{Value, json};
 use serial_test::serial;
 use std::sync::Arc;
@@ -76,29 +75,36 @@ fn attest(entry: &mut PendingApproval, profile: &Profile) {
     )));
 }
 
-async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value) {
-    let parsed = crate::Cli::try_parse_from([
-        "stellar-agent",
-        "approve",
-        "status",
-        nonce,
-        "--profile",
-        name,
-    ])
+/// Runs an approval or transaction command and captures its JSON envelope.
+pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
+    use clap::Parser as _;
+    let parsed = crate::Cli::try_parse_from(
+        std::iter::once("stellar-agent")
+            .chain(words.iter().copied())
+            .chain(["--profile", name]),
+    )
     .unwrap();
-    let crate::Commands::Approve(args) = parsed.command else {
-        panic!("approve command")
-    };
-    assert_eq!(
-        args.profile_flag(),
-        Some(name),
-        "status selects its own profile"
-    );
     crate::common::render::take_rendered_for_test();
-    let rc = super::super::dispatch(args).await;
-    let cli = crate::common::render::take_rendered_for_test()
+    let code = match parsed.command {
+        crate::Commands::Approve(args) => {
+            assert_eq!(
+                args.profile_flag(),
+                Some(name),
+                "approve selects its own profile"
+            );
+            crate::commands::approve::dispatch(args).await
+        }
+        crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
+        _ => panic!("expected an approval or transaction command: {words:?}"),
+    };
+    let envelope = crate::common::render::take_rendered_for_test()
         .pop()
         .unwrap();
+    (code, envelope)
+}
+
+pub(crate) async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value) {
+    let (rc, cli) = dispatch(name, &["approve", "status", nonce]).await;
     let mcp = server
         .approval_status_for_test(nonce.to_owned())
         .await
@@ -450,23 +456,7 @@ async fn approval_status_cli_clock_failure() {
         })
     })));
     let before = crate::common::test_support::tree(root.path());
-    let parsed = crate::Cli::try_parse_from([
-        "stellar-agent",
-        "approve",
-        "status",
-        &nonce,
-        "--profile",
-        NAME,
-    ])
-    .unwrap();
-    let crate::Commands::Approve(args) = parsed.command else {
-        panic!("approve command")
-    };
-    crate::common::render::take_rendered_for_test();
-    let rc = super::super::dispatch(args).await;
-    let cli = crate::common::render::take_rendered_for_test()
-        .pop()
-        .unwrap();
+    let (rc, cli) = dispatch(NAME, &["approve", "status", &nonce]).await;
     assert_eq!(
         (rc, &cli["error"]["code"]),
         (1, &json!("wallet.clock_error")),

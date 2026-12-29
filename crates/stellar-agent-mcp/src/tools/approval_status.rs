@@ -38,13 +38,16 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_approval_status",
-        description = "Ask whether the owner has decided on an approval. state pending: wait \
-            and ask again later. attested: an approval is stored; verification says whether it \
+        description = "Ask whether the owner has decided on an approval. With outcome or open_attempt \
+            in the answer, the action may already be sent: ask stellar_transaction_status before \
+            anything else. state pending: if verification.reason \
+            is policy_resigned or enrolled_signer_mismatch, stop and tell the owner the rules \
+            or the signer changed. Otherwise wait and \
+            ask again later. attested: an approval is stored; verification says whether it \
             holds. valid true: make the call that needed it. valid false: stop and tell the owner \
             the reason. supported false: this tool cannot check it; say so, and make the call, \
             which checks it. rejected or revoked: stop. expired: start again with the preparation \
-            or the first call. consumed: already used; tx_hash and outcome say for what, when they \
-            are known. This tool changes nothing and cannot approve.",
+            or the first call. consumed: already used. This tool changes nothing and cannot approve.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_approval_status(

@@ -12,7 +12,7 @@ mod operator;
 pub mod revoke;
 pub mod run;
 pub mod serve;
-mod status;
+pub(crate) mod status;
 
 use clap::{Args, Subcommand};
 
@@ -34,7 +34,7 @@ enum ApproveSubcommand {
     ///
     /// Only an approval of a protected profile can be taken back. A used approval can be taken
     /// back while its time window is open; after that the command changes nothing. A transaction
-    /// that was already sent is not canceled.
+    /// that was already sent is not canceled. Revoking a waiting approval frees a waiting place.
     ///
     /// On standard testnet, reject a waiting approval in `approve serve`, or let it expire.
     Revoke(revoke::RevokeArgs),
@@ -46,13 +46,15 @@ enum ApproveSubcommand {
     /// List the approvals that wait for you.
     ///
     /// The answer also names those that you approved and that are not used yet, and under
-    /// `resolved` the used and rejected ones. Reads only the local list: no key, no network.
+    /// `resolved` the used, rejected, and revoked ones. A protected profile reads the spending
+    /// window to check revocations. No network call.
     List(list::ListArgs),
 
     /// Show one approval without using it.
     ///
     /// While nobody has decided, `state` is `pending`, and `verification.valid` is `false`
-    /// with the reason `not_attested`.
+    /// with the reason `not_attested`. Changed rules give `policy_resigned`, and a changed
+    /// signer gives `enrolled_signer_mismatch`.
     Status(status::StatusArgs),
 
     /// Show the waiting approvals in the browser and answer them there.

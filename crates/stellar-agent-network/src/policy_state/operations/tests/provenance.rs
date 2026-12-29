@@ -1000,8 +1000,9 @@ fn operation_scope_refuses_substitution() {
         ),
         Err(WindowStoreError::ChainMismatch)
     ));
+    let wire = fx.wire();
     let mut wrong_id_handle =
-        OperationHandle::of(&fx.wire().operations.as_ref().unwrap().records[0]);
+        OperationHandle::of(&wire.operations.as_ref().unwrap().records[0], &wire);
     wrong_id_handle.business_id = Some(BusinessId::parse("different-id").unwrap());
     assert!(matches!(
         fx.recorder().begin_attempt(

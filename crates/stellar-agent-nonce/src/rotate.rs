@@ -7,8 +7,8 @@ use stellar_agent_network::keyring::rotate_keyring_secret_32;
 /// keyring entry, creating the entry when it is absent.
 ///
 /// A nonce of the previous key fails each verification that loads the new key, in
-/// a running server too. The replay window therefore needs no clearing, and agents
-/// must simulate again. A nonce already verified can still be recorded.
+/// a running server too. The replay window needs no clearing. A protected payment
+/// can still commit by business ID. A nonce already verified can still be recorded.
 ///
 /// The key is neither returned nor logged, and the buffers that held it are wiped.
 ///
@@ -29,7 +29,7 @@ pub fn rotate_nonce_key(profile: &Profile) -> Result<(), WalletError> {
     })?;
     tracing::info!(
         profile.nonce_service = entry_ref.service,
-        "nonce key rotated; outstanding nonces invalidated"
+        "nonce key rotated"
     );
 
     Ok(())
@@ -70,7 +70,13 @@ mod tests {
         keyring_mock::install().expect("mock store");
         let profile = test_profile("rotate-creates");
 
-        rotate_nonce_key(&profile).expect("rotation ok");
+        let log = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            rotate_nonce_key(&profile).expect("rotation ok");
+        });
+        assert!(
+            log.contains("nonce key rotated") && !log.contains("invalidated"),
+            "{log}"
+        );
 
         // Verify the key was stored and is valid base64 decoding to ≥ 32 bytes.
         let entry_ref = &profile.mcp_nonce_key_alias;

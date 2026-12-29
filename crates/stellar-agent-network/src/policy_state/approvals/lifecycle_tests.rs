@@ -192,19 +192,22 @@ fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> CheckedPre
 /// and then commits `end` for that attempt when one is given.
 pub(super) fn attempt(fx: &mut Fx, end: Option<OperationState>) {
     let request = fx.mint_request();
-    let operation = fx.operation;
-    let handle = super::tests::approval_handle(fx);
-    super::tests::begin_step_mint(fx, &handle, request).unwrap();
+    super::tests::begin_approval(fx, request).unwrap();
     if let Some(state) = end {
-        OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt")
-            .transition(
-                operation,
-                Some(1),
-                state,
-                &super::super::operations::TransitionEvidence::default(),
-            )
-            .unwrap();
+        transition_attempt(fx, state);
     }
+}
+
+/// Records the next state of the fixture's first attempt.
+pub(super) fn transition_attempt(fx: &mut Fx, state: OperationState) {
+    OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt")
+        .transition(
+            fx.operation,
+            Some(1),
+            state,
+            &super::super::operations::TransitionEvidence::default(),
+        )
+        .unwrap();
 }
 
 /// Replaces the fixture operation with its tombstone.
@@ -692,16 +695,8 @@ fn mint_refreshes_floor_after_validation() {
                 sequence: 3,
                 max_time: None,
             };
-            policy.authority = super::super::ledger::MintAuthority::Policy(
-                super::super::ledger::PolicyAuthorityBinding {
-                    policy_digest: request.policy_digest,
-                    policy_sequence: request.policy_sequence,
-                    rule_index: 0,
-                    evaluated_at_ms: fx.witness.consent_at_ms(),
-                    governing_until_ms: end.checked_add_signed(offset).unwrap(),
-                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
-                },
-            );
+            policy.authority =
+                fx.policy_authority(&request, end.checked_add_signed(offset).unwrap());
             fx.store
                 .mint_authorization(fx.fixture.profile(), &policy)
                 .expect("a Policy mint decides at wall time, not at the floor");

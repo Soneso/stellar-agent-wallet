@@ -118,7 +118,9 @@ async fn cli_commit_rechecks_durable_consent() {
                     let error = result.unwrap_err();
                     assert_eq!(error.code(), "approval.revoked", "{label}");
                     assert!(
-                        error.to_string().contains("this approval has been revoked"),
+                        error
+                            .to_string()
+                            .contains(&stellar_agent_core::ApprovalFailure::revoked().to_string()),
                         "{label}: {error}"
                     );
                 }

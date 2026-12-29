@@ -60,6 +60,12 @@ impl DurableConsents {
 }
 
 impl ConsentRecording for DurableConsents {
+    fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WalletError> {
+        stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
+            .revoked_nonces()
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+    }
+
     fn check_revocation(&self, nonce: &str) -> Result<(), WalletError> {
         use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus};
         let view = ApprovalStatus::new(&self.store, &self.profile)
@@ -671,6 +677,16 @@ mod tests {
         assert_eq!(revoked.state, "revoked");
         let (listener, browser) = Browser::start(&f, false).await;
         assert_blocked_page(&browser.page(nonce).await, nonce);
+        let poll: serde_json::Value = browser
+            .request("GET", "/pending.json")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll["settled"][0]["approval_nonce"], *nonce);
+        assert_eq!(poll["settled"][0]["revoked"], true);
         listener.shutdown().await;
 
         let policy = f.core.current_policy();

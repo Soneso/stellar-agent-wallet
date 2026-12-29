@@ -61,7 +61,8 @@ use stellar_agent_core::{
         attest::attest_and_persist_with_row,
         presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
         protected_fixtures::{
-            ATTESTATION_KEY, ENABLEMENT_NONCE, ProtectedConsentFixture, signed_policy_text,
+            ATTESTATION_KEY, ENABLEMENT_NONCE, ProtectedConsentFixture, set_fixture_signer,
+            signed_policy_text,
         },
         subject::SubjectKind,
         witness::verify_durable_intent_approval,
@@ -1746,7 +1747,11 @@ async fn browser_runner_listener_refuses_a_port_collision() {
 #[test]
 #[serial_test::serial]
 fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
-    let fixture = ProtectedConsentFixture::on_chain("browser-seed", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::with_chain_profile(
+        "browser-seed",
+        Caip2::Testnet,
+        set_fixture_signer,
+    );
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let (mut entry, intent) = fixture.intent_payment(120_000);

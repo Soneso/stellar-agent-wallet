@@ -76,6 +76,8 @@ impl WalletServer {
             FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
             NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
             UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
+            Whenever operation.state is sending or sent_outcome_unknown, an attempt is open, \
+            even when the answer for a hash is final: never send again. \
             While it is open, next_action in recovery says what to do. Wait, TargetedStatus or \
             none: ask again after earliest_retry_ms, or later when it is missing. RetryRecovery: \
             ask with retry_recovery true. EvidenceRequired: tell the owner; the setup of the \

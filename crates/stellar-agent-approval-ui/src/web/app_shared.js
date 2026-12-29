@@ -299,6 +299,9 @@ var stellarAgentApproval = (function () {
   // The word a row shows in place of a deadline once no decision is open, or
   // null while the entry still waits for one.
   function settledWord(view, remaining) {
+    if (view.revoked) {
+      return "revoked";
+    }
     var kind = (view.summary || {}).kind;
     if (view.expired || !isFinite(remaining) || remaining <= 0) {
       return "expired";

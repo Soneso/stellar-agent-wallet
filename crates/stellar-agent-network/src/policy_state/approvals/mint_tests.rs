@@ -260,7 +260,7 @@ fn mint_caps_at_the_record_execution_expiry() {
 }
 
 /// The consented x402 intent request of `fx`.
-fn x402_intent_request(fx: &Fx) -> MintRequest {
+pub(super) fn x402_intent_request(fx: &Fx) -> MintRequest {
     let mut request = fx.mint_request();
     request.authorization_ttl_ms = 600_000;
     request.consumer = CheckedConsumer::X402Create;
@@ -395,7 +395,8 @@ pub(in crate::policy_state) fn approval_handle(
     handle
 }
 
-fn begin_approval(
+/// Begins the next attempt of the operation linked to the approval.
+pub(super) fn begin_approval(
     fx: &mut Fx,
     request: MintRequest,
 ) -> Result<super::super::operations::AttemptStarted, WindowStoreError> {

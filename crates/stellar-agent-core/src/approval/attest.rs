@@ -191,7 +191,15 @@ pub fn load_and_validate_entry(
 
     if entry.attestation_blob_b64.is_some() {
         return Err(WalletError::Approval(ApprovalFailure::AlreadyAttested {
-            detail: "this pending approval has already been attested".to_owned(),
+            detail: if matches!(entry.kind, ApprovalKind::Consumed { .. }) {
+                "this pending approval has already been attested"
+            } else {
+                "this approval was already given; `stellar-agent approve status` shows whether it \
+                 still counts. If its reason is `attestation_invalid`, check the status of the \
+                 action first; when nothing was sent, the agent prepares it again, on a \
+                 protected profile with another business_id"
+            }
+            .to_owned(),
         }));
     }
 
@@ -4601,6 +4609,18 @@ mod tests {
         store
             .record_attestation(&entry.approval_nonce, [0x01; 32], AttestedApprover::Local)
             .unwrap();
+        let refusal = |store: &PendingApprovalStore| {
+            let error = load_and_validate_entry(
+                store,
+                &entry.approval_nonce,
+                &ApproverIdentity::OsUid(entry.process_uid.clone()),
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "approval.already_attested");
+            error.message()
+        };
+        assert!(refusal(&store).contains("attestation_invalid"));
         store
             .consume(
                 &entry.approval_nonce,
@@ -4608,6 +4628,10 @@ mod tests {
                 crate::approval::ConsumedOutcome::Confirmed,
             )
             .unwrap();
+        assert_eq!(
+            refusal(&store),
+            "this pending approval has already been attested"
+        );
         let err = attest_validated_copy(&dir, &mut store, &entry);
         assert_eq!(err.code(), "approval.consumed", "{err}");
         assert!(consent_rows(&dir).is_empty());
