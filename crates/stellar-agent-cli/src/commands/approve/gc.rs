@@ -90,7 +90,7 @@ fn add_protected_evidence(
     use stellar_agent_network::keyring::KeyringRuleApprovalSpentStore;
 
     let Ok(super::common::ApprovalStates { profile, states }) =
-        super::common::approval_states(name, true)
+        super::common::approval_states(name, None)
     else {
         return;
     };

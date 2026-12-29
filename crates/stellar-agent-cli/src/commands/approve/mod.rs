@@ -45,9 +45,9 @@ enum ApproveSubcommand {
 
     /// List the approvals that wait for you.
     ///
-    /// The answer also names those that you approved and that are not used yet, and under
-    /// `resolved` the used, rejected, and revoked ones. A protected profile reads the spending
-    /// window to check revocations. No network call.
+    /// The answer also names those that you approved and that are not used yet. `resolved`
+    /// holds the used, rejected, and revoked ones, and on a protected profile those that can no
+    /// longer be sent because you signed the rules again or changed the signer. No network call.
     List(list::ListArgs),
 
     /// Show one approval without using it.

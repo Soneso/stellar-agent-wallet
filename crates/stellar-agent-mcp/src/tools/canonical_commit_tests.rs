@@ -3855,12 +3855,32 @@ pub(super) fn assert_resigned(result: &Value) {
 /// Only the untouched payment may suggest a new ID, even if the first
 /// payment's attempt was later proved absent.
 async fn check_resigned_payments(run: &mut ClassicRun, waiting: Value) {
-    Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+    use super::common::tests::mainnet::require_approval_rules;
+    use super::presence_tests::durable_gate::{assert_revoked, revoke};
+
+    // Keep consent open across the two policy changes on the fixture clock.
+    const TTL_SECS: i64 = 600;
+    let review = require_approval_rules(
+        &run.f.raw.replace("sequence = 7", "sequence = 8"),
+        &[Tool::Pay.prepare_name(), Tool::Pay.commit_name()],
+        TTL_SECS,
+    );
+    Fixture::write_policy(&review);
+    run.restart().unwrap();
+    let revoked = Tool::Pay.prepare_args(&run.f);
+    let prepared = wire(&Tool::Pay.prepare(&run.f.server, &revoked).await);
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let nonce = prepared["data"]["approval"]["approval_nonce"]
+        .as_str()
+        .unwrap();
+    revoke(&run.f, nonce);
+
+    Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 9"));
     run.restart().unwrap();
     let mut attempted = Tool::Pay.prepare_args(&run.f);
     attempted["business_id"] = run.args["business_id"].clone();
-    for args in [attempted, waiting] {
-        let prepared = wire(&Tool::Pay.prepare(&run.f.server, &args).await);
+    for args in [&attempted, &waiting, &revoked] {
+        let prepared = wire(&Tool::Pay.prepare(&run.f.server, args).await);
         let committed = run.commit_with(args.clone()).await;
         for result in [prepared, committed] {
             if args["business_id"] == run.args["business_id"] {
@@ -3875,6 +3895,8 @@ async fn check_resigned_payments(run: &mut ClassicRun, waiting: Value) {
                         .contains("check the status"),
                     "{result}"
                 );
+            } else if args["business_id"] == revoked["business_id"] {
+                assert_revoked(&result);
             } else {
                 assert_resigned(&result);
             }

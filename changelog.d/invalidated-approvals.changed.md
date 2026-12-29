@@ -1,0 +1,1 @@
+- Breaking: `ConsentRecording::mark_inbox` and `ApprovalStatus::inbox_states` replace the two `revoked_nonces` methods. They take the displayed requests and mark the revoked ones and those that can no longer be sent.

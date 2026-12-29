@@ -315,3 +315,230 @@ async fn closed_requests_say_so_on_loopback() {
 async fn closed_requests_say_so_at_the_signed_origin() {
     closed_requests_say_so(true).await;
 }
+
+#[tokio::test]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn invalidated_requests_agree_across_lists_and_statuses() {
+    use super::super::super::revoke::tests::{Browser, island, signed_fixture_with};
+    use super::super::super::status::tests::{dispatch, dispatch_raw, surfaces};
+    use crate::common::protected_confirm::tests::canonical_consent_tests::staged_as;
+    use serde_json::{Value, json};
+    use stellar_agent_core::approval::{
+        protected_fixtures::set_fixture_signer, witness::ApprovedKind,
+    };
+    use stellar_agent_mcp::server::{StellarTransactionStatusArgs, WalletServer};
+
+    // Change the stored pin separately from the owner-signed enrollment.
+    const REPLACEMENT: [u8; 32] = [9; 32];
+    for (reason, label) in [
+        ("policy_resigned", "Rules signed again"),
+        ("enrolled_signer_mismatch", "Signer changed"),
+    ] {
+        let (mut f, _files) = signed_fixture_with(ApprovedKind::Payment, set_fixture_signer);
+        let pin = f
+            .core
+            .current_policy()
+            .protections()
+            .unwrap()
+            .approval_cert_spki_sha256
+            .unwrap();
+        let credential = stellar_agent_test_support::webauthn::fixture_authenticator();
+        // The local server must start before the policy names a remote origin.
+        f.core.sign_policy(&[&credential]);
+        let local = Browser::start_with_context(&f, false, f.serving_context()).await;
+        f.core.sign_signed_origin_policy(&[&credential], &pin);
+        let context = fixture_write_context(&f.core);
+        let name = context.profile_name();
+        let mut server = WalletServer::new(f.core.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            stellar_agent_core::policy::NoopPolicyEngine,
+        ));
+        let park = |core: &ProtectedConsentFixture, id: &str| {
+            let (intent, summary, handle) = staged_as(core, &context, 0, MemoFact::None, 0, id, 37);
+            let entry = park_staged(core, &context, &intent, &summary, &handle);
+            f.clock.set(entry.created_at_unix_ms);
+            (entry, intent)
+        };
+        let business = "waiting";
+        let (waiting, _) = park(&f.core, business);
+        let nonce = waiting.approval_nonce;
+        let mut requests = vec![(business, nonce.as_str(), "pending")];
+        let list = async || {
+            let (code, result) = dispatch(name, &["approve", "list", "--output", "json"]).await;
+            assert_eq!(code, 0, "{result}");
+            result["data"].clone()
+        };
+        let transaction = async |business: &str| {
+            let (code, result) = dispatch(
+                name,
+                &[
+                    "tx",
+                    "status",
+                    "--business-id",
+                    business,
+                    "--output",
+                    "json",
+                ],
+            )
+            .await;
+            assert_eq!(code, 0, "{result}");
+            result["data"]["operation"].clone()
+        };
+        let row = |data: &Value, group: &str, id: &str| {
+            data[group]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["approval_nonce"] == id)
+                .unwrap_or_else(|| panic!("missing {id} under {group}: {data}"))
+                .clone()
+        };
+        let approved;
+        let (fresh, revoked) = if reason == "policy_resigned" {
+            let id = park(&f.core, "revoked").0.approval_nonce;
+            let (code, response) = dispatch(name, &["approve", "revoke", "--id", &id]).await;
+            assert_eq!(code, 0, "{response}");
+            f.core.sign_signed_origin_policy(&[&credential], &pin);
+            (Some(park(&f.core, "fresh").0.approval_nonce), Some(id))
+        } else {
+            let (entry, intent) = park(&f.core, "approved");
+            let outcome = approve_directly(&f.serving_context(), &f.core, &entry, &intent, true);
+            assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+            approved = entry.approval_nonce;
+            requests.push(("approved", &approved, "attested"));
+            f.core.set_signer_account(REPLACEMENT);
+            assert!(
+                row(&list().await, "pending", &nonce)
+                    .get("invalidated_reason")
+                    .is_none()
+            );
+            assert_eq!(
+                transaction(business).await["approval"],
+                json!({"id":nonce, "state":"pending"})
+            );
+            f.core.enroll_agent(REPLACEMENT);
+            (None, None)
+        };
+        let before = std::fs::read(f.store.path()).unwrap();
+        let listed = list().await;
+        let resolved = row(&listed, "resolved", &nonce);
+        assert_eq!(resolved["invalidated_reason"], reason);
+        assert!(resolved.get("revoked").is_none());
+        if let Some(id) = &fresh {
+            assert!(
+                row(&listed, "pending", id)
+                    .get("invalidated_reason")
+                    .is_none()
+            );
+        }
+        let (code, table) = dispatch_raw(name, &["approve", "list", "--output", "table"]).await;
+        assert_eq!(code, 0, "{table}");
+        let line = table
+            .split_once("Resolved\n")
+            .unwrap()
+            .1
+            .lines()
+            .find(|line| line.starts_with(&nonce))
+            .unwrap();
+        assert!(
+            line.starts_with(&format!("{nonce}  {label}")) && !line.contains("expires in"),
+            "{table}"
+        );
+
+        let remote = Browser::start_with_context(&f, true, f.serving_context()).await;
+        for (listener, browser) in [local, remote] {
+            let html = browser
+                .request("GET", "/inbox")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let page = island(&html, "pending-data");
+            let poll: Value = browser
+                .request("GET", "/pending.json")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            listener.shutdown().await;
+            for data in [page, poll] {
+                assert_eq!(row(&data, "settled", &nonce)["invalidated_reason"], reason);
+                if let Some(id) = &fresh {
+                    assert!(
+                        row(&data, "pending", id)
+                            .get("invalidated_reason")
+                            .is_none()
+                    );
+                }
+            }
+        }
+
+        for (business, nonce, state) in requests {
+            let (rc, approval) = surfaces(name, &server, nonce).await;
+            assert_eq!(rc, 0, "{approval}");
+            assert_eq!(approval["data"]["state"], state);
+            assert_eq!(approval["data"]["verification"]["valid"], false);
+            assert_eq!(approval["data"]["verification"]["reason"], reason);
+
+            let operation = transaction(business).await;
+            assert_eq!(operation["state"], "awaiting_approval");
+            assert_eq!(
+                operation["approval"],
+                json!({"id":nonce, "state":"invalidated", "reason":reason})
+            );
+            let result = server
+                .call_stellar_transaction_status(StellarTransactionStatusArgs {
+                    chain_id: f.core.profile().chain_id.to_string(),
+                    tx_hash: None,
+                    business_id: Some(business.into()),
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap();
+            let mcp: Value =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(mcp["data"]["operation"], operation, "{mcp}");
+        }
+        assert_eq!(std::fs::read(f.store.path()).unwrap(), before);
+        if let Some(id) = revoked {
+            let expiry = waiting.expires_at_unix_ms;
+            f.clock.set(expiry);
+            let clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(expiry)),
+            ));
+            let (code, expired) = dispatch(
+                name,
+                &["approve", "list", "--include-expired", "--output", "json"],
+            )
+            .await;
+            assert_eq!(code, 0, "{expired}");
+            let expired = row(&expired["data"], "pending", &nonce);
+            assert_eq!(expired["expired"], true);
+            assert!(expired.get("invalidated_reason").is_none());
+            drop(clock);
+            f.clock.set(waiting.created_at_unix_ms);
+            std::fs::write(f.core.policy_path(), "invalid").unwrap();
+            let unreadable = list().await;
+            assert!(unreadable.get("revocations_checked").is_none());
+            assert!(
+                row(&unreadable, "pending", &nonce)
+                    .get("invalidated_reason")
+                    .is_none()
+            );
+            assert_eq!(
+                transaction(business).await["approval"],
+                json!({"id":nonce, "state":"pending"})
+            );
+            for result in [listed, unreadable] {
+                let blocked = row(&result, "resolved", &id);
+                assert_eq!(blocked["revoked"], true);
+                assert!(blocked.get("invalidated_reason").is_none());
+            }
+        }
+    }
+}

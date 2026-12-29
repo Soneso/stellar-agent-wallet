@@ -29,6 +29,9 @@ enum TxSubcommand {
     /// has none yet, it shows the state that it stored. The wallet can update its own record with
     /// what it finds; it never sends the transaction again.
     ///
+    /// If `operation.approval.state` is `invalidated`, nothing was sent, and the action needs
+    /// another `--business-id` to be prepared again.
+    ///
     /// Exit code 0 means that the lookup worked, also when the transaction failed or was not
     /// found: read the result for the outcome.
     Status(status::StatusArgs),

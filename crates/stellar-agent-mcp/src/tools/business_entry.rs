@@ -954,7 +954,8 @@ impl WalletServer {
     ///
     /// - the replay of an operation that is already done;
     /// - `auth.enrolled_signer_mismatch` for a source other than the enrolled signer;
-    /// - `operation.policy_resigned` for a waiting action under earlier rules;
+    /// - `approval.revoked` if the owner revoked the waiting action under earlier rules;
+    /// - `operation.policy_resigned` for other waiting actions under earlier rules;
     /// - `operation.business_id_conflict` for an id of another intent;
     /// - the refusals of [`WalletServer::write_admission`] and of the store.
     pub(super) fn canonical_prepare_entry(
@@ -1316,7 +1317,8 @@ impl WalletServer {
     /// - the replay of an operation that is already done and matches;
     /// - `operation.business_id_mismatch` for an id without a record;
     /// - `auth.enrolled_signer_mismatch` for a stored source other than the enrolled signer;
-    /// - `operation.policy_resigned` for a waiting action under earlier rules;
+    /// - `approval.revoked` if the owner revoked the waiting action under earlier rules;
+    /// - `operation.policy_resigned` for other waiting actions under earlier rules;
     /// - `operation.business_id_conflict` for other terms, or for a stored
     ///   intent that does not validate;
     /// - `approval.revoked` for a matching resumable operation with a revoked approval;

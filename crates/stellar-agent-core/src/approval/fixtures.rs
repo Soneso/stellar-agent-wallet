@@ -143,17 +143,20 @@ pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
 ///
 /// # Panics
 /// Panics if the supplied inbox is still locked or cannot be opened.
-pub fn inbox_revocations(
+pub fn mark_revoked(
+    views: &mut [super::PendingApprovalView],
     inbox: Option<&std::path::Path>,
     revoked: Option<&std::collections::BTreeSet<String>>,
-) -> Result<std::collections::BTreeSet<String>, crate::WalletError> {
+) -> Result<(), crate::WalletError> {
     if let Some(path) = inbox {
         super::PendingApprovalStore::open(path.to_path_buf())
             .expect("release the inbox before reading revocations");
     }
-    revoked
-        .cloned()
-        .ok_or_else(|| crate::ApprovalFailure::PresencePolicyUnavailable.into())
+    let revoked = revoked.ok_or(crate::ApprovalFailure::PresencePolicyUnavailable)?;
+    for view in views {
+        view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
+    }
+    Ok(())
 }
 
 /// Inserts one payment per state into the approval store at `path`: undecided,

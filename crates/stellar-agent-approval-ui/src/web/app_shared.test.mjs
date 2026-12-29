@@ -59,6 +59,8 @@ test("a settled row says how it settled, never approve within", () => {
   for (const [view, word] of [
     [{ ...open, expired: true, summary: { kind: "payment" } }, "expired"],
     [{ expires_at_unix_ms: Date.now() - 1, summary: { kind: "payment" } }, "expired"],
+    [{ ...open, attested: true, invalidated_reason: "policy_resigned", summary: { kind: "payment" } }, "rules changed"],
+    [{ ...open, invalidated_reason: "enrolled_signer_mismatch", summary: { kind: "payment" } }, "signer changed"],
     [{ ...open, attested: true, summary: { kind: "payment" } }, "approved"],
     [{ ...open, summary: { kind: "rejected" } }, "rejected"],
     [{ ...open, summary: { kind: "consumed" } }, "spent"],

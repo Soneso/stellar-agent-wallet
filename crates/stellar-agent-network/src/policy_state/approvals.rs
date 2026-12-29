@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::WalletError;
 use stellar_agent_core::approval::{
-    AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, load_attestation_key,
+    AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, PendingApprovalView,
+    load_attestation_key,
     presence::PresenceReceipt,
     protected_attestation_version,
     subject::{SubjectKind, length_prefixed},
@@ -311,7 +312,11 @@ pub struct WireApproval {
 }
 
 impl WireApproval {
-    fn expiry(&self) -> u64 {
+    pub(super) fn linked_to(&self, op: &super::operations::WireOperation) -> bool {
+        op.id == self.operation_id && op.approval_record_id == Some(self.id)
+    }
+
+    pub(super) fn expiry(&self) -> u64 {
         self.consent
             .as_ref()
             .map_or(self.waiting_expires_at_ms, |c| c.execution_expires_at_ms)
@@ -1852,36 +1857,47 @@ impl<'a> ApprovalStatus<'a> {
     pub fn states_by_nonce(
         &self,
     ) -> Result<std::collections::BTreeMap<String, ApprovalState>, WindowStoreError> {
-        Ok(self
-            .store
-            .read_for_inspection(self.profile)?
-            .map(|wire| {
-                records(&wire)
-                    .iter()
-                    .map(|record| {
-                        let state = if record.consumed_at_ms.is_some() {
-                            ApprovalState::Consumed
-                        } else {
-                            record.state
-                        };
-                        (record.nonce.clone(), state)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        self.inbox_states(&mut [])
     }
 
-    /// Revoked inbox entries in one durable snapshot, excluding approvals already used.
+    /// Reads the durable states and marks the displayed entries from the same
+    /// image. Only the views carry invalidations, never the states used for collection.
     ///
     /// # Errors
     ///
-    /// Returns the read errors of [`Self::states_by_nonce`].
-    pub fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WindowStoreError> {
-        Ok(self
-            .states_by_nonce()?
-            .into_iter()
-            .filter_map(|(nonce, state)| (state == ApprovalState::Revoked).then_some(nonce))
-            .collect())
+    /// Returns integrity, keyring and I/O errors from the window. An unavailable
+    /// policy, signer, or clock cannot establish an invalidation.
+    pub fn inbox_states(
+        &self,
+        views: &mut [PendingApprovalView],
+    ) -> Result<std::collections::BTreeMap<String, ApprovalState>, WindowStoreError> {
+        let Some(wire) = self.store.read_for_inspection(self.profile)? else {
+            return Ok(Default::default());
+        };
+        let mut displayed: std::collections::HashMap<_, _> = views
+            .iter_mut()
+            .filter(|view| !view.is_tombstone())
+            .map(|view| (view.approval_nonce.clone(), view))
+            .collect();
+        let check = status::InvalidationCheck::new(self.profile);
+        let now = std::cell::LazyCell::new(|| now_ms().ok());
+        let mut states = std::collections::BTreeMap::new();
+        for record in records(&wire) {
+            let state = if record.consumed_at_ms.is_some() {
+                ApprovalState::Consumed
+            } else {
+                record.state
+            };
+            states.insert(record.nonce.clone(), state);
+            if let Some(view) = displayed.remove(&record.nonce) {
+                view.revoked = state == ApprovalState::Revoked;
+                view.invalidated_reason = super::operations::records(&wire)
+                    .iter()
+                    .find(|op| record.linked_to(op))
+                    .and_then(|op| check.reason(record, op, (*now)?));
+            }
+        }
+        Ok(states)
     }
 
     /// The record with this id.

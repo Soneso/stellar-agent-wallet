@@ -329,8 +329,13 @@ fn canonical_refusal(
     fallback: impl FnOnce() -> WalletError,
 ) -> WalletError {
     if matches!(refusal, CanonicalRefusal::Mismatch(CanonicalPart::Policy))
-        && operation.is_some_and(|handle| handle.state().is_waiting() && handle.attempts() == 0)
+        && let Some(handle) = operation
+        && handle.state().is_waiting()
+        && handle.attempts() == 0
     {
+        if handle.approval_revoked() {
+            return WalletError::Approval(ApprovalFailure::revoked());
+        }
         ValidationError::OperationPolicyResigned.into()
     } else {
         fallback()

@@ -5,7 +5,9 @@
 //! action.
 
 use serde::Serialize;
+use stellar_agent_core::approval::inspection::InspectionReason;
 use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::profile::Profile;
 
 use super::{
     BusinessId, ExposureIdentity, OperationId, OperationProvenance, OperationResult,
@@ -13,7 +15,7 @@ use super::{
     records, tombstones,
 };
 use crate::policy_state::WindowStoreError;
-use crate::policy_state::approvals::ApprovalState;
+use crate::policy_state::approvals::{ApprovalState, status::InvalidationCheck};
 use crate::policy_state::ledger::opt_hex32;
 use crate::policy_state::store::WireFile;
 
@@ -114,8 +116,22 @@ pub struct HoldProjection {
 pub struct ApprovalLink {
     /// The public approval id, which is the approval nonce.
     pub(super) id: String,
-    /// `pending`, `expired`, `consumed` or `revoked`.
-    pub(super) state: &'static str,
+    /// The durable disposition or the reason the approval is no longer live.
+    pub(super) state: ApprovalLinkState,
+    /// What prevents sending a request that still has time left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<InspectionReason>,
+}
+
+/// Wire states of the approval linked to an operation awaiting consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ApprovalLinkState {
+    Pending,
+    Expired,
+    Consumed,
+    Revoked,
+    Invalidated,
 }
 
 /// The stored status of one operation, from one authenticated image.
@@ -192,30 +208,42 @@ fn last_transition(record: &WireOperation) -> Option<TransitionProjection> {
     })
 }
 
-fn approval(wire: &WireFile, record: &WireOperation, now: u64) -> Option<ApprovalLink> {
+fn approval(
+    wire: &WireFile,
+    record: &WireOperation,
+    now: u64,
+    profile: &Profile,
+) -> Option<ApprovalLink> {
     if record.state != OperationState::AwaitingApproval {
         return None;
     }
-    let id = record.approval_record_id?;
     let stored = wire
         .approvals
         .as_ref()?
         .records
         .iter()
-        .find(|approval| approval.id == id && approval.operation_id == record.id)?;
+        .find(|approval| approval.linked_to(record))?;
+    let reason = InvalidationCheck::new(profile).reason(stored, record, now);
     let state = match stored.state {
-        ApprovalState::Pending if stored.view(now).expired => "expired",
-        ApprovalState::Pending => "pending",
-        ApprovalState::Consumed => "consumed",
-        ApprovalState::Revoked => "revoked",
+        ApprovalState::Pending if now >= stored.expiry() => ApprovalLinkState::Expired,
+        ApprovalState::Pending if reason.is_some() => ApprovalLinkState::Invalidated,
+        ApprovalState::Pending => ApprovalLinkState::Pending,
+        ApprovalState::Consumed => ApprovalLinkState::Consumed,
+        ApprovalState::Revoked => ApprovalLinkState::Revoked,
     };
     Some(ApprovalLink {
+        reason,
         id: stored.nonce.clone(),
         state,
     })
 }
 
-fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjection {
+fn project(
+    wire: &WireFile,
+    record: &WireOperation,
+    now: u64,
+    profile: &Profile,
+) -> OperationProjection {
     OperationProjection {
         business_id: record.business_id.clone(),
         provenance: provenance::normalized(record.provenance),
@@ -230,7 +258,7 @@ fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjec
                 })
             }),
         }),
-        approval: approval(wire, record, now),
+        approval: approval(wire, record, now, profile),
         result: record.result.clone(),
     }
 }
@@ -341,7 +369,7 @@ impl OperationStatus<'_> {
         };
         let now = now_ms()?;
         if let Some(record) = records(&wire).iter().find(|record| &record.id == id) {
-            return Ok(Some(project(&wire, record, now)));
+            return Ok(Some(project(&wire, record, now, self.profile)));
         }
         Ok(tombstones(&wire)
             .iter()

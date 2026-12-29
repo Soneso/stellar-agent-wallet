@@ -75,6 +75,9 @@ fn expose(fx: &mut Fx, request: &MintRequest) {
 
 fn expose_under_policy(fx: &mut Fx) -> MintRequest {
     let mut request = fx.mint_request();
+    if fx.facts.subject_kind == SubjectKind::IntentDigest {
+        request.intent_digest = Some(fx.facts.intent_digest);
+    }
     request.authority = fx.policy_authority(&request, fx.facts.waiting_expires_at_ms);
     expose(fx, &request);
     request
@@ -145,16 +148,76 @@ fn approval_status_before_signing_has_no_result() {
 #[serial(clock)]
 #[serial]
 fn approval_status_retains_policy_payment_without_consent() {
-    let mut fx = Fx::new(300_000);
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+
+    // Keep the request live through the policy change and attempt confirmation.
+    const TTL: u64 = 300_000;
+    let fixture = ProtectedConsentFixture::new("approvals");
+    let (entry, intent) = fixture.intent_payment(TTL);
+    let slot = operations::IntentSlot::Canonical {
+        intent_digest: *intent.digest().as_bytes(),
+        intent: json!(intent),
+    };
+    let payment = fixture.payment(TTL);
+    let mut fx = Fx::with_entry(fixture, payment, TTL, slot, Some(TTL));
+    let handle = super::super::tests::approval_handle(&mut fx);
+    fx.facts = crate::operation_entry::pending_approval_facts(
+        &entry,
+        &handle,
+        intent.approved_kind(),
+        [0; 32],
+        TTL,
+    );
     let record = fx.open().record;
     let now = record.created_at_ms;
+    let waiting = fx.wire();
     expose_under_policy(&mut fx);
+    fx.fixture
+        .sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+    let operation = &operations::records(&waiting)[0];
+    let check = InvalidationCheck::new(fx.fixture.profile());
+    assert_eq!(
+        check.reason(&record, operation, now),
+        Some(InspectionReason::PolicyResigned)
+    );
+    // Neither the state nor the absence of attempts alone proves nothing was sent.
+    let mut attempted = operation.clone();
+    attempted
+        .attempts
+        .clone_from(&operations::records(&fx.wire())[0].attempts);
+    assert_eq!(check.reason(&record, &attempted, now), None);
+    let mut not_sent = operation.clone();
+    not_sent.state = OperationState::NotSent;
+    assert_eq!(check.reason(&record, &not_sent, now), None);
+
+    // The inbox and transaction projection check protection before any policy or signer read.
+    let standard = Profile::builder_testnet_named(fx.fixture.name(), "s", "a", "n", "a").build();
+    let check = InvalidationCheck::new(&standard);
+    assert_eq!(check.reason(&record, operation, now), None);
+    assert!(check.current.get().is_none());
+    assert!(check.signer_verified.get().is_none());
+
+    let check_attempt = |fx: &Fx| {
+        let operation = operations::OperationStatus::new(&fx.store, fx.fixture.profile())
+            .projection(&fx.operation)
+            .unwrap()
+            .unwrap();
+        assert!(json!(operation)["approval"].is_null());
+        let mut inbox =
+            [stellar_agent_core::approval::PendingApprovalView::from_entry(&entry, now)];
+        ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .inbox_states(&mut inbox)
+            .unwrap();
+        assert_eq!(inbox[0].invalidated_reason, None);
+    };
+    check_attempt(&fx);
     assert_exposure(&inspect(&fx, now).unwrap(), Some(1), Some(FIRST), "unknown");
     confirm(
         &mut fx,
         FIRST,
         DecidedTransition::Succeeded(agreed(FIRST[0], "SUCCESS")),
     );
+    check_attempt(&fx);
     assert!(fx.view().record.consumed_at_ms.is_none());
     let waiting = inspect(&fx, now).unwrap();
     let expired = inspect(&fx, record.waiting_expires_at_ms).unwrap();

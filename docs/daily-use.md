@@ -39,9 +39,11 @@ A waiting payment expires, normally after a day. On mainnet, an approved payment
 must run within 15 minutes. If it is too late, the agent asks again.
 
 `stellar-agent approve list --profile main` shows what waits, without a browser.
-On a protected profile, it checks the spending window and lists revoked approvals
-under `resolved`. If it cannot check, the table says so and JSON includes
-`"revocations_checked": false`.
+On a protected profile, `resolved` also holds the revoked requests, and those that
+can no longer be sent because you signed the rules again or changed the signer. If
+the wallet cannot read the spending window, the table says so and JSON includes
+`"revocations_checked": false`. If it cannot read your rules or verify the signer,
+such a request stays open.
 
 To take back a waiting approval and free one of the 16 waiting places, run
 

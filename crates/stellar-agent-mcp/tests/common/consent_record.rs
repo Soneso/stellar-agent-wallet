@@ -22,9 +22,13 @@ impl TestConsents {
 }
 
 impl ConsentRecording for TestConsents {
-    fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WalletError> {
+    fn mark_inbox(
+        &self,
+        views: &mut [stellar_agent_core::approval::PendingApprovalView],
+    ) -> Result<(), WalletError> {
         stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
-            .revoked_nonces()
+            .inbox_states(views)
+            .map(drop)
             .map_err(stellar_agent_network::operation_entry::operation_refusal)
     }
 

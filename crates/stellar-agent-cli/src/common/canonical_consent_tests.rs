@@ -21,7 +21,7 @@ pub(crate) fn staged(
 }
 
 /// [`staged`] under `business_id`, paying `amount` for a payment.
-fn staged_as(
+pub(crate) fn staged_as(
     fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
@@ -2217,7 +2217,7 @@ async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
     use stellar_agent_mcp::server::WalletServer;
     for approved in [false, true] {
         let name = &format!("canonical-former-signer-{approved}");
-        let (fixture, context, _) = confirmation_fixture(name);
+        let (mut fixture, context, _) = confirmation_fixture(name);
         let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
         let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
         if approved {
@@ -2226,15 +2226,8 @@ async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
                 .await
                 .unwrap();
         }
-        let mut profile = fixture.profile().clone();
-        profile.mcp_signer_default.account =
-            stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
-        stellar_agent_core::profile::loader::save_to_dir(
-            name,
-            &profile,
-            &fixture.home().join("profiles"),
-        )
-        .unwrap();
+        fixture.set_signer_account([9; 32]);
+        let profile = fixture.profile().clone();
         let refusal = stellar_agent_network::operation_entry::consent_intent(
             &PersistedWindowStore::for_profile(name),
             &profile,
@@ -2261,5 +2254,17 @@ async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
             }),
             "{status}"
         );
+        if approved {
+            fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+            let (rc, list) = crate::commands::approve::status::tests::dispatch(
+                name,
+                &["approve", "list", "--output", "json"],
+            )
+            .await;
+            assert_eq!(rc, 0, "{list}");
+            let approved = &list["data"]["resolved"][0];
+            assert_eq!(approved["approval_nonce"], entry.approval_nonce, "{list}");
+            assert_eq!(approved["invalidated_reason"], "policy_resigned");
+        }
     }
 }

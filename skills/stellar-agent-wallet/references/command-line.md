@@ -29,9 +29,12 @@ stellar-agent pay G... "5 USDC" USDC --source G... --profile main --business-id 
 If the rules ask for an approval, the command waits until the owner approves in the
 browser with their passkey. Tell them before you start it, and give the command time.
 
-If it ends early, do not repeat it at once. Look up the payment as below. Repeat the
-command with the same `--business-id` only if `operation.state` is `prepared`,
-`awaiting_approval`, or `authorized`, because nothing was sent then. In every other case,
+If it ends early, do not repeat it at once. Look up the payment as below.
+If `operation.approval.state` is `invalidated`, nothing was sent. Tell the owner and,
+if they still want the payment, prepare it again with another `--business-id`.
+After a signer change, use the newly enrolled source account.
+Otherwise, repeat the command with the same `--business-id` only if `operation.state`
+is `prepared`, `awaiting_approval`, or `authorized`. In every other case,
 also when the wallet does not know the id, the outcome is open.
 
 **Pay on a normal testnet profile.** The command needs the secret key of the account and

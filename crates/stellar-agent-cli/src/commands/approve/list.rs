@@ -1,4 +1,4 @@
-//! `approve list`: shows local approvals and checks protected revocations in the spending window.
+//! `approve list`: shows local approvals and checks protected approvals in the spending window.
 //!
 //! Expired entries stay in the file until `approve gc`. The list hides them by default and still
 //! counts them in `expired_count`.
@@ -39,9 +39,9 @@ struct ListData {
     /// False when the command could not check for revocations.
     #[serde(skip_serializing_if = "Option::is_none")]
     revocations_checked: Option<bool>,
-    /// Entries without a known decision to spend, reject, or revoke.
+    /// Entries that have no known final disposition.
     pending: Vec<PendingApprovalView>,
-    /// Consumed, rejected, and revoked entries.
+    /// Consumed, rejected, revoked, and invalidated entries.
     resolved: Vec<PendingApprovalView>,
     /// Counts the hidden entries too.
     expired_count: usize,
@@ -70,21 +70,24 @@ pub(super) async fn run(args: ListArgs) -> i32 {
     let expired_count = listed.iter().filter(|v| v.expired).count();
     listed.retain(|v| args.include_expired || !v.expired);
     let states = if listed.iter().any(|view| !view.is_tombstone()) {
-        super::common::approval_states(&profile_name, false).and_then(|result| result.states)
+        super::common::approval_states(&profile_name, Some(&mut listed))
+            .and_then(|result| result.states)
     } else {
         Ok(Default::default())
     };
     let mut resolved = Vec::new();
     let mut pending = Vec::new();
-    for mut view in listed {
+    for view in listed {
         use stellar_agent_network::policy_state::ApprovalState;
         let state = states
             .as_ref()
             .ok()
             .and_then(|states| states.get(&view.approval_nonce));
-        let tombstone = view.is_tombstone();
-        view.revoked = !tombstone && state == Some(&ApprovalState::Revoked);
-        if tombstone || view.revoked || state == Some(&ApprovalState::Consumed) {
+        if view.is_tombstone()
+            || view.revoked
+            || view.invalidated_reason.is_some()
+            || state == Some(&ApprovalState::Consumed)
+        {
             resolved.push(view);
         } else {
             pending.push(view);
@@ -120,6 +123,10 @@ pub(super) async fn run(args: ListArgs) -> i32 {
 /// A durable spend and its later inbox tombstone have the same table label.
 const SPENT_LABEL: &str = "Spent";
 
+/// Short causes for requests that cannot be sent even before their deadline.
+const POLICY_RESIGNED_LABEL: &str = "Rules signed again";
+const SIGNER_CHANGED_LABEL: &str = "Signer changed";
+
 /// `store_name` names the store that was read. The command in the note needs it
 /// also when no saved profile has that name and `data.profile` is absent.
 fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired: bool) -> String {
@@ -138,13 +145,18 @@ fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired:
         lines.push(String::new());
         lines.push("Resolved".to_owned());
         for view in &data.resolved {
-            if view.revoked {
-                lines.push(render_row(view, "Revoked", None));
-            } else if !view.is_tombstone() {
-                lines.push(render_row(view, SPENT_LABEL, None));
-            } else {
+            use stellar_agent_core::approval::inspection::InspectionReason;
+            if view.is_tombstone() {
                 lines.push(render_pending_row(view, now_ms));
+                continue;
             }
+            let label = match view.invalidated_reason {
+                Some(InspectionReason::PolicyResigned) => POLICY_RESIGNED_LABEL,
+                Some(InspectionReason::EnrolledSignerMismatch) => SIGNER_CHANGED_LABEL,
+                _ if view.revoked => "Revoked",
+                _ => SPENT_LABEL,
+            };
+            lines.push(render_row(view, label, None));
         }
     }
     if !include_expired && data.expired_count > 0 {
@@ -624,6 +636,7 @@ mod tests {
                     row.get("revoked"),
                     (!used).then_some(&serde_json::Value::Bool(true))
                 );
+                assert!(row.get("invalidated_reason").is_none());
                 assert_eq!(row["attested"], consented);
                 assert_eq!(row["expired"], expired);
                 let table = list(OutputFormat::Table, expired).await;
@@ -766,6 +779,7 @@ mod tests {
         );
         let rendered = crate::common::render::take_rendered_for_test();
         assert!(rendered[0]["data"].get("revocations_checked").is_none());
+        assert_eq!(rendered[0]["data"]["pending"], data["pending"]);
         assert!(!trace.exists(), "a standard list needs no keyring");
     }
 

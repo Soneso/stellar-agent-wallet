@@ -328,6 +328,7 @@ pub(crate) struct RecordingConsent {
     pub(crate) revoked: std::sync::atomic::AtomicBool,
     pub(crate) inbox_path: Option<std::path::PathBuf>,
     pub(crate) revoked_nonces: std::collections::BTreeSet<String>,
+    pub(crate) mark_inbox_calls: std::sync::atomic::AtomicUsize,
     pub(crate) revocation_calls: std::sync::atomic::AtomicUsize,
     pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
     pub(crate) origin_protected: std::sync::atomic::AtomicBool,
@@ -346,13 +347,17 @@ impl RecordingConsent {
     }
 }
 impl crate::decision::ConsentRecording for RecordingConsent {
-    fn revoked_nonces(
+    fn mark_inbox(
         &self,
-    ) -> Result<std::collections::BTreeSet<String>, stellar_agent_core::WalletError> {
+        views: &mut [stellar_agent_core::approval::PendingApprovalView],
+    ) -> Result<(), stellar_agent_core::WalletError> {
+        self.mark_inbox_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let unavailable = self
             .origin_unavailable
             .load(std::sync::atomic::Ordering::SeqCst);
-        fixtures::inbox_revocations(
+        fixtures::mark_revoked(
+            views,
             self.inbox_path.as_deref(),
             (!unavailable).then_some(&self.revoked_nonces),
         )
@@ -910,7 +915,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "99c1395f9c979c8d20fc3bd594ab27d73811845892ae82953d34708536fe5432",
+        "e4def5707e9f74016f8e8513553eeafcaab61f3f06dd6d0f3022ec825fda9562",
     ),
     (
         "mainnet-presence.js",
@@ -1579,13 +1584,13 @@ async fn approve_when_store_locked_returns_503_busy() {
 // start_serve bind guards
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn config_for(
-    bind_addr: SocketAddr,
-    store_path: std::path::PathBuf,
-    audit: std::path::PathBuf,
-) -> ServeConfig {
+/// The profile builder resolves its default paths in the test home.
+pub(crate) fn context_for(dir: &TempDir) -> DecisionContext {
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+    let store_path = dir.path().join("default.toml");
+    let audit = dir.path().join("audit.log");
     let audit_writer = Arc::new(StdMutex::new(AuditWriter::open(audit, None).unwrap()));
-    let ctx = DecisionContext::new(
+    DecisionContext::new(
         stellar_agent_core::approval::ApprovalContext::from_profile(
             "ui-bind-test",
             &stellar_agent_core::profile::schema::Profile::builder_testnet(
@@ -1598,7 +1603,11 @@ fn config_for(
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
         crate::decision::shared_writer(audit_writer),
         None,
-    );
+    )
+}
+
+fn config_for(bind_addr: SocketAddr, dir: &TempDir) -> ServeConfig {
+    let ctx = context_for(dir);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     ServeConfig::new(bind_addr, ctx, tx, false)
 }
@@ -1610,11 +1619,7 @@ async fn start_serve_rejects_non_loopback_bind() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let dir = TempDir::new().unwrap();
-    let config = config_for(
-        "0.0.0.0:0".parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for("0.0.0.0:0".parse().unwrap(), &dir);
     let err = start_serve(config).await.unwrap_err();
     assert!(matches!(err, ServeStartError::NonLoopbackBind { .. }));
 }
@@ -1629,11 +1634,7 @@ async fn start_serve_bind_conflict_is_clean_error() {
     // Occupy a loopback port, then ask the server to bind the same one.
     let occupier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupier.local_addr().unwrap().port();
-    let config = config_for(
-        format!("127.0.0.1:{port}").parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for(format!("127.0.0.1:{port}").parse().unwrap(), &dir);
     let err = start_serve(config).await.unwrap_err();
     assert!(matches!(err, ServeStartError::Bind { .. }));
 }
@@ -1650,11 +1651,7 @@ async fn start_serve_end_to_end_over_real_tcp_bind() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let dir = TempDir::new().unwrap();
-    let config = config_for(
-        "127.0.0.1:0".parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for("127.0.0.1:0".parse().unwrap(), &dir);
 
     let handle = start_serve(config)
         .await
@@ -1825,13 +1822,7 @@ async fn the_testnet_inbox_keeps_one_listener() {
     for _ in 0..64 {
         let held_v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port = held_v6.local_addr().unwrap().port();
-        match start_serve(config_for(
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            dir.path().join("default.toml"),
-            dir.path().join("audit.log"),
-        ))
-        .await
-        {
+        match start_serve(config_for(SocketAddr::from(([127, 0, 0, 1], port)), &dir)).await {
             Ok(handle) => {
                 started = Some((held_v6, port, handle));
                 break;

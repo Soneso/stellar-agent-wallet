@@ -449,6 +449,23 @@ impl ProtectedConsentFixture {
         presence_origin(ORIGIN_PORT)
     }
 
+    /// Changes only the saved signer account. Call [`Self::enroll_agent`] to
+    /// supply the matching owner-signed identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture profile cannot be saved.
+    pub fn set_signer_account(&mut self, seed: [u8; 32]) {
+        self.profile.mcp_signer_default.account =
+            stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        crate::profile::loader::save_to_dir(
+            &self.name,
+            &self.profile,
+            &self.home().join("profiles"),
+        )
+        .expect("save the changed signer account");
+    }
+
     /// Stores `seed` and its owner-signed agent identity, as the enrollment
     /// of a protected profile does.
     ///

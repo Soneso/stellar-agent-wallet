@@ -193,6 +193,7 @@ fn operation_projection_state_matrix() {
 #[serial(clock)]
 #[serial]
 fn operation_projection_awaiting_approval() {
+    use super::super::projection::ApprovalLinkState;
     let mut fx = super::super::super::approvals::tests::Fx::new(300_000);
     let opened = fx.open();
     let status = OperationStatus::new(&fx.store, fx.fixture.profile());
@@ -202,7 +203,8 @@ fn operation_projection_awaiting_approval() {
         parked.approval,
         Some(ApprovalLink {
             id: opened.record.nonce.clone(),
-            state: "pending",
+            state: ApprovalLinkState::Pending,
+            reason: None,
         })
     );
     fx.clock.set(opened.record.waiting_expires_at_ms);
@@ -214,7 +216,7 @@ fn operation_projection_awaiting_approval() {
             .approval
             .unwrap()
             .state,
-        "expired",
+        ApprovalLinkState::Expired,
         "the exclusive waiting boundary"
     );
 }

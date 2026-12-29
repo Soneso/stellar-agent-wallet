@@ -6,7 +6,7 @@
 //! Only a tick with a higher count than the tick before reports. An arrival in
 //! the same interval as a resolution therefore goes unnoticed.
 
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use stellar_agent_core::approval::{
@@ -15,6 +15,8 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::timefmt;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio::task::JoinHandle;
+
+use crate::decision::{DecisionContext, split_snapshot};
 
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -90,8 +92,6 @@ fn fire_toast(argv: Vec<String>) {
     });
 }
 
-/// Counts with the rule that both inbox pages list pending rows by, so the
-/// notice and the pages agree.
 fn pending_count(views: &[PendingApprovalView]) -> usize {
     views.iter().filter(|view| view.awaits_decision()).count()
 }
@@ -100,13 +100,13 @@ fn pending_count(views: &[PendingApprovalView]) -> usize {
 ///
 /// It runs until `shutdown_rx` resolves, which a dropped sender also causes.
 pub(crate) fn spawn_watcher(
-    store_path: PathBuf,
+    ctx: Arc<DecisionContext>,
     notify_enabled: bool,
     on_pending_count_changed: UnboundedSender<usize>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     spawn_watcher_with_toast(
-        store_path,
+        ctx,
         notify_enabled,
         fire_toast,
         on_pending_count_changed,
@@ -119,7 +119,7 @@ pub(crate) fn spawn_watcher(
 /// A child process that starts while an approval store is open does not extend
 /// the store's lock: the store unlocks its file when it is dropped.
 fn spawn_watcher_with_toast<F>(
-    store_path: PathBuf,
+    ctx: Arc<DecisionContext>,
     notify_enabled: bool,
     toast: F,
     on_pending_count_changed: UnboundedSender<usize>,
@@ -142,7 +142,7 @@ where
                 _ = &mut shutdown_rx => break,
                 _ = interval.tick() => {
                     let store = match open_with_retry(
-                        &store_path,
+                        &ctx.store_path,
                         DEFAULT_RETRY_ATTEMPTS,
                         DEFAULT_RETRY_BACKOFF,
                     ) {
@@ -165,8 +165,16 @@ where
                     let views = store.snapshot(now_ms);
                     drop(store);
 
-                    let new_count = pending_count(&views);
-                    if new_count > prev {
+                    // Only a rise in the pending store warrants a spending-window read.
+                    let count = pending_count(&views);
+                    let increased = count > prev;
+                    prev = count;
+                    if increased {
+                        let (pending, _) = split_snapshot(Some(&ctx), views, false);
+                        let new_count = pending.len();
+                        if new_count == 0 {
+                            continue;
+                        }
                         let _ = on_pending_count_changed.send(new_count);
                         if notify_enabled && toast_due(last_toast_at) {
                             if let Some(argv) = os_toast_argv(new_count) {
@@ -175,7 +183,6 @@ where
                             last_toast_at = Some(Instant::now());
                         }
                     }
-                    prev = new_count;
                 }
             }
         }
@@ -198,6 +205,7 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
     use super::*;
+    use crate::tests::{RecordingConsent, context_for};
 
     /// Returns `true` if `s` contains a substring shaped like a Stellar
     /// G-address (`G` followed by 55 base32 chars).
@@ -283,9 +291,7 @@ mod tests {
 
     // ── spawn_watcher: end-to-end tick lifecycle ────────────────────────────
     //
-    // The test of the first interval runs on a paused clock. The other tests
-    // run against wall time, so each of their assertions waits several
-    // intervals and pins no exact tick count.
+    // The wall-time tests allow several intervals for each assertion.
 
     use std::time::Duration as StdDuration;
     use stellar_agent_core::approval::{
@@ -333,14 +339,16 @@ mod tests {
     /// With notifications disabled, none of the increases reaches the toast
     /// sink.
     #[tokio::test]
+    #[serial_test::serial]
     async fn spawn_watcher_reports_increases_and_stays_silent_on_decrease() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
+        let ctx = Arc::new(context_for(&dir));
+        let path = ctx.store_path.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
         let (toast_tx, toast_rx) = std::sync::mpsc::channel::<Vec<String>>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let handle = spawn_watcher_with_toast(
-            path.clone(),
+            ctx,
             false,
             move |argv| {
                 let _ = toast_tx.send(argv);
@@ -405,16 +413,18 @@ mod tests {
     /// The watcher leaves the store to the owner's first page: it opens the
     /// store only after one interval, and then reports the pending count.
     #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
     async fn spawn_watcher_opens_the_store_after_the_first_interval() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
+        let ctx = Arc::new(context_for(&dir));
+        let path = ctx.store_path.clone();
         insert_entry(&path);
         // Every open creates the lock file again.
         let lock = dir.path().join("default.toml.lock");
         std::fs::remove_file(&lock).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let _watcher = spawn_watcher(path, false, tx, shutdown_rx);
+        let _watcher = spawn_watcher(ctx, false, tx, shutdown_rx);
 
         // A sleep on the paused clock lets the watcher start and moves the time
         // from timer to timer, so a tick that is due runs before the sleep ends.
@@ -431,12 +441,14 @@ mod tests {
     /// A `WriterLocked` tick is skipped silently (no panic, no notice); once
     /// the lock is released the next tick observes the change normally.
     #[tokio::test]
+    #[serial_test::serial]
     async fn spawn_watcher_skips_locked_tick_and_recovers() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
+        let ctx = Arc::new(context_for(&dir));
+        let path = ctx.store_path.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let handle = spawn_watcher(path.clone(), false, tx, shutdown_rx);
+        let handle = spawn_watcher(ctx, false, tx, shutdown_rx);
 
         // Hold the store open across at least one tick.
         let holder_path = path.clone();
@@ -464,42 +476,51 @@ mod tests {
             .expect("watcher task must not panic");
     }
 
-    /// `notify_enabled: true` hands the platform toast argv for the new count
-    /// to the toast sink exactly once for a single increase, and nothing on a
-    /// platform without a wired notifier. The sink records the argv instead of
-    /// starting the notifier, so no test in this binary starts a child
-    /// process (see [`spawn_watcher_with_toast`]).
-    #[tokio::test]
+    /// The pending store can contain requests already settled in the window.
+    /// Check both notification sinks, including when that window is unavailable.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
     async fn spawn_watcher_with_notify_enabled_hands_the_platform_argv_to_the_toast() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
-        let (toast_tx, toast_rx) = std::sync::mpsc::channel::<Vec<String>>();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let handle = spawn_watcher_with_toast(
-            path.clone(),
-            true,
-            move |argv| {
-                let _ = toast_tx.send(argv);
-            },
-            tx,
-            shutdown_rx,
-        );
-
-        insert_entry(&path);
-        let count = tokio::time::timeout(StdDuration::from_secs(3), rx.recv())
-            .await
-            .expect("a count-increase notice must arrive")
-            .expect("channel must not close early");
-        assert_eq!(count, 1);
-
-        let _ = shutdown_tx.send(());
-        tokio::time::timeout(StdDuration::from_secs(3), handle)
-            .await
-            .expect("watcher task must join within the timeout")
-            .expect("watcher task must not panic");
-        let toasts: Vec<Vec<String>> = toast_rx.try_iter().collect();
-        let expected: Vec<Vec<String>> = os_toast_argv(1).into_iter().collect();
-        assert_eq!(toasts, expected);
+        for (marked, unavailable, expected) in
+            [(1, false, Some(1)), (2, false, None), (2, true, Some(2))]
+        {
+            let dir = TempDir::new().unwrap();
+            let ctx = context_for(&dir);
+            let nonces = [insert_entry(&ctx.store_path), insert_entry(&ctx.store_path)];
+            let consent = Arc::new(RecordingConsent {
+                inbox_path: Some(ctx.store_path.clone()),
+                revoked_nonces: nonces.into_iter().take(marked).collect(),
+                origin_unavailable: unavailable.into(),
+                ..Default::default()
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (toast_tx, toast_rx) = std::sync::mpsc::channel();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let handle = spawn_watcher_with_toast(
+                Arc::new(ctx.with_consent_recording(consent.clone())),
+                true,
+                move |argv| toast_tx.send(argv).unwrap(),
+                tx,
+                shutdown_rx,
+            );
+            // Stop between ticks so shutdown cannot race the second tick.
+            tokio::time::sleep(WATCH_INTERVAL * 2 + WATCH_INTERVAL / 2).await;
+            shutdown_tx.send(()).unwrap();
+            handle.await.unwrap();
+            assert_eq!(
+                consent
+                    .mark_inbox_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "an unchanged pending count must not trigger another window read"
+            );
+            assert_eq!(
+                rx.recv().await,
+                expected,
+                "marked={marked}, unavailable={unavailable}"
+            );
+            assert_eq!(rx.recv().await, None);
+            assert!(toast_rx.into_iter().eq(expected.and_then(os_toast_argv)));
+        }
     }
 }
