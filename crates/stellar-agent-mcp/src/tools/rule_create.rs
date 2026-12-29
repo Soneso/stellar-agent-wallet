@@ -1762,7 +1762,7 @@ mod tests {
                 message.contains(stellar_agent_smart_account::error::PIN_RECORD_REPAIR),
                 "{message}"
             );
-            assert_eq!(message.contains("expiration ledger 456"), signed);
+            assert_eq!(message.contains("(ledger 456)"), signed);
             let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
             let ledger = &reply["error"]["details"]["signature_expiration_ledger"];
             assert_eq!(ledger.as_u64(), signed.then_some(456));
@@ -1872,7 +1872,7 @@ mod tests {
                 let result = sa_error_result(&mapped.after_signed_request(Some(456)));
                 let (actual, message, text) =
                     crate::tools::common::assert_business_envelope(&result);
-                assert!(message.contains("expiration ledger 456"));
+                assert!(message.contains("(ledger 456)"));
                 let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(
                     reply["error"]["details"]["signature_expiration_ledger"],

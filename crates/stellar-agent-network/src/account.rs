@@ -385,7 +385,7 @@ impl BalanceView {
         let spendable = i128::from(self.balance_stroops()?) - unspendable;
         if spendable < i128::from(need_stroops) {
             return Err(WalletError::Ledger(LedgerError::InsufficientBalance {
-                asset: self.asset.code.clone().unwrap_or_else(|| "XLM".to_owned()),
+                asset: self.asset.full_name(),
                 // A negative amount means that the balance is below the reserve
                 // plus the selling liabilities, so nothing can be spent.
                 have: format_amount(spendable.max(0)),
@@ -436,6 +436,14 @@ pub struct AssetView {
 }
 
 impl AssetView {
+    /// Names the asset of a balance check, including the issuer for credit.
+    pub(crate) fn full_name(&self) -> String {
+        match (&self.code, &self.issuer) {
+            (Some(code), Some(issuer)) => format!("{code}:{issuer}"),
+            _ => "XLM".to_owned(),
+        }
+    }
+
     /// The view of native XLM.
     #[must_use]
     pub fn native() -> Self {
@@ -2708,19 +2716,19 @@ mod tests {
                 view.check_native_spendable(spendable + 1)
                     .unwrap_err()
                     .to_string(),
-                format!("insufficient balance: have {have} XLM, need {need} XLM")
+                format!("insufficient balance of XLM: have {have}, need {need}")
             );
         }
         for (balance, need, message) in [
             (
                 35_000_000,
                 25_000_000,
-                "insufficient balance: have 2 XLM, need 2.5 XLM",
+                "insufficient balance of XLM: have 2, need 2.5",
             ),
             (
                 14_999_999,
                 5_000_000,
-                "insufficient balance: have 0 XLM, need 0.5 XLM",
+                "insufficient balance of XLM: have 0, need 0.5",
             ),
         ] {
             assert_eq!(
@@ -2769,7 +2777,7 @@ mod tests {
                 .check_spendable(0, 40_000_001)
                 .unwrap_err()
                 .to_string(),
-            "insufficient balance: have 4 USDC, need 4.0000001 USDC"
+            format!("insufficient balance of USDC:{OWNER}: have 4, need 4.0000001")
         );
     }
 

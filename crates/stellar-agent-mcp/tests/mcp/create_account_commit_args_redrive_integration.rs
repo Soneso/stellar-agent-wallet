@@ -267,7 +267,10 @@ async fn create_account_commit_policy_engine_sees_xdr_destination_not_caller_des
         code, "simulation.divergence",
         "the call passes the gate and fails at the rebuild: {text}"
     );
-    assert!(text.contains("re-built envelope"), "{text}");
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
+    );
     let evaluated = engine.arguments_for("stellar_create_account_commit");
     assert_eq!(
         evaluated.len(),
@@ -326,7 +329,10 @@ async fn create_account_commit_policy_engine_sees_xdr_balance_not_caller_balance
         code, "simulation.divergence",
         "the call passes the gate and fails at the rebuild: {text}"
     );
-    assert!(text.contains("re-built envelope"), "{text}");
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
+    );
     let evaluated = engine.arguments_for("stellar_create_account_commit");
     assert_eq!(
         evaluated.len(),

@@ -1,4 +1,4 @@
-//! Stablecoin rules for trustlines: which issuer is meant, and whether it is safe.
+//! Issuer pins for payments and trustlines, and safety checks for trustlines.
 //!
 //! [`resolve`] turns an input into a code and an issuer. For a line that opens, it
 //! refuses known traps, and [`flags`] refuses an issuer that can claw tokens back,

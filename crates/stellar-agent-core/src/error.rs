@@ -26,7 +26,8 @@
 //! check the failure. A caller that logs the error must first shorten the ID to
 //! its first five and last five characters. `LedgerError::TrustlineMissing` and
 //! `LedgerError::DestinationInvalid` already hold the short form when the network
-//! refused a sent payment. `LedgerError::PaymentUnderfunded` names the issuer in full.
+//! refused a sent payment. Balance checks and `LedgerError::PaymentUnderfunded`
+//! name the issuer in full.
 //! The messages of `DefiAdapterError` already hold shortened addresses.
 
 use std::borrow::Cow;
@@ -320,6 +321,7 @@ impl WalletError {
             Self::Network(NetworkError::PreSendTimeout { read, budget_secs }) => {
                 format!("the {read} did not answer within the pre-send budget of {budget_secs} s")
             }
+            Self::Submission(SubmissionError::SequenceNumberStale) => SEQUENCE_NUMBER_STALE.into(),
             Self::Submission(SubmissionError::RecordUnavailable { detail }) => {
                 format!("the submission could not be durably recorded: {detail}")
             }
@@ -640,6 +642,14 @@ impl ApprovalFailure {
     pub fn revoked() -> Self {
         Self::Revoked {
             detail: "this approval has been revoked; the action may already be sent, so check its status first. If it was never sent and the owner still wants it, prepare it again with another business_id".to_owned(),
+        }
+    }
+
+    /// The durable record or the inbox entry of an approval is missing.
+    #[must_use]
+    pub fn entry_gone() -> Self {
+        Self::NotFound {
+            detail: "the approval of this action is gone; check the status of the action first. If it was never sent and the owner still wants it, prepare it again with another business_id".to_owned(),
         }
     }
 
@@ -1768,7 +1778,8 @@ pub enum ValidationError {
     /// A payment of a protected profile names no business ID.
     #[error(
         "business_id is required: name the operation with 1 to 64 printable ASCII bytes, \
-         without spaces"
+         without spaces. If an earlier call may have started the operation, use the business_id \
+         of that call"
     )]
     BusinessIdRequired,
 
@@ -1814,7 +1825,9 @@ pub enum ValidationError {
     },
 
     /// No stored operation has the business ID.
-    #[error("no retained operation has this business_id")]
+    #[error(
+        "no retained operation has this business_id; that does not prove that nothing was sent"
+    )]
     OperationUnknown,
 
     /// An open operation blocks the reset of the spending window.
@@ -2320,9 +2333,9 @@ pub fn insert_detail(
 /// The advice for a retry after a signed request may have left the wallet.
 #[must_use]
 pub fn signed_retry(ledger: Option<u32>) -> String {
-    let bound = ledger.map_or_else(String::new, |n| format!(" {n}"));
+    let bound = ledger.map_or_else(String::new, |n| format!(" (ledger {n})"));
     format!(
-        "A signed object left the wallet, so check the operation or receipt status before retrying, or check the signature expiration ledger{bound} or time if neither status is available."
+        "A signed object left the wallet, so check the operation or receipt status before retrying. If neither is available, retry only after the signature has expired{bound} and the account shows that nothing happened."
     )
 }
 
@@ -2775,6 +2788,9 @@ pub enum WitnessUnavailableReason {
         part: &'static str,
     },
 }
+
+// A signed request supplies its own retry advice.
+const SEQUENCE_NUMBER_STALE: &str = "the transaction sequence number is stale";
 
 const INTENT_DIVERGENCE: &str =
     "the transaction or the ledger state it reads differs from the intent its operation stored";
@@ -3261,9 +3277,9 @@ pub enum LedgerError {
     ///
     /// A result of the network names no amount and gives
     /// [`Self::PaymentUnderfunded`].
-    #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
+    #[error("insufficient balance of {asset}: have {have}, need {need}")]
     InsufficientBalance {
-        /// The asset.
+        /// The checked asset, `XLM` or `CODE:ISSUER`.
         asset: String,
         /// The available amount.
         have: String,
@@ -3281,7 +3297,7 @@ pub enum LedgerError {
         asset.as_deref().unwrap_or("the payment's asset")
     )]
     PaymentUnderfunded {
-        /// The asset of the wallet's own payment, `XLM` or `CODE:Gissuer`. `None`
+        /// The asset of the wallet's own payment, `XLM` or `CODE:ISSUER`. `None`
         /// when the asset cannot be identified.
         asset: Option<String>,
     },
@@ -3298,8 +3314,8 @@ pub enum LedgerError {
     /// An account has no trustline for the asset.
     #[error("account '{account}' is missing a trustline for asset '{asset}'")]
     TrustlineMissing {
-        /// The asset, with its issuer in short form or as a placeholder when the
-        /// network refused a sent payment.
+        /// A balance check gives `CODE:ISSUER`. A network refusal after submission
+        /// gives a short issuer or a placeholder.
         asset: String,
         /// The account, in short form or as a placeholder when the network
         /// refused a sent payment.
@@ -3389,9 +3405,7 @@ impl std::fmt::Display for AuthMismatchReason {
 #[non_exhaustive]
 pub enum SubmissionError {
     /// The sequence number of the transaction does not fit the account.
-    #[error(
-        "the transaction sequence number is stale; rebuild the transaction with the current sequence"
-    )]
+    #[error("{SEQUENCE_NUMBER_STALE}; rebuild the transaction with the current sequence")]
     SequenceNumberStale,
 
     /// The endpoint refused the transaction at the send.
@@ -4502,6 +4516,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_retry_requires_expiration_and_an_account_check() {
+        assert_eq!(
+            signed_retry(None),
+            "A signed object left the wallet, so check the operation or receipt status before retrying. If neither is available, retry only after the signature has expired and the account shows that nothing happened."
+        );
+        assert_eq!(
+            signed_retry(Some(456)),
+            "A signed object left the wallet, so check the operation or receipt status before retrying. If neither is available, retry only after the signature has expired (ledger 456) and the account shows that nothing happened."
+        );
+    }
+
     /// Details that are not an object stay beside the identifiers of a signed
     /// request, and a request without identifiers changes nothing.
     #[test]
@@ -5501,6 +5527,10 @@ mod tests {
     /// envelope, and the store's defect code is the internal one.
     #[test]
     fn operation_codes_round_trip() {
+        assert_eq!(
+            ValidationError::OperationUnknown.to_string(),
+            "no retained operation has this business_id; that does not prove that nothing was sent"
+        );
         let cases: Vec<(WalletError, &'static str, ErrorCategory)> = vec![
             (
                 ValidationError::BusinessIdRequired.into(),
@@ -6132,6 +6162,10 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used, reason = "test assertion")]
     fn approval_failure_wire_codes_and_messages() {
+        assert_eq!(
+            ApprovalFailure::entry_gone().to_string(),
+            "the approval of this action is gone; check the status of the action first. If it was never sent and the owner still wants it, prepare it again with another business_id"
+        );
         let revoked = WalletError::Approval(ApprovalFailure::revoked());
         let envelope = serde_json::to_value(crate::envelope::Envelope::<()>::err(&revoked))
             .expect("error envelope");
@@ -6585,7 +6619,10 @@ mod tests {
         assert_eq!(refused.category(), ErrorCategory::Network);
         let text = refused.to_string();
         let denies = |text: &str| {
-            let lower = text.to_ascii_lowercase();
+            // An unknown operation leaves transmission open.
+            let lower = text
+                .to_ascii_lowercase()
+                .replace("does not prove that nothing was sent", "");
             [
                 "did not sign",
                 "did not send",
@@ -6643,6 +6680,14 @@ mod tests {
             };
             cases.push((WalletError::Network(error), diagnostic));
         }
+        let stale = WalletError::Submission(SubmissionError::SequenceNumberStale);
+        assert_eq!(
+            stale.after_signed_request(None).message(),
+            format!(
+                "the transaction sequence number is stale. {}",
+                signed_retry(None)
+            )
+        );
         // A new denial in an error attribute needs a case on both sides of transmission.
         let declarations = include_str!("error.rs")
             .split("#[cfg(test)]")

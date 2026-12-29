@@ -4222,7 +4222,7 @@ reason = "operator review"
                                     // The need holds the stored bid, not the 100 of the call.
                                     assert_eq!(
                                         refused["error"]["message"],
-                                        "insufficient balance: have 1.0000155 XLM, need 1.0000158 XLM"
+                                        "insufficient balance of XLM: have 1.0000155, need 1.0000158"
                                     );
                                 }
                                 // The race opens its record during the call.

@@ -281,7 +281,7 @@ impl WalletServer {
     )]
     async fn stellar_toolset_invoke(
         &self,
-        Parameters(args): Parameters<StellarToolsetInvokeArgs>,
+        Parameters(mut args): Parameters<StellarToolsetInvokeArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         use stellar_agent_toolsets_runtime::{ToolsetRuntimeError, matrix};
 
@@ -302,6 +302,9 @@ impl WalletServer {
         }
 
         let is_payment = matches!(action.as_str(), "stellar_pay" | "stellar_pay_commit");
+        if is_payment && let Some(serde_json::Value::String(asset)) = args.args.get_mut("asset") {
+            stellar_agent_stablecoin::pins::expand_pinned_code(asset, self.context.chain_id);
+        }
         let is_signing_action = matrix::GATED_MATRIX_ENTRIES
             .iter()
             .any(|(_, tools)| tools.contains(&action.as_str()));

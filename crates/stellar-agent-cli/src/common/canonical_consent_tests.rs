@@ -1225,10 +1225,9 @@ fn assert_cli_winner_refusal(missing: bool) {
                 panic!("a restart cannot reconstruct a missing winner")
             };
             assert_eq!(error.code(), "approval.not_found");
-            assert!(
-                error
-                    .to_string()
-                    .contains("prepare the operation again under a new --business-id")
+            assert_eq!(
+                error.to_string(),
+                stellar_agent_core::ApprovalFailure::entry_gone().to_string()
             );
             assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
             continue;

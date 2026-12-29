@@ -77,7 +77,8 @@ struct ReservationView {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct StatusData {
-    /// Absent when a business id names an operation with no exposed hash.
+    /// Absent when a business id names an operation with no exposed hash, or whose open attempt
+    /// has none yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1014,7 +1014,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
 
 /// A preparation's operation facts live in the preparing process. A
 /// proofless toolset commit in a fresh process therefore refuses
-/// `nonce.expired` before any queue write, and the agent prepares again.
+/// `nonce.expired` before any queue write.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
@@ -1096,7 +1096,7 @@ async fn public_proofless_commit_in_a_fresh_process_refuses_before_queueing() {
         refused,
         Ok(serde_json::json!({
             "code": "nonce.expired",
-            "message": "nonce expired or invalid; re-simulate to obtain a fresh nonce",
+            "message": crate::tools::common::tests::EXPIRED_NONCE_MESSAGE,
         })),
         "a preparation of an earlier process refuses before queueing"
     );

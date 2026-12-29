@@ -142,8 +142,8 @@ macro_rules! open_outcome {
     () => {
         "When an error carries error.details.tx_hash, never send again: ask \
          stellar_transaction_status about that hash. After submission.tx_already_submitted this \
-         call sent nothing, and the hash can name another transaction that blocks yours: its \
-         success is not yours."
+         call sent nothing. The hash names an earlier transaction: your own first try, or \
+         another one that blocks this. Find out which before you try again."
     };
 }
 pub(super) use open_outcome;
@@ -163,7 +163,8 @@ macro_rules! commit {
     () => {
         concat!(
             "If the preparation asked for an approval, commit only after the owner has approved. \
-             When the nonce has expired, prepare again with the same fields; an approval still \
+             When the nonce has expired and no earlier commit may have gone through, \
+             prepare again with the same fields; an approval still \
              counts while envelope_xdr stays the same. The answer holds tx_hash; one with status \
              replayed only reports the operation. ",
             $crate::tools::help::protected_success!(),

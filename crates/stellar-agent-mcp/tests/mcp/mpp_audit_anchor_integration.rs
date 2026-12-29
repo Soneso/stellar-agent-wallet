@@ -1155,7 +1155,7 @@ async fn mpp_commit_refuses_a_challenge_that_expires_at_a_key_store_call() {
     let _hooks = move_clock_at(&fixture, clock, SlowRead::SignerIdentity, too_late_ms);
 
     assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
+        commit_refusal(&fixture.server, &data).await.0,
         "mpp.challenge_expired"
     );
     assert_eq!(
@@ -1209,7 +1209,7 @@ async fn mpp_commit_refuses_an_approval_that_expires_at_a_key_store_call() {
         let _hooks = move_clock_at(&fixture, clock, read, approval_end_ms);
 
         assert_eq!(
-            commit_refusal(&fixture.server, &data).await,
+            commit_refusal(&fixture.server, &data).await.0,
             "mpp.approval_invalid",
             "{name}"
         );
@@ -1495,9 +1495,13 @@ async fn mpp_prepare_frees_the_approval_store_before_it_reads_the_nonce_key() {
     assert_eq!(*seen.lock().unwrap(), [Some(1)]);
 }
 
-/// The wire code of a refused commit.
-async fn commit_refusal(server: &WalletServer, data: &serde_json::Value) -> String {
-    crate::common::assert_business_envelope(&commit(server, data).await).0
+// A wrong nonce and an expired one must not reveal which check failed.
+const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired or does not fit this commit. Ask stellar_mpp_authorization_status with authorization_id first. Prepare the same challenge again for a new nonce only in status prepared, approval_pending or ready";
+
+/// The wire code and message of a refused commit.
+async fn commit_refusal(server: &WalletServer, data: &serde_json::Value) -> (String, String) {
+    let (code, message, _) = crate::common::assert_business_envelope(&commit(server, data).await);
+    (code, message)
 }
 
 /// A commit before the approval leaves the nonce usable: after the approval
@@ -1510,7 +1514,7 @@ async fn mpp_commit_nonce_survives_a_refusal_before_the_approval() {
     let approvals = require_approval(&mut fixture);
     let data = prepare(&fixture.server, NAME, challenge(18)).await;
     assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
+        commit_refusal(&fixture.server, &data).await.0,
         "mpp.approval_invalid"
     );
 
@@ -1526,7 +1530,7 @@ async fn mpp_commit_nonce_survives_a_refusal_before_the_approval() {
     let result = commit(&fixture.server, &data).await;
     assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
     assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
+        commit_refusal(&fixture.server, &data).await.0,
         "mpp.authorization_replayed"
     );
     assert_eq!(
@@ -1547,10 +1551,9 @@ async fn mpp_commit_with_a_wrong_nonce_hides_an_unknown_authorization() {
     let fixture = mpp_fixture(NAME, [0xaa; 32], true, |r, _| r).await;
     let mut data = prepare(&fixture.server, NAME, challenge(19)).await;
     data["authorization"]["authorization_id"] = URL_SAFE_NO_PAD.encode([0x11; 32]).into();
-    assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
-        "nonce.expired"
-    );
+    let (code, message) = commit_refusal(&fixture.server, &data).await;
+    assert_eq!(code, "nonce.expired");
+    assert_eq!(message, EXPIRED_NONCE_MESSAGE);
 }
 
 /// Allows every call and moves the authorization clock to `expiry_ms`, as if
@@ -1608,10 +1611,9 @@ async fn mpp_commit_refuses_a_nonce_that_expires_before_its_record() {
         }),
     )])
     .expect("read hook");
-    assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
-        "nonce.expired"
-    );
+    let (code, message) = commit_refusal(&fixture.server, &data).await;
+    assert_eq!(code, "nonce.expired");
+    assert_eq!(message, EXPIRED_NONCE_MESSAGE);
     assert_eq!(
         key_reads.load(Ordering::SeqCst),
         1,
@@ -1641,12 +1643,14 @@ async fn mpp_commit_failure_before_the_claim_spends_the_nonce() {
     let input = challenge(21);
     let data = prepare(&fixture.server, NAME, input.clone()).await;
     assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
+        commit_refusal(&fixture.server, &data).await.0,
         "mpp.simulation_failed"
     );
+    let (code, message) = commit_refusal(&fixture.server, &data).await;
+    assert_eq!(code, "nonce.replayed");
     assert_eq!(
-        commit_refusal(&fixture.server, &data).await,
-        "nonce.replayed"
+        message,
+        "this nonce was already used. Ask stellar_mpp_authorization_status with authorization_id first. Prepare the same challenge again for a new nonce only in status prepared, approval_pending or ready"
     );
     let again = prepare(&fixture.server, NAME, input).await;
     assert_eq!(again["authorization"], data["authorization"]);

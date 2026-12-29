@@ -1589,7 +1589,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_sequence_reports_submit_phase() {
-        use stellar_agent_core::error::{SubmissionError, WalletError};
         use stellar_xdr::{TransactionResult, TransactionResultExt, TransactionResultResult};
 
         let stale = TransactionResult {
@@ -1670,10 +1669,7 @@ mod tests {
                     assert_eq!(*phase, upload_phase, "{name}: upload phase");
                     assert_eq!(
                         redacted_reason,
-                        &format!(
-                            "upload submission failed: {}",
-                            WalletError::Submission(SubmissionError::SequenceNumberStale)
-                        ),
+                        "upload submission failed: the transaction sequence number is stale",
                         "{name}: upload reason {redacted_reason}"
                     );
                 }
@@ -1712,10 +1708,7 @@ mod tests {
                     assert_eq!(*phase, deploy_phase, "{name}: deploy phase");
                     assert_eq!(
                         redacted_reason,
-                        &format!(
-                            "deploy submission failed: {}",
-                            WalletError::Submission(SubmissionError::SequenceNumberStale)
-                        ),
+                        "deploy submission failed: the transaction sequence number is stale",
                         "{name}: deploy reason {redacted_reason}"
                     );
                 }

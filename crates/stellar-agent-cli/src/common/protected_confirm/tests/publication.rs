@@ -207,12 +207,7 @@ mod tests {
             if missing {
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), "approval.not_found");
-                assert!(
-                    error
-                        .to_string()
-                        .contains("prepare the operation again under a new --business-id"),
-                    "the refusal names its remedy: {error}"
-                );
+                assert_eq!(error.to_string(), ApprovalFailure::entry_gone().to_string());
                 assert!(driver::ceremonies().is_empty());
                 assert!(inbox(&fixture).is_empty());
             } else if mode == "edited" {

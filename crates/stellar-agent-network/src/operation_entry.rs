@@ -1217,6 +1217,27 @@ pub fn envelope_result_destinations(
     })
 }
 
+/// The amount in stroops and full asset of a single payment. A supplied
+/// envelope can have a non-UTF-8 memo, so read only its operations.
+#[must_use]
+pub fn envelope_result_amount_asset(
+    envelope_b64: &str,
+    payment: Option<&VerifiedSacPayment>,
+) -> Option<(i64, String)> {
+    if let Some(payment) = payment {
+        return Some((payment.amount_stroops(), payment.asset_text()));
+    }
+    let envelope = decode_envelope(envelope_b64).ok()?;
+    let [operation] = crate::submit::envelope_operations(&envelope) else {
+        return None;
+    };
+    let stellar_xdr::OperationBody::Payment(payment) = &operation.body else {
+        return None;
+    };
+    let asset = stellar_agent_core::envelope_decode::strict_asset_string(&payment.asset).ok()?;
+    Some((payment.amount, asset))
+}
+
 /// The text can come from a caller, so [`read_envelope`] limits the decoding.
 fn decode_envelope(unsigned_envelope_b64: &str) -> Result<TransactionEnvelope, WalletError> {
     read_envelope(unsigned_envelope_b64)
@@ -5137,7 +5158,17 @@ pub(crate) mod tests {
         assert_eq!(none, PaymentDestinations::None);
         assert_eq!(wire(&none), json!({}));
 
-        let single_g = result_destinations(&envelope_for_destinations(vec![payment(G)]));
+        let mut single = envelope_for_destinations(vec![payment(G)]);
+        let TransactionEnvelope::Tx(inner) = &mut single else {
+            panic!("expected a v1 envelope")
+        };
+        inner.tx.memo = Memo::Text(vec![0xff].try_into().unwrap());
+        let text = single.to_xdr_base64(Limits::none()).unwrap();
+        assert_eq!(
+            envelope_result_amount_asset(&text, None),
+            Some((1, "XLM".into()))
+        );
+        let single_g = result_destinations(&single);
         assert_eq!(single_g, PaymentDestinations::Single(G.to_owned()));
         assert_eq!(wire(&single_g), json!({ "destination": G }));
 
@@ -5174,6 +5205,12 @@ pub(crate) mod tests {
             ] })
         );
 
+        for path in [strict_receive.clone(), strict_send.clone()] {
+            let text = envelope_for_destinations(vec![path])
+                .to_xdr_base64(Limits::none())
+                .unwrap();
+            assert_eq!(envelope_result_amount_asset(&text, None), None);
+        }
         let paths = result_destinations(&envelope_for_destinations(vec![
             strict_receive,
             strict_send,

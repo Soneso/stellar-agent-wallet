@@ -25,9 +25,9 @@ enum TxSubcommand {
     ///
     /// Use it when a payment ended with an unknown outcome. Give the transaction hash, the
     /// `--business-id` of the payment, or both. The wallet looks up a transaction hash on the
-    /// chain. For a business ID without a known transaction hash it shows the state that it
-    /// stored. The wallet can update its own record with what it finds; it never sends the
-    /// transaction again.
+    /// chain. For a business ID without a known transaction hash, or with an open attempt that
+    /// has none yet, it shows the state that it stored. The wallet can update its own record with
+    /// what it finds; it never sends the transaction again.
     ///
     /// Exit code 0 means that the lookup worked, also when the transaction failed or was not
     /// found: read the result for the outcome.

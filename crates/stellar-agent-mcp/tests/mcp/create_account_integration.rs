@@ -818,7 +818,7 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Commit step with a malformed nonce (not valid base64-48-bytes) returns
-/// `nonce.expired` (agent should re-simulate).
+/// `nonce.expired`.
 #[tokio::test]
 #[serial]
 async fn commit_returns_nonce_expired_on_bad_nonce() {
@@ -1355,6 +1355,10 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
             "{label} path must carry wire code nonce.expired; got: {code}"
         );
     }
+    assert_eq!(
+        message_a,
+        "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce"
+    );
     // `details` is part of the comparison: an object present on one refusal
     // and absent on another tells the caller which refusal it got.
     let pair_a = (

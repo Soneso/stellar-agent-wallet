@@ -720,10 +720,12 @@ async fn simulate_rejects_bad_asset_format() {
     let result = server.call_stellar_pay(args).await;
     assert!(result.is_err(), "invalid asset must return Err");
     let err = result.unwrap_err();
+    assert!(err.message.contains("validation.asset_invalid"));
     assert!(
-        err.to_string().contains("invalid asset"),
-        "error must mention invalid asset, got: {err}"
+        err.message
+            .ends_with(stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT)
     );
+    assert!(!err.message.contains("INVALID_ASSET_FORMAT"));
 }
 
 /// Simulate step rejects when multiple memo variants are provided.
@@ -2196,8 +2198,8 @@ async fn indistinguishability_expired_and_parse_fail_produce_same_wire_code() {
 }
 
 /// Commit-path memo parsing failures must collapse to the same wire response as
-/// nonce HMAC/expiry failures.  The operator-visible cause is debug-only; the
-/// agent-facing recovery is always "re-simulate".
+/// nonce HMAC/expiry failures.  The cause stays in the debug log. The caller
+/// must check any earlier commit before preparing again.
 #[tokio::test]
 #[serial]
 async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
@@ -4746,9 +4748,9 @@ impl Respond for PayReconcileRpcResponder {
     }
 }
 
-/// Reconciling a timed-out submission the chain did confirm records the
-/// success on the receipt and sends nothing. No submitted row is written, and
-/// the pending row stands.
+/// Repeating the commit after a timeout sends nothing. A status lookup
+/// records the confirmed success on the receipt. The pending row stands
+/// without a submitted row.
 #[tokio::test]
 #[serial]
 async fn transaction_status_confirms_a_timed_out_submission() {
@@ -4765,6 +4767,7 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     crate::common::store_signer_identity("svc", "acct-f2-status", seed);
 
     let responder = PayReconcileRpcResponder::new(&source_g, 100_000_000_000_000, 41);
+    let advance = Arc::clone(&responder.advance_sequence);
     let confirm = Arc::clone(&responder.confirm);
     let sends = Arc::clone(&responder.sends);
     let mock_server = MockServer::start().await;
@@ -4778,7 +4781,13 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     let server = WalletServer::new(profile).expect("WalletServer::new");
     let profile_name = server.profile_name_for_approval();
 
-    let commit = simulate_then_commit(&server, &pay_args(&source_g, "600000000")).await;
+    let args = pay_args(&source_g, "600000000");
+    let prepared = server.call_stellar_pay(args.clone()).await.unwrap();
+    let request = simulated_commit_args(&prepared, &args);
+    let commit = server
+        .call_stellar_pay_commit(request.clone())
+        .await
+        .unwrap();
     let json = call_result_json(&commit);
     assert_eq!(json["error"]["code"], "submission.tx_timeout");
     let message = json["error"]["message"].as_str().unwrap_or_default();
@@ -4806,6 +4815,16 @@ async fn transaction_status_confirms_a_timed_out_submission() {
 
     // The chain had it all along.
     confirm.store(true, std::sync::atomic::Ordering::Release);
+
+    // The same commit arrives again after the account sequence advances.
+    advance.store(true, std::sync::atomic::Ordering::Release);
+    let retry = server.call_stellar_pay_commit(request).await.unwrap();
+    let retry = call_result_json(&retry);
+    assert_eq!(retry["error"]["code"], "simulation.divergence", "{retry}");
+    assert_eq!(
+        retry["error"]["message"],
+        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+    );
 
     let status = server
         .call_stellar_transaction_status(stellar_agent_mcp::server::StellarTransactionStatusArgs {

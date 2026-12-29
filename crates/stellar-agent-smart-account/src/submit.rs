@@ -3053,7 +3053,7 @@ mod tests {
             false,
         );
         assert_eq!(mapped.wire_code(), "submission.tx_timeout");
-        assert!(mapped.to_string().contains("expiration ledger 500"));
+        assert!(mapped.to_string().contains("(ledger 500)"));
         match mapped.inner() {
             SaError::SubmissionUnresolved {
                 tx_hash: Some(reported),

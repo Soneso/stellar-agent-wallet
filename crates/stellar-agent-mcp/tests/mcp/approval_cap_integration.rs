@@ -2837,6 +2837,45 @@ const CLASSIC_PAIRS: [ClassicPair; 4] = [
 const CAP: &str =
     r#"{ kind = "per_period_cap", asset = "native", window = "1d", max_stroops = 100000000 }"#;
 
+#[tokio::test]
+#[serial]
+async fn payment_short_code_uses_the_full_issuer_for_approval_and_limits() {
+    let full = format!("USDC:{USDC_ISSUER}");
+    for (name, allowed) in [
+        ("pin-other", format!("USDC:{DEST}")),
+        ("pin-usdc", full.clone()),
+    ] {
+        let criteria = format!(
+            r#"{{ kind = "asset_allowlist", assets = ["{allowed}"] }}, {}"#,
+            CAP.replace("native", &allowed)
+        );
+        let rules =
+            split_rules(ClassicPair::Pay, "require_approval", "allow", CAP).replace(CAP, &criteria);
+        let h = Harness::with_rules(name, Outcome::Success, &rules).await;
+        let args = json!({"chain_id":"stellar:testnet", "source":h.source, "destination":DEST,
+            "asset":"USDC", "amount_in_stroops":AMOUNT.to_string()});
+        let prepared = result_json(&h.prepare_pay_route(args.clone(), false).await.unwrap());
+        if allowed != full {
+            assert_eq!(
+                prepared["error"]["code"], "policy.deny.asset_not_allowlisted",
+                "{prepared}"
+            );
+            continue;
+        }
+        let data = &prepared["data"];
+        assert_eq!(data["approval"]["summary"]["asset"], full, "{prepared}");
+        let mut commit = h.pay_args(data, AMOUNT, Some(h.attest(data)));
+        commit.asset = "USDC".into();
+        let paid = h.commit_pay(commit).await;
+        assert_eq!(paid["ok"], true, "{paid}");
+        let refused = result_json(&h.prepare_pay_route(args, false).await.unwrap());
+        assert_eq!(
+            refused["error"]["code"], "policy.deny.per_period_cap_exceeded",
+            "{refused}"
+        );
+    }
+}
+
 fn split_rules(pair: ClassicPair, simulate: &str, commit: &str, commit_criteria: &str) -> String {
     let tool = pair.tool();
     let simulate_criteria = if matches!(pair, ClassicPair::Pay) {

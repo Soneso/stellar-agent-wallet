@@ -65,12 +65,7 @@ pub fn validate_approval_winner(
     now: u64,
 ) -> Result<PendingApproval, ApprovalWinnerError> {
     use ApprovalWinnerError::{Durable, Inbox};
-    let missing = || {
-        Durable(WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "the operation's approval entry is gone; prepare under a new business id"
-                .to_owned(),
-        }))
-    };
+    let missing = || Durable(WalletError::Approval(ApprovalFailure::entry_gone()));
     let view = status
         .find_by_operation(handle.id())
         .map_err(|e| Durable(operation_refusal(e)))?

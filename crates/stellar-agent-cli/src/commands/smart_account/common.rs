@@ -1102,7 +1102,7 @@ mod tests {
         let sent = err.after_signed_request(Some(456));
         for wrapped in [wrap_sa_error(&sent), build_sa_error_envelope(&sent)] {
             let reply = Envelope::err(&wrapped).error.expect("policy refusal");
-            assert!(reply.message.contains("expiration ledger 456"));
+            assert!(reply.message.contains("(ledger 456)"));
             assert!(
                 reply.message.starts_with(
                     "this operation was denied by operator policy: 0.00006 XLM is used and \
