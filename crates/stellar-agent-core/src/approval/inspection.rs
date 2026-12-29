@@ -100,7 +100,7 @@ pub struct ExecutionWindow {
 /// drop, and debug output names no field.
 pub struct InspectionContext<'a> {
     key: Zeroizing<[u8; 32]>,
-    policy: Option<VerifiedPolicy>,
+    policy: Option<(VerifiedPolicy, Profile)>,
     profile: &'a str,
     chain: Caip2,
     execution_window: Option<ExecutionWindow>,
@@ -156,9 +156,11 @@ impl<'a> InspectionContext<'a> {
     }
 }
 
-/// The current signed policy for a read-only approval inspection, if verifiable.
+/// The verified policy and the persisted profile used for a read-only inspection.
+/// A running inbox can outlive a signer change. The signer still needs its own
+/// owner-signed identity check.
 #[must_use]
-pub fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
+pub fn load_policy(name: &str, profile: &Profile) -> Option<(VerifiedPolicy, Profile)> {
     let inputs = super::presence_policy::PresenceApprovalAuthority::for_profile(name)
         .ok()?
         .load_inputs()
@@ -178,7 +180,7 @@ pub fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
         &crate::protected::enablement::read_enablement_nonce,
     )
     .ok()?;
-    Some(policy)
+    Some((policy, inputs.profile))
 }
 
 /// Inspects stored evidence under a freshly loaded context.
@@ -193,10 +195,26 @@ pub fn inspect_stored_approval(
     profile: &Profile,
     execution_window: Option<ExecutionWindow>,
 ) -> Option<Inspection> {
+    inspect_stored_approval_with_profile(entry, now_ms, profile_name, profile, execution_window).0
+}
+
+/// Returns the inspection and the persisted profile used to verify its receipt.
+/// An entry without an attestation needs no receipt check and returns no profile.
+#[must_use]
+pub fn inspect_stored_approval_with_profile(
+    entry: InspectionEntry<'_>,
+    now_ms: u64,
+    profile_name: &str,
+    profile: &Profile,
+    execution_window: Option<ExecutionWindow>,
+) -> (Option<Inspection>, Option<Profile>) {
     match InspectionContext::for_entry(entry, profile_name, profile, execution_window) {
-        Ok(Some(ctx)) => Some(inspect_approval(entry, now_ms, &ctx)),
-        Ok(None) => None,
-        Err(inspection) => Some(inspection),
+        Ok(Some(ctx)) => (
+            Some(inspect_approval(entry, now_ms, &ctx)),
+            ctx.policy.map(|(_, profile)| profile),
+        ),
+        Ok(None) => (None, None),
+        Err(inspection) => (Some(inspection), None),
     }
 }
 
@@ -373,7 +391,7 @@ fn inspect_proof(
     if expiry.is_some_and(|expiry| now >= expiry) || (!canonical && now >= proof.expires) {
         return R::Expired;
     }
-    if let Some(policy) = &ctx.policy
+    if let Some((policy, _)) = &ctx.policy
         && let Some(receipt) = proof.receipt
     {
         if !receipt.names_policy(policy) {
@@ -459,7 +477,7 @@ fn inspect_proof(
         }
     }
     if let AttestationScope::V5(_, _, receipt) | AttestationScope::V6(_, _, receipt) = scope {
-        let Some(policy) = &ctx.policy else {
+        let Some((policy, _)) = &ctx.policy else {
             return R::VerificationUnavailable;
         };
         let digest = canonical.then_some(&proof.subject);

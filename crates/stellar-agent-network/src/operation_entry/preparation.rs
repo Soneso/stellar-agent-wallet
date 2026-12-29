@@ -67,7 +67,8 @@ fn admitted(intent: &ClassicIntent) -> CanonicalUse<'_> {
 ///
 /// # Errors
 ///
-/// `operation.policy_resigned` for a waiting action under earlier rules.
+/// `approval.revoked` if the owner revoked the waiting action under earlier rules.
+/// Otherwise, `operation.policy_resigned` for a waiting action under earlier rules.
 /// `operation.business_id_conflict` when the record has no usable envelope, or
 /// its intent is invalid or names another chain, source or policy.
 /// `internal.unexpected_state` for an envelope that does not decode.
@@ -265,7 +266,8 @@ impl Preparation {
 ///
 /// # Errors
 ///
-/// `operation.policy_resigned` for a waiting action under earlier rules.
+/// `approval.revoked` if the owner revoked the waiting action under earlier rules.
+/// Otherwise, `operation.policy_resigned` for a waiting action under earlier rules.
 /// `operation.business_id_conflict` when the id belongs to another request or
 /// the stored intent is invalid. A compacted claim refuses with it too, because
 /// its asset and amount are gone. Also the refusals of the intent and of the

@@ -1391,10 +1391,12 @@ mod tests {
         revoked: StdMutex<Option<std::collections::BTreeSet<String>>>,
     }
     impl stellar_agent_approval_ui::decision::ConsentRecording for TestRecords {
-        fn revoked_nonces(
+        fn mark_inbox(
             &self,
-        ) -> Result<std::collections::BTreeSet<String>, stellar_agent_core::WalletError> {
-            stellar_agent_core::approval::fixtures::inbox_revocations(
+            views: &mut [stellar_agent_core::approval::PendingApprovalView],
+        ) -> Result<(), stellar_agent_core::WalletError> {
+            stellar_agent_core::approval::fixtures::mark_revoked(
+                views,
                 Some(&self.inbox_path),
                 self.revoked.lock().unwrap().as_ref(),
             )

@@ -11,6 +11,7 @@ use crate::envelope_decode::{
 };
 
 use super::attest::{ClassicEntry, classic_summary_for_entry};
+use super::inspection::InspectionReason;
 use super::rule_proposal::ContextRuleProposalSnapshot;
 use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_hash};
 
@@ -57,6 +58,10 @@ pub struct PendingApprovalView {
     /// The durable record marks this entry revoked. Spent and rejected entries keep their decision.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+
+    /// Why the current rules or signer prevent this request from being sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalidated_reason: Option<InspectionReason>,
 
     /// What the entry would do.
     pub summary: ApprovalSummaryView,
@@ -691,13 +696,17 @@ impl PendingApprovalView {
     }
 
     /// Whether the entry still waits for its owner: it is not expired, holds no
-    /// consent, and has no rejection, revocation, or spend.
+    /// consent, and has no rejection, revocation, invalidation, or spend.
     ///
     /// An inconsistent or passkey entry waits too, although no approval page can
     /// approve it: its owner still has to act on it.
     #[must_use]
     pub fn awaits_decision(&self) -> bool {
-        !self.expired && !self.attested && !self.revoked && !self.is_tombstone()
+        !self.expired
+            && !self.attested
+            && !self.revoked
+            && self.invalidated_reason.is_none()
+            && !self.is_tombstone()
     }
 
     /// Builds the view of a contract payment with the fee cap the operator
@@ -1013,6 +1022,7 @@ impl PendingApprovalView {
             expired: entry.is_expired(now_unix_ms),
             attested,
             revoked: false,
+            invalidated_reason: None,
             summary,
             sac_fee_consent: None,
         }

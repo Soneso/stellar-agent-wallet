@@ -3545,7 +3545,10 @@ pub(crate) mod tests {
                 assert_eq!(spent["approval_nonce"], nonce, "{list}");
                 assert!(spent.get("revoked").is_none(), "{spent}");
                 let inbox = super::super::consent_record::DurableConsents::new(name, &profile);
-                assert!(!inbox.revoked_nonces().unwrap().contains(nonce));
+                let mut views =
+                    [stellar_agent_core::approval::PendingApprovalView::from_entry(&entry, 0)];
+                inbox.mark_inbox(&mut views).unwrap();
+                assert!(!views[0].revoked && views[0].invalidated_reason.is_none());
             } else {
                 assert_eq!(response["ok"], false, "{response}");
                 assert!(fixture.sent_envelopes().await.is_empty());

@@ -340,14 +340,14 @@ pub struct VerifiedConsent {
 /// take the window lock. The window lock is the policy-state lock: a request
 /// takes it before the pending store, and may already hold it.
 pub trait ConsentRecording: Send + Sync {
-    /// Revoked entries for display, excluding approvals already used.
+    /// Mark revocations and proven invalidations on inbox rows for display.
     /// Recorders without durable state have none.
     ///
     /// # Errors
     ///
     /// Returns the durable store's read error.
-    fn revoked_nonces(&self) -> Result<std::collections::BTreeSet<String>, WalletError> {
-        Ok(Default::default())
+    fn mark_inbox(&self, _views: &mut [PendingApprovalView]) -> Result<(), WalletError> {
+        Ok(())
     }
 
     /// Whether an authenticated durable record gives `nonce` a protected origin.
@@ -839,25 +839,20 @@ pub struct DecisionContext {
 #[must_use]
 pub fn split_snapshot(
     ctx: Option<&DecisionContext>,
-    snapshot: Vec<PendingApprovalView>,
+    mut snapshot: Vec<PendingApprovalView>,
     include_expired: bool,
 ) -> (Vec<PendingApprovalView>, Vec<PendingApprovalView>) {
-    let revoked = ctx
-        .and_then(|ctx| ctx.consent.as_ref())
-        .map(|recording| {
-            recording.revoked_nonces().unwrap_or_else(|error| {
-                tracing::debug!(code = error.code(), "could not read inbox revocations");
-                Default::default()
-            })
-        })
-        .unwrap_or_default();
+    snapshot.retain(|view| include_expired || !view.expired);
+    if let Some(recording) = ctx.and_then(|ctx| ctx.consent.as_ref())
+        && let Err(error) = recording.mark_inbox(&mut snapshot)
+    {
+        tracing::debug!(
+            code = error.code(),
+            "could not mark revoked and invalidated inbox requests"
+        );
+    }
     snapshot
         .into_iter()
-        .filter(|view| include_expired || !view.expired)
-        .map(|mut view| {
-            view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
-            view
-        })
         .partition(PendingApprovalView::awaits_decision)
 }
 

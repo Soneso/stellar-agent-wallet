@@ -296,11 +296,20 @@ var stellarAgentApproval = (function () {
     return typeof base === "string" && base !== "" ? base : null;
   }
 
+  var RULES_CHANGED = "rules changed";
+  var SIGNER_CHANGED = "signer changed";
+
   // The word a row shows in place of a deadline once no decision is open, or
   // null while the entry still waits for one.
   function settledWord(view, remaining) {
     if (view.revoked) {
       return "revoked";
+    }
+    if (view.invalidated_reason === "policy_resigned") {
+      return RULES_CHANGED;
+    }
+    if (view.invalidated_reason === "enrolled_signer_mismatch") {
+      return SIGNER_CHANGED;
     }
     var kind = (view.summary || {}).kind;
     if (view.expired || !isFinite(remaining) || remaining <= 0) {

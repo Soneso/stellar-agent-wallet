@@ -70,18 +70,22 @@ pub(super) struct ApprovalStates {
 
 pub(super) fn approval_states(
     name: &str,
-    include_standard: bool,
+    inbox: Option<&mut [stellar_agent_core::approval::PendingApprovalView]>,
 ) -> Result<ApprovalStates, WalletError> {
     use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore};
 
     let profile =
         crate::common::profile_access::load_profile_reconciled(&resolve_profile_name(Some(name)))
             .map_err(|error| error.to_wallet_error())?;
-    let states = if include_standard || profile.protection_requirements().is_protected() {
+    let states = if inbox.is_none() || profile.protection_requirements().is_protected() {
         stellar_agent_network::keyring::init_platform_keyring_store()?;
-        ApprovalStatus::new(&PersistedWindowStore::for_profile(name), &profile)
-            .states_by_nonce()
-            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+        let store = PersistedWindowStore::for_profile(name);
+        let status = ApprovalStatus::new(&store, &profile);
+        match inbox {
+            Some(views) => status.inbox_states(views),
+            None => status.states_by_nonce(),
+        }
+        .map_err(stellar_agent_network::operation_entry::operation_refusal)
     } else {
         Ok(Default::default())
     };

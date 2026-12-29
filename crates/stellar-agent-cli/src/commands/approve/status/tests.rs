@@ -77,6 +77,11 @@ fn attest(entry: &mut PendingApproval, profile: &Profile) {
 
 /// Runs an approval or transaction command and captures its JSON envelope.
 pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
+    let (code, output) = dispatch_raw(name, words).await;
+    (code, serde_json::from_str(&output).unwrap())
+}
+
+pub(crate) async fn dispatch_raw(name: &str, words: &[&str]) -> (i32, String) {
     use clap::Parser as _;
     let parsed = crate::Cli::try_parse_from(
         std::iter::once("stellar-agent")
@@ -84,7 +89,7 @@ pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
             .chain(["--profile", name]),
     )
     .unwrap();
-    crate::common::render::take_rendered_for_test();
+    crate::common::render::take_rendered_raw_for_test();
     let code = match parsed.command {
         crate::Commands::Approve(args) => {
             assert_eq!(
@@ -97,7 +102,7 @@ pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
         crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
         _ => panic!("expected an approval or transaction command: {words:?}"),
     };
-    let envelope = crate::common::render::take_rendered_for_test()
+    let envelope = crate::common::render::take_rendered_raw_for_test()
         .pop()
         .unwrap();
     (code, envelope)

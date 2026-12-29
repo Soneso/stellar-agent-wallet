@@ -94,8 +94,9 @@ fn inspection_uses_persisted_policy_bindings() {
     caller.policy.engine = crate::profile::schema::PolicyEngineKind::Noop;
     caller.policy_owner_key_id.service.push_str("-stale");
     caller.rpc_url = "https://stale.example.invalid".to_owned();
-    let policy =
+    let (policy, persisted) =
         load_policy(NAME, &caller).expect("persisted authority supplies all policy bindings");
+    assert_eq!(persisted.rpc_url, fixture.profile().rpc_url);
     assert_eq!(policy.digest(), fixture.current_policy().digest());
 }
 

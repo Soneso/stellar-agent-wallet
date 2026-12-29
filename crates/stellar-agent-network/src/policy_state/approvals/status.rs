@@ -1,13 +1,15 @@
 //! The status view of one approval and the policy hydration that belongs to it.
 
+use std::cell::OnceCell;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use stellar_agent_core::approval::{
-    ApprovalKind, AttestationBinding, ConsumedOutcome, PendingApproval,
+    ApprovalKind, AttestationBinding, ClassicIntent, ConsumedOutcome, PendingApproval,
     inspection::{
-        Inspection, InspectionEntry, InspectionReason, inspect_stored_approval, load_policy,
-        read_live_rejection, read_pending_approval,
+        Inspection, InspectionEntry, InspectionReason, inspect_stored_approval,
+        inspect_stored_approval_with_profile, load_policy, read_live_rejection,
+        read_pending_approval,
     },
     presence::approval_view_subject,
     subject::SubjectKind,
@@ -15,10 +17,86 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::error::{ApprovalFailure, AuthError, SubmissionError, WalletError};
 use stellar_agent_core::policy::{pin::PinState, v1::PolicyStateStore};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 
-use super::{ApprovalState, ApprovalStatus, Approvals, records};
+use super::{ApprovalState, ApprovalStatus, Approvals, WireApproval, records};
 use crate::policy_state::operations::WindowSection;
 use crate::policy_state::{PersistedWindowStore, WindowStoreError, operations, store};
+
+fn intent_reason(
+    intent: &ClassicIntent,
+    name: &str,
+    profile: &Profile,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<Option<InspectionReason>, AuthError> {
+    if policy.is_some_and(|policy| intent.base().policy_digest() != &policy.digest()) {
+        return Ok(Some(InspectionReason::PolicyResigned));
+    }
+    match stellar_agent_core::profile::check_enrolled_signer(name, profile, intent.base().source())
+    {
+        Ok(()) => Ok(None),
+        Err(AuthError::EnrolledSignerMismatch { .. }) => {
+            Ok(Some(InspectionReason::EnrolledSignerMismatch))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One answer shares even failed reads. A changed account in the profile alone
+/// cannot move an entry out of the inbox.
+pub(in crate::policy_state) struct InvalidationCheck<'a> {
+    profile: &'a Profile,
+    name: String,
+    current: OnceCell<Option<(VerifiedPolicy, Profile)>>,
+    signer_verified: OnceCell<bool>,
+}
+
+impl<'a> InvalidationCheck<'a> {
+    pub(in crate::policy_state) fn new(profile: &'a Profile) -> Self {
+        Self {
+            profile,
+            name: super::profile_name_for_approval(profile),
+            current: OnceCell::new(),
+            signer_verified: OnceCell::new(),
+        }
+    }
+
+    pub(in crate::policy_state) fn reason(
+        &self,
+        record: &WireApproval,
+        operation: &operations::WireOperation,
+        now: u64,
+    ) -> Option<InspectionReason> {
+        if !self.profile.protection_requirements().is_protected()
+            || record.state != ApprovalState::Pending
+            || now >= record.expiry()
+            || record.subject_kind != SubjectKind::IntentDigest
+            || operation.state != operations::OperationState::AwaitingApproval
+            || operation.current_attempt().is_some()
+        {
+            return None;
+        }
+        let intent = crate::operation_entry::stored_classic_intent(&operation.intent).ok()?;
+        let (policy, profile) = self
+            .current
+            .get_or_init(|| load_policy(&self.name, self.profile))
+            .as_ref()?;
+        let reason = intent_reason(&intent, &self.name, profile, Some(policy)).ok()??;
+        if reason == InspectionReason::EnrolledSignerMismatch
+            && !self.signer_verified.get_or_init(|| {
+                crate::keyring::read_and_check_signer_binding(
+                    &self.name,
+                    profile,
+                    Some(&policy.owner()),
+                )
+                .is_ok()
+            })
+        {
+            return None;
+        }
+        Some(reason)
+    }
+}
 
 /// One verified window image, so the policy that admits a status read and the status
 /// itself come from the same state. It writes nothing.
@@ -129,7 +207,7 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     view["execution_expires_at_ms"] = consent.execution_expires_at_ms.into();
                 }
                 let facts = ApprovalStatus::facts(record.clone(), self.profile);
-                let mut inspection = inspect_stored_approval(
+                let (mut inspection, receipt_profile) = inspect_stored_approval_with_profile(
                     rejection
                         .as_ref()
                         .map_or(InspectionEntry::Durable(&facts), InspectionEntry::Pending),
@@ -153,24 +231,16 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         && let Ok(intent) =
                             crate::operation_entry::stored_classic_intent(&operation.intent)
                     {
-                        let reason = if waiting
-                            && load_policy(self.name, self.profile).is_some_and(|policy| {
-                                intent.base().policy_digest() != &policy.digest()
-                            }) {
-                            Some(InspectionReason::PolicyResigned)
-                        } else {
-                            match stellar_agent_core::profile::check_enrolled_signer(
-                                self.name,
-                                self.profile,
-                                intent.base().source(),
-                            ) {
-                                Ok(()) => None,
-                                Err(AuthError::EnrolledSignerMismatch { .. }) => {
-                                    Some(InspectionReason::EnrolledSignerMismatch)
-                                }
-                                Err(_) => Some(InspectionReason::VerificationUnavailable),
-                            }
-                        };
+                        // An attested record gets its policy verdict from the receipt.
+                        let current = waiting
+                            .then(|| load_policy(self.name, self.profile))
+                            .flatten();
+                        let (policy, profile) = current.as_ref().map_or(
+                            (None, receipt_profile.as_ref().unwrap_or(self.profile)),
+                            |(policy, profile)| (Some(policy), profile),
+                        );
+                        let reason = intent_reason(&intent, self.name, profile, policy)
+                            .unwrap_or(Some(InspectionReason::VerificationUnavailable));
                         if let Some(reason) = reason {
                             inspection = Some(Inspection {
                                 valid: false,

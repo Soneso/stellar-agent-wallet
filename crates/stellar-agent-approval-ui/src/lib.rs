@@ -382,7 +382,6 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
         SessionPurpose::Inbox,
     )));
 
-    let store_path = config.context.store_path.clone();
     let ctx = Arc::new(config.context);
     let identity = Arc::new(config.page_identity);
     let presence = if protected {
@@ -397,7 +396,7 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
     };
     let state = ServeState {
         auth,
-        ctx,
+        ctx: ctx.clone(),
         identity,
         presence,
         include_expired: config.include_expired,
@@ -409,7 +408,7 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
 
     let (watcher_shutdown_tx, watcher_shutdown_rx) = oneshot::channel::<()>();
     let watcher_join = watcher::spawn_watcher(
-        store_path,
+        ctx,
         config.notify_enabled,
         config.on_pending_count_changed,
         watcher_shutdown_rx,

@@ -4255,7 +4255,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
 /// record and the call's admitted operation; the inbox grants nothing.
 /// [`pay_gate`] runs the envelope route's authority wrapper, so a payment
 /// run it decides commits an envelope record.
-mod durable_gate {
+pub(super) mod durable_gate {
     use super::*;
     use crate::tools::common::{SuppliedProof, approval_consumed_error, protected_authority};
     use stellar_agent_core::approval::subject::approval_subject_classic;
@@ -4409,7 +4409,7 @@ mod durable_gate {
         assert_classic_unsigned("gate only", &run, &run.entry);
     }
 
-    fn revoke(f: &Fixture, nonce: &str) {
+    pub(in crate::tools) fn revoke(f: &Fixture, nonce: &str) {
         let id = durable_record(f, nonce).id;
         f.server
             .approval_step(|recorder| {
@@ -4426,17 +4426,21 @@ mod durable_gate {
         Fixture::write_policy(&allow_rules(&next, tools));
     }
 
-    fn assert_linked_refusal(
-        f: &Fixture,
-        result: &serde_json::Value,
-        expected_authorizations: usize,
-    ) {
+    pub(in crate::tools) fn assert_revoked(result: &serde_json::Value) {
         assert_eq!(result["ok"], false, "{result}");
         assert_eq!(result["error"]["code"], "approval.revoked", "{result}");
         assert_eq!(
             result["error"]["message"],
             stellar_agent_core::ApprovalFailure::revoked().to_string()
         );
+    }
+
+    fn assert_linked_refusal(
+        f: &Fixture,
+        result: &serde_json::Value,
+        expected_authorizations: usize,
+    ) {
+        assert_revoked(result);
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
         let auth = authorizations(f);
         assert_eq!(auth.len(), expected_authorizations);
