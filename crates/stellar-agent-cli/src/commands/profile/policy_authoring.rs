@@ -1955,7 +1955,7 @@ pub(super) mod tests {
             assert!(
                 outcome
                     .stderr
-                    .contains("You change per-day from 200 to 300.0000001 XLM")
+                    .contains("You change per-day of profile practice from 200 to 300.0000001 XLM")
             );
             if enroll {
                 assert_eq!(
@@ -2043,7 +2043,7 @@ pub(super) mod tests {
                 .contains(&format!("limits[{asset}].per_tx_cap: 0.2 USDC\n"))
         );
         assert!(outcome.stderr.contains(".approval_above: none\n"));
-        assert!(outcome.stderr.contains(&format!("\nYou change per-day from 2 to 3 {asset} in 4 payment rules.\nper-day has no effect because of per-week.\nper-day has no effect because of total.\n{TOTAL_RESTART}\n{SEED_PROMPT}")), "{}", outcome.stderr);
+        assert!(outcome.stderr.contains(&format!("\nYou change per-day of profile {NAME} from 2 to 3 {asset} in 4 payment rules.\nper-day has no effect because of per-week.\nper-day has no effect because of total.\n{TOTAL_RESTART}\n{SEED_PROMPT}")), "{}", outcome.stderr);
         load_signed_policy_text(
             &fixture.contents(),
             NAME,
@@ -2284,12 +2284,16 @@ pub(super) mod tests {
             ("per-week", &["total"]),
         ] {
             for bound in bounds {
+                let expected = if limit == "approval-above" {
+                    format!(
+                        "approval-above has no effect because of {bound}: {bound} stops a payment before it is large enough to need your approval."
+                    )
+                } else {
+                    format!("{limit} has no effect because of {bound}.")
+                };
                 assert!(
-                    warnings.iter().any(|w| {
-                        let text = w.as_str().unwrap();
-                        text.contains(limit) && text.contains(bound)
-                    }),
-                    "{limit} {bound}: {warnings:?}"
+                    warnings.iter().any(|warning| warning == &expected),
+                    "{expected}: {warnings:?}"
                 );
             }
         }

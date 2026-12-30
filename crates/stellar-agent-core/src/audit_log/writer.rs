@@ -6460,6 +6460,11 @@ fn read_back_to_newline(file: &File, mut scan_end: u64) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
+// The writer knows the log path but cannot supply the profile name for these commands.
+const BIND_CARRIERS: &str = "`stellar-agent audit bind-carriers --profile <NAME>`";
+const ACKNOWLEDGE_OUTBOX_LOSS: &str =
+    "`stellar-agent audit acknowledge-outbox-loss --profile <NAME>`";
+
 /// The refusals and failures of the audit writer, its registry and the outbox.
 #[derive(Debug, thiserror::Error)]
 pub enum WriterError {
@@ -6473,7 +6478,7 @@ pub enum WriterError {
     /// The locked file of a carrier is not the recorded one. It was renamed,
     /// replaced or restored.
     #[error(
-        "audit.carrier_replaced: the audit {carrier} lock file is not the one the keyring records; stop every wallet process and run `stellar-agent audit bind-carriers`"
+        "audit.carrier_replaced: the audit {carrier} lock file is not the one the keyring records; stop every wallet process and run {BIND_CARRIERS}"
     )]
     CarrierReplaced {
         /// The carrier whose lock file differs.
@@ -6492,9 +6497,7 @@ pub enum WriterError {
     },
     /// The log has no carrier record. An open records the carriers itself only
     /// for a log without keyed evidence.
-    #[error(
-        "audit.carriers_unbound: stop every wallet process and run `stellar-agent audit bind-carriers`"
-    )]
+    #[error("audit.carriers_unbound: stop every wallet process and run {BIND_CARRIERS}")]
     CarriersUnbound,
     /// The platform reports no identity for a held lock file.
     #[error(
@@ -6507,13 +6510,13 @@ pub enum WriterError {
     /// A carrier binding has not finished. Only `audit bind-carriers` can open
     /// the log, and no row is queued once the record names the new generation.
     #[error(
-        "audit.carrier_binding_incomplete: stop every wallet process and rerun `stellar-agent audit bind-carriers`"
+        "audit.carrier_binding_incomplete: stop every wallet process and rerun {BIND_CARRIERS}"
     )]
     CarrierBindingIncomplete,
     /// The watched state of the retired outbox generation changed after the
     /// binding.
     #[error(
-        "audit.outbox_rows_missing: the commitment of retired audit outbox generation {generation} changed after carrier binding; a holder of that generation wrote after it was retired; see `stellar-agent audit acknowledge-outbox-loss`"
+        "audit.outbox_rows_missing: the commitment of retired audit outbox generation {generation} changed after carrier binding; a holder of that generation wrote after it was retired; see {ACKNOWLEDGE_OUTBOX_LOSS}"
     )]
     RetiredOutboxChanged {
         /// The retired generation.
@@ -6769,7 +6772,7 @@ pub enum WriterError {
     },
     /// The outbox does not hold its committed rows unchanged and in order.
     #[error(
-        "audit.outbox_rows_missing: the audit outbox does not hold the {recorded} queued rows the keyring records, unchanged and in order ({found} complete lines found); queued operator rows were removed or changed outside the wallet; see `stellar-agent audit acknowledge-outbox-loss`"
+        "audit.outbox_rows_missing: the audit outbox does not hold the {recorded} queued rows the keyring records, unchanged and in order ({found} complete lines found); queued operator rows were removed or changed outside the wallet; see {ACKNOWLEDGE_OUTBOX_LOSS}"
     )]
     OutboxRowsMissing {
         /// Rows the keyring commits, or the expected position of a misplaced
@@ -6875,7 +6878,7 @@ pub enum WriterError {
     /// the file. No quarantine row may follow it there. Nothing was written.
     #[error(
         "audit.reanchor_failed: the active file ends on a rotation handoff without a valid \
-         entry tag at line {line}; remove that line, then rerun audit reanchor"
+         entry tag at line {line}; remove that line, then rerun `stellar-agent audit reanchor --profile <NAME>`"
     )]
     UnauthenticatedHandoff {
         /// The one-based line of the handoff in the active file.
@@ -10202,23 +10205,27 @@ mod tests {
     fn a_history_without_a_proven_start_names_the_recovery_page() {
         assert_eq!(
             PruneStopCause::MarkerBoundary.to_string(),
-            "the prune marker names neither boundary for the oldest archive; see \
-             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+            format!(
+                "the prune marker names neither boundary for the oldest archive; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         assert_eq!(
             PruneStopCause::StartBoundary(WriterError::ChainBrokenAtOpen { entry_idx: 1 })
                 .to_string(),
-            "chain: the oldest archive does not chain from the authenticated start of the \
-             retained history (audit log hash chain broken at open: entry 1 does not chain from \
-             the entry before it); see docs/when-something-goes-wrong.md, section \"The log does \
-             not verify\""
+            format!(
+                "chain: the oldest archive does not chain from the authenticated start of the \
+                 retained history (audit log hash chain broken at open: entry 1 does not chain from \
+                 the entry before it); see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         assert_eq!(
             WriterError::RetainedHistoryUnverified(super::super::verify::VerifyError::LogNotFound)
                 .to_string(),
-            "audit.history_unverified: the retained audit history does not verify \
-             (audit.log_not_found); see docs/when-something-goes-wrong.md, section \"The log does \
-             not verify\""
+            format!(
+                "audit.history_unverified: the retained audit history does not verify \
+                 (audit.log_not_found); see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 
@@ -10275,7 +10282,7 @@ mod tests {
                 WriterError::CarrierReplaced {
                     carrier: Carrier::Writer,
                 },
-                "run `stellar-agent audit bind-carriers`",
+                "run `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::CarrierGenerationChanged {
@@ -10286,29 +10293,29 @@ mod tests {
             ),
             (
                 WriterError::CarriersUnbound,
-                "run `stellar-agent audit bind-carriers`",
+                "run `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (WriterError::CarriersBusy, "stop every wallet process"),
             (
                 WriterError::CarrierBindingIncomplete,
-                "rerun `stellar-agent audit bind-carriers`",
+                "rerun `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::CarrierRecoveryRequired {
                     detail: WriterError::CarrierBindingIncomplete.to_string(),
                 },
-                "rerun `stellar-agent audit bind-carriers`",
+                "rerun `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::RetiredOutboxChanged { generation: 1 },
-                "see `stellar-agent audit acknowledge-outbox-loss`",
+                "see `stellar-agent audit acknowledge-outbox-loss --profile <NAME>`",
             ),
             (
                 WriterError::OutboxRowsMissing {
                     recorded: 2,
                     found: 1,
                 },
-                "see `stellar-agent audit acknowledge-outbox-loss`",
+                "see `stellar-agent audit acknowledge-outbox-loss --profile <NAME>`",
             ),
             (WriterError::AuditKeyReplaced, "open the log again"),
             (
@@ -10319,7 +10326,7 @@ mod tests {
             ),
             (
                 WriterError::UnauthenticatedHandoff { line: 3 },
-                "remove that line, then rerun audit reanchor",
+                "remove that line, then rerun `stellar-agent audit reanchor --profile <NAME>`",
             ),
         ];
         for (error, step) in &cases {
@@ -12336,11 +12343,12 @@ mod tests {
         let error = AuditWriter::open(path.clone(), None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "audit log integrity violation: audit.partial_rotation: orphan sidecar: \
-             audit.jsonl.20260101T000000000.root_hmac exists without matching log file \
-             audit.jsonl.20260101T000000000; if the log file was not moved elsewhere, move the \
-             sidecar out of the audit folder; see docs/when-something-goes-wrong.md, section \
-             \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: orphan sidecar: \
+                 audit.jsonl.20260101T000000000.root_hmac exists without matching log file \
+                 audit.jsonl.20260101T000000000; if the log file was not moved elsewhere, move the \
+                 sidecar out of the audit folder; see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         match error {
             WriterError::IntegrityViolation(VerifyError::PartialRotation {
@@ -12519,9 +12527,11 @@ mod tests {
     fn detect_partial_rotation_mid_rename_tmp_file_detected() {
         assert_eq!(
             assert_lineage_tmp_refused_with_active("audit.jsonl", "audit.jsonl.tmp", true),
-            "audit log integrity violation: audit.partial_rotation: mid-rename tmp file: \
-             audit.jsonl.tmp (size 12 bytes); move the tmp file out of the audit folder; see \
-             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: mid-rename tmp file: \
+                 audit.jsonl.tmp (size 12 bytes); move the tmp file out of the audit folder; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 
@@ -12544,10 +12554,11 @@ mod tests {
         let error = AuditWriter::open(path.clone(), None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
-             entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
-             byte 3); cut off the incomplete entry; see docs/when-something-goes-wrong.md, \
-             section \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
+                 entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
+                 byte 3); cut off the incomplete entry; see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         match error {
             WriterError::IntegrityViolation(VerifyError::PartialRotation {

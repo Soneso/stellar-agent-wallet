@@ -92,7 +92,7 @@ pub(crate) enum ProfileSubcommand {
     /// to sign them. First use and `--rotate` require `--secret-env`.
     ///
     /// `--state` ends with exit code 0 when the protections are on and 3 when they are not.
-    /// `--check` ends with exit code 1 when a check fails, although the answer has `ok: true`.
+    /// An unreadable state or a failed `--check` ends with 1, although the answer has `ok: true`.
     #[command(visible_alias = "enable-mainnet")]
     EnableProtections(enable_protections::EnableProtectionsArgs),
     /// Create a profile with its wallet keys and, optionally, its signer.

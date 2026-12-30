@@ -1667,7 +1667,8 @@ pub enum PartialRotationState {
 }
 
 /// The preview lets an owner inspect the proposed anchor before accepting a rollback.
-const REANCHOR_PREVIEW: &str = "`stellar-agent audit reanchor` shows what it would accept.";
+const REANCHOR_PREVIEW: &str =
+    "`stellar-agent audit reanchor --profile <NAME>` shows what it would accept.";
 
 /// Errors of audit-log verification.
 ///
@@ -3199,7 +3200,10 @@ mod tests {
             "expected a tip-anchor mismatch naming both counts, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_mismatch");
-        assert!(err.to_string().contains("stellar-agent audit reanchor"));
+        assert!(
+            err.to_string()
+                .contains("stellar-agent audit reanchor --profile <NAME>")
+        );
         assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(
             !err.to_string().contains("sha256:"),
@@ -3540,7 +3544,10 @@ mod tests {
             "expected a missing anchor naming {evidence:?} at {count} entries, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_missing");
-        assert!(err.to_string().contains("stellar-agent audit reanchor"));
+        assert!(
+            err.to_string()
+                .contains("stellar-agent audit reanchor --profile <NAME>")
+        );
         assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(err.to_string().contains("anchor: missing"), "{err}");
         assert!(
@@ -5104,9 +5111,11 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "audit.partial_rotation: orphan sidecar: audit.jsonl.root_hmac exists without \
-             matching log file audit.jsonl; ask the owner of this test; see \
-             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+            format!(
+                "audit.partial_rotation: orphan sidecar: audit.jsonl.root_hmac exists without \
+                 matching log file audit.jsonl; ask the owner of this test; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 

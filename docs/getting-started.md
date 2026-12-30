@@ -313,8 +313,10 @@ Then send USDC to the account.
 stellar-agent approve serve --profile main
 ```
 
-Let the agent make one small payment to an address of your own first. If the
-wallet refuses it, see
+Let the agent make one small payment to an address of your own first.
+The first payment can ask you to wait about five minutes, because the wallet
+watches the balance of a new profile before it spends from it. If the wallet
+refuses it, see
 [When something goes wrong](when-something-goes-wrong.md#a-payment-is-refused).
 Then go on with [Daily use](daily-use.md), and make a
 [backup](when-something-goes-wrong.md#make-a-backup).

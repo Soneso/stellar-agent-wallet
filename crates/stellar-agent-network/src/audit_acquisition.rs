@@ -485,6 +485,7 @@ mod tests {
         KeyringAuditBindingStore, KeyringTipAnchorStore, keyed_audit_access, load_hmac_key_32,
         rotate_keyring_secret_32,
     };
+    use stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE;
 
     fn sample_row(request_id: &str) -> AuditEntry {
         AuditEntry::new_value_action_submitted(
@@ -737,7 +738,7 @@ mod tests {
             mapped.message(),
             format!(
                 "profile 'default' cannot be audited: {detail}; the command refuses to proceed \
-             unaudited. See docs/when-something-goes-wrong.md, section \"The log does not verify\""
+             unaudited. See {AUDIT_RECOVERY_GUIDE}"
             )
         );
     }
@@ -1226,8 +1227,8 @@ mod tests {
                  proceed unaudited. A profile whose audit log carries no entry tags mints one \
                  with `stellar-agent profile rotate-audit-key {name}`. A log under entry tags \
                  takes rows only under its own key: restore that key to its keyring \
-                 entry, or see docs/when-something-goes-wrong.md, section \"The log does not \
-                 verify\". A stored key that cannot be read or decoded is refused by the rotation too"
+                 entry, or see {AUDIT_RECOVERY_GUIDE}. A stored key that cannot be read or \
+                 decoded is refused by the rotation too"
             )
         );
     }

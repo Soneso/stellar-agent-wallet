@@ -76,6 +76,10 @@ impl WalletServer {
             FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
             NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
             UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
+            operation.approval.state stays pending after the owner approved; \
+            stellar_approval_status says whether they did. \
+            If operation.approval.state is revoked or stellar_approval_status reports rejected, \
+            the owner said no: stop and ask what they want instead. \
             If operation.approval.state is invalidated, nothing was sent: tell the owner, and if \
             they still want the action, prepare it again with another business_id. \
             Whenever operation.state is sending or sent_outcome_unknown, an attempt is open, \

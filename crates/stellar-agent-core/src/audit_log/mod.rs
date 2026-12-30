@@ -50,8 +50,22 @@
 
 /// Where the refusals of the audit log send the operator: the page of the
 /// repository and its section, from which every repair of the log starts.
-pub const AUDIT_RECOVERY_GUIDE: &str =
-    "docs/when-something-goes-wrong.md, section \"The log does not verify\"";
+pub const AUDIT_RECOVERY_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/when-something-goes-wrong.md#the-log-does-not-verify"
+);
+
+/// Practice rules for a new testnet policy. Installed wallets use the released docs on main.
+pub const TESTNET_PRACTICE_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/rules.md#practice-on-testnet"
+);
+
+/// Setup steps for a protected profile, from the released docs on main.
+pub const MAINNET_WRITES_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/getting-started.md#set-up-mainnet-writes"
+);
 
 pub mod binding;
 mod carriers;
@@ -124,3 +138,33 @@ pub use writer::{
     ReanchorReport, RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError,
     audit_log_unusable_detail, audit_writer_refusal, current_tip,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_guides_link_to_existing_headings() -> Result<(), String> {
+        const GUIDES: &[&str] = &[
+            AUDIT_RECOVERY_GUIDE,
+            TESTNET_PRACTICE_GUIDE,
+            MAINNET_WRITES_GUIDE,
+        ];
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        for guide in GUIDES {
+            let (page, anchor) = guide
+                .strip_prefix(concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/"))
+                .and_then(|target| target.split_once('#'))
+                .ok_or_else(|| format!("invalid guide link: {guide}"))?;
+            let text = std::fs::read_to_string(docs.join(page))
+                .map_err(|error| format!("{guide}: {error}"))?;
+            assert!(
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("## "))
+                    .any(|heading| heading.to_ascii_lowercase().replace(' ', "-") == anchor),
+                "missing heading: {guide}"
+            );
+        }
+        Ok(())
+    }
+}
