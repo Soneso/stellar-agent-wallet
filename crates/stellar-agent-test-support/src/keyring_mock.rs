@@ -76,6 +76,91 @@ impl Drop for DefaultStoreGuard {
     }
 }
 
+/// Installs a mock that stores passwords as UTF-16LE like Windows Credential Manager.
+///
+/// Wrapping its entries with the other mocks bypasses this password encoding.
+///
+/// # Errors
+///
+/// Fails as [`install`] does.
+pub fn install_utf16() -> keyring_core::Result<DefaultStoreGuard> {
+    let store = Utf16Store(keyring_core::mock::Store::new()?);
+    Ok(DefaultStoreGuard::install(Arc::new(store)))
+}
+
+#[derive(Debug)]
+struct Utf16Store(Arc<keyring_core::mock::Store>);
+
+impl keyring_core::api::CredentialStoreApi for Utf16Store {
+    fn vendor(&self) -> String {
+        self.0.vendor()
+    }
+
+    fn id(&self) -> String {
+        self.0.id()
+    }
+
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&std::collections::HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        let entry = self.0.build(service, user, modifiers)?;
+        Ok(keyring_core::Entry::new_with_credential(Arc::new(
+            Utf16Cred(entry),
+        )))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct Utf16Cred(keyring_core::Entry);
+
+impl keyring_core::api::CredentialApi for Utf16Cred {
+    fn set_password(&self, password: &str) -> keyring_core::Result<()> {
+        let bytes: Vec<_> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        self.0.set_secret(&bytes)
+    }
+
+    fn get_password(&self) -> keyring_core::Result<String> {
+        let bytes = self.0.get_secret()?;
+        let (units, remainder) = bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(keyring_core::Error::BadEncoding(bytes));
+        }
+        char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>()
+            .map_err(|_| keyring_core::Error::BadEncoding(bytes))
+    }
+
+    fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+        self.0.set_secret(secret)
+    }
+
+    fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+        self.0.get_secret()
+    }
+
+    fn delete_credential(&self) -> keyring_core::Result<()> {
+        self.0.delete_credential()
+    }
+
+    fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+        self.0.get_credential().map(|_| None)
+    }
+
+    fn get_specifiers(&self) -> Option<(String, String)> {
+        self.0.get_specifiers()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// Counts the attempts to build an entry for `service` and `account`, until the
 /// returned guard drops.
 ///
