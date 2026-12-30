@@ -492,11 +492,15 @@ fn report_parse_error(error: &clap::Error) -> i32 {
 
 /// Builds a usage refusal from the error class and the argument names of the schema.
 ///
-/// The parser's own text and rejected values never enter the envelope, because a mistyped command
-/// line can hold a secret.
+/// Rejected values and the text of an unknown error never enter the envelope, because a mistyped
+/// command line can hold a secret. The accepted values come from the schema, and the text of
+/// `OutputFormatInvalid` is fixed.
 fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::Envelope<()> {
+    use std::error::Error as _;
+
     use clap::CommandFactory;
     use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use stellar_agent_core::error::ValidationError;
 
     // Even in the argument context, an unknown flag or subcommand is caller input. Only a name that
     // the schema defines passes.
@@ -511,8 +515,14 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
         .into_iter()
         .filter_map(|name| schema_argument_name(&command, name))
         .collect();
+    let output_refusal = error
+        .source()
+        .and_then(|source| source.downcast_ref::<ValidationError>())
+        .filter(|refusal| matches!(refusal, ValidationError::OutputFormatInvalid));
     let message = if names.is_empty() {
         "command-line arguments are not valid; run the command with --help for the accepted arguments".to_owned()
+    } else if let Some(refusal) = output_refusal {
+        format!("{}: {refusal}", names.join(", "))
     } else {
         let class = match error.kind() {
             ErrorKind::MissingRequiredArgument => "a required argument is missing",
@@ -526,10 +536,14 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
             }
             _ => "command-line arguments are not valid",
         };
-        format!(
-            "{class}: {}; run the command with --help for the accepted arguments",
-            names.join(", ")
-        )
+        // The list is empty when an option without fixed choices gets no value.
+        let hint = match error.get(ContextKind::ValidValue) {
+            Some(ContextValue::Strings(values)) if !values.is_empty() => {
+                format!("accepted values: {}", values.join(", "))
+            }
+            _ => "run the command with --help for the accepted arguments".to_owned(),
+        };
+        format!("{class}: {}; {hint}", names.join(", "))
     };
     stellar_agent_core::envelope::Envelope::<()>::err_raw("validation.usage_error", message)
 }

@@ -1,0 +1,1 @@
+- After a wrong value for `--output`, or for an option whose help shows a `possible values` list, the error message names the accepted values. Thanks to @Jeanclaudech98.
