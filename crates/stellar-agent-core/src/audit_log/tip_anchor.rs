@@ -295,11 +295,15 @@ impl TipAnchorStoreError {
 /// The carrier identities and the outbox generation of a log.
 ///
 /// The keyring holds the record, outside the audit directory. An acquisition
-/// compares the identity of the file it locked with the record, so a replaced
-/// lock file admits no second holder of the same role.
+/// checks the locked file against the stored identity so that a replaced lock
+/// file cannot admit a second holder of the role.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierRecord {
+    /// System boot of the last open for writing that compared or stored these
+    /// identities, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot: Option<uuid::Uuid>,
     /// Current outbox generation, at least 1.
     pub generation: u64,
     /// Identity of the writer sidecar `<log>.lock`.
@@ -349,14 +353,17 @@ impl CarrierRecord {
     ///
     /// # Errors
     ///
-    /// [`TipAnchorStoreError`] for another version, an unknown field, generation
-    /// zero, a retired generation that is not older than the current one, or a
-    /// retired file name that is not a plain name.
+    /// [`TipAnchorStoreError`] for another version, an unknown field,
+    /// an invalid boot UUID, generation zero, a retired generation that is
+    /// not older than the current one, or a retired file name that is not a
+    /// plain name.
     pub fn parse(raw: &str) -> Result<Self, TipAnchorStoreError> {
         let invalid = || TipAnchorStoreError::new("invalid carrier record");
         let mut value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
         let version = value.as_object_mut().ok_or_else(invalid)?.remove("v");
-        if version != Some(serde_json::Value::from(CARRIER_RECORD_VERSION)) {
+        if version != Some(serde_json::Value::from(CARRIER_RECORD_VERSION))
+            || value.get("boot").is_some_and(serde_json::Value::is_null)
+        {
             return Err(invalid());
         }
         let record: Self = serde_json::from_value(value).map_err(|_| invalid())?;
@@ -1130,8 +1137,8 @@ impl InMemoryTipAnchorStore {
         state.writes_to_fail = count;
     }
 
-    /// Makes anchor and counter operations fail, simulating an unavailable
-    /// backend.
+    /// Simulates an unavailable backend for carrier writes, anchor operations,
+    /// and counter operations.
     ///
     /// # Panics
     ///
@@ -1223,6 +1230,9 @@ impl TipAnchorStore for InMemoryTipAnchorStore {
             .state
             .lock()
             .map_err(|_| TipAnchorStoreError::new("store mutex"))?;
+        if state.fail {
+            return Err(TipAnchorStoreError::new("in-memory carrier write failure"));
+        }
         state.carriers = Some(record.clone());
         state.carrier_writes += 1;
         Ok(())

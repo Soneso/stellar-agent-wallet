@@ -11,8 +11,7 @@ mod platform {
 
     use super::ApprovalError;
 
-    /// Reads the user ID without FFI, because this crate forbids unsafe code outside
-    /// its seed-page allocator.
+    /// Reads the effective user ID without FFI.
     ///
     /// A new temporary file belongs to the effective user of the process. The owner of
     /// the executable would be wrong: an installed package belongs to root.
@@ -40,8 +39,7 @@ mod platform {
 mod platform {
     use super::ApprovalError;
 
-    // The Win32 calls live in their own crate, because this one forbids unsafe code
-    // outside its seed-page allocator.
+    // The Windows identity crate keeps the Win32 calls together.
     pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         stellar_agent_windows_identity::current_user_sid_string().map_err(|e| {
             ApprovalError::ProcessUidUnavailable {

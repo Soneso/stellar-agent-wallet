@@ -3545,6 +3545,7 @@ mod tests {
             KeyringTipAnchorStore::new(&audit_ref(), Path::new("/data/audit/generations.jsonl"));
         let identity = FileIdentity::Unix { dev: 12, ino: 34 };
         let record = CarrierRecord {
+            boot: None,
             generation: 2,
             writer: identity.clone(),
             drain: identity.clone(),

@@ -495,6 +495,7 @@ mod tests {
 
         let identity = FileIdentity::Unix { dev: 1, ino: 2 };
         let record = CarrierRecord {
+            boot: None,
             generation: 4,
             writer: identity.clone(),
             drain: identity.clone(),

@@ -264,6 +264,7 @@ A payment is recorded as pending before it is sent, and the anchor must cover th
 **Limits.**
 
 - If the keyring refuses the anchor and the process then ends, the last rows can be removed unnoticed until a later anchor is written.
+- After a restart, the wallet accepts lock files with another device number until the first command that opens the log for writing has stored the new start, because macOS can assign these numbers anew. The same holds after the update from a version that did not store the start of the system. Two commands that do this at the same moment on two copies of the log can both be accepted.
 - A log that never had an anchor is accepted as it is found, and rows from before its first tags stay without one.
 - `stellar-agent audit verify` without `--profile` checks no tag and no anchor, so anyone could have written a log that passes. With `--profile`, a copy at another path is checked without the anchor, so a missing end goes unnoticed.
 - While a server holds the log, rows of a halt, a resume, a rejection, or a revocation wait in a queue. They can be cut from its end unnoticed.

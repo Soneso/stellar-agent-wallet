@@ -616,6 +616,7 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
         (&prior, prior_digest),
     ] {
         let carrier = CarrierRecord {
+            boot: None,
             generation: 3,
             writer: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 1 },
             drain: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 2 },
@@ -1570,6 +1571,7 @@ async fn carrier_read_errors_and_excessive_generations_refuse_without_mutations(
         )
         .carrier_record;
         let record = CarrierRecord {
+            boot: None,
             generation: 65_536,
             writer: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 1 },
             drain: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 2 },

@@ -43,7 +43,7 @@ keyring-core = { version = "=1.0.0", default-features = false }
 async-trait = "=0.1.92"
 windows-sys = { version = "=0.61.2", default-features = false }
 tracing-log = "0.2.0"
-uuid = { version = "1.23.3", default-features = false, features = ["std", "v4"] }
+uuid = { version = "1.23.3", default-features = false, features = ["std", "v4", "serde"] }
 figment = { version = "=0.10.19", features = ["toml", "env"] }
 toml = { version = "=1.1.2", default-features = false, features = ["display", "parse", "serde"] }
 url = { version = "=2.5.9", default-features = false, features = ["serde"] }

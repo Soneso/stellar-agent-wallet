@@ -57,7 +57,7 @@ stellar-agent-soroban-auth = { workspace = true }
 keyring-core = { workspace = true }
 
 # libc: `O_NOFOLLOW` and `O_NONBLOCK`, so a symlink cannot redirect a read and a
-# FIFO cannot block it.
+# FIFO cannot block it. On macOS, `sysctlbyname` reads the boot session UUID.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true }

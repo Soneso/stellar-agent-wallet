@@ -69,6 +69,14 @@ pub enum FileIdentity {
 }
 
 impl FileIdentity {
+    /// Compares Unix inode numbers across a possible device renumbering.
+    pub(crate) fn same_unix_inode(&self, stored: &Self) -> bool {
+        match (self, stored) {
+            (Self::Unix { ino, .. }, Self::Unix { ino: old, .. }) => ino == old,
+            _ => false,
+        }
+    }
+
     /// The stored text form, which [`Self::parse`] reads back.
     ///
     /// `unix:<dev>:<ino>` is decimal. `windows:<volume>:<index>` is lowercase
@@ -248,6 +256,31 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only assertions")]
 
     use super::*;
+
+    #[test]
+    fn only_unix_files_can_share_an_inode() {
+        let unix = |dev, ino| FileIdentity::Unix { dev, ino };
+        let windows = |volume_serial, file_index| FileIdentity::Windows {
+            volume_serial,
+            file_index,
+        };
+        for (current, stored, expected) in [
+            (unix(1, 2), unix(1, 2), true),
+            (unix(1, 2), unix(3, 2), true),
+            (unix(1, 2), unix(1, 3), false),
+            (windows(1, 2), windows(1, 2), false),
+            (windows(1, 2), windows(3, 2), false),
+            (windows(1, 2), windows(1, 3), false),
+            (unix(1, 2), windows(1, 2), false),
+            (windows(1, 2), unix(1, 2), false),
+        ] {
+            assert_eq!(
+                current.same_unix_inode(&stored),
+                expected,
+                "{current:?} vs {stored:?}"
+            );
+        }
+    }
 
     #[test]
     fn file_identity_wire_form_round_trips() {
