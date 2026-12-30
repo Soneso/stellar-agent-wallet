@@ -1,0 +1,1 @@
+- After a wrong value for an option with fixed choices, such as `--output` or `--role`, the error message lists the accepted values. Thanks to @Jeanclaudech98.

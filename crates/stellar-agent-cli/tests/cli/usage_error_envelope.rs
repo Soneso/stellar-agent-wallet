@@ -169,6 +169,22 @@ fn usage_diagnostic_marker_is_not_echoed() {
 }
 
 #[test]
+fn a_wrong_choice_lists_the_accepted_values() {
+    for (args, expected) in [
+        (
+            &["profile", "enroll-rpc-credential", "--role", "tertiary"][..],
+            "the argument value is not valid: --role; accepted values: primary, secondary, oracle",
+        ),
+        (
+            &["fees", "stats", "--output", "yaml"],
+            "--output: the output format is not recognised; accepted values are 'json' and 'table'",
+        ),
+    ] {
+        assert_eq!(assert_usage_error(&run(args)), expected, "{args:?}");
+    }
+}
+
+#[test]
 fn friendbot_refused_url_marker_is_not_echoed() {
     let output = run(&[
         "friendbot",
