@@ -6,6 +6,9 @@ description: >-
   binary-dir input and runs every tool by absolute path.
 
 inputs:
+  third-party-licenses:
+    description: Path to the generated notices for the archive
+    required: true
   binary-dir:
     description: Directory holding the validated stellar-agent executable and its equal stellar-agent-mcp copy
     required: true
@@ -64,6 +67,7 @@ runs:
         BINARY_DIR: ${{ inputs.binary-dir }}
         TARGET: ${{ inputs.target }}
         VERSION: ${{ inputs.version }}
+        THIRD_PARTY_LICENSES: ${{ inputs.third-party-licenses }}
       run: /bin/bash "$ACTION_DIR/archive.sh"
 
     - name: Remove the signing keychain and key files

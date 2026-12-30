@@ -27,7 +27,21 @@ env:
   RELEASE_TOOLCHAIN: "1.100.0"
 
 jobs:
+  licenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
+      - uses: ./.github/actions/third-party-licenses
+
   build:
+    needs: licenses
     name: build ${{ matrix.target }}
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -123,6 +137,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Rehearsing version: $VERSION"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/notices
+
       # The signing action packs with the same script, so the archive has the
       # layout of the signed one.
       - name: Pack the unsigned archive (macOS)
@@ -132,6 +151,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
+          THIRD_PARTY_LICENSES: ${{ runner.temp }}/notices/THIRD-PARTY-LICENSES
           BINARY_DIR: ${{ github.workspace }}/target/${{ matrix.target }}/release
         run: /bin/bash .github/actions/macos-sign-notarize/archive.sh
 
@@ -146,7 +166,7 @@ jobs:
           mkdir -p "$STAGING_DIR"
 
           cp README.md "$STAGING_DIR/"
-          cp LICENSE "$STAGING_DIR/"
+          cp LICENSE "$RUNNER_TEMP/notices/THIRD-PARTY-LICENSES" "$STAGING_DIR/"
 
           if [ "$TARGET" = "x86_64-pc-windows-msvc" ]; then
             cp "$RELEASE_DIR/stellar-agent.exe" "$STAGING_DIR/"

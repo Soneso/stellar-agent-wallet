@@ -190,6 +190,8 @@ ENV_FILE_READERS = {
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
 DATA_SCRIPTS = {
+    '.github/scripts/test-licenses.py':
+        'stubs cargo and cargo-about for offline license checks',
     '.github/scripts/test-check-production-surface.py':
         'drives metadata-only consumers with local cargo and rustc fixtures',
     '.github/scripts/test-check-test-results.py':
@@ -932,6 +934,13 @@ def script_commands(path, source):
         if node.func.attr not in ('run', 'Popen', 'check_call', 'check_output', 'system', 'popen', 'execvp', 'execvpe'):
             continue
         argument = node.args[0]
+        # Only the release target varies. Keep every flag visible to D3 and D9.
+        if path.as_posix() == '.github/scripts/release/licenses.py' and isinstance(argument, ast.List):
+            for index, word in enumerate(argument.elts[1:], 1):
+                previous = argument.elts[index - 1]
+                if (isinstance(word, ast.Name) and word.id == 'target'
+                        and isinstance(previous, ast.Constant) and previous.value == '--target'):
+                    argument.elts[index] = ast.Constant('TARGET')
         try:
             value = ast.literal_eval(argument)
         except (ValueError, TypeError):
@@ -1945,6 +1954,8 @@ def env_file_problem(line):
 # package selection, feature flags, edge kinds, target, runner, selected
 # binaries and expected feature state here.
 INVOCATIONS = [
+    {'workflow': '.github/actions/third-party-licenses/action.yml', 'job': 'composite', 'step': 'Fetch the locked graph', 'source': '.github/actions/third-party-licenses/action.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': '.github/actions/third-party-licenses/action.yml', 'job': 'composite', 'step': 'Generate notices', 'source': '.github/scripts/release/licenses.py', 'command': "cargo tree --frozen -p stellar-agent-cli --target TARGET -e normal --prefix none --format '{p}'", 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check the production test-helper boundary', 'source': '.github/scripts/check-production-surface.py', 'command': 'cargo build --locked --no-default-features --lib -p stellar-agent-core -p stellar-agent-smart-account --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core', '-p', 'stellar-agent-smart-account'], 'features': ['--no-default-features'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
     {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'macos-26'},
     {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'macos-26'},

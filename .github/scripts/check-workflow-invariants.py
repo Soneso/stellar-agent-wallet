@@ -637,6 +637,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-check-test-results.py --mutations": "scripts",
 
         ".github/scripts/test-publish-crates-check.sh": "scripts",
+        "python3 .github/scripts/test-licenses.py": "rust",
         "bash .github/scripts/test-release-notes.sh": "scripts",
         "bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh": "rust",
         "bash .github/scripts/test-check-ref-on-main.sh": "scripts",

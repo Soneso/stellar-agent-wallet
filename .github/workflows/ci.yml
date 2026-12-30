@@ -552,6 +552,9 @@ jobs:
       - name: Self-test the publish tier check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: .github/scripts/test-publish-crates-check.sh
+      - name: Self-test third-party licenses
+        if: needs.changes.outputs.selftest_rust != 'false'
+        run: python3 .github/scripts/test-licenses.py
       - name: Self-test release notes
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: bash .github/scripts/test-release-notes.sh

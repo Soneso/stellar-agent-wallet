@@ -28,7 +28,7 @@ Guard tests read the source for a sending path without a recorder and a signer w
 
 Do what the person told you to do. Every push, pull request, comment, review, merge, close, and label needs their word for this one event, after they saw the exact text or change. An earlier yes covers no later event.
 
-A person starts every run that receives credentials or publishes, and each rerun of it. Prepare the command, and say what it will do. A pushed release tag starts such a run.
+A person starts every run that receives credentials, uses mainnet, signs for Apple, or publishes, and each rerun of it. Prepare the command, and say what it will do. A pushed release tag starts such a run. You may start and repeat `testnet.yml` yourself while the run receives no secret.
 
 A person also decides or does these:
 

@@ -2559,11 +2559,12 @@ CASES.extend([
     ("S18 inverted false", ("selftest-selection",) * 3,
      ("install-surface: self-test condition must select docs",) * 3, [
         (".github/workflows/install-surface.yml", "steps.sel.outputs.selftest_docs != 'false'", "steps.sel.outputs.selftest_docs == 'true'", 3)]),
-    ("S19 unknown group", ("selftest-selection",) * 3,
+    ("S19 unknown group", ("selftest-selection",) * 4,
      ("feature-discipline: self-test condition must select rust",
       "release-contracts: self-test condition must select rust",
+      "release-contracts: self-test condition must select rust",
       "release-contracts: self-test condition must select rust"), [
-        (".github/workflows/ci.yml", "needs.changes.outputs.selftest_rust != 'false'", "needs.changes.outputs.selftest_unknown != 'false'", 3)]),
+        (".github/workflows/ci.yml", "needs.changes.outputs.selftest_rust != 'false'", "needs.changes.outputs.selftest_unknown != 'false'", 4)]),
 ])
 
 DEPLOY_OS = ("${{ fromJSON(needs.changes.outputs.deploy_macos == 'false' && "

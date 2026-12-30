@@ -8,6 +8,12 @@ fail() {
   exit 1
 }
 
+require_regular_file() {
+  if [ -L "$1" ] || [ ! -f "$1" ]; then
+    fail "$1 is not a regular file"
+  fi
+}
+
 require_target() {
   case "${TARGET:-}" in
     aarch64-apple-darwin | x86_64-apple-darwin) ;;
