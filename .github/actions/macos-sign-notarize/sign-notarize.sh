@@ -26,9 +26,7 @@ for var in BINARY_DIR P12_B64 P12_PASSWORD ASC_KEY_B64 ASC_KEY_ID ASC_ISSUER_ID;
   fi
 done
 for bin in stellar-agent stellar-agent-mcp; do
-  if [ ! -f "$BINARY_DIR/$bin" ] || [ -L "$BINARY_DIR/$bin" ]; then
-    fail "$BINARY_DIR/$bin is not a regular file"
-  fi
+  require_regular_file "$BINARY_DIR/$bin"
 done
 
 trap remove_signing_files EXIT

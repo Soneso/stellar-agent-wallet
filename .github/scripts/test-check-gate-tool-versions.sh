@@ -44,6 +44,8 @@ trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exi
 make_fixture() {
   local dir="$1"
   mkdir -p "$dir/.github/scripts" "$dir/.github/workflows"
+  mkdir -p "$dir/.github/actions/third-party-licenses"
+  echo '      tool: cargo-about@0.9.3' >"$dir/.github/actions/third-party-licenses/action.yml"
   cp "$CHECKER" "$dir/$SCRIPT_REL"
   cat >"$dir/.github/workflows/ci.yml" <<'EOF'
 jobs:
@@ -145,6 +147,12 @@ require_text() {
     echo "fixture edit not applied: $1 lacks '$2'" >&2
     exit 1
   fi
+}
+
+fixture_mismatch_about() {
+  make_fixture "$TMP/mismatch-about"
+  echo '          tool: cargo-about@0.9.4' >>"$TMP/mismatch-about/.github/workflows/release.yml"
+  expect_fail "$TMP/mismatch-about" "cargo-about version mismatch"
 }
 
 # Matching versions pass.

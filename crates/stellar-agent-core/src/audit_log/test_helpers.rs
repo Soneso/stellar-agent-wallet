@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use super::lock::AuditWriterLock;
 use super::schema::{EventKind, WasmHashPin};
 use super::signer_set::RuleAccount;
-use super::tip_anchor::CarrierRecord;
 use super::{AuditEntry, AuditWriter, verify_log};
 
 /// Two contract addresses with the same redacted form, `CAAAA...ABSC4`. The
@@ -391,14 +390,7 @@ pub fn enroll_carriers(
     let writer = AuditWriterLock::acquire(&super::writer::lock_sidecar_path(log))?;
     let drain = AuditWriterLock::acquire(&super::outbox::drain_lock_path(log))?;
     let outbox = AuditWriterLock::acquire(&super::outbox::outbox_lock_path(log))?;
-    store.store_carrier_record(&CarrierRecord {
-        generation: 1,
-        writer: writer.identity()?,
-        drain: drain.identity()?,
-        outbox_lock: outbox.identity()?,
-        retired: None,
-    })?;
-    Ok(())
+    super::writer::store_enrollment(store, [&writer, &drain, &outbox])
 }
 
 /// An audit lock file held at its path, as a running holder of a carrier holds

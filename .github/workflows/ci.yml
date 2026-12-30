@@ -552,6 +552,9 @@ jobs:
       - name: Self-test the publish tier check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: .github/scripts/test-publish-crates-check.sh
+      - name: Self-test third-party licenses
+        if: needs.changes.outputs.selftest_rust != 'false'
+        run: python3 .github/scripts/test-licenses.py
       - name: Self-test release notes
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: bash .github/scripts/test-release-notes.sh
@@ -890,7 +893,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log
-          grep -q 'test result: ok. 39 passed' windows-profile-delete-off.log
+          grep -q 'test result: ok. 40 passed' windows-profile-delete-off.log
       - name: Portable CLI integration regressions, feature off
         shell: bash
         run: |

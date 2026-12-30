@@ -17,7 +17,7 @@ A person pushes the tag, starts the runs marked below and their reruns, and appr
 
 Choose the commit on `next` that becomes the release, and stop merging. Before it goes to `main`, exactly this commit gets:
 
-1. The full testnet acceptance, with the build that users get. A person starts it, because it receives credentials:
+1. The full testnet acceptance, with the build that users get. [live-runs.md](live-runs.md) says who starts it:
 
    ```bash
    gh workflow run testnet.yml --ref next -f full_run=true -f mainnet_write=true
@@ -73,6 +73,8 @@ gh workflow run release-rehearsal.yml --ref <branch>
 ```
 
 It builds all five targets and packs all crates, and it signs and publishes nothing. Do it before the merge, because a build error after the tag costs a version number.
+
+Each archive includes `THIRD-PARTY-LICENSES` with the license texts of the bundled code. When the run stops because a text is missing, or because a crate or a vendored file changed, its message names what to correct in `about.hbs` and `licenses.py` in `.github/scripts/release/`. Check the license first.
 
 After a new Apple certificate or API key, a person starts `gh workflow run notarize-smoke.yml --ref main`.
 

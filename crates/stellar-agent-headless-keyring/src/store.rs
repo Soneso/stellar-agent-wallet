@@ -567,8 +567,10 @@ fn map_crypto_error(e: CryptoError) -> KcError {
 /// Reads a secret without changing the store, for inspection commands.
 ///
 /// `get_secret` writes when it finds a DPAPI value that is not bound to its entry,
-/// and this function does not. Entries of another store are read as usual. The
-/// returned bytes are not wiped on drop, so the caller must wrap them.
+/// so the headless store skips that write here. Other stores decode passwords
+/// because Windows Credential Manager stores them as UTF-16. Text comes back as
+/// UTF-8 and nontext values as raw bytes. The caller must wrap the bytes to
+/// wipe them on drop.
 ///
 /// # Errors
 ///
@@ -576,7 +578,11 @@ fn map_crypto_error(e: CryptoError) -> KcError {
 pub fn read_secret_without_rebind(entry: &Entry) -> KcResult<Vec<u8>> {
     match entry.as_any().downcast_ref::<HeadlessCredential>() {
         Some(credential) => credential.read_secret(false),
-        None => entry.get_secret(),
+        None => match entry.get_password() {
+            Ok(password) => Ok(password.into_bytes()),
+            Err(KcError::BadEncoding(bytes)) => Ok(bytes),
+            Err(error) => Err(error),
+        },
     }
 }
 

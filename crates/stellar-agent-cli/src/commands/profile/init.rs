@@ -30,7 +30,7 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 
 use stellar_agent_core::approval::attest::{ATTESTATION_KEY_FIELD, load_attestation_key};
-use stellar_agent_core::audit_log::BindingCheck;
+use stellar_agent_core::audit_log::{BindingCheck, MAINNET_WRITES_GUIDE, TESTNET_PRACTICE_GUIDE};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{
     AuthError, InternalError, KeyringMissingCause, PROFILE_SIGNER_ALREADY_PINNED, ValidationError,
@@ -102,12 +102,10 @@ const RESERVED_NAME_REMEDY: &str =
 /// the only way to tell this one.
 const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
 
-/// The remedy for a log that needs a lost audit key. "This section" is the one
-/// that the refusal before it names. It links the repair steps of the setup
-/// skill.
+/// The preceding refusal links the recovery page for the lost audit key.
 const LOST_AUDIT_KEY_REMEDY: &str = "The profile is written, but the existing audit log accepts \
      rows only under its original key. Restore that key and run the same command again, or \
-     follow the repair steps for a lost key that this section links.";
+     follow the repair steps for a lost key that this page links.";
 
 /// The operation that a failed write of the profile file names. It holds no
 /// profile name, because the refusal must not repeat a name that was typed.
@@ -1152,7 +1150,7 @@ fn next_steps(
             let mut review = format!(
                 "Review the generated policy file `policies/{profile_name}.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:{profile_name}\"` \
-                 (see \"Set up mainnet writes\" in the getting-started guide)."
+                 (see {MAINNET_WRITES_GUIDE})."
             );
             if refuses_unlisted {
                 review.push_str(&format!(" Add each recipient with `stellar-agent profile policy add-counterparty --profile {word} --recipient ADDRESS`. The rules refuse all others."));
@@ -1162,7 +1160,7 @@ fn next_steps(
             format!(
                 "Create the policy file `policies/{profile_name}.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:{profile_name}\"` (see \
-                 docs/rules.md, section \"Practice on testnet\")."
+                 {TESTNET_PRACTICE_GUIDE})."
             )
         });
         if protected {
@@ -1212,6 +1210,7 @@ pub(super) mod tests {
     use stellar_agent_test_support::sandbox::StateSandbox;
 
     use super::*;
+    use stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE;
 
     fn args(profile: &str) -> InitArgs {
         InitArgs {
@@ -2817,7 +2816,7 @@ pub(super) mod tests {
                  --secret-env OWNER_SEED` to enroll the policy-file owner key.\n\
                  2. Review the generated policy file `policies/envelope-table.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:envelope-table\"` (see \
-                 \"Set up mainnet writes\" in the getting-started guide). Add each recipient with `stellar-agent profile policy add-counterparty --profile envelope-table --recipient ADDRESS`. The rules refuse all others.\n\
+                 {MAINNET_WRITES_GUIDE}). Add each recipient with `stellar-agent profile policy add-counterparty --profile envelope-table --recipient ADDRESS`. The rules refuse all others.\n\
                  3. Run `stellar-agent profile bind-signer --profile envelope-table \
                  --owner-secret-env OWNER_SEED` to bind the signer to its owner.\n\
                  4. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
@@ -2861,7 +2860,7 @@ pub(super) mod tests {
                  OWNER_SEED` to enroll the policy-file owner key.\n\
                  3. Create the policy file `policies/plain-table.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:plain-table\"` (see \
-                 docs/rules.md, section \"Practice on testnet\").\n\
+                 {TESTNET_PRACTICE_GUIDE}).\n\
                  4. Run `stellar-agent profile sign-policy --profile plain-table --secret-env \
                  OWNER_SEED` to sign `policies/plain-table.toml`.",
                 profile_path(dir.path(), "plain-table").display()
@@ -3421,11 +3420,7 @@ pub(super) mod tests {
     fn next_steps_for_protected_v1_require_policy_body_version_2() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
         assert_eq!(steps.len(), 9, "{steps:#?}");
-        for marker in [
-            "policies/alpha.toml",
-            "`version = 2`",
-            "Set up mainnet writes",
-        ] {
+        for marker in ["policies/alpha.toml", "`version = 2`", MAINNET_WRITES_GUIDE] {
             assert!(steps[2].contains(marker), "{marker}: {}", steps[2]);
         }
     }
@@ -3619,9 +3614,10 @@ pub(super) mod tests {
             next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false, false);
         assert_eq!(
             standard_steps[2],
-            "Create the policy file `policies/p.toml` in the wallet's state directory, with \
-             `version = 2` and `scope = \"profile:p\"` (see docs/rules.md, section \"Practice on \
-             testnet\")."
+            format!(
+                "Create the policy file `policies/p.toml` in the wallet's state directory, with \
+                 `version = 2` and `scope = \"profile:p\"` (see {TESTNET_PRACTICE_GUIDE})."
+            )
         );
 
         let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
@@ -3629,9 +3625,10 @@ pub(super) mod tests {
             next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet, false, false);
         assert_eq!(
             mainnet_steps[2],
-            "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
-             with `version = 2` and `scope = \"profile:p\"` (see \"Set up mainnet writes\" in the \
-             getting-started guide)."
+            format!(
+                "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
+                 with `version = 2` and `scope = \"profile:p\"` (see {MAINNET_WRITES_GUIDE})."
+            )
         );
     }
 
@@ -4073,19 +4070,16 @@ pub(super) mod tests {
             out.envelope
         );
         assert!(
-            out.message().ends_with(
-                " See docs/when-something-goes-wrong.md, section \"The log does not verify\". The \
-                 profile is written, but the existing audit log accepts rows only under its \
-                 original key. Restore that key and run the same command again, or follow the \
-                 repair steps for a lost key that this section links."
-            ),
+            out.message().ends_with(&format!(
+                " See {AUDIT_RECOVERY_GUIDE}. The profile is written, but the existing audit log \
+                 accepts rows only under its original key. Restore that key and run the same \
+                 command again, or follow the repair steps for a lost key that this page links."
+            )),
             "{}",
             out.message()
         );
         assert_eq!(
-            out.message()
-                .matches(stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE)
-                .count(),
+            out.message().matches(AUDIT_RECOVERY_GUIDE).count(),
             1,
             "{}",
             out.message()

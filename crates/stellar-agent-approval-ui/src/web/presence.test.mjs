@@ -12,6 +12,7 @@ import {
   blockedReply, brokenReply, browser, deferred, jsonReply, lostAnswer, openElements, settle, until,
 } from "./browser_harness.mjs";
 
+const CANCELED_MESSAGE = "The approval on this page is canceled. An approval that you gave on another page still counts.";
 const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const OPERATOR_PROOF_KEY = "stellar-agent-operator-enroll-session-proof";
 const PROOF = "cd".repeat(32);
@@ -309,7 +310,7 @@ for (const [setup, reason] of [[{ webauthn: false }, "browser_unavailable"], [{ 
     assert.doesNotMatch(page.byId["presence-result"].textContent, /private exception/);
     assert.equal(page.byId["presence-result"].textContent, reason === "browser_unavailable"
       ? "Protected consent requires a browser with WebAuthn user verification; no approval is recorded."
-      : "Protected consent is canceled; no approval is recorded.");
+      : CANCELED_MESSAGE);
   });
 }
 test("the explicit consent cancel button sends operator_cancel", async () => {
@@ -460,7 +461,7 @@ test("an inbox authenticator cancel leaves both decisions available for a new ce
   const page = consentPage({ mode: "inbox", failure: "NotAllowedError" });
   page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
-  assert.equal(page.byId["presence-result"].textContent, "Protected consent is canceled; no approval is recorded.");
+  assert.equal(page.byId["presence-result"].textContent, CANCELED_MESSAGE);
   assert.equal(page.byId["presence-approve"].disabled, false);
   assert.notEqual(page.byId["presence-reject"].disabled, true);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });

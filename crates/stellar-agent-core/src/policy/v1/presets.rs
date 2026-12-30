@@ -1746,11 +1746,16 @@ fn limit_warnings(rules: &[RuleView<'_>], targets: &[usize], chain: &str) -> Vec
                     _ => false,
                 };
                 if ineffective {
-                    let warning = format!(
-                        "{} has no effect because of {}.",
-                        limit.name(),
-                        bound.name()
-                    );
+                    let bound = bound.name();
+                    let warning = if limit == ApprovalAbove {
+                        format!(
+                            "{} has no effect because of {bound}: {bound} stops a payment before \
+                             it is large enough to need your approval.",
+                            limit.name()
+                        )
+                    } else {
+                        format!("{} has no effect because of {bound}.", limit.name())
+                    };
                     if !warnings.contains(&warning) {
                         warnings.push(warning);
                     }

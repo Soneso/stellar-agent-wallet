@@ -77,7 +77,7 @@
     result.className = 'result refused';
     result.textContent = reason === 'browser_unavailable'
       ? 'Protected consent requires a browser with WebAuthn user verification; no approval is recorded.'
-      : 'Protected consent is canceled; no approval is recorded.';
+      : 'The approval on this page is canceled. An approval that you gave on another page still counts.';
   }
   // Gets a challenge for the shown consent view and a user-verified assertion
   // over it. Resolves to the raw response to post, or to null when the result

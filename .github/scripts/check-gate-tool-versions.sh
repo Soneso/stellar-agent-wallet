@@ -2,7 +2,7 @@
 # Fails when a gate tool version in a workflow or a composite action differs
 # from the tool's reference pin, so that every job runs the same version.
 #
-# TOOLS gives each tool's reference workflow and exact pin count. Each
+# TOOLS gives each tool's reference file and exact pin count. Each
 # reference line uses `tool: <tool>@<version>` and may end in a YAML comment.
 # The first reference pin supplies the reference version, and every further
 # reference pin carries it. Every other
@@ -19,8 +19,9 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORKFLOW_DIR="$ROOT/.github/workflows"
 ACTION_DIR="$ROOT/.github/actions"
 
-# Each gate tool, the workflow that holds its reference pins, and their count.
-TOOLS=(cargo-llvm-cov=coverage.yml:2 cargo-machete=ci.yml:1 cargo-deny=ci.yml:1 cargo-nextest=ci.yml:2)
+# Each gate tool, the YAML file that holds its reference pins, and their count.
+TOOLS=(cargo-llvm-cov=workflows/coverage.yml:2 cargo-machete=workflows/ci.yml:1 cargo-deny=workflows/ci.yml:1 cargo-nextest=workflows/ci.yml:2
+  cargo-about=actions/third-party-licenses/action.yml:1)
 VERSION_RE='([0-9][0-9A-Za-z.+-]*)'
 FAILED=0
 
@@ -72,7 +73,7 @@ report_mismatch() {
 for entry in "${TOOLS[@]}"; do
   tool=${entry%%=*}
   reference=${entry#*=}
-  ref_file="$WORKFLOW_DIR/${reference%:*}"
+  ref_file="$ROOT/.github/${reference%:*}"
   ref_count=${reference##*:}
   ref_word=one
   [ "$ref_count" -ne 2 ] || ref_word=two
@@ -109,4 +110,4 @@ if [ "$FAILED" -ne 0 ]; then
   exit 1
 fi
 
-echo "gate tool versions match the reference workflow pins in the workflows and the actions"
+echo "gate tool versions match the reference file pins in the workflows and the actions"

@@ -23,14 +23,20 @@
 //!
 //! A lock on a path excludes nobody once that path names another file. A bound
 //! acquisition therefore locks the file first, then reads the record and
-//! compares the identity of the locked handle with it. Another file at the path
-//! refuses instead of admitting a second holder of the role.
+//! compares the identity of the locked handle with it. A mismatch refuses
+//! the acquisition so that a replacement cannot admit a second holder.
+//! A restart ends every holder, and macOS can assign new device numbers.
+//! Until the first open records the new boot, a matching Unix inode suffices
+//! when the running boot is known to differ from the record.
 //!
 //! A writer without an anchor store has no record to compare with. It takes the
 //! file it finds at the sidecar path.
 
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use std::{io, sync::LazyLock};
+use uuid::Uuid;
 
 use super::outbox::{OutboxLoss, OutboxState};
 use super::tip_anchor::{CarrierRecord, TipAnchorStore, TipAnchorStoreError};
@@ -38,6 +44,92 @@ use super::verify::open_regular_file_io;
 use super::writer::WriterError;
 use crate::file_lock::{FileIdentity, HeldFileLock};
 use crate::regular_file::FileAccess;
+
+/// A hyphenated UUID and the kernel's trailing newline or NUL.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const BOOT_ID_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1;
+
+/// The kernel generates this UUID once per boot.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// This sysctl identifies the boot even when the clock changes.
+#[cfg(target_os = "macos")]
+const BOOT_SESSION: &std::ffi::CStr = c"kern.bootsessionuuid";
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_boot_id() -> io::Result<Vec<u8>> {
+    use crate::regular_file::{FinalLink, read_regular_file};
+
+    read_regular_file(
+        Path::new(BOOT_ID_PATH),
+        FinalLink::Refuse,
+        BOOT_ID_BYTES as u64,
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "boot UUID too long"))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "macOS exposes its boot session UUID through sysctlbyname"
+)]
+fn read_boot_id() -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; BOOT_ID_BYTES];
+    let mut len = bytes.len();
+    // SAFETY: The name is NUL-terminated. The buffer holds len writable bytes
+    // and len is a separate writable size_t. A null newp and zero newlen
+    // request a read only. All pointers stay valid throughout the call.
+    let result = unsafe {
+        libc::sysctlbyname(
+            BOOT_SESSION.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(super) fn running_boot() -> Option<Uuid> {
+    None
+}
+
+/// An unknown boot keeps the exact identity check for the life of the process.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(super) fn running_boot() -> Option<Uuid> {
+    static BOOT: LazyLock<Option<Uuid>> = LazyLock::new(|| {
+        let result = read_boot_id().and_then(|mut bytes| {
+            if matches!(bytes.last(), Some(b'\n' | 0)) {
+                bytes.pop();
+            }
+            Uuid::try_parse_ascii(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        });
+        match result {
+            Ok(boot) => Some(boot),
+            Err(error) => {
+                tracing::warn!(%error, "boot UUID unavailable, requiring exact audit carrier identities");
+                None
+            }
+        }
+    });
+    *BOOT
+}
+
+impl CarrierRecord {
+    /// A record without a boot comes from an earlier wallet and counts as
+    /// an earlier boot until the first open renews it.
+    pub(super) fn needs_renewal(&self, boot: Option<Uuid>) -> bool {
+        boot.is_some() && self.boot != boot
+    }
+}
 
 /// The coordination role of a carrier, as the refusals name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +195,10 @@ impl BoundCarrierLock {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn lock(&self) -> &AuditWriterLock {
+        &self.lock
     }
 
     pub(super) fn into_lock(self) -> AuditWriterLock {
@@ -231,7 +327,7 @@ impl AuditWriterLock {
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
-        lock.check_identity(carrier, &record)?;
+        lock.check_identity(carrier, &record, running_boot())?;
         if watch_retired {
             check_retired(store, &record)?;
         }
@@ -253,16 +349,19 @@ impl AuditWriterLock {
         &self,
         carrier: Carrier,
         record: &CarrierRecord,
-    ) -> Result<(), WriterError> {
+        boot: Option<Uuid>,
+    ) -> Result<FileIdentity, WriterError> {
         let expected = match carrier {
             Carrier::Writer => &record.writer,
             Carrier::Drain => &record.drain,
             Carrier::Outbox => &record.outbox_lock,
         };
-        if &self.identity()? != expected {
-            return Err(WriterError::CarrierReplaced { carrier });
+        let held = self.identity()?;
+        if held == *expected || (record.needs_renewal(boot) && held.same_unix_inode(expected)) {
+            Ok(held)
+        } else {
+            Err(WriterError::CarrierReplaced { carrier })
         }
-        Ok(())
     }
 }
 
@@ -395,6 +494,26 @@ mod tests {
     )]
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn running_boot_matches_the_system_uuid() {
+        // Independent names catch a persistent ID such as /etc/machine-id in production.
+        #[cfg(target_os = "linux")]
+        let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        #[cfg(target_os = "macos")]
+        let raw = {
+            // Use the system utility independently of the wallet's libc call.
+            const SYSCTL: &str = "/usr/sbin/sysctl";
+            let output = std::process::Command::new(SYSCTL)
+                .args(["-n", "kern.bootsessionuuid"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(running_boot(), Some(Uuid::parse_str(raw.trim()).unwrap()));
+    }
 
     #[cfg(unix)]
     #[test]

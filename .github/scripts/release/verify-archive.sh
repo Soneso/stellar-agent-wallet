@@ -27,6 +27,17 @@ if [ "$target" = x86_64-pc-windows-msvc ]; then
 else
   tar -xJf "$archive_dir/$stem.tar.xz" -C "$unpack"
 fi
+notice="$unpack/$stem/THIRD-PARTY-LICENSES"
+if [ -L "$notice" ] || { [ -e "$notice" ] && [ ! -f "$notice" ]; }; then
+  echo "archive: THIRD-PARTY-LICENSES is not a regular file" >&2
+  exit 1
+elif [ ! -e "$notice" ]; then
+  echo "archive: THIRD-PARTY-LICENSES is missing" >&2
+  exit 1
+elif [ ! -s "$notice" ]; then
+  echo "archive: THIRD-PARTY-LICENSES is empty" >&2
+  exit 1
+fi
 for binary in stellar-agent stellar-agent-mcp; do
   path="$unpack/$stem/$binary$suffix"
   if [ -L "$path" ] || [ ! -f "$path" ]; then

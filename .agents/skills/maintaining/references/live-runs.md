@@ -26,7 +26,7 @@ The driver repeats a failed test once, and a browser suite up to twice. The firs
 gh workflow run testnet.yml --ref <branch> -f filter=<part of crate/target> -f mainnet_write=true
 ```
 
-A person starts it, because it receives the project's credentials. `full_run=true` with an empty filter is the acceptance of a release.
+You may start and repeat it while the run receives no secret; otherwise a person does. `full_run=true` with an empty filter is the acceptance of a release.
 
 When many suites fail on missing accounts at once, testnet may have been reset.
 

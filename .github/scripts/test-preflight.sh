@@ -74,7 +74,7 @@ skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk skill-archive-list-failed shell-exit-sentinels package-skill-script"
 CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
 CASES+=" changelog-only-script"
-CASES+=" sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs"
+CASES+=" sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs license-inputs"
 CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
 CASES+=" no-suites-usage no-suites-featureless drift-doctest"
 CASES+=" crlf-python-output"
@@ -133,6 +133,7 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations
+self-test:test-licenses.py	python3 .github/scripts/test-licenses.py
 self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh
@@ -285,6 +286,7 @@ build_fixture() {
     bash -n "$dir/.github/scripts/preflight.sh"
   fi
   (cd "$dir" && git init -q -b main && git add -A && git commit -q -m fixture)
+  mkdir -p "$dir/crates/stellar-agent-webauthn-bridge/src/web/vendor"
   mkdir -p "$dir/contracts/cap85-beacon/src" "$dir/crates/stellar-agent-sep7/tests"
 }
 
@@ -1714,6 +1716,18 @@ check_input_gate() {
   CASE_NAME=$original_case
 }
 
+case_license_inputs() {
+  local path
+  for path in crates/stellar-agent-smart-account/vendor/example.wasm crates/stellar-agent-webauthn-bridge/src/web/vendor/example.js \
+    .github/scripts/release/licenses.py .github/scripts/release/about.toml .github/scripts/release/about.hbs \
+    .github/actions/third-party-licenses/action.yml deny.toml .github/scripts/test-licenses.py; do
+    check_input_gate "$path" self-test:test-licenses.py
+  done
+  for path in .github/actions/macos-sign-notarize/archive.sh .github/actions/macos-sign-notarize/common.sh; do
+    check_input_gate "$path" self-test:test-release-checks.sh
+  done
+}
+
 case_release_notes_inputs() {
   local path
   for path in .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh; do
@@ -2164,13 +2178,13 @@ case_full() {
         self-test:test-check-consolidation.py | skill-source | serial-order | self-test:test-check-serial-order.py | \
         self-test:test-check-serial-order.py-mutations | \
         self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations | \
-        self-test:test-check-test-results.py-mutations) added=$((added + 1)) ;;
+        self-test:test-check-test-results.py-mutations | self-test:test-licenses.py) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
     ids+=("$id")
   done <<<"$EXPECTED_REGISTRY"
-  if [ "$original" -ne 74 ] || [ "$added" -ne 12 ]; then
-    fail "the expected registry requires 86 rows besides the doctest rows (74 original plus 12 added)"
+  if [ "$original" -ne 74 ] || [ "$added" -ne 13 ]; then
+    fail "the expected registry requires 87 rows besides the doctest rows (74 original plus 13 added)"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -2189,7 +2203,7 @@ case_no_suites_full() {
       *) ids+=("$id") ;;
     esac
   done <<<"$EXPECTED_REGISTRY"
-  [ "${#ids[@]}" -eq 81 ] || fail "the --full --no-suites selection requires 81 rows, not ${#ids[@]}"
+  [ "${#ids[@]}" -eq 82 ] || fail "the --full --no-suites selection requires 82 rows, not ${#ids[@]}"
   expect_list --full --no-suites "${ids[@]}"
 }
 
@@ -2199,9 +2213,9 @@ case_no_suites_full() {
 case_no_suites_workspace() {
   start_case
   edit deny.toml
-  expect_list --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+  expect_list --no-suites "${ALWAYS[@]}" self-test:test-licenses.py "${RUST[@]}" doctest production-surface
   git branch next main
-  expect_list --default-base next --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+  expect_list --default-base next --no-suites "${ALWAYS[@]}" self-test:test-licenses.py "${RUST[@]}" doctest production-surface
 }
 
 # --quick selects no test row, so --no-suites leaves its nine rows unchanged.
@@ -2301,7 +2315,7 @@ case_vendored() {
 stellar-agent-defindex stellar-agent-dex stellar-agent-mcp stellar-agent-smart-account-acceptance \
 stellar-agent-webauthn-bridge" test-helpers,test-hooks,test-loopback \
     crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md
-  expect_list "${ALWAYS[@]}" vendored-tree-check "${PACKAGE_GATES[@]}" production-surface
+  expect_list "${ALWAYS[@]}" self-test:test-licenses.py vendored-tree-check "${PACKAGE_GATES[@]}" production-surface
 }
 
 case_contracts() {

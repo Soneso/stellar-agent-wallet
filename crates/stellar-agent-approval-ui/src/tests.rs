@@ -919,7 +919,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "mainnet-presence.js",
-        "7d00767486d7d6971419d84bdada7c91d8c3170b8f063595046af2b3b139a6fe",
+        "cfe2072324e0e05d1584e2eb9bc0200503a6a79f20d1a42727c9e51ccb3867e1",
     ),
 ];
 

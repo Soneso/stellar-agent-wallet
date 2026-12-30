@@ -727,8 +727,7 @@ impl ApprovalFailure {
     const PRESENCE_BROWSER_REQUIRED: &'static str = "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.";
     const PRESENCE_UNAVAILABLE: &'static str =
         "The presence ceremony cannot start or complete; no approval is recorded.";
-    const PRESENCE_CANCELED: &'static str =
-        "Protected consent is canceled; no approval is recorded.";
+    const PRESENCE_CANCELED: &'static str = "The approval on this page is canceled. An approval that you gave on another page still counts.";
     const PRESENCE_REMOTE_UNSUPPORTED: &'static str = "Protected consent uses the local passkey page; remote approval requires a signed approval origin.";
 
     /// Returns the fixed text of a refusal that an approval page may show.
@@ -6447,7 +6446,7 @@ mod tests {
             (
                 ApprovalFailure::PresenceCanceled,
                 "approval.presence_canceled",
-                "Protected consent is canceled; no approval is recorded.",
+                "The approval on this page is canceled. An approval that you gave on another page still counts.",
             ),
             (
                 ApprovalFailure::PresenceRemoteUnsupported,

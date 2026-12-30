@@ -1247,8 +1247,7 @@ mod tests {
                          a copy of its keyring entry: a log under entry tags takes rows only \
                          under its own key, and `stellar-agent profile rotate-audit-key {name}` \
                          mints a key only for a log without entry tags, once the entry is \
-                         removed; without a copy, see docs/when-something-goes-wrong.md, \
-                         section \"The log does not verify\"",
+                         removed; without a copy, see {AUDIT_RECOVERY_GUIDE}",
                         expected.message()
                     )
                 );
@@ -1464,8 +1463,7 @@ mod tests {
                      its keyring entry: a log under entry tags takes rows only under its own \
                      key, and `stellar-agent profile rotate-audit-key {name}` mints a key only \
                      for a log without entry tags, once the entry is removed; without a copy, \
-                     see docs/when-something-goes-wrong.md, section \"The log does not \
-                     verify\""
+                     see {AUDIT_RECOVERY_GUIDE}"
                 )),
                 "{message}"
             );
@@ -2142,7 +2140,7 @@ mod tests {
                      the tip anchor does not cover the audit log's last entry and could not be \
                      written (audit tip anchor store: anchor write failed); {not_rotated}; the \
                      command refuses to proceed unaudited. See \
-                     docs/when-something-goes-wrong.md, section \"The log does not verify\""
+                     {AUDIT_RECOVERY_GUIDE}"
                 )
             )
         );

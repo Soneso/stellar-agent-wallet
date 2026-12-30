@@ -81,7 +81,7 @@ use super::{
         decode_hash, derive_entry_tag_key, encode_hash, sign_chain_root,
     },
     entry::AuditEntry,
-    lock::{AuditWriterLock, BoundCarrierLock, Carrier},
+    lock::{AuditWriterLock, BoundCarrierLock, Carrier, running_boot},
     reader::{IndexedTip, RowSettlement, SettlementIndex},
     rotation::{
         MarkerNamesNoBoundary, PruneMarker, PruneMarkerData, PruneSeed, oldest_retained_seed,
@@ -526,8 +526,8 @@ enum HeldCarriers {
         /// Held only by a key-rotation writer, so no row is queued while the
         /// key changes. An ordinary writer takes the outbox lock per batch.
         outbox: Option<Arc<BoundCarrierLock>>,
-        _drain: AuditWriterLock,
-        _writer: AuditWriterLock,
+        drain: AuditWriterLock,
+        writer: AuditWriterLock,
     },
     /// A binding, re-anchor or acknowledgement writer. It takes all three files
     /// at their paths without the record, so it can repair a replaced carrier.
@@ -551,9 +551,22 @@ struct BindingCarriers {
     outbox_lock: FileIdentity,
 }
 
+impl BindingCarriers {
+    fn record(&self, generation: u64, retired: &RetiredOutbox) -> CarrierRecord {
+        CarrierRecord {
+            boot: running_boot(),
+            generation,
+            writer: self.writer.clone(),
+            drain: self.drain.clone(),
+            outbox_lock: self.outbox_lock.clone(),
+            retired: Some(retired.clone()),
+        }
+    }
+}
+
 enum OpenedCarriers {
     /// Carriers that need no enrollment.
-    Held(HeldCarriers),
+    Held { carriers: HeldCarriers, renew: bool },
     /// All three carriers of a log without a record. The open records them when
     /// the log holds no keyed evidence, and refuses otherwise.
     Unenrolled {
@@ -571,14 +584,78 @@ fn carrier_busy(error: WriterError) -> WriterError {
     }
 }
 
+/// Returns the identities that passed the check, read from the held handles.
+fn check_carriers(
+    record: &CarrierRecord,
+    writer: &AuditWriterLock,
+    drain: &AuditWriterLock,
+    outbox: &AuditWriterLock,
+) -> Result<[FileIdentity; 3], WriterError> {
+    let boot = running_boot();
+    Ok([
+        writer.check_identity(Carrier::Writer, record, boot)?,
+        drain.check_identity(Carrier::Drain, record, boot)?,
+        outbox.check_identity(Carrier::Outbox, record, boot)?,
+    ])
+}
+
+/// End the restart exception before writing. A recovery that found a mismatch
+/// must leave the recorded identities for an explicit binding to replace.
+fn renew_carriers(
+    path: &Path,
+    store: &dyn TipAnchorStore,
+    carriers: &HeldCarriers,
+) -> Result<(), WriterError> {
+    let queue;
+    let held = match carriers {
+        HeldCarriers::Anchored {
+            writer,
+            drain,
+            outbox,
+        } => {
+            let lock = match outbox {
+                Some(held) => held.lock(),
+                None => {
+                    queue =
+                        super::outbox::lock_queue(&super::outbox::outbox_lock_path(path), store)?;
+                    queue.lock()
+                }
+            };
+            Some((writer, drain, lock))
+        }
+        HeldCarriers::Recovery {
+            writer,
+            drain,
+            outbox,
+            refusal,
+        } => refusal
+            .is_none()
+            .then_some((writer, drain, outbox.as_ref())),
+        HeldCarriers::Writer { .. } => return Ok(()),
+    };
+    // A competing open may have renewed while we waited for the queue.
+    let mut record = store
+        .load_carrier_record()?
+        .ok_or(WriterError::CarriersUnbound)?;
+    if let Some((writer, drain, outbox)) = held {
+        [record.writer, record.drain, record.outbox_lock] =
+            check_carriers(&record, writer, drain, outbox)?;
+    }
+    let boot = running_boot();
+    if record.needs_renewal(boot) {
+        record.boot = boot;
+        store.store_carrier_record(&record)?;
+    }
+    Ok(())
+}
+
 /// Takes the carriers for an open with an anchor store.
 ///
 /// - A recovery open takes all three at their paths. It keeps a mismatch with
 ///   the record as a refusal to report later.
 /// - An ordinary open takes the sidecar and the drain lock through the record.
 /// - Without a record, an ordinary open takes all three at their paths for the
-///   enrollment. A record that appears meanwhile is checked under the sidecar
-///   lock.
+///   enrollment. It reads the record under the sidecar lock.
 ///
 /// With `retain_outbox`, an ordinary open also takes and keeps the outbox lock.
 fn acquire_anchored_carriers(
@@ -594,40 +671,33 @@ fn acquire_anchored_carriers(
         let writer = AuditWriterLock::acquire(&lock_path).map_err(carrier_busy)?;
         let drain = AuditWriterLock::acquire(&drain_path).map_err(carrier_busy)?;
         let outbox = AuditWriterLock::acquire(&outbox_path).map_err(carrier_busy)?;
-        let refusal = match store.load_carrier_record()? {
-            Some(record) => writer
-                .check_identity(Carrier::Writer, &record)
-                .and_then(|()| drain.check_identity(Carrier::Drain, &record))
-                .and_then(|()| outbox.check_identity(Carrier::Outbox, &record))
+        let record = store.load_carrier_record()?;
+        let refusal = match &record {
+            Some(record) => check_carriers(record, &writer, &drain, &outbox)
                 .err()
                 .map(|error| error.to_string()),
             None => Some(WriterError::CarriersUnbound.to_string()),
         };
-        return Ok(OpenedCarriers::Held(HeldCarriers::Recovery {
-            outbox: Arc::new(outbox),
-            drain,
-            writer,
-            refusal,
-        }));
+        return Ok(OpenedCarriers::Held {
+            renew: record.is_some_and(|record| record.needs_renewal(running_boot())),
+            carriers: HeldCarriers::Recovery {
+                outbox: Arc::new(outbox),
+                drain,
+                writer,
+                refusal,
+            },
+        });
     }
-    let writer = match AuditWriterLock::acquire_bound(&lock_path, Carrier::Writer, store.as_ref()) {
-        Ok(bound) => bound.into_lock(),
-        Err(WriterError::CarriersUnbound) => {
-            let writer = AuditWriterLock::acquire(&lock_path)?;
-            if let Some(record) = store.load_carrier_record()? {
-                writer.check_identity(Carrier::Writer, &record)?;
-                writer
-            } else {
-                return Ok(OpenedCarriers::Unenrolled {
-                    store: Arc::clone(store),
-                    drain: AuditWriterLock::acquire(&drain_path).map_err(carrier_busy)?,
-                    outbox: AuditWriterLock::acquire(&outbox_path).map_err(carrier_busy)?,
-                    writer,
-                });
-            }
-        }
-        Err(error) => return Err(error),
+    let writer = AuditWriterLock::acquire(&lock_path)?;
+    let Some(record) = store.load_carrier_record()? else {
+        return Ok(OpenedCarriers::Unenrolled {
+            store: Arc::clone(store),
+            drain: AuditWriterLock::acquire(&drain_path).map_err(carrier_busy)?,
+            outbox: AuditWriterLock::acquire(&outbox_path).map_err(carrier_busy)?,
+            writer,
+        });
     };
+    writer.check_identity(Carrier::Writer, &record, running_boot())?;
     let drain = super::outbox::acquire_drain_lock(path, store.as_ref())?;
     let outbox = if retain_outbox {
         Some(Arc::new(super::outbox::lock_outbox(
@@ -637,11 +707,14 @@ fn acquire_anchored_carriers(
     } else {
         None
     };
-    Ok(OpenedCarriers::Held(HeldCarriers::Anchored {
-        outbox,
-        _drain: drain,
-        _writer: writer,
-    }))
+    Ok(OpenedCarriers::Held {
+        renew: record.needs_renewal(running_boot()),
+        carriers: HeldCarriers::Anchored {
+            outbox,
+            drain,
+            writer,
+        },
+    })
 }
 
 /// The outbox generation that the first enrollment records.
@@ -673,9 +746,16 @@ fn enroll_at_open(
     {
         return Err(WriterError::CarriersUnbound);
     }
-    let [writer, drain, outbox] = carriers;
     sync_carriers(path, carriers)?;
+    store_enrollment(store, carriers)
+}
+
+pub(super) fn store_enrollment(
+    store: &dyn TipAnchorStore,
+    [writer, drain, outbox]: [&AuditWriterLock; 3],
+) -> Result<(), WriterError> {
     store.store_carrier_record(&CarrierRecord {
+        boot: running_boot(),
         generation: ENROLLED_GENERATION,
         writer: writer.identity()?,
         drain: drain.identity()?,
@@ -1301,9 +1381,12 @@ impl AuditWriter {
         let rotation = anchor_mode == TipAnchorOpenMode::RotateKey;
         let opened = match tip_anchor.as_ref() {
             Some(store) => acquire_anchored_carriers(&path, store, recovery, rotation)?,
-            None => OpenedCarriers::Held(HeldCarriers::Writer {
-                _writer: AuditWriterLock::acquire(&lock_sidecar_path(&path))?,
-            }),
+            None => OpenedCarriers::Held {
+                renew: false,
+                carriers: HeldCarriers::Writer {
+                    _writer: AuditWriterLock::acquire(&lock_sidecar_path(&path))?,
+                },
+            },
         };
         // Under the carriers and before any write to the log, the queue or the
         // store. A key rotation stores a key only while it holds the writer
@@ -1322,17 +1405,21 @@ impl AuditWriter {
         // The classification can refuse, so it precedes the first write.
         if anchor_mode == TipAnchorOpenMode::Acknowledge
             && let Some(store) = tip_anchor.as_ref()
-            && let OpenedCarriers::Held(HeldCarriers::Recovery { outbox, .. }) = &opened
+            && let OpenedCarriers::Held {
+                carriers: HeldCarriers::Recovery { outbox, .. },
+                ..
+            } = &opened
         {
             classify_owner_acknowledgement(&path, store.as_ref(), outbox, hmac_key.as_deref())?;
         }
-        let drains = tip_anchor.is_some() && anchor_mode != TipAnchorOpenMode::Repair;
-
         // A damaged queue refuses before the log exists, and so does a staged file
         // beside an installed queue. Any other staged file of the recorded
         // generation is the queue that the binding installs.
         if anchor_mode == TipAnchorOpenMode::BindCarriers
-            && let OpenedCarriers::Held(HeldCarriers::Recovery { outbox, .. }) = &opened
+            && let OpenedCarriers::Held {
+                carriers: HeldCarriers::Recovery { outbox, .. },
+                ..
+            } = &opened
             && let Some(store) = tip_anchor.as_ref()
         {
             let record = store.load_carrier_record()?;
@@ -1351,6 +1438,16 @@ impl AuditWriter {
                 batch.binding_evidence(&path, store.as_ref(), hmac_key.as_deref(), false)?;
             }
         }
+
+        if let OpenedCarriers::Held {
+            carriers,
+            renew: true,
+        } = &opened
+            && let Some(store) = tip_anchor.as_ref()
+        {
+            renew_carriers(&path, store.as_ref(), carriers)?;
+        }
+        let drains = tip_anchor.is_some() && anchor_mode != TipAnchorOpenMode::Repair;
 
         let file = open_append_0600(&path)?;
 
@@ -1406,7 +1503,7 @@ impl AuditWriter {
         let fail_root_sidecar_repair = take_root_sidecar_fault_at_open(&path);
 
         let carriers = match opened {
-            OpenedCarriers::Held(carriers) => carriers,
+            OpenedCarriers::Held { carriers, .. } => carriers,
             OpenedCarriers::Unenrolled {
                 store,
                 outbox,
@@ -1425,8 +1522,8 @@ impl AuditWriter {
                     .then(|| Arc::new(BoundCarrierLock::enrolled(outbox, ENROLLED_GENERATION)));
                 HeldCarriers::Anchored {
                     outbox,
-                    _drain: drain,
-                    _writer: writer,
+                    drain,
+                    writer,
                 }
             }
         };
@@ -2154,13 +2251,7 @@ impl AuditWriter {
             retired.file.clone(),
         ))?;
         fault(3)?;
-        store.store_carrier_record(&CarrierRecord {
-            generation: next,
-            writer: held.writer.clone(),
-            drain: held.drain.clone(),
-            outbox_lock: held.outbox_lock.clone(),
-            retired: Some(retired.clone()),
-        })?;
+        store.store_carrier_record(&held.record(next, &retired))?;
         fault(4)?;
         let retired = if fresh {
             self.retire_recorded(held, store, from, next, retired)?
@@ -2251,13 +2342,7 @@ impl AuditWriter {
                 return Ok(retired);
             }
             retired.file = carriers::retired_name(&self.path, from)?;
-            store.store_carrier_record(&CarrierRecord {
-                generation: next,
-                writer: held.writer.clone(),
-                drain: held.drain.clone(),
-                outbox_lock: held.outbox_lock.clone(),
-                retired: Some(retired.clone()),
-            })?;
+            store.store_carrier_record(&held.record(next, &retired))?;
         }
     }
 
@@ -6460,6 +6545,11 @@ fn read_back_to_newline(file: &File, mut scan_end: u64) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
+// The writer knows the log path but cannot supply the profile name for these commands.
+const BIND_CARRIERS: &str = "`stellar-agent audit bind-carriers --profile <NAME>`";
+const ACKNOWLEDGE_OUTBOX_LOSS: &str =
+    "`stellar-agent audit acknowledge-outbox-loss --profile <NAME>`";
+
 /// The refusals and failures of the audit writer, its registry and the outbox.
 #[derive(Debug, thiserror::Error)]
 pub enum WriterError {
@@ -6473,7 +6563,7 @@ pub enum WriterError {
     /// The locked file of a carrier is not the recorded one. It was renamed,
     /// replaced or restored.
     #[error(
-        "audit.carrier_replaced: the audit {carrier} lock file is not the one the keyring records; stop every wallet process and run `stellar-agent audit bind-carriers`"
+        "audit.carrier_replaced: the audit {carrier} lock file is not the one the keyring records; stop every wallet process and run {BIND_CARRIERS}"
     )]
     CarrierReplaced {
         /// The carrier whose lock file differs.
@@ -6492,9 +6582,7 @@ pub enum WriterError {
     },
     /// The log has no carrier record. An open records the carriers itself only
     /// for a log without keyed evidence.
-    #[error(
-        "audit.carriers_unbound: stop every wallet process and run `stellar-agent audit bind-carriers`"
-    )]
+    #[error("audit.carriers_unbound: stop every wallet process and run {BIND_CARRIERS}")]
     CarriersUnbound,
     /// The platform reports no identity for a held lock file.
     #[error(
@@ -6507,13 +6595,13 @@ pub enum WriterError {
     /// A carrier binding has not finished. Only `audit bind-carriers` can open
     /// the log, and no row is queued once the record names the new generation.
     #[error(
-        "audit.carrier_binding_incomplete: stop every wallet process and rerun `stellar-agent audit bind-carriers`"
+        "audit.carrier_binding_incomplete: stop every wallet process and rerun {BIND_CARRIERS}"
     )]
     CarrierBindingIncomplete,
     /// The watched state of the retired outbox generation changed after the
     /// binding.
     #[error(
-        "audit.outbox_rows_missing: the commitment of retired audit outbox generation {generation} changed after carrier binding; a holder of that generation wrote after it was retired; see `stellar-agent audit acknowledge-outbox-loss`"
+        "audit.outbox_rows_missing: the commitment of retired audit outbox generation {generation} changed after carrier binding; a holder of that generation wrote after it was retired; see {ACKNOWLEDGE_OUTBOX_LOSS}"
     )]
     RetiredOutboxChanged {
         /// The retired generation.
@@ -6769,7 +6857,7 @@ pub enum WriterError {
     },
     /// The outbox does not hold its committed rows unchanged and in order.
     #[error(
-        "audit.outbox_rows_missing: the audit outbox does not hold the {recorded} queued rows the keyring records, unchanged and in order ({found} complete lines found); queued operator rows were removed or changed outside the wallet; see `stellar-agent audit acknowledge-outbox-loss`"
+        "audit.outbox_rows_missing: the audit outbox does not hold the {recorded} queued rows the keyring records, unchanged and in order ({found} complete lines found); queued operator rows were removed or changed outside the wallet; see {ACKNOWLEDGE_OUTBOX_LOSS}"
     )]
     OutboxRowsMissing {
         /// Rows the keyring commits, or the expected position of a misplaced
@@ -6875,7 +6963,7 @@ pub enum WriterError {
     /// the file. No quarantine row may follow it there. Nothing was written.
     #[error(
         "audit.reanchor_failed: the active file ends on a rotation handoff without a valid \
-         entry tag at line {line}; remove that line, then rerun audit reanchor"
+         entry tag at line {line}; remove that line, then rerun `stellar-agent audit reanchor --profile <NAME>`"
     )]
     UnauthenticatedHandoff {
         /// The one-based line of the handoff in the active file.
@@ -10202,23 +10290,27 @@ mod tests {
     fn a_history_without_a_proven_start_names_the_recovery_page() {
         assert_eq!(
             PruneStopCause::MarkerBoundary.to_string(),
-            "the prune marker names neither boundary for the oldest archive; see \
-             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+            format!(
+                "the prune marker names neither boundary for the oldest archive; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         assert_eq!(
             PruneStopCause::StartBoundary(WriterError::ChainBrokenAtOpen { entry_idx: 1 })
                 .to_string(),
-            "chain: the oldest archive does not chain from the authenticated start of the \
-             retained history (audit log hash chain broken at open: entry 1 does not chain from \
-             the entry before it); see docs/when-something-goes-wrong.md, section \"The log does \
-             not verify\""
+            format!(
+                "chain: the oldest archive does not chain from the authenticated start of the \
+                 retained history (audit log hash chain broken at open: entry 1 does not chain from \
+                 the entry before it); see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         assert_eq!(
             WriterError::RetainedHistoryUnverified(super::super::verify::VerifyError::LogNotFound)
                 .to_string(),
-            "audit.history_unverified: the retained audit history does not verify \
-             (audit.log_not_found); see docs/when-something-goes-wrong.md, section \"The log does \
-             not verify\""
+            format!(
+                "audit.history_unverified: the retained audit history does not verify \
+                 (audit.log_not_found); see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 
@@ -10275,7 +10367,7 @@ mod tests {
                 WriterError::CarrierReplaced {
                     carrier: Carrier::Writer,
                 },
-                "run `stellar-agent audit bind-carriers`",
+                "run `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::CarrierGenerationChanged {
@@ -10286,29 +10378,29 @@ mod tests {
             ),
             (
                 WriterError::CarriersUnbound,
-                "run `stellar-agent audit bind-carriers`",
+                "run `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (WriterError::CarriersBusy, "stop every wallet process"),
             (
                 WriterError::CarrierBindingIncomplete,
-                "rerun `stellar-agent audit bind-carriers`",
+                "rerun `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::CarrierRecoveryRequired {
                     detail: WriterError::CarrierBindingIncomplete.to_string(),
                 },
-                "rerun `stellar-agent audit bind-carriers`",
+                "rerun `stellar-agent audit bind-carriers --profile <NAME>`",
             ),
             (
                 WriterError::RetiredOutboxChanged { generation: 1 },
-                "see `stellar-agent audit acknowledge-outbox-loss`",
+                "see `stellar-agent audit acknowledge-outbox-loss --profile <NAME>`",
             ),
             (
                 WriterError::OutboxRowsMissing {
                     recorded: 2,
                     found: 1,
                 },
-                "see `stellar-agent audit acknowledge-outbox-loss`",
+                "see `stellar-agent audit acknowledge-outbox-loss --profile <NAME>`",
             ),
             (WriterError::AuditKeyReplaced, "open the log again"),
             (
@@ -10319,7 +10411,7 @@ mod tests {
             ),
             (
                 WriterError::UnauthenticatedHandoff { line: 3 },
-                "remove that line, then rerun audit reanchor",
+                "remove that line, then rerun `stellar-agent audit reanchor --profile <NAME>`",
             ),
         ];
         for (error, step) in &cases {
@@ -12336,11 +12428,12 @@ mod tests {
         let error = AuditWriter::open(path.clone(), None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "audit log integrity violation: audit.partial_rotation: orphan sidecar: \
-             audit.jsonl.20260101T000000000.root_hmac exists without matching log file \
-             audit.jsonl.20260101T000000000; if the log file was not moved elsewhere, move the \
-             sidecar out of the audit folder; see docs/when-something-goes-wrong.md, section \
-             \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: orphan sidecar: \
+                 audit.jsonl.20260101T000000000.root_hmac exists without matching log file \
+                 audit.jsonl.20260101T000000000; if the log file was not moved elsewhere, move the \
+                 sidecar out of the audit folder; see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         match error {
             WriterError::IntegrityViolation(VerifyError::PartialRotation {
@@ -12519,9 +12612,11 @@ mod tests {
     fn detect_partial_rotation_mid_rename_tmp_file_detected() {
         assert_eq!(
             assert_lineage_tmp_refused_with_active("audit.jsonl", "audit.jsonl.tmp", true),
-            "audit log integrity violation: audit.partial_rotation: mid-rename tmp file: \
-             audit.jsonl.tmp (size 12 bytes); move the tmp file out of the audit folder; see \
-             docs/when-something-goes-wrong.md, section \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: mid-rename tmp file: \
+                 audit.jsonl.tmp (size 12 bytes); move the tmp file out of the audit folder; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 
@@ -12544,10 +12639,11 @@ mod tests {
         let error = AuditWriter::open(path.clone(), None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
-             entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
-             byte 3); cut off the incomplete entry; see docs/when-something-goes-wrong.md, \
-             section \"The log does not verify\""
+            format!(
+                "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
+                 entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
+                 byte 3); cut off the incomplete entry; see {AUDIT_RECOVERY_GUIDE}"
+            )
         );
         match error {
             WriterError::IntegrityViolation(VerifyError::PartialRotation {

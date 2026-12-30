@@ -1186,13 +1186,13 @@ pub(super) fn lock_outbox(
     })
 }
 
-/// [`lock_outbox`] for a keyed append, without the watch on the retired
-/// generation. The drain that delivers the row checks that watch.
+/// [`lock_outbox`] for a keyed append or carrier renewal, without the watch
+/// on the retired generation. The drain checks that watch.
 ///
 /// # Errors
 ///
 /// The errors of [`lock_outbox`] except [`WriterError::RetiredOutboxChanged`].
-fn lock_queue(
+pub(super) fn lock_queue(
     lock_path: &Path,
     store: &dyn TipAnchorStore,
 ) -> Result<BoundCarrierLock, WriterError> {

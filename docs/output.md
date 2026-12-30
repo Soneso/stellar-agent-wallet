@@ -31,6 +31,9 @@ Look closer at these:
 
 - `tx status` ends with 0 when the lookup worked, also for a failed payment. Read
   the result.
-- Two commands can end with 1 although the answer has `ok: true`:
-  `profile enable-protections --check` when a check fails, and `trustline` while it
-  waits for your approval.
+- Some commands can end with 1 although the answer has `ok: true`:
+  `profile enable-protections --check` when a check fails,
+  `profile enable-protections --state` when the state is unreadable, and
+  `trustline` while it waits for your approval. On a protected profile, a command
+  that you repeat with the same `--business-id` continues the operation or prints
+  its state, and also ends with 1 until the operation has succeeded.

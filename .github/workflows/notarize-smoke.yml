@@ -48,6 +48,11 @@ jobs:
           copy_alias "$release/stellar-agent" "$release/stellar-agent-mcp"
           cmp "$release/stellar-agent" "$release/stellar-agent-mcp"
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/third-party-licenses
+
       - name: Pack unsigned binaries
         shell: bash
         run: |
@@ -90,6 +95,11 @@ jobs:
           name: unsigned-aarch64-apple-darwin
           path: ${{ runner.temp }}/unsigned
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/notices
+
       # The checkout stays unmodified from the download to the signing step:
       # checked before the workspace scripts read the tar and again before
       # signing.
@@ -120,6 +130,7 @@ jobs:
         id: sign
         uses: ./.github/actions/macos-sign-notarize
         with:
+          third-party-licenses: ${{ runner.temp }}/notices/THIRD-PARTY-LICENSES
           binary-dir: ${{ runner.temp }}/signing-input
           target: aarch64-apple-darwin
           version: 0.0.0-smoke
@@ -139,7 +150,7 @@ jobs:
           /usr/bin/tar -xf "$ARCHIVE" -C "$CHECK"
           listing="$(cd "$CHECK" && /usr/bin/find . -print | LC_ALL=C /usr/bin/sort)"
           expected="$(printf '%s\n' . "./$NAME" "./$NAME/LICENSE" "./$NAME/README.md" \
-            "./$NAME/stellar-agent" "./$NAME/stellar-agent-mcp")"
+            "./$NAME/THIRD-PARTY-LICENSES" "./$NAME/stellar-agent" "./$NAME/stellar-agent-mcp")"
           if [ "$listing" != "$expected" ]; then
             printf 'archive layout differs:\n%s\n' "$listing" >&2
             exit 1

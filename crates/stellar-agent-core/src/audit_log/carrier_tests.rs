@@ -1038,6 +1038,7 @@ fn owner_loss_validates_before_revocation() {
 fn owner_acknowledgement_open_refuses_without_a_loss_before_any_write() {
     let (_dir, path, store) = owned_fixture(false);
     queue_owned(&path, &store, "clean", 0);
+    previous_boot(&store);
     let before = (
         fs::read(&path).unwrap(),
         fs::read(outbox_path(&path)).unwrap(),
@@ -1947,11 +1948,11 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
 }
 
 #[cfg(unix)]
-fn replace(path: &Path) {
-    let mut retired = path.as_os_str().to_os_string();
-    retired.push(".moved");
-    fs::rename(path, PathBuf::from(retired)).unwrap();
+fn replace(path: &Path) -> PathBuf {
+    let retired = sidecar_path(path, ".moved");
+    fs::rename(path, &retired).unwrap();
     fs::write(path, []).unwrap();
+    retired
 }
 
 #[test]
@@ -1959,6 +1960,7 @@ fn a_fresh_log_records_generation_one() {
     let (_dir, path, store) = fixture();
     let record = store.load_carrier_record().unwrap().unwrap();
     assert_eq!(record.generation, 1);
+    assert_eq!(record.boot, running_boot());
     assert_eq!(record.retired, None);
     assert_eq!(record.writer, identity_at(&lock_sidecar_path(&path)));
     assert_eq!(record.drain, identity_at(&drain_lock_path(&path)));
@@ -2168,6 +2170,226 @@ fn names_beside_the_outbox_that_are_not_stages_are_kept() {
     assert_eq!(fs::read(&saved).unwrap(), b"saved");
 }
 
+fn previous_boot(store: &InMemoryTipAnchorStore) -> CarrierRecord {
+    let mut record = store.load_carrier_record().unwrap().unwrap();
+    record.boot = running_boot().map(|_| uuid::Uuid::nil());
+    store.store_carrier_record(&record).unwrap();
+    record
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod restart {
+    use super::*;
+    use crate::file_lock::FileIdentity;
+
+    fn change_device(identity: &mut FileIdentity) {
+        let FileIdentity::Unix { dev, .. } = identity else {
+            unreachable!("the fixture records Unix files");
+        };
+        *dev ^= 1;
+    }
+
+    fn change_devices(record: &mut CarrierRecord) {
+        change_device(&mut record.writer);
+        change_device(&mut record.drain);
+        change_device(&mut record.outbox_lock);
+    }
+
+    #[test]
+    fn a_device_change_preserves_the_queue_and_still_refuses_replaced_locks() {
+        let boot = running_boot().expect("the system supplies a boot UUID");
+        let earlier = Some(uuid::Uuid::nil());
+        for (stored_boot, changed) in [(earlier, true), (earlier, false), (None, true)] {
+            let (_dir, path, store) = fixture();
+            let mut expected = request_ids(&path);
+            expected.extend(["A", "B", "C"].map(String::from));
+            let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), key().unwrap());
+            outbox.append(&row("A")).unwrap();
+
+            let enrolled = store.load_carrier_record().unwrap().unwrap();
+            let mut record = enrolled.clone();
+            record.boot = stored_boot;
+            if changed {
+                change_devices(&mut record);
+            }
+            store.store_carrier_record(&record).unwrap();
+            let writes = store.carrier_record_writes();
+            outbox.append(&row("B")).unwrap();
+            assert!(!crate::audit_log::drain_lock_is_held(&path, store.as_ref()).unwrap());
+            assert_eq!(store.carrier_record_writes(), writes);
+
+            let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+            let renewed = store.load_carrier_record().unwrap().unwrap();
+            assert_eq!(
+                renewed.boot,
+                Some(boot),
+                "old boot {stored_boot:?}, changed {changed}"
+            );
+            assert_eq!(renewed, enrolled);
+            outbox.append(&row("C")).unwrap();
+            assert_eq!(writer.drain_outbox().unwrap(), 1);
+            drop(writer);
+            let writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+            assert_eq!(request_ids(&path), expected);
+            assert_eq!(store.carrier_record_writes(), writes + 1);
+            drop(writer);
+
+            let mut foreign = renewed;
+            change_devices(&mut foreign);
+            store.store_carrier_record(&foreign).unwrap();
+            for (carrier, lock_path) in [
+                (Carrier::Writer, lock_sidecar_path(&path)),
+                (Carrier::Drain, drain_lock_path(&path)),
+                (Carrier::Outbox, outbox_lock_path(&path)),
+            ] {
+                assert!(matches!(
+                    AuditWriterLock::acquire_bound(&lock_path, carrier, store.as_ref()),
+                    Err(WriterError::CarrierReplaced { carrier: refused }) if refused == carrier
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_boot_requires_the_device_and_a_restart_still_requires_the_inode() {
+        let (_dir, path, store) = fixture();
+        let mut record = previous_boot(&store);
+        change_device(&mut record.writer);
+        store.store_carrier_record(&record).unwrap();
+        let sidecar = lock_sidecar_path(&path);
+        let lock = AuditWriterLock::acquire(&sidecar).unwrap();
+        assert!(matches!(
+            lock.check_identity(Carrier::Writer, &record, None),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Writer
+            })
+        ));
+        drop(lock);
+        replace(&sidecar);
+        assert!(matches!(
+            AuditWriter::open(path, Some(access(&store))),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Writer
+            })
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(record));
+    }
+
+    #[test]
+    fn a_recovery_open_holding_replaced_locks_excludes_another_device() {
+        for mode in [
+            TipAnchorOpenMode::BindCarriers,
+            TipAnchorOpenMode::Repair,
+            TipAnchorOpenMode::Acknowledge,
+        ] {
+            let (_dir, path, store) = fixture();
+            let mut record = previous_boot(&store);
+            // Model B on a different device with the recorded inodes. Only
+            // the files at the paths change once the recovery holds A.
+            change_devices(&mut record);
+            store.store_carrier_record(&record).unwrap();
+            let locks = [
+                lock_sidecar_path(&path),
+                drain_lock_path(&path),
+                outbox_lock_path(&path),
+            ];
+            let saved = locks.each_ref().map(|lock| replace(lock));
+            let holder = AuditWriter::open_inner(
+                path.clone(),
+                key(),
+                Some(store.clone()),
+                BindingHistory::NotRecorded,
+                mode,
+            )
+            .unwrap();
+            for (file, lock) in saved.into_iter().zip(locks) {
+                fs::rename(file, lock).unwrap();
+            }
+            assert!(
+                matches!(
+                    AuditWriter::open(path, Some(access(&store))),
+                    Err(WriterError::CarrierReplaced {
+                        carrier: Carrier::Writer
+                    })
+                ),
+                "{mode:?}"
+            );
+            record.boot = running_boot();
+            assert_eq!(store.load_carrier_record().unwrap(), Some(record));
+            drop(holder);
+        }
+    }
+
+    #[test]
+    fn rotation_and_recovery_renew_the_record_under_their_own_locks() {
+        let (_dir, path, store) = fixture();
+        let enrolled = store.load_carrier_record().unwrap();
+        let mut old = previous_boot(&store);
+        change_devices(&mut old);
+        store.store_carrier_record(&old).unwrap();
+        let mut binding =
+            AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+        assert_eq!(store.load_carrier_record().unwrap(), enrolled);
+        binding.bind_carriers().unwrap();
+        drop(binding);
+        let bound = store.load_carrier_record().unwrap();
+        previous_boot(&store);
+        drop(
+            AuditWriter::open_for_key_rotation(
+                path.clone(),
+                key(),
+                store.clone(),
+                BindingHistory::NotRecorded,
+            )
+            .unwrap(),
+        );
+        assert_eq!(store.load_carrier_record().unwrap(), bound);
+        previous_boot(&store);
+        drop(AuditWriter::open_for_reanchor(path, key(), store.clone()).unwrap());
+        assert_eq!(store.load_carrier_record().unwrap(), bound);
+    }
+
+    #[test]
+    fn renewal_refuses_a_competing_device_recorded_during_the_queue_wait() {
+        let (_dir, path, store) = fixture();
+        let mut other = store.load_carrier_record().unwrap().unwrap();
+        previous_boot(&store);
+        let queue = outbox_lock_path(&path);
+        let held = AuditWriterLock::acquire(&queue).unwrap();
+        let competing = store.clone();
+        change_device(&mut other.drain);
+        let winner = other.clone();
+        test_seam::on_contended(&queue, move || {
+            competing.store_carrier_record(&other).unwrap();
+            drop(held);
+        });
+        assert!(matches!(
+            AuditWriter::open(path, Some(access(&store))),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Drain
+            })
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(winner));
+    }
+
+    #[test]
+    fn a_failed_renewal_refuses_the_open_before_delivery() {
+        let (_dir, path, store) = fixture();
+        AuditOutbox::for_log(&path, store.clone())
+            .append(&row("queued"))
+            .unwrap();
+        let old = previous_boot(&store);
+        let before = files_beside(&path);
+        store.set_failing(true);
+        assert!(matches!(
+            AuditWriter::open(path.clone(), Some(access(&store))),
+            Err(WriterError::TipAnchorStore(error)) if error.detail == "in-memory carrier write failure"
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(old));
+        assert_eq!(files_beside(&path), before);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_replaced_writer_lock_refuses_a_second_writer() {
@@ -2342,10 +2564,16 @@ fn a_stale_appender_after_rebinding_refuses() {
 #[test]
 fn the_carrier_record_round_trips_and_refuses_unknown_fields() {
     let (_dir, _path, store) = fixture();
-    let record = store.load_carrier_record().unwrap().unwrap();
+    let mut record = store.load_carrier_record().unwrap().unwrap();
+    record.boot = Some(uuid::Uuid::new_v4());
     let wire = record.to_keyring_value().unwrap();
     assert_eq!(CarrierRecord::parse(&wire).unwrap(), record);
     let mut value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    for invalid in [serde_json::Value::Null, "invalid".into()] {
+        let mut malformed = value.clone();
+        malformed["boot"] = invalid;
+        assert!(CarrierRecord::parse(&malformed.to_string()).is_err());
+    }
     value["unknown"] = true.into();
     assert!(CarrierRecord::parse(&value.to_string()).is_err());
     let mut plain = serde_json::to_value(&record).unwrap();
@@ -2364,6 +2592,7 @@ fn a_reanchor_with_replaced_carriers_warns_without_draining_or_rebinding() {
     outbox.append(&row("R")).unwrap();
     let before = fs::read(outbox.path()).unwrap();
     let record = store.load_carrier_record().unwrap();
+    previous_boot(&store);
     replace(&outbox_lock_path(&path));
     let mut writer = AuditWriter::open_for_reanchor(path.clone(), key(), store.clone()).unwrap();
     let report = writer.reanchor().unwrap();
@@ -2609,6 +2838,12 @@ fn assert_restored_stage_refuses(queued: &[&str]) {
     );
     assert_eq!(files_beside(&path), before);
     drop(open);
+    let old = previous_boot(&store);
+    assert!(matches!(
+        AuditWriter::open(path.clone(), Some(access(&store))),
+        Err(WriterError::CarrierBindingIncomplete)
+    ));
+    assert_eq!(store.load_carrier_record().unwrap(), Some(old));
     assert_stage_beside_queue_refuses(&path, &store);
     assert!(matches!(
         outbox.append(&row("refused")),
@@ -2659,9 +2894,17 @@ fn a_taken_retired_name_is_recorded_before_the_move_and_a_rerun_converges() {
     let queued = fs::read(outbox.path()).unwrap();
     let foreign = path.with_file_name("audit.jsonl.outbox.retired-g1");
     let taken = foreign.clone();
+    let enrolled = store.load_carrier_record().unwrap();
+    previous_boot(&store);
+    let first_store = Arc::clone(&store);
 
     let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    assert_eq!(store.load_carrier_record().unwrap(), enrolled);
     binding.binding_before_retire = Some(Box::new(move || {
+        assert_eq!(
+            first_store.load_carrier_record().unwrap().unwrap().boot,
+            running_boot()
+        );
         fs::write(&taken, b"another process\n").unwrap();
     }));
     binding.binding_fail_after_retire = true;
@@ -2670,6 +2913,7 @@ fn a_taken_retired_name_is_recorded_before_the_move_and_a_rerun_converges() {
 
     let record = store.load_carrier_record().unwrap().unwrap();
     assert_eq!(record.generation, 2);
+    assert_eq!(record.boot, running_boot());
     let recorded = record.retired.unwrap().file.unwrap();
     assert_eq!(recorded, "audit.jsonl.outbox.retired-g1.1");
     assert_eq!(fs::read(path.with_file_name(&recorded)).unwrap(), queued);

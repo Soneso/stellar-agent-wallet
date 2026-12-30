@@ -74,7 +74,8 @@ set -euo pipefail
 
 # The test features of the CI test and coverage jobs.
 OFFLINE_FEATURES=test-helpers,test-hooks,test-loopback,verifier-registry
-# The crate whose vendored sources select the tree check and package planner.
+# This crate selects the tree check and package planner. Changes under vendor/
+# also select the license self-test.
 VENDORED_CRATE=stellar-agent-smart-account
 # The crate whose Friendbot unit tests build with testnet-helpers alone.
 # Its library tests run whenever the test packages include it.
@@ -162,6 +163,7 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	r
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
+self-test:test-licenses.py	python3 .github/scripts/test-licenses.py	-	ci.yml	release-contracts	Self-test third-party licenses
 self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh	-	ci.yml	release-contracts	Self-test release notes
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
@@ -405,6 +407,9 @@ select_self_tests() {
     .github/scripts/check-workflow-invariants.py) select_gate self-test:test-check-workflow-invariants.py ;;
     .github/scripts/compare-crate-sums.py) select_gate self-test:test-compare-crate-sums.py ;;
     .github/scripts/preflight.sh | .github/scripts/package-skill.sh) select_gate self-test:test-preflight.sh ;;
+    "crates/$VENDORED_CRATE/vendor/"* | crates/stellar-agent-webauthn-bridge/src/web/vendor/* | \
+      .github/scripts/release/licenses.py | .github/scripts/release/about.toml | .github/scripts/release/about.hbs | \
+      .github/actions/third-party-licenses/action.yml | deny.toml) select_gate self-test:test-licenses.py ;;
     .github/scripts/release/notes.sh) select_gate self-test:test-release-notes.sh ;;
     .github/scripts/publish-crates.sh)
       select_gate self-test:test-publish-crates-check.sh
@@ -512,7 +517,8 @@ select_for_path() {
   esac
   case "$path" in
     .github/scripts/check-binary-marker.sh) select_gate self-test:test-check-binary-marker.sh; select_gate self-test:test-release-checks.sh ;;
-    .github/scripts/check-packaged-markers.sh | .github/scripts/release/check-host.sh | .github/scripts/release/copy-alias.sh | .github/scripts/release/verify-*.sh | .github/scripts/release/sodium.sh) select_gate self-test:test-release-checks.sh ;;
+    .github/scripts/check-packaged-markers.sh | .github/scripts/release/check-host.sh | .github/scripts/release/copy-alias.sh | .github/scripts/release/verify-*.sh | .github/scripts/release/sodium.sh | \
+      .github/actions/macos-sign-notarize/archive.sh | .github/actions/macos-sign-notarize/common.sh) select_gate self-test:test-release-checks.sh ;;
     .github/scripts/check-provenance.py | .github/scripts/fixtures/*) select_gate self-test:test-check-provenance.py ;;
     .github/scripts/proof-matrix.toml | .github/scripts/check-proof-matrix.py) select_gate proof-matrix; select_gate proof-matrix:feature-on ;;
   esac

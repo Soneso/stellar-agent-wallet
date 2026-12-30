@@ -1,4 +1,4 @@
-//! Deletion tests use owned sandbox files and the recording mock only.
+//! Deletion tests use sandbox files and isolated keyring stores.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -137,9 +137,22 @@ impl Fixture {
         }
     }
 
-    fn inventory(&self, name: &str) -> ProfileInventory {
+    fn sibling(&self) -> Profile {
+        let sibling = Profile::builder_testnet_named(
+            "sibling",
+            "sibling-signer",
+            "default",
+            "sibling-nonce",
+            "default",
+        )
+        .with_noop_engine()
+        .build();
+        loader::save_to_dir("sibling", &sibling, &self.home.path().join("profiles")).unwrap();
+        sibling
+    }
+
+    fn inventory(&self, name: &str, profile: &Profile) -> ProfileInventory {
         let root = self.home.path();
-        let profile = &self.profile;
         let mut inventory = ProfileInventory::default();
         inventory.entries = vec![
             profile.mcp_signer_default.clone(),
@@ -259,15 +272,8 @@ impl Fixture {
         inventory
     }
     fn populate(&self, name: &str) -> ProfileInventory {
-        let inventory = self.inventory(name);
-        for entry in &inventory.entries {
-            if entry.account.ends_with("-carriers")
-                || *entry == KeyringEntryRef::default_audit_binding(name)
-            {
-                continue;
-            }
-            seed(entry, "owned fixture");
-        }
+        let inventory = self.inventory(name, &self.profile);
+        seed_entries(name, &inventory.entries);
         for path in inventory.files.iter().chain(&inventory.locks) {
             if path.extension().is_some_and(|e| e == "toml")
                 && path.parent().unwrap().ends_with("profiles")
@@ -279,7 +285,81 @@ impl Fixture {
         }
         inventory
     }
+
+    fn populate_with_prior_audit(&self, name: &str) -> (ProfileInventory, [AuditBinding; 2]) {
+        let mut inventory = self.populate(name);
+        let current = AuditBinding::for_profile(&self.profile);
+        let mut prior = current.clone();
+        prior.audit_key = KeyringEntryRef::new("old-audit", "root");
+        prior.log_path_sha256 = log_path_sha256(&profile_state_path(
+            self.home.path(),
+            "audit",
+            "old-audit",
+            "jsonl",
+        ));
+        seed_binding(name, &prior);
+        let start = inventory.entries.len();
+        for binding in [&current, &prior] {
+            seed_audit_log(&mut inventory, binding);
+        }
+        seed_entries(name, &inventory.entries[start..]);
+        (inventory, [current, prior])
+    }
 }
+
+// Exercise several retired generations and the staged successor.
+const AUDIT_GENERATION: u64 = 3;
+
+fn seed_binding(name: &str, binding: &AuditBinding) {
+    seed(
+        &KeyringEntryRef::default_audit_binding(name),
+        &binding.to_keyring_value(),
+    );
+}
+
+fn seed_audit_log(inventory: &mut ProfileInventory, binding: &AuditBinding) {
+    expected_audit(
+        inventory,
+        &binding.audit_key,
+        &binding.log_path_sha256,
+        AUDIT_GENERATION,
+    );
+    let carrier = CarrierRecord {
+        boot: None,
+        generation: AUDIT_GENERATION,
+        writer: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 1 },
+        drain: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 2 },
+        outbox_lock: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 3 },
+        retired: None,
+    };
+    seed(
+        &AuditKeyringEntries::for_path_digest(&binding.audit_key, &binding.log_path_sha256)
+            .carrier_record,
+        &carrier.to_keyring_value().unwrap(),
+    );
+}
+
+fn seed_entries(name: &str, entries: &[KeyringEntryRef]) {
+    for entry in entries {
+        if entry.account.ends_with("-carriers")
+            || *entry == KeyringEntryRef::default_audit_binding(name)
+        {
+            continue;
+        }
+        seed(entry, "owned fixture");
+    }
+}
+
+fn assert_entries_removed(entries: &[KeyringEntryRef]) {
+    for entry in entries {
+        assert!(
+            matches!(raw(entry).get_secret(), Err(keyring_core::Error::NoEntry)),
+            "{}",
+            coordinate_label(entry)
+        );
+    }
+}
+
 fn expected_audit(
     inventory: &mut ProfileInventory,
     key: &KeyringEntryRef,
@@ -315,10 +395,7 @@ fn expected_audit(
 }
 
 fn seed(entry: &KeyringEntryRef, value: &str) {
-    keyring_core::Entry::new(&entry.service, &entry.account)
-        .unwrap()
-        .set_password(value)
-        .unwrap();
+    raw(entry).set_password(value).unwrap();
 }
 fn raw(entry: &KeyringEntryRef) -> keyring_core::Entry {
     keyring_core::Entry::new(&entry.service, &entry.account).unwrap()
@@ -344,7 +421,7 @@ async fn accept_with_preview(name: &str, protected: bool) -> (Envelope<DeleteDat
         |_| Ok(()),
     )
     .await;
-    assert!(prompted);
+    assert!(prompted, "{:?}", result.error);
     (result, String::from_utf8(stderr).unwrap())
 }
 
@@ -599,60 +676,12 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
     );
     std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
     seed(&provider, "unshared");
-    let prior = KeyringEntryRef::new("old-audit", "root");
-    let prior_digest = [0x42; 32];
-    let binding = serde_json::json!({"version":1,"log_path_sha256":hex::encode(prior_digest),"audit_key":prior});
-    // Use the canonical wire form supplied by core.
-    let binding = AuditBinding::parse(&binding.to_string()).unwrap();
-    seed(
-        &KeyringEntryRef::default_audit_binding("owned"),
-        &binding.to_keyring_value(),
-    );
-    for (key, digest) in [
-        (
-            &fixture.profile.audit_log_hash_chain_key_id,
-            log_path_sha256(&fixture.profile.audit_log_path),
-        ),
-        (&prior, prior_digest),
-    ] {
-        let carrier = CarrierRecord {
-            generation: 3,
-            writer: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 1 },
-            drain: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 2 },
-            outbox_lock: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 3 },
-            retired: None,
-        };
-        seed(
-            &AuditKeyringEntries::for_path_digest(key, &digest).carrier_record,
-            &carrier.to_keyring_value().unwrap(),
-        );
-    }
-    let mut inventory = fixture.populate("owned");
-    expected_audit(
-        &mut inventory,
-        &fixture.profile.audit_log_hash_chain_key_id,
-        &log_path_sha256(&fixture.profile.audit_log_path),
-        3,
-    );
-    expected_audit(&mut inventory, &prior, &prior_digest, 3);
-    for entry in &inventory.entries {
-        if !entry.account.ends_with("-carriers")
-            && *entry != KeyringEntryRef::default_audit_binding("owned")
-        {
-            seed(entry, "owned fixture");
-        }
-    }
+    let (inventory, [current, prior]) = fixture.populate_with_prior_audit("owned");
     let _tty = test_tty(true, true);
     let mutations = keyring_mock::record_mutations().unwrap();
     let envelope = accept("owned", false).await;
     assert!(envelope.ok, "{}", serde_json::to_string(&envelope).unwrap());
-    for entry in &inventory.entries {
-        assert!(
-            matches!(raw(entry).get_secret(), Err(keyring_core::Error::NoEntry)),
-            "{}",
-            coordinate_label(entry)
-        );
-    }
+    assert_entries_removed(&inventory.entries);
     for path in inventory
         .files
         .iter()
@@ -675,16 +704,10 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
             &fixture.profile.mcp_signer_default
         )) < index(&fixture.profile.mcp_signer_default)
     );
-    assert!(index(&prior) < index(&KeyringEntryRef::default_audit_binding("owned")));
-    for (key, digest) in [
-        (
-            &fixture.profile.audit_log_hash_chain_key_id,
-            log_path_sha256(&fixture.profile.audit_log_path),
-        ),
-        (&prior, prior_digest),
-    ] {
-        let companions = AuditKeyringEntries::for_path_digest(key, &digest);
-        for generation in 0..=4 {
+    for binding in [&current, &prior] {
+        let key = &binding.audit_key;
+        let companions = AuditKeyringEntries::for_path_digest(key, &binding.log_path_sha256);
+        for generation in 0..=AUDIT_GENERATION + 1 {
             for entry in [
                 outbox_generation_entry(&companions.outbox_state, generation),
                 outbox_owner_entry(&companions.outbox_state, generation),
@@ -701,7 +724,7 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
             .unwrap()
             .unlocatable
             .iter()
-            .any(|s| s.contains(&hex::encode(prior_digest)))
+            .any(|s| s.contains(&hex::encode(prior.log_path_sha256)))
     );
     assert!(matches!(
         raw(&provider).get_secret(),
@@ -711,12 +734,63 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
 
 #[tokio::test]
 #[serial_test::serial]
+async fn utf16_passwords_allow_deletion_of_prior_generations_and_keep_sibling_entries() {
+    let fixture = Fixture::new("owned", Caip2::Testnet, false);
+    let _store = keyring_mock::install_utf16().unwrap();
+    let (inventory, _) = fixture.populate_with_prior_audit("owned");
+    // One byte cannot form a UTF-16 code unit.
+    const DAMAGED_NONCE: &[u8] = &[0xff];
+    let nonce = &fixture.profile.mcp_nonce_key_alias;
+    raw(nonce).set_secret(DAMAGED_NONCE).unwrap();
+    assert_eq!(
+        read_for_deletion(nonce)
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(DAMAGED_NONCE)
+    );
+
+    let sibling = fixture.sibling();
+    let binding = AuditBinding::for_profile(&sibling);
+    let mut kept = fixture.inventory("sibling", &sibling);
+    seed_audit_log(&mut kept, &binding);
+    seed_entries("sibling", &kept.entries);
+    seed_binding("sibling", &binding);
+    let before: Vec<_> = kept
+        .entries
+        .iter()
+        .map(|entry| raw(entry).get_secret().unwrap())
+        .collect();
+
+    let _tty = test_tty(true, true);
+    let result = accept("owned", false).await;
+    assert!(result.ok, "{:?}", result.error);
+    assert!(
+        !result
+            .data
+            .unwrap()
+            .kept_as_shared
+            .iter()
+            .any(|item| item.user.contains("undetermined"))
+    );
+    assert_entries_removed(&inventory.entries);
+    for (entry, value) in kept.entries.iter().zip(before) {
+        assert!(
+            raw(entry).get_secret().unwrap() == value,
+            "{}",
+            coordinate_label(entry)
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synthesis() {
     for name in ["resume", "default"] {
         for stage in ["record", "document", "entry", "file", "lock", "directory"] {
             let mut fixture = Fixture::new(name, Caip2::Testnet, false);
             let signer = fixture.enroll(name);
-            fixture.populate(name);
+            let inventory = fixture.populate(name);
             let _tty = test_tty(true, true);
             let interrupted = execute(
                 name,
@@ -841,13 +915,7 @@ async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synth
                 "{stage}: only the run that removed the document lists it"
             );
             assert!(!dir.join(format!("{name}.delete.json")).exists());
-            for entry in fixture.inventory(name).entries {
-                assert!(
-                    matches!(raw(&entry).get_secret(), Err(keyring_core::Error::NoEntry)),
-                    "{}",
-                    coordinate_label(&entry)
-                );
-            }
+            assert_entries_removed(&inventory.entries);
         }
     }
 }
@@ -1570,6 +1638,7 @@ async fn carrier_read_errors_and_excessive_generations_refuse_without_mutations(
         )
         .carrier_record;
         let record = CarrierRecord {
+            boot: None,
             generation: 65_536,
             writer: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 1 },
             drain: stellar_agent_core::file_lock::FileIdentity::Unix { dev: 1, ino: 2 },
@@ -1869,29 +1938,10 @@ async fn sibling_binding_keeps_prior_coordinates_without_protecting_prior_files_
 {
     let fixture = Fixture::new("binding-share", Caip2::Testnet, false);
     fixture.populate("binding-share");
-    let sibling = Profile::builder_testnet_named(
-        "sibling",
-        "sibling-signer",
-        "default",
-        "sibling-nonce",
-        "default",
-    )
-    .with_noop_engine()
-    .build();
-    loader::save_to_dir("sibling", &sibling, &fixture.home.path().join("profiles")).unwrap();
-    let digest = log_path_sha256(&fixture.profile.audit_log_path);
-    let binding = AuditBinding::parse(
-        &serde_json::json!({"version":1,
-            "audit_key": fixture.profile.audit_log_hash_chain_key_id,
-            "log_path_sha256": hex::encode(digest),
-        })
-        .to_string(),
-    )
-    .unwrap();
-    seed(
-        &KeyringEntryRef::default_audit_binding("sibling"),
-        &binding.to_keyring_value(),
-    );
+    let sibling = fixture.sibling();
+    let binding = AuditBinding::for_profile(&fixture.profile);
+    let digest = binding.log_path_sha256;
+    seed_binding("sibling", &binding);
     seed(
         &AuditKeyringEntries::for_path_digest(
             &sibling.audit_log_hash_chain_key_id,
@@ -1954,17 +2004,7 @@ async fn unattributable_directory_and_audit_names_are_kept_and_reported() {
         std::fs::write(&unknown, "unattributable").unwrap();
         let unrelated = cache.parent().unwrap().join("sibling");
         if kind == "sibling" {
-            let sibling = Profile::builder_testnet_named(
-                "sibling",
-                "sibling-signer",
-                "default",
-                "sibling-nonce",
-                "default",
-            )
-            .with_noop_engine()
-            .build();
-            loader::save_to_dir("sibling", &sibling, &fixture.home.path().join("profiles"))
-                .unwrap();
+            fixture.sibling();
             std::fs::write(&unrelated, "not a cache directory").unwrap();
             let document =
                 read_profile_ownership("sibling", &fixture.home.path().join("profiles")).unwrap();

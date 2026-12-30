@@ -162,6 +162,7 @@ jobs:
         with:
           tool: cargo-deny@0.19.9
       - run: cargo deny check
+      - uses: ./.github/actions/third-party-licenses
 
       - name: Verify working tree matches tag
         run: |
@@ -270,6 +271,12 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !contains(matrix.target, 'apple-darwin') }}
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/notices
+
       - name: Prepare archive
         id: prepare
         if: ${{ !contains(matrix.target, 'apple-darwin') }}
@@ -281,7 +288,7 @@ jobs:
           mkdir -p "$STAGING_DIR"
 
           cp README.md "$STAGING_DIR/"
-          cp LICENSE "$STAGING_DIR/"
+          cp LICENSE "$RUNNER_TEMP/notices/THIRD-PARTY-LICENSES" "$STAGING_DIR/"
 
           if [ "$TARGET" = "x86_64-pc-windows-msvc" ]; then
             cp "$RELEASE_DIR/stellar-agent.exe" "$STAGING_DIR/"
@@ -357,6 +364,11 @@ jobs:
           name: unsigned-${{ matrix.target }}
           path: ${{ runner.temp }}/unsigned
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/notices
+
       # The checkout stays unmodified from the download to the signing step:
       # checked before the workspace scripts read the tar and again before
       # signing.
@@ -390,6 +402,7 @@ jobs:
         id: sign
         uses: ./.github/actions/macos-sign-notarize
         with:
+          third-party-licenses: ${{ runner.temp }}/notices/THIRD-PARTY-LICENSES
           binary-dir: ${{ runner.temp }}/signing-input
           target: ${{ matrix.target }}
           version: ${{ steps.version.outputs.version }}

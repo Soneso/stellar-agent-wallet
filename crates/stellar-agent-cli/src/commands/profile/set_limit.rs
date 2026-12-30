@@ -107,8 +107,9 @@ impl EditCommand for SetLimitArgs {
             &fields.asset
         };
         let confirmation = format!(
-            "You change {} from {} to {} {} in {count} payment {}.\n",
+            "You change {} of profile {} from {} to {} {} in {count} payment {}.\n",
             fields.limit,
+            start.profile_name,
             fields.previous.as_deref().unwrap_or("no limit"),
             fields.amount,
             escape_for_terminal(asset),

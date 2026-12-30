@@ -101,8 +101,8 @@ const DEMO_AMOUNT_STROOPS: i64 = 10_000_000;
 const DEMO_TTL_MS: u64 = 600_000;
 /// What the consent page shows for a canceled ceremony: the authenticator
 /// declined user verification, or the operator canceled. A browser without
-/// WebAuthn gets another text, which also ends in "no approval is recorded.".
-const CEREMONY_CANCELED: &str = "Protected consent is canceled; no approval is recorded.";
+/// WebAuthn gets a different refusal.
+const CEREMONY_CANCELED: &str = "The approval on this page is canceled. An approval that you gave on another page still counts.";
 
 /// Counts every WebAuthn assertion request and POST before any click runs.
 const DRIVER_COUNTER: &str = r"(() => {
