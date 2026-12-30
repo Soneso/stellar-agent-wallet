@@ -69,7 +69,8 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
-    ENROLL_OWNER_KEY_HELP_COMMAND, bind_signer_command, enroll_owner_key_command,
+    ENROLL_OWNER_KEY_HELP_COMMAND, bind_signer_command_with_env, enroll_owner_key_command,
+    enroll_owner_key_command_with_env,
 };
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
@@ -321,26 +322,23 @@ where
 
     let mut next_steps = Vec::new();
     if installed {
-        // Both commands need the new key, even if the previous one is still enrolled.
-        const NEW_KEY: &str = "OWNER_SEED holds the new owner key.";
         if rotating && enrolled_pubkey != derived_pubkey {
             next_steps.push(format!(
-                "Run `{} --force` to enroll the new owner. {NEW_KEY}",
-                enroll_owner_key_command(&profile_name)
+                "Run `{} --force` to enroll the new owner.",
+                enroll_owner_key_command_with_env(&profile_name, &args.secret_env)
             ));
         }
         if rotating && profile.protection_requirements().is_protected() {
             next_steps.push(format!(
-                "Run `{}` to bind the signer to the new owner. {NEW_KEY}",
-                bind_signer_command(&profile_name)
+                "Run `{}` to bind the signer to the new owner.",
+                bind_signer_command_with_env(&profile_name, &args.secret_env)
             ));
         }
         next_steps.push(RESTART.to_owned());
     }
-    let new_owner = rotating.then(|| render::escape_for_terminal(&owner_address));
     write_notes(
         stderr,
-        new_owner.as_deref().map(|address| ("New owner", address)),
+        rotating.then_some(("New owner", owner_address.as_str())),
         &next_steps,
     );
     tracing::info!("policy file signed for profile '{profile_name}'");
@@ -1616,7 +1614,7 @@ pub(super) mod tests {
             let _key = EnvGuard::set(var.clone(), &owner_seed());
             let mut arguments = args(&fixture.path, &var);
             arguments.yes = false;
-            let new_var = unique_var("NEXT");
+            let new_var = unique_var("NEXT\x1b");
             let _new = EnvGuard::set(new_var.clone(), &seed_material([42; 32]).0);
             if rotate {
                 arguments.previous_owner_secret_env = Some(var);
@@ -1664,12 +1662,13 @@ pub(super) mod tests {
                     steps,
                     &serde_json::json!([
                         format!(
-                            "Run `{} --force` to enroll the new owner. OWNER_SEED holds the new owner key.",
-                            enroll_owner_key_command(PROFILE_NAME)
+                            "Run `{} --force` to enroll the new owner.",
+                            enroll_owner_key_command_with_env(PROFILE_NAME, &arguments.secret_env)
                         ),
                         RESTART
                     ])
                 );
+                assert!(buffer.text().contains(r"NEXT\u{1b}") && !buffer.text().contains('\x1b'));
             } else {
                 assert_eq!(steps, &serde_json::json!([RESTART]));
             }
@@ -4610,8 +4609,8 @@ pub(super) mod tests {
             assert_eq!(
                 steps[bind],
                 format!(
-                    "Run `{}` to bind the signer to the new owner. OWNER_SEED holds the new owner key.",
-                    bind_signer_command(name)
+                    "Run `{}` to bind the signer to the new owner.",
+                    bind_signer_command_with_env(name, &new)
                 )
             );
             assert_eq!(steps[bind + 1], RESTART);

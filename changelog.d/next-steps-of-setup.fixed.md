@@ -1,0 +1,1 @@
+- After an owner change, the next steps of `stellar-agent profile sign-policy` name the variable that you gave in `--secret-env`. The next steps of `stellar-agent profile init` no longer say that a protected profile cannot send. A printed command also works in Bash and similar shells when the profile name contains an apostrophe.

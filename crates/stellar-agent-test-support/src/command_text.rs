@@ -4,7 +4,7 @@
 /// the command quotes the name.
 pub const NAME_TO_QUOTE: &str = "it's mine";
 
-const QUOTED_NAME: &str = r"'it'\''s mine'";
+const QUOTED_NAME: &str = r#"'it'"'"'s mine'"#;
 
 const NAME_POSITIONS: [&str; 2] = ["--profile ", "rotate-audit-key "];
 

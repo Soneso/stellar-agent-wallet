@@ -831,7 +831,7 @@ fn build_failure_next_step(
             source: PolicyError::PolicyFileLoadFailed { .. },
             ..
         } => Some(format!(
-            "the V1 policy file could not be read; create it if it is missing, then sign it with \
+            "the policy file could not be read; create it if it is missing, then sign it with \
              `{}`",
             first_signature_command(profile_name, protected)
         )),
@@ -949,7 +949,7 @@ mod tests {
                 super::report_build_failure(&err, "alice", flag);
             });
             let expected = format!(
-                "the V1 policy file could not be read; create it if it is missing, \
+                "the policy file could not be read; create it if it is missing, \
                  then sign it with `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`"
             );
             assert!(output.contains(&expected), "{output}");
@@ -982,7 +982,7 @@ mod tests {
             (
                 BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
                 "re-enrol the owner public key with `stellar-agent profile enroll-owner-key \
-                 --profile 'it'\\''s mine' --secret-env OWNER_SEED --force`",
+                 --profile 'it'\"'\"'s mine' --secret-env OWNER_SEED --force`",
             ),
             (
                 BuildRegistryError::OwnerKeyDecodeFailed {
@@ -990,7 +990,7 @@ mod tests {
                     detail: detail(),
                 },
                 "the stored owner key is not a usable ed25519 public key; re-enrol it with \
-                 `stellar-agent profile enroll-owner-key --profile 'it'\\''s mine' \
+                 `stellar-agent profile enroll-owner-key --profile 'it'\"'\"'s mine' \
                  --secret-env OWNER_SEED --force`",
             ),
         ] {

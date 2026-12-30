@@ -957,7 +957,7 @@ mod tests {
             (
                 stellar_agent_test_support::command_text::NAME_TO_QUOTE,
                 ProfileNameSource::Env,
-                r" --profile 'it'\''s mine'",
+                r#" --profile 'it'"'"'s mine'"#,
             ),
             ("default", ProfileNameSource::Default, ""),
         ] {

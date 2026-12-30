@@ -3303,7 +3303,7 @@ mod tests {
             ),
             (
                 "o'brien",
-                r"`stellar-agent tx status 8d8d --profile 'o'\''brien'`",
+                r#"`stellar-agent tx status 8d8d --profile 'o'"'"'brien'`"#,
             ),
         ] {
             let refusal = settled_by_reconciliation(

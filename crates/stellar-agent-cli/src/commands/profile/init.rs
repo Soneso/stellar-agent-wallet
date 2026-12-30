@@ -1160,7 +1160,7 @@ fn next_steps(
             review
         } else {
             format!(
-                "Create the V1 policy file `policies/{profile_name}.toml` in the wallet's state \
+                "Create the policy file `policies/{profile_name}.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:{profile_name}\"` (see \
                  docs/rules.md, section \"Practice on testnet\")."
             )
@@ -1185,7 +1185,7 @@ fn next_steps(
         ));
         if protected {
             steps.push(format!("Run `stellar-agent profile enable-protections --profile {word} --check`, which lists what is still missing."));
-            steps.push(format!("Use `stellar-agent approve serve --profile {word} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
+            steps.push(format!("Use `stellar-agent approve serve --profile {word} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin."));
         }
     }
     steps
@@ -1817,7 +1817,7 @@ pub(super) mod tests {
         );
     }
 
-    /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
+    /// Protected profiles need an oracle before the owner signs the policy.
     #[test]
     fn next_steps_for_protected_v1_set_the_oracle_before_signing_the_policy() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
@@ -2833,8 +2833,7 @@ pub(super) mod tests {
                  7. Run `stellar-agent profile enable-protections --profile envelope-table --check`, \
                  which lists what is still missing.\n\
                  8. Use `stellar-agent approve serve --profile envelope-table --open-by-operator` \
-                 for local consent, or --remote --confirm-remote-exposure for the signed origin. \
-                 Provisioning and consent grant no runtime write permission.",
+                 for local consent, or --remote --confirm-remote-exposure for the signed origin.",
                 profile_path(dir.path(), "envelope-table").display()
             )
         );
@@ -2860,7 +2859,7 @@ pub(super) mod tests {
                  SIGNER_SEED` to register the MCP signer seed.\n\
                  2. Run `stellar-agent profile enroll-owner-key --profile plain-table --secret-env \
                  OWNER_SEED` to enroll the policy-file owner key.\n\
-                 3. Create the V1 policy file `policies/plain-table.toml` in the wallet's state \
+                 3. Create the policy file `policies/plain-table.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:plain-table\"` (see \
                  docs/rules.md, section \"Practice on testnet\").\n\
                  4. Run `stellar-agent profile sign-policy --profile plain-table --secret-env \
@@ -3432,8 +3431,7 @@ pub(super) mod tests {
     }
 
     /// On both mainnet and testnet, `profile init` names the policy file to
-    /// sign by its `policies/<name>.toml` path, and mainnet never calls it
-    /// "the V1 policy file".
+    /// sign by its `policies/<name>.toml` path.
     #[tokio::test]
     #[serial_test::serial]
     async fn profile_init_sign_step_names_policy_file_path() {
@@ -3450,12 +3448,6 @@ pub(super) mod tests {
             .iter()
             .map(|step| step.as_str().unwrap())
             .collect();
-        assert!(
-            mainnet_steps
-                .iter()
-                .all(|step| !step.contains("the V1 policy file")),
-            "mainnet next_steps must not say 'the V1 policy file': {mainnet_steps:#?}"
-        );
         assert_eq!(
             mainnet_steps[6],
             "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_SEED` to sign \
@@ -3627,7 +3619,7 @@ pub(super) mod tests {
             next_steps_for_requirements("p", PolicyEngineKind::V1, standard, false, false);
         assert_eq!(
             standard_steps[2],
-            "Create the V1 policy file `policies/p.toml` in the wallet's state directory, with \
+            "Create the policy file `policies/p.toml` in the wallet's state directory, with \
              `version = 2` and `scope = \"profile:p\"` (see docs/rules.md, section \"Practice on \
              testnet\")."
         );
@@ -4330,9 +4322,16 @@ pub(super) mod tests {
         use stellar_agent_test_support::command_text::{
             NAME_TO_QUOTE, assert_commands_quote_the_name,
         };
+        let _wallet = TestWallet::new();
+        let table_dir = tempfile::tempdir().unwrap();
+        let mut standard = args(NAME_TO_QUOTE);
+        standard.output = OutputFormat::Table;
+        let table = init_at(&standard, table_dir.path(), false, queue(&[])).await;
+        assert_eq!(table.code, 0, "{}", table.envelope);
+        assert_commands_quote_the_name(table.envelope.as_str().unwrap());
+
         let steps = next_steps(NAME_TO_QUOTE, PolicyEngineKind::V1, true, false, true);
         assert_commands_quote_the_name(&steps.join("\n"));
-        let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = mainnet(NAME_TO_QUOTE);
         a.unlisted_budget = Some(YesNo::No);
