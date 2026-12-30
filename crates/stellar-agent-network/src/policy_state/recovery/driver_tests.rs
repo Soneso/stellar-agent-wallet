@@ -2357,11 +2357,13 @@ async fn driver_remaining_lease_bounds_pending_future() {
         .with_priority(1)
         .mount(&pair[0])
         .await;
+    tokio::time::pause();
+    let clock_hold = stellar_agent_test_support::timing::ClockHold::new();
     let start = Instant::now();
     let (report, ()) = tokio::join!(fx.run(&pair), async {
         pending.notified().await;
-        tokio::time::pause();
         tokio::time::advance(Duration::from_millis(1001)).await;
+        drop(clock_hold);
     });
     assert!(
         start.elapsed() < Duration::from_secs(3),
@@ -2712,6 +2714,8 @@ async fn driver_batch_keeps_decision_before_later_error() {
     let left = StellarRpcClient::new(&pair[0].uri()).unwrap();
     let right = StellarRpcClient::new(&pair[1].uri()).unwrap();
     let mut committed = CommittedBatch::default();
+    tokio::time::pause();
+    let _clock = stellar_agent_test_support::timing::ClockHold::new();
     let result = recover_outcomes_committed(
         &fx.fx.store,
         &fx.fx.profile,
