@@ -2739,7 +2739,7 @@ pub(in crate::policy) mod tests {
                     value,
                     "circle.com: not verified (no live entry in the counterparty cache; \
                      run `stellar-agent counterparty refresh circle.com --profile \
-                     'it'\\''s mine'`)"
+                     'it'\"'\"'s mine'`)"
                 );
             }
             other => panic!("a domain without a live cache entry must deny; got {other:?}"),

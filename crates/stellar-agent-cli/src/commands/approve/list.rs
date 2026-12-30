@@ -1009,7 +1009,7 @@ mod tests {
         );
         assert!(
             unsaved_plural.contains(
-                r"(2 expired entries not shown; run `stellar-agent approve gc --profile 'it'\''s mine'` to clear)"
+                r#"(2 expired entries not shown; run `stellar-agent approve gc --profile 'it'"'"'s mine'` to clear)"#
             ),
             "{unsaved_plural}"
         );

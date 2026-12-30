@@ -942,9 +942,6 @@ pub const INCONSISTENT_RECORDED_NOTICE: &str = inconsistent_notice!(recorded_con
 /// A commit there reads the durable record and not this entry. The reader at a
 /// signed origin may have no `stellar-agent` command at hand, so the notice says
 /// where to run it.
-///
-/// The finished command passes [`html_escape`]. [`escape_value`] would double
-/// the backslash that quotes an apostrophe of the profile name.
 fn revocable_notice_html(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
@@ -960,7 +957,7 @@ fn revocable_notice_html(
             recorded_consent!(),
             " To end it now, run <code>{command}</code>{end}"
         ),
-        command = html_escape(&command),
+        command = escape_value(&command),
         end = if signed_origin {
             " on the wallet host."
         } else {
@@ -4435,7 +4432,7 @@ mod tests {
         assert!(protected.requirements().is_protected());
         let command = format!(
             "<code>stellar-agent approve revoke --id {} --profile \
-             &#x27;it&#x27;\\&#x27;&#x27;s &quot;a&quot; &lt;b&gt;&#x27;</code>",
+             &#x27;it&#x27;&quot;&#x27;&quot;&#x27;s &quot;a&quot; &lt;b&gt;&#x27;</code>",
             view.approval_nonce
         );
         let page = |decisions| DetailSurface::Loopback {

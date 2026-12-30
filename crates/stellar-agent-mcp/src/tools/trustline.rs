@@ -1358,10 +1358,10 @@ pub(crate) mod tests {
         assert_eq!(
             message,
             format!(
-                "issuer-clawback-enabled \u{2014} this issuer can recover tokens from your trustline. The owner runs `stellar-agent approve --id {} --profile 'it'\\''s mine'` to \
+                "issuer-clawback-enabled \u{2014} this issuer can recover tokens from your trustline. The owner runs `stellar-agent approve --id {} --profile 'it'\"'\"'s mine'` to \
                  record the clawback opt-in for asset USDC (issuer GBBD4...LFLA5; opt-in expires at {} \
                  unix ms), then re-invoke stellar_trustline. Review pending approvals with \
-                 `stellar-agent approve list --profile 'it'\\''s mine'`.",
+                 `stellar-agent approve list --profile 'it'\"'\"'s mine'`.",
                 opt_in.approval_nonce, opt_in.expires_at_unix_ms
             )
         );

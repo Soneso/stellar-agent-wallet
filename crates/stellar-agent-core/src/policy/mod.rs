@@ -1868,7 +1868,7 @@ mod tests {
             "the policy file of profile it's mine does not match its owner signature: it \
              changed after it was signed, or the signature is not from the enrolled owner key; \
              the owner reads the file, corrects what does not belong there, and signs it again \
-             with `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
+             with `stellar-agent profile sign-policy --profile 'it'\"'\"'s mine' \
              --secret-env OWNER_SEED`"
         );
     }

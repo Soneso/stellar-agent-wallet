@@ -4032,7 +4032,7 @@ mod tests {
             assert!(html.contains(r#"id="enroll-btn""#));
             // `signed-login.test.mjs` runs `enroll.js` on this word.
             assert!(
-                html.contains(r#""profile_word":"'it'\\''s \"a\" \u003cb\u003e'""#),
+                html.contains(r#""profile_word":"'it'\"'\"'s \"a\" \u003cb\u003e'""#),
                 "{html}"
             );
         });

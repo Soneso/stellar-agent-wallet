@@ -17,6 +17,7 @@ pub fn profile_name_for_approval(profile: &Profile) -> String {
 }
 
 /// Quotes one argument for a POSIX shell, for a command the user can paste.
+/// Double quotes around an apostrophe avoid a backslash that terminal output would double.
 #[must_use]
 pub fn shell_word(word: &str) -> String {
     if !word.is_empty()
@@ -26,19 +27,21 @@ pub fn shell_word(word: &str) -> String {
     {
         word.to_owned()
     } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
+        format!("'{}'", word.replace('\'', r#"'"'"'"#))
     }
 }
+
+// A shell reads `<VAR>` as a redirection, so omit angle brackets.
+const OWNER_SEED_PLACEHOLDER: &str = "OWNER_SEED";
 
 /// The command that signs the rules of `profile_name`.
 ///
 /// `OWNER_SEED` stands for the environment variable with the owner's secret
-/// key, which only the user knows. It has no angle brackets, because a shell
-/// reads `<VAR>` as a redirection.
+/// key, which only the user knows.
 #[must_use]
 pub fn sign_policy_command(profile_name: &str) -> String {
     format!(
-        "stellar-agent profile sign-policy --profile {} --secret-env OWNER_SEED",
+        "stellar-agent profile sign-policy --profile {} --secret-env {OWNER_SEED_PLACEHOLDER}",
         shell_word(profile_name)
     )
 }
@@ -48,7 +51,7 @@ pub fn sign_policy_command(profile_name: &str) -> String {
 #[must_use]
 pub fn enable_protections_command(profile_name: &str) -> String {
     format!(
-        "stellar-agent profile enable-protections --profile {} --secret-env OWNER_SEED",
+        "stellar-agent profile enable-protections --profile {} --secret-env {OWNER_SEED_PLACEHOLDER}",
         shell_word(profile_name)
     )
 }
@@ -69,9 +72,16 @@ pub fn first_signature_command(profile_name: &str, protected: bool) -> String {
 /// `OWNER_SEED` stands as in [`sign_policy_command`].
 #[must_use]
 pub fn enroll_owner_key_command(profile_name: &str) -> String {
+    enroll_owner_key_command_with_env(profile_name, OWNER_SEED_PLACEHOLDER)
+}
+
+/// Like [`enroll_owner_key_command`], using the name of the owner's secret variable.
+#[must_use]
+pub fn enroll_owner_key_command_with_env(profile_name: &str, secret_env: &str) -> String {
     format!(
-        "stellar-agent profile enroll-owner-key --profile {} --secret-env OWNER_SEED",
-        shell_word(profile_name)
+        "stellar-agent profile enroll-owner-key --profile {} --secret-env {}",
+        shell_word(profile_name),
+        shell_word(secret_env)
     )
 }
 
@@ -85,9 +95,16 @@ pub const ENROLL_OWNER_KEY_HELP_COMMAND: &str = "stellar-agent profile enroll-ow
 /// `OWNER_SEED` stands as in [`sign_policy_command`].
 #[must_use]
 pub fn bind_signer_command(profile_name: &str) -> String {
+    bind_signer_command_with_env(profile_name, OWNER_SEED_PLACEHOLDER)
+}
+
+/// Like [`bind_signer_command`], using the name of the owner's secret variable.
+#[must_use]
+pub fn bind_signer_command_with_env(profile_name: &str, secret_env: &str) -> String {
     format!(
-        "stellar-agent profile bind-signer --profile {} --owner-secret-env OWNER_SEED",
-        shell_word(profile_name)
+        "stellar-agent profile bind-signer --profile {} --owner-secret-env {}",
+        shell_word(profile_name),
+        shell_word(secret_env)
     )
 }
 
@@ -1253,12 +1270,33 @@ mod tests {
             ("alpha_1./:@-", "alpha_1./:@-"),
             ("", "''"),
             ("two words", "'two words'"),
-            ("owner's", r"'owner'\''s'"),
+            ("owner's", r#"'owner'"'"'s'"#),
             ("a;b", "'a;b'"),
             ("$name", "'$name'"),
             ("`id`", "'`id`'"),
         ] {
             assert_eq!(shell_word(input), expected);
         }
+    }
+
+    #[test]
+    fn owner_commands_quote_the_variable_name() {
+        let env = "owner's seed";
+        assert!(
+            enroll_owner_key_command_with_env("p", env)
+                .ends_with(r#"--secret-env 'owner'"'"'s seed'"#)
+        );
+        assert!(
+            bind_signer_command_with_env("p", env)
+                .ends_with(r#"--owner-secret-env 'owner'"'"'s seed'"#)
+        );
+        assert_eq!(
+            enroll_owner_key_command_with_env("p", OWNER_SEED_PLACEHOLDER),
+            enroll_owner_key_command("p")
+        );
+        assert_eq!(
+            bind_signer_command_with_env("p", OWNER_SEED_PLACEHOLDER),
+            bind_signer_command("p")
+        );
     }
 }

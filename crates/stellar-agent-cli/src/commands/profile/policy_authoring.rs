@@ -1308,7 +1308,10 @@ pub(super) fn write_notes(stderr: &mut dyn Write, first: Option<(&str, &str)>, s
         .into_iter()
         .chain(steps.iter().map(|step| ("Next", step.as_str())))
     {
-        write_note(stderr, format_args!("{label}: {text}"));
+        write_note(
+            stderr,
+            format_args!("{label}: {}", render::escape_for_terminal(text)),
+        );
     }
 }
 
@@ -1422,9 +1425,9 @@ pub(super) mod tests {
     use stellar_agent_core::policy::v1::protected_minimum::PROTECTED_VALUE_OUT_TOOLS;
 
     /// The commands that sign the policy of [`NAME`].
-    const ENABLE_COMMAND: &str = r"stellar-agent profile enable-protections --profile 'it'\''s mine' --secret-env OWNER_SEED";
+    const ENABLE_COMMAND: &str = r#"stellar-agent profile enable-protections --profile 'it'"'"'s mine' --secret-env OWNER_SEED"#;
     const SIGN_COMMAND: &str =
-        r"stellar-agent profile sign-policy --profile 'it'\''s mine' --secret-env OWNER_SEED";
+        r#"stellar-agent profile sign-policy --profile 'it'"'"'s mine' --secret-env OWNER_SEED"#;
     const OWNER: [u8; 32] = [0x61; 32];
     pub(in crate::commands::profile) const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
     const TOTAL_BUDGET: &str =
@@ -3158,7 +3161,7 @@ pub(super) mod tests {
     #[serial]
     async fn protected_draft_without_a_passkey_names_it_before_the_signature() {
         const PASSKEY_STEP: &str = "Enroll a real passkey with `stellar-agent approve credential \
-             enroll --profile 'it'\\''s mine'` (add --origin-from ORIGIN_FILE for a signed \
+             enroll --profile 'it'\"'\"'s mine'` (add --origin-from ORIGIN_FILE for a signed \
              origin). The wallet adds it to the rules. Check all passkey fingerprints before signing.";
         for listed in [false, true] {
             let entries = if listed { vec![account(7)] } else { Vec::new() };

@@ -2249,7 +2249,7 @@ pub(crate) mod tests {
             (
                 None,
                 Some(stellar_agent_test_support::command_text::NAME_TO_QUOTE),
-                r" --profile 'it'\''s mine'",
+                r#" --profile 'it'"'"'s mine'"#,
             ),
         ]
         .map(|selection| (timeout.clone(), selection));

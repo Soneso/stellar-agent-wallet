@@ -101,7 +101,7 @@ const POINT_BASE64URL_CHARS = 87;
 test('the enrollment command names the profile of the listener', async () => {
   // The island of `GET /enroll` for a profile called `it's "a" <b>`, as
   // `enroll_page_is_reachable_pre_auth` in routes.rs asserts it.
-  const island = String.raw`{"profile_word":"'it'\\''s \"a\" \u003cb\u003e'","rp_id":"approve.example.invalid"}`;
+  const island = String.raw`{"profile_word":"'it'\"'\"'s \"a\" \u003cb\u003e'","rp_id":"approve.example.invalid"}`;
   let click;
   const outputs = [];
   const element = () => ({ setAttribute() {}, appendChild(child) { outputs.push(child); } });
@@ -126,7 +126,7 @@ test('the enrollment command names the profile of the listener', async () => {
   await new Promise(resolve => setImmediate(resolve));
   const command = outputs.find(output => output.id === 'enroll-command-output');
   assert.equal(command.value, [
-    `stellar-agent approve operator enroll --profile 'it'\\''s "a" <b>' \\`,
+    `stellar-agent approve operator enroll --profile 'it'"'"'s "a" <b>' \\`,
     '  --credential-id AQ \\',
     `  --public-key ${'A'.repeat(POINT_BASE64URL_CHARS)} \\`,
     '  --rp-id approve.example.invalid \\',

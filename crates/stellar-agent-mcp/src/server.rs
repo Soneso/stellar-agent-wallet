@@ -4796,7 +4796,7 @@ reason = "operator review"
         for (profile, word) in [
             (
                 named(stellar_agent_test_support::command_text::NAME_TO_QUOTE),
-                r"'it'\''s mine'",
+                r#"'it'"'"'s mine'"#,
             ),
             (unnamed, "NAME"),
         ] {
