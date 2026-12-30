@@ -185,6 +185,14 @@ fn a_wrong_choice_lists_the_accepted_values() {
 }
 
 #[test]
+fn output_without_a_value_keeps_the_help_hint() {
+    assert_eq!(
+        assert_usage_error(&run(&["fees", "stats", "--output"])),
+        "the argument value is not valid: --output; run the command with --help for the accepted arguments"
+    );
+}
+
+#[test]
 fn friendbot_refused_url_marker_is_not_echoed() {
     let output = run(&[
         "friendbot",

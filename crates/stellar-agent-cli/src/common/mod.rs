@@ -86,8 +86,8 @@ pub(crate) async fn interrupted(signal: impl Future<Output = std::io::Result<()>
 /// Builds the usage error of a [`clap::builder::TypedValueParser`] that refuses a value.
 ///
 /// The caller must not put the refused value in `reason`, because the value can hold a credential
-/// and the error's own text contains the reason. The usage-error envelope of this program names
-/// only the option.
+/// and the error's own text contains the reason. The usage-error envelope of this program never
+/// shows the reason.
 pub(crate) fn usage_refusal(
     reason: impl std::fmt::Display,
     arg: Option<&clap::Arg>,
