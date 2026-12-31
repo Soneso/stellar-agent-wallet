@@ -117,7 +117,7 @@ unset OWNER_KEY
 stellar-agent profile enable-protections --profile rehearsal --check
 ```
 
-Every check in the last answer must pass.
+`valid` must be `true` in the last answer.
 
 ## 7. Connect and pay
 
@@ -139,9 +139,13 @@ stellar-agent approve serve --profile rehearsal
 
 **Agent.** After the restart, check that `stellar_sep43_get_network` answers `TESTNET` and
 `stellar_sep43_get_address` the first address of the message. If not, stop: you are connected to
-another wallet. Then pay the second account 5 XLM, which goes through, and then
-60 XLM, which waits for the passkey. If the wallet answers `account.unread`, wait as long as the
-message says, or five minutes if it names no time, and try again. After a payment,
+another wallet.
+
+Warn the owner that the first payment may return `account.unread`. If it does, wait as long as
+the message says, or about five minutes if it gives no time, and try again.
+
+Pay the second account 5 XLM, which goes through, and then
+60 XLM, which waits for the passkey. After a payment,
 `stellar_transaction_status` can answer `UNKNOWN` for up to about two minutes. That is normal: ask
 again after the `earliest_retry_ms` in its `recovery`. While the outcome is open, never pay again,
 and do what `next_action` says.

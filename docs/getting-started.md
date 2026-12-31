@@ -109,8 +109,10 @@ Other programs take this entry in their MCP settings:
 Then install the two [agent skills](../skills/README.md#install). They teach your
 agent how to pay, how to check a payment, and how to help you later.
 
-Restart the agent program. One server serves one profile, and it reads the rules
-when it starts. Restart it after every change to the profile or its rules.
+Restart the agent program. The new session can know nothing of this one: before the
+restart, the agent gives you a message for it with the link to this guide, the next
+step, and both addresses. One server serves one profile, and it reads the rules when
+it starts. Restart it after every change to the profile or its rules.
 
 **Agent.** Check that you now have tools whose names start with `stellar_`. If not,
 stop here and see
@@ -285,7 +287,8 @@ unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```
 
-Every check must pass. Restart the agent program so it reads the signed rules.
+`valid` must be `true` in the answer. Restart the agent program so it reads the signed
+rules.
 
 ### 8. Accept USDC
 

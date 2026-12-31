@@ -127,26 +127,26 @@ new address. With both keys in variables, typed as in
 [Register the owner](getting-started.md#4-register-the-owner):
 
 ```bash
-stellar-agent profile enroll-signer --profile main --secret-env NEW_KEY --force
+stellar-agent profile enroll-signer --profile main --secret-env PAYMENT_KEY --force
 stellar-agent profile bind-signer --profile main --owner-secret-env OWNER_KEY
-unset NEW_KEY OWNER_KEY
+unset PAYMENT_KEY OWNER_KEY
 stellar-agent profile resume main
 ```
 
 The old key stays in the keyring of your system, so send no more money to the old
 address. Delete its entry in the keyring app when you no longer need the key.
 
-**Owner key.** You need the old and the new one. Check the rules in the preview
-before you type `yes`.
+**Owner key.** Put the new one into `OWNER_KEY` and the old one into
+`PREVIOUS_OWNER_KEY`. Check the rules in the preview before you type `yes`.
 
 ```bash
-stellar-agent profile sign-policy --profile main --secret-env NEW_KEY --previous-owner-secret-env OWNER_KEY
+stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY --previous-owner-secret-env PREVIOUS_OWNER_KEY
 ```
 
 ```bash
-stellar-agent profile enroll-owner-key --profile main --secret-env NEW_KEY --force
-stellar-agent profile bind-signer --profile main --owner-secret-env NEW_KEY
-unset NEW_KEY OWNER_KEY
+stellar-agent profile enroll-owner-key --profile main --secret-env OWNER_KEY --force
+stellar-agent profile bind-signer --profile main --owner-secret-env OWNER_KEY
+unset OWNER_KEY PREVIOUS_OWNER_KEY
 ```
 
 If the old one is lost, set up a new profile. The payment key can stay the same.
