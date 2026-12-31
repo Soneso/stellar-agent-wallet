@@ -18,6 +18,9 @@ wallet can use another profile or the public testnet.
 stellar-agent balances --profile main --account G... --asset USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN
 ```
 
+**See how much of each limit is used and left:**
+`stellar-agent profile policy usage --profile main --output table`.
+
 **Pay on a protected profile**, which is every mainnet profile and a testnet rehearsal.
 This one command prepares, signs, and sends, so check
 recipient, amount, and memo with the owner before it:

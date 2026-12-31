@@ -1,6 +1,6 @@
 ---
 name: stellar-agent-wallet
-description: Use this skill to pay, receive, and check money with a Stellar Agent Wallet that is already set up, through its stellar_* MCP tools or the stellar-agent command. Use it when the user asks to send XLM, USDC, or another Stellar asset, pay a web service that answers HTTP 402 (x402, MPP), check a balance or a payment, open a trustline, claim a balance, create an account, sign a message, or deposit, withdraw, or trade with this wallet, and when a payment waits for approval, is refused, or has an unclear outcome, or the user wants to stop the wallet at once. To install the wallet, change its rules or keys, or repair it, use stellar-agent-wallet-setup.
+description: Use this skill to pay, receive, and check money with a Stellar Agent Wallet that is already set up, through its stellar_* MCP tools or the stellar-agent command. Use it when the user asks to send XLM, USDC, or another Stellar asset, pay a web service that answers HTTP 402 (x402, MPP), check a balance or a payment, find out how much was spent and how much of a limit is left, open a trustline, claim a balance, create an account, sign a message, or deposit, withdraw, or trade with this wallet, and when a payment waits for approval, is refused, or has an unclear outcome, or the user wants to stop the wallet at once. To install the wallet, change its rules or keys, or repair it, use stellar-agent-wallet-setup.
 license: Apache-2.0
 compatibility: Requires an installed stellar-agent with a profile, connected as an MCP server or callable in a terminal.
 ---
@@ -11,18 +11,32 @@ compatibility: Requires an installed stellar-agent with a profile, connected as 
 
 The owner decides, and you carry out. Leave the rules and the approvals alone:
 
-- Never approve a payment yourself. On testnet, `stellar-agent approve` would
-  work from your terminal, but the decision is still the owner's.
+- Never approve a payment yourself. On a normal testnet profile, `stellar-agent approve`
+  would work from your terminal, but the decision is still the owner's.
 - Never ask for, read, or pass on a secret key. If one appears in the chat, tell
   the owner that it is no longer secret. The one exception is a practice profile on
   testnet that you set up with `stellar-agent-wallet-setup`: its keys are test keys.
 - Never search the keyring of the system, for example with `secret-tool search`: the
   output can show the keys.
 - Never lift a stop with `stellar-agent profile resume`, and never change a profile
-  or a rule. If the owner wants a change, use the skill `stellar-agent-wallet-setup`.
+  or a rule. "From now on, ask me only above 70 XLM" is a rule change.
+  Use `stellar-agent-wallet-setup` for changes. A note in your memory changes nothing in the wallet.
 
-When the owner asks how much of a limit is used or left, call `stellar_policy_usage`.
-The amount left gives no permission to pay.
+## What did you spend, and how much of my limit is left?
+
+Call `stellar_policy_usage`. For each daily or weekly limit and each total budget it shows how much
+is used, the limit, and how much is left. Payments that were sent and are not settled yet count as
+used. A day means the last 24 hours, a week the last 7 days, and a new signature starts the total
+budget at zero again. A row of the kind `calls` counts calls, not money: with none left, the calls
+that this limit covers must wait, whatever amount is left. An empty list means that the rules hold no
+such limit, not that nothing was spent. The amount left gives no permission to pay.
+
+If the rules refuse this tool, have the owner run
+`stellar-agent profile policy usage --profile NAME --output table`. Never estimate. For everything
+that was spent, point the owner to the account's payments in a public Stellar explorer.
+
+`stellar_rules_list`, `stellar_rules_get`, and `stellar_signed_intents_list` cover smart accounts.
+They cannot show the profile's spending rules.
 
 ## Before a payment
 
@@ -98,11 +112,15 @@ holds `approval`, wait for the owner. Then repeat the same call with
 
 ## When the wallet does not simply pay
 
+If the owner only says that the wallet does not pay, first run `stellar-agent profile show NAME`
+and read `halted`. Balances and limits look normal while the wallet is stopped.
+
 ### The payment waits for approval
 
 Tell the owner what waits: amount, asset, the whole recipient address, memo, and the
-approval ID, which is `approval_nonce`. Then tell them where to answer, with the
-profile name from `approval`:
+approval ID, which is `approval_nonce`. On a protected profile, name the `business_id` too: the
+page shows it as "Reference from the agent". Then tell them where to answer, with the profile name
+from `approval`:
 
 ```bash
 stellar-agent approve serve --profile NAME
@@ -128,8 +146,14 @@ prepare it again with a new `business_id` on a protected profile.
 
 The state is `rejected` or `revoked`. If the answer also holds `outcome` or
 `open_attempt`, the payment may already be sent: follow
-[Nobody knows whether it was paid](#nobody-knows-whether-it-was-paid). Otherwise stop,
-and ask what they want instead. Prepare the same payment again only if they tell you to.
+[Nobody knows whether it was paid](#nobody-knows-whether-it-was-paid). Otherwise stop.
+If the owner says they rejected it by mistake and asks you to prepare it again:
+
+- On a protected profile, you can prepare it at once with a new `business_id`. The old ID stays refused.
+- On a normal testnet profile, `stellar_pay` can refuse the same payment with
+  `policy.approval_rejected` until the original approval would expire, by default 24 hours after
+  you prepared it. Tell the owner, and never try to get around the refusal.
+  `stellar_create_account`, `stellar_trustline`, and `stellar_claim` can be prepared again at once.
 
 ### A rule refused it
 
@@ -140,7 +164,9 @@ Do not split the amount, now or over time. Do not try another tool, asset, profi
 wallet, or the command line, to reach the same end. Do not offer any of this either, nor a
 smaller amount. The
 owner can change the rule or drop the payment. After a change, the agent program must be
-restarted, because the wallet reads the rules when it starts.
+restarted, because the wallet reads the rules when it starts. Nobody can change the rules of
+a practice profile that `stellar-agent-wallet-setup` made, because its owner key was not kept:
+other limits need a new profile.
 
 `policy.deny.rate_limit_exceeded` and `policy.deny.per_period_cap_exceeded` pass with
 time. Tell the owner, and try again later only if they agree. Do not repeat

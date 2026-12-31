@@ -100,7 +100,7 @@ order:
    alone and paste the new payment key. Run the second alone and paste the owner key:
 
    ```bash
-   printf 'NEW_KEY: ' && read -rs NEW_KEY && echo && export NEW_KEY
+   printf 'PAYMENT_KEY: ' && read -rs PAYMENT_KEY && echo && export PAYMENT_KEY
    ```
 
    ```bash
@@ -108,9 +108,9 @@ order:
    ```
 
    ```bash
-   stellar-agent profile enroll-signer --profile main --secret-env NEW_KEY --force
+   stellar-agent profile enroll-signer --profile main --secret-env PAYMENT_KEY --force
    stellar-agent profile bind-signer --profile main --owner-secret-env OWNER_KEY
-   unset NEW_KEY OWNER_KEY
+   unset PAYMENT_KEY OWNER_KEY
    stellar-agent profile resume main
    ```
 
@@ -121,18 +121,27 @@ Check: `stellar_sep43_get_address` returns the new address.
 
 ## New owner key
 
-**Owner.** Close the agent program. Fill `NEW_KEY` with the new owner key and `OWNER_KEY`
-with the old one, with the two lines from step 4 above. They check the rules in the
-preview before they type `yes`. Then:
+**Owner.** Close the agent program. Run the first line alone and paste the new owner key. Run the
+second alone and paste the old one:
 
 ```bash
-stellar-agent profile sign-policy --profile main --secret-env NEW_KEY --previous-owner-secret-env OWNER_KEY
+printf 'OWNER_KEY: ' && read -rs OWNER_KEY && echo && export OWNER_KEY
 ```
 
 ```bash
-stellar-agent profile enroll-owner-key --profile main --secret-env NEW_KEY --force
-stellar-agent profile bind-signer --profile main --owner-secret-env NEW_KEY
-unset NEW_KEY OWNER_KEY
+printf 'PREVIOUS_OWNER_KEY: ' && read -rs PREVIOUS_OWNER_KEY && echo && export PREVIOUS_OWNER_KEY
+```
+
+Then sign. Check the rules in the preview before typing `yes`:
+
+```bash
+stellar-agent profile sign-policy --profile main --secret-env OWNER_KEY --previous-owner-secret-env PREVIOUS_OWNER_KEY
+```
+
+```bash
+stellar-agent profile enroll-owner-key --profile main --secret-env OWNER_KEY --force
+stellar-agent profile bind-signer --profile main --owner-secret-env OWNER_KEY
+unset OWNER_KEY PREVIOUS_OWNER_KEY
 ```
 
 Then they start the agent program again, and the approval page if it was open. If the old
@@ -149,8 +158,13 @@ answers before they [sign](rules.md#change-rules-later).
 
 ## Remove
 
-This deletes the payment key. Ask the owner first whether they have a copy or have moved the
-money.
+`profile delete` removes the profile, its payment key, its other keys, and its files, including
+the default audit log. It keeps a log outside the wallet's data folder, keys and files that another
+profile uses too, and a payment key that was replaced earlier.
+First ask whether the owner has backed up the payment key or moved the money.
+
+Log copies, deny rules, the MCP server entry, the skills, your own copy of `providers.toml`,
+empty folders, and your notes about the wallet stay in place unless removed separately.
 
 1. **Agent.** Remove the wallet from the MCP settings. For Claude Code, run
    `claude mcp remove stellar-agent`.
@@ -163,4 +177,6 @@ money.
 
    For a normal testnet profile, leave out `--protected`.
 3. **Agent**, after a restart. Delete the program. If cargo installed it, run
-   `cargo uninstall stellar-agent-cli`.
+   `cargo uninstall stellar-agent-cli`. For an archive install, remove whichever programs you
+   copied to a folder on `PATH`: `stellar-agent` and, if installed, `stellar-agent-mcp`
+   (both end in `.exe` on Windows).

@@ -43,8 +43,10 @@ restart as in step 5 below. Give them the line of step 4 for the new session fir
 stellar-agent profile policy add-counterparty --profile main --recipient G...
 ```
 
-**Change a payment limit.** The owner runs this in their terminal for signed
-rules. You can run it on a draft if your permissions allow it. Leave the
+**Change a payment limit**, or the amount above which the wallet asks
+(`approval-above`). The owner runs this in their terminal for signed
+rules. Do not edit the file for them: an edit counts only once the owner has signed it, and a
+protected wallet refuses payments until then. You can run it on a draft if your permissions allow it. Leave the
 draft unsigned for the owner.
 
 ```bash

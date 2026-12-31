@@ -34,8 +34,9 @@ name in the MCP settings, and restart the agent program. Any other error names t
   registered yet. See step 4 of [mainnet.md](mainnet.md#4-register-the-owner-owner).
 - **Protections or signature**: rules that were changed count only once the owner has signed
   them again. The owner runs `stellar-agent profile enable-protections --profile main --check`,
-  which lists what is missing. If the rules have a total budget, tell them before they sign that
-  every signature starts it at zero again.
+  which lists what is missing. If `audit_log` failed, go to
+  [The log does not verify](#the-log-does-not-verify) first. If the rules have a total budget, tell
+  them before they sign that every signature starts it at zero again.
 
 ## The keyring is locked or missing
 
@@ -57,7 +58,9 @@ only shows one.
 
 1. **Stop every writer.** The owner closes the agent program, the approval page, and every
    other command of this wallet. A repair refuses with `audit.carriers_busy` while one of them
-   runs.
+   runs. Your own agent program runs a server of this wallet too. If you go on in it, the owner
+   switches that server off there until step 6 is done, and you check that no process
+   `stellar-agent mcp serve` of this profile is left.
 2. **Copy first.** Copy the whole `audit` folder of the
    [wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are)
    to a place outside it. Change nothing before that, and keep the copy.
@@ -115,10 +118,19 @@ If the command refuses, start a new log as below.
 
 ### `audit.parse_error`
 
-If the last line is damaged, the wallet was interrupted while it wrote. The owner
+A write may have stopped midway, or someone may have shortened a complete last line. The owner
 runs `stellar-agent audit reanchor --profile main` without another option. If it names the byte where
-an incomplete last row starts, cut the file to exactly that number of bytes, and verify again. If
-that shows `audit.tip_anchor_mismatch`, go on with that entry.
+an incomplete last row starts, the owner cuts the log to exactly that number of bytes, and you verify
+again. On macOS and Linux, with the number and both full paths filled in:
+
+```bash
+head -c BYTES "/path/to/the/copy/main.jsonl" > "/path/to/audit/main.jsonl"
+```
+
+If `audit.tip_anchor_mismatch` says the file is shorter than the wallet remembers,
+the cut leaves out previously recorded data. A clean `audit verify` does not prove that the write stopped midway.
+In both cases, the owner first checks the payments in a public Stellar explorer as in step 4.
+Only then follow the instructions for `audit.tip_anchor_mismatch` if it appeared.
 
 The message of `audit.partial_rotation` can name the same damage, as a truncated entry.
 

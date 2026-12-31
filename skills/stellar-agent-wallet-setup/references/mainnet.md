@@ -150,7 +150,7 @@ unset OWNER_KEY
 stellar-agent profile enable-protections --profile main --check
 ```
 
-Every check must pass. Restart the agent program to load the signed rules.
+`valid` must be `true`. Restart the agent program to load the signed rules.
 
 ## 8. Accept USDC (owner)
 
@@ -183,13 +183,16 @@ stellar-agent approve serve --profile main
 
 **Agent.** After the restart, check that `stellar_sep43_get_network` answers `PUBLIC` and
 `stellar_sep43_get_address` the first address of the message. If not, stop: you are connected to
-another wallet. Then pay the smallest useful
-amount to the owner's own address, with the skill `stellar-agent-wallet`. Check that `stellar_transaction_status` says
-`SUCCESS`.
+another wallet.
 
-If the wallet answers `account.unread`, wait as long as the message says, or five minutes
-if it names no time, and try again. If it answers
-`network.witness_unavailable`, the second provider does not answer: check step 3.
+Warn the owner that the first payment may return `account.unread`. If it does, wait as long as
+the message says, or about five minutes if it gives no time, and try again.
+
+Use `stellar-agent-wallet` to pay the smallest useful amount to the owner's own address.
+Check that `stellar_transaction_status` says `SUCCESS`.
+
+If the wallet answers `network.witness_unavailable`, it could not check the payment with the second
+provider. The message names the cause: check step 3.
 
 Then send the message on the emergency stop from step 6 of
 [SKILL.md](../SKILL.md#set-up-on-testnet), with `main` in place of `practice`, and make the

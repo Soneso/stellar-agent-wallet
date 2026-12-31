@@ -180,8 +180,9 @@ new value in the rules and a new signature.
 
 ## Check the log
 
-The log holds the payments that were sent, signatures, approvals, stops, and key
-changes. It does not hold what the agent only read. Choose the profile explicitly to check
+The log records the payments that were sent, the signatures that the agent got, approvals,
+stops, and key changes, among other things. It does not record what the agent only read,
+or that you signed new rules. Choose the profile explicitly to check
 its log, signatures, anchor, and queue. A path alone checks only the chain. With
 a profile and a copy at another path, the anchor and queue commitment are skipped.
 

@@ -22,13 +22,16 @@ In Claude Code, the plugin brings both skills:
 /plugin install stellar-agent-wallet@soneso-stellar-agent-wallet
 ```
 
-For another program, run
+For a manual install, run
 `git clone https://github.com/Soneso/stellar-agent-wallet.git`, and copy the two folders
 from it into the skills folder of the program, for example:
 
 ```bash
 cp -R stellar-agent-wallet/skills/stellar-agent-wallet stellar-agent-wallet/skills/stellar-agent-wallet-setup ~/.codex/skills/
 ```
+
+For Claude Code without the plugin, use `~/.claude/skills/` as the destination.
+If the agent program refuses to write there, the owner runs the copy command.
 
 ## Status
 
