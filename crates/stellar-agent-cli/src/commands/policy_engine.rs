@@ -2594,7 +2594,7 @@ decision = "allow"
         assert!(
             error.to_string().contains(
                 "stellar-agent profile enroll-owner-key --profile engine-rewrite \
-                 --secret-env OWNER_SEED --force"
+                 --secret-env OWNER_KEY --force"
             ),
             "{error}"
         );
@@ -2638,7 +2638,7 @@ decision = "allow"
         assert!(
             error
                 .to_string()
-                .contains("enroll-owner-key --profile engine-file --secret-env OWNER_SEED --force"),
+                .contains("enroll-owner-key --profile engine-file --secret-env OWNER_KEY --force"),
             "{error}"
         );
         assert!(

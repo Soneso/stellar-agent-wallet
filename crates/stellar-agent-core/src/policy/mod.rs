@@ -1038,8 +1038,8 @@ pub enum PolicyError {
     /// The protections table lacks all four installation bindings.
     #[error(
         "policy.protections_unbound: this rules file is not bound to this installation yet. \
-         \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_SEED\" \
-         binds and signs it"
+         \"{}\" binds and signs it",
+        crate::profile::name::enable_protections_command("NAME")
     )]
     ProtectionsUnbound,
 
@@ -1869,15 +1869,18 @@ mod tests {
              changed after it was signed, or the signature is not from the enrolled owner key; \
              the owner reads the file, corrects what does not belong there, and signs it again \
              with `stellar-agent profile sign-policy --profile 'it'\"'\"'s mine' \
-             --secret-env OWNER_SEED`"
+             --secret-env OWNER_KEY`"
         );
     }
 
-    /// The five errors that compare a rules file with the accepted one say what
-    /// happened after their code, and what to do where that is known.
+    /// Rules file errors explain what happened and how to proceed.
     #[test]
     fn accepted_file_errors_say_what_happened_and_what_to_do() {
         for (error, text) in [
+            (
+                PolicyError::ProtectionsUnbound,
+                stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND,
+            ),
             (
                 PolicyError::SequenceRollback,
                 "policy.sequence_rollback: this rules file is older than the last one that this \

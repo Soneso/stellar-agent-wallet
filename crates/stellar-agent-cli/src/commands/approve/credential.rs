@@ -999,7 +999,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 hex::encode(Sha256::digest(transcript.as_bytes())),
-                "ccffb375ebb5525c1e39b65b3d2ec8a659809e7075f02ab51a7c8cacb37d0a39",
+                "62b7646c6e2c0b9434156ad62214fc6567aa7471cc59343eacaadb1459d173ed",
                 "transcript:\n{transcript}"
             );
             return;

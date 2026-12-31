@@ -484,7 +484,7 @@ pub(super) fn rotation_failure(
                 "the installation's policy pin names another owner than the enrolled owner key. \
                  The rotation statement signs the body digest, and only the previous owner can \
                  sign a new one. Complete the rotation with `{} --previous-owner-secret-env \
-                 PREVIOUS_OWNER_SEED`. The policy file is unchanged.",
+                 PREVIOUS_OWNER_KEY`. The policy file is unchanged.",
                 sign_policy_command(profile_name)
             ),
         )),
@@ -1431,9 +1431,9 @@ pub(super) mod tests {
     use stellar_agent_core::policy::v1::protected_minimum::PROTECTED_VALUE_OUT_TOOLS;
 
     /// The commands that sign the policy of [`NAME`].
-    const ENABLE_COMMAND: &str = r#"stellar-agent profile enable-protections --profile 'it'"'"'s mine' --secret-env OWNER_SEED"#;
+    const ENABLE_COMMAND: &str = r#"stellar-agent profile enable-protections --profile 'it'"'"'s mine' --secret-env OWNER_KEY"#;
     const SIGN_COMMAND: &str =
-        r#"stellar-agent profile sign-policy --profile 'it'"'"'s mine' --secret-env OWNER_SEED"#;
+        r#"stellar-agent profile sign-policy --profile 'it'"'"'s mine' --secret-env OWNER_KEY"#;
     const OWNER: [u8; 32] = [0x61; 32];
     pub(in crate::commands::profile) const BOTH_KINDS: &str = "\"G_ACCOUNT\", \"C_ACCOUNT\"";
     const TOTAL_BUDGET: &str =
@@ -3374,7 +3374,7 @@ pub(super) mod tests {
         assert!(
             outcome.message().contains(&format!(
                 "Complete the rotation with `{SIGN_COMMAND} --previous-owner-secret-env \
-                     PREVIOUS_OWNER_SEED`."
+                     PREVIOUS_OWNER_KEY`."
             )),
             "{}",
             outcome.message()

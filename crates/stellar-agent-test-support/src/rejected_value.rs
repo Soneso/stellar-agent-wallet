@@ -11,7 +11,7 @@ pub const TRANSACTION_HASH_INVALID: &str =
 
 /// A signed policy awaiting installation needs the binding command.
 pub const PROTECTIONS_UNBOUND: &str = "policy.protections_unbound: this rules file is not bound to this installation yet. \
-     \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_SEED\" \
+     \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_KEY\" \
      binds and signs it";
 
 /// Both trustline surfaces distinguish a forbidden opening from a removal by issuer.

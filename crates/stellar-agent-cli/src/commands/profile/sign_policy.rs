@@ -3355,7 +3355,7 @@ pub(super) mod tests {
             err.contains("no owner key is enrolled")
                 && err.ends_with(
                     "run `stellar-agent profile enroll-owner-key --profile \
-                     sign-policy-owner-absent-test --secret-env OWNER_SEED` first"
+                     sign-policy-owner-absent-test --secret-env OWNER_KEY` first"
                 ),
             "absence must keep the not-enrolled message, got: {err}"
         );
@@ -3583,7 +3583,7 @@ pub(super) mod tests {
 
     /// The command that replaces the owner key of [`PROFILE_NAME`].
     const ENROLL_AGAIN: &str = "stellar-agent profile enroll-owner-key --profile \
-                                sign-policy-test --secret-env OWNER_SEED --force";
+                                sign-policy-test --secret-env OWNER_KEY --force";
 
     async fn owner_refusal(stored: &str, previous: bool) -> serde_json::Value {
         keyring_mock::install().unwrap();

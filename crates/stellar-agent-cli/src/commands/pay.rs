@@ -9118,7 +9118,7 @@ pub(crate) mod tests {
                     run.message(),
                     "pay on mainnet requires a signed policy with a [protections] or [mainnet] \
                      table. Enroll a passkey in version 2 rules, then run `stellar-agent profile \
-                     enable-protections --profile mainnet-pay-no-table --secret-env OWNER_SEED` \
+                     enable-protections --profile mainnet-pay-no-table --secret-env OWNER_KEY` \
                      (alias profile enable-mainnet). Add --rotate for an existing installation.",
                     "enabled: {enabled}"
                 );

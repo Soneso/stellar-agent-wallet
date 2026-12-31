@@ -1142,11 +1142,24 @@ fn next_steps(
         ));
     }
     if engine == PolicyEngineKind::V1 {
+        if protected {
+            steps.push(format!(
+                "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
+                 the profile file. Choose an independently administered endpoint on a different \
+                 host; `profile enable-protections` refuses a \
+                 protected profile without `oracle_provider_url` with \
+                 `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile {word}` reads these settings from standard input."
+            ));
+        }
         steps.push(format!(
             "Run `{}` to enroll the policy-file owner key.",
             enroll_owner_key_command(profile_name)
         ));
-        steps.push(if protected {
+        if protected {
+            steps.push(format!(
+                "Run `{}` to bind the signer to its owner.",
+                bind_signer_command(profile_name)
+            ));
             let mut review = format!(
                 "Review the generated policy file `policies/{profile_name}.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:{profile_name}\"` \
@@ -1155,27 +1168,14 @@ fn next_steps(
             if refuses_unlisted {
                 review.push_str(&format!(" Add each recipient with `stellar-agent profile policy add-counterparty --profile {word} --recipient ADDRESS`. The rules refuse all others."));
             }
-            review
+            steps.push(review);
+            steps.push(passkey_step(profile_name));
         } else {
-            format!(
+            steps.push(format!(
                 "Create the policy file `policies/{profile_name}.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:{profile_name}\"` (see \
                  {TESTNET_PRACTICE_GUIDE})."
-            )
-        });
-        if protected {
-            steps.push(format!(
-                "Run `{}` to bind the signer to its owner.",
-                bind_signer_command(profile_name)
             ));
-            steps.push(format!(
-                "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
-                 the profile file. Choose an independently administered endpoint on a different \
-                 host; `profile enable-protections` refuses a \
-                 protected profile without `oracle_provider_url` with \
-                 `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile {word}` reads these settings from standard input."
-            ));
-            steps.push(passkey_step(profile_name));
         }
         let sign = first_signature_command(profile_name, protected);
         steps.push(format!(
@@ -1818,32 +1818,32 @@ pub(super) mod tests {
 
     /// Protected profiles need an oracle before the owner signs the policy.
     #[test]
-    fn next_steps_for_protected_v1_set_the_oracle_before_signing_the_policy() {
+    fn next_steps_for_protected_v1_follow_the_mainnet_setup_guide() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
         assert_steps_in_order(
             &steps,
             &[
                 "enroll-signer",
-                "enroll-owner-key",
-                "version = 2",
-                "bind-signer",
                 "oracle_provider_url",
+                "enroll-owner-key",
+                "bind-signer",
+                "version = 2",
                 "credential enroll",
                 "enable-protections",
                 "--check",
                 "approve serve",
             ],
         );
-        assert!(steps[4].contains("`[providers.oracle]`"));
-        assert!(steps[4].contains("`[providers.primary]`"));
-        assert!(steps[4].contains("different host"));
-        assert!(steps[4].contains("profile.protected_oracle_required"));
-        assert!(steps[4].contains("`profile enable-protections`"));
+        assert!(steps[1].contains("`[providers.oracle]`"));
+        assert!(steps[1].contains("`[providers.primary]`"));
+        assert!(steps[1].contains("different host"));
+        assert!(steps[1].contains("profile.protected_oracle_required"));
+        assert!(steps[1].contains("`profile enable-protections`"));
         assert!(steps[5].contains("(add --origin-from ORIGIN_FILE for a signed origin)"));
         assert_eq!(
             steps[6..8],
             [
-                "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_SEED` to sign `policies/alpha.toml`.",
+                "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_KEY` to sign `policies/alpha.toml`.",
                 "Run `stellar-agent profile enable-protections --profile alpha --check`, which \
                  lists what is still missing.",
             ]
@@ -1899,7 +1899,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             output[0]["error"]["message"],
-            "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
+            "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env PAYMENT_KEY`, otherwise choose a different --profile name, or check the file before you remove it"
         );
         assert_no_marker_in_text(&format!("{output:?}"), CREDENTIAL_MARKER);
         let error = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
@@ -2812,23 +2812,23 @@ pub(super) mod tests {
                  protections: mainnet-equivalent\nrpc_url: https://mainnet.example.com:8443\n\
                  engine: v1\nsigner_address: {address}\n\
                  Next steps\n\
-                 1. Run `stellar-agent profile enroll-owner-key --profile envelope-table \
-                 --secret-env OWNER_SEED` to enroll the policy-file owner key.\n\
-                 2. Review the generated policy file `policies/envelope-table.toml` in the wallet's \
-                 state directory, with `version = 2` and `scope = \"profile:envelope-table\"` (see \
-                 {MAINNET_WRITES_GUIDE}). Add each recipient with `stellar-agent profile policy add-counterparty --profile envelope-table --recipient ADDRESS`. The rules refuse all others.\n\
-                 3. Run `stellar-agent profile bind-signer --profile envelope-table \
-                 --owner-secret-env OWNER_SEED` to bind the signer to its owner.\n\
-                 4. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
+                 1. Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
                  the profile file. Choose an independently administered endpoint on a different \
                  host; `profile enable-protections` refuses \
                  a protected profile without `oracle_provider_url` with \
                  `profile.protected_oracle_required`. `stellar-agent profile apply-fragment --profile envelope-table` reads these settings from standard input.\n\
+                 2. Run `stellar-agent profile enroll-owner-key --profile envelope-table \
+                 --secret-env OWNER_KEY` to enroll the policy-file owner key.\n\
+                 3. Run `stellar-agent profile bind-signer --profile envelope-table \
+                 --owner-secret-env OWNER_KEY` to bind the signer to its owner.\n\
+                 4. Review the generated policy file `policies/envelope-table.toml` in the wallet's \
+                 state directory, with `version = 2` and `scope = \"profile:envelope-table\"` (see \
+                 {MAINNET_WRITES_GUIDE}). Add each recipient with `stellar-agent profile policy add-counterparty --profile envelope-table --recipient ADDRESS`. The rules refuse all others.\n\
                  5. Enroll a real passkey with `stellar-agent approve credential enroll --profile \
                  envelope-table` (add --origin-from ORIGIN_FILE for a signed origin). The wallet \
                  adds it to the rules. Check all passkey fingerprints before signing.\n\
                  6. Run `stellar-agent profile enable-protections --profile envelope-table --secret-env \
-                 OWNER_SEED` to sign `policies/envelope-table.toml`.\n\
+                 OWNER_KEY` to sign `policies/envelope-table.toml`.\n\
                  7. Run `stellar-agent profile enable-protections --profile envelope-table --check`, \
                  which lists what is still missing.\n\
                  8. Use `stellar-agent approve serve --profile envelope-table --open-by-operator` \
@@ -2855,14 +2855,14 @@ pub(super) mod tests {
                  protections: standard\nrpc_url: https://soroban-testnet.stellar.org\n\
                  engine: v1\nNext steps\n\
                  1. Run `stellar-agent profile enroll-signer --profile plain-table --secret-env \
-                 SIGNER_SEED` to register the MCP signer seed.\n\
+                 PAYMENT_KEY` to register the MCP signer seed.\n\
                  2. Run `stellar-agent profile enroll-owner-key --profile plain-table --secret-env \
-                 OWNER_SEED` to enroll the policy-file owner key.\n\
+                 OWNER_KEY` to enroll the policy-file owner key.\n\
                  3. Create the policy file `policies/plain-table.toml` in the wallet's state \
                  directory, with `version = 2` and `scope = \"profile:plain-table\"` (see \
                  {TESTNET_PRACTICE_GUIDE}).\n\
                  4. Run `stellar-agent profile sign-policy --profile plain-table --secret-env \
-                 OWNER_SEED` to sign `policies/plain-table.toml`.",
+                 OWNER_KEY` to sign `policies/plain-table.toml`.",
                 profile_path(dir.path(), "plain-table").display()
             )
         );
@@ -3406,7 +3406,7 @@ pub(super) mod tests {
                 assert!(!text.contains("--profile default"));
                 assert_eq!(
                     text.contains(
-                        "profile enable-protections --profile NAME --secret-env OWNER_SEED`"
+                        "profile enable-protections --profile NAME --secret-env OWNER_KEY`"
                     ),
                     engine == PolicyEngineKind::V1
                 );
@@ -3421,7 +3421,7 @@ pub(super) mod tests {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true, false, false);
         assert_eq!(steps.len(), 9, "{steps:#?}");
         for marker in ["policies/alpha.toml", "`version = 2`", MAINNET_WRITES_GUIDE] {
-            assert!(steps[2].contains(marker), "{marker}: {}", steps[2]);
+            assert!(steps[4].contains(marker), "{marker}: {}", steps[4]);
         }
     }
 
@@ -3445,7 +3445,7 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             mainnet_steps[6],
-            "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_SEED` to sign \
+            "Run `stellar-agent profile enable-protections --profile alpha --secret-env OWNER_KEY` to sign \
              `policies/alpha.toml`."
         );
 
@@ -3460,7 +3460,7 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             testnet_steps[3],
-            "Run `stellar-agent profile sign-policy --profile beta --secret-env OWNER_SEED` to sign \
+            "Run `stellar-agent profile sign-policy --profile beta --secret-env OWNER_KEY` to sign \
              `policies/beta.toml`."
         );
     }
@@ -3624,7 +3624,7 @@ pub(super) mod tests {
         let mainnet_steps =
             next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet, false, false);
         assert_eq!(
-            mainnet_steps[2],
+            mainnet_steps[4],
             format!(
                 "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
                  with `version = 2` and `scope = \"profile:p\"` (see {MAINNET_WRITES_GUIDE})."
@@ -4363,7 +4363,7 @@ pub(super) mod tests {
                 .contains("no storage space. The profile and its keys are ready.")
                 && out.message().ends_with(
                     " Enroll the signer with `stellar-agent profile enroll-signer --profile \
-                     late-refusal --secret-env SIGNER_SEED`."
+                     late-refusal --secret-env PAYMENT_KEY`."
                 ),
             "{}",
             out.message()
@@ -4403,7 +4403,7 @@ pub(super) mod tests {
             format!(
                 "an entry is already enrolled at keyring service 'stellar-agent-signer-second \
                  wallet' account '{address}'. To replace the stored key, run `stellar-agent \
-                 profile enroll-signer --profile 'second wallet' --secret-env SIGNER_SEED --force`."
+                 profile enroll-signer --profile 'second wallet' --secret-env PAYMENT_KEY --force`."
             )
         );
         assert_eq!(stored(&coordinate).as_deref(), Some("the enrolled seed"));

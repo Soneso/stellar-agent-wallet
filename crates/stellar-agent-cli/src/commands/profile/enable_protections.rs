@@ -2118,7 +2118,7 @@ mod tests {
                      pin, and no wallet command establishes the pin of an enabled installation; \
                      remove the keyring entry with service '{}' and account '{}' with the \
                      platform keyring tool, then run `stellar-agent profile enable-protections \
-                     --profile operator --secret-env OWNER_SEED` (alias enable-mainnet). Nothing was written",
+                     --profile operator --secret-env OWNER_KEY` (alias enable-mainnet). Nothing was written",
                     nonce.service, nonce.account
                 );
                 (remedy, see_pin_row("failed"))
@@ -2207,7 +2207,7 @@ mod tests {
         assert!(detail.contains("(unbound)"), "{detail}");
         assert!(
             detail.contains(
-                "stellar-agent profile bind-signer --profile operator --owner-secret-env OWNER_SEED"
+                "stellar-agent profile bind-signer --profile operator --owner-secret-env OWNER_KEY"
             ),
             "{detail}"
         );
@@ -3298,7 +3298,7 @@ mod tests {
                     Some(
                         "policy.policy_file_parse_failed: policy file parse failed: policy file has \
                          no `[signature]` table; the owner signs it with `stellar-agent profile \
-                         enable-protections --profile operator --secret-env OWNER_SEED`"
+                         enable-protections --profile operator --secret-env OWNER_KEY`"
                             .to_owned()
                     )
                 )
@@ -7152,6 +7152,6 @@ mod tests {
         let refusal = absent_pin_detail(NAME_TO_QUOTE, &fixture.nonce_ref());
         assert_commands_quote_the_name(&refusal);
         assert!(refusal.contains("profile enable-protections"));
-        assert!(refusal.contains("--secret-env OWNER_SEED"));
+        assert!(refusal.contains("--secret-env OWNER_KEY"));
     }
 }

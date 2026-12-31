@@ -1748,7 +1748,7 @@ mod tests {
         assert_eq!(refused.code, "network.protected_write_refused");
         assert!(
             refused.message.ends_with(&format!(
-                "then run `stellar-agent profile enable-protections --profile {name} --secret-env OWNER_SEED` \
+                "then run `stellar-agent profile enable-protections --profile {name} --secret-env OWNER_KEY` \
                  (alias enable-mainnet)",
                 name = selected.name
             )),

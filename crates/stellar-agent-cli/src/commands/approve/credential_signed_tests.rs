@@ -505,7 +505,7 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
         run.rendered[0]["data"]["next_steps"][0],
         format!(
             "Replace the installed rules with `{file}`, then run \
-             `stellar-agent profile enable-protections --profile main --secret-env OWNER_SEED`."
+             `stellar-agent profile enable-protections --profile main --secret-env OWNER_KEY`."
         )
     );
 

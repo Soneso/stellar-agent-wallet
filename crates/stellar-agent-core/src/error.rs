@@ -1120,7 +1120,8 @@ pub enum ValidationError {
     /// command can finish an interrupted setup. A place that cannot be read counts
     /// as different, so this error does not prove that a file exists.
     #[error(
-        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
+        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `{}`, otherwise choose a different --profile name, or check the file before you remove it",
+        enroll_signer_command("NAME", ENROLL_SIGNER_OPTIONS)
     )]
     ProfileAlreadyExists,
 
@@ -1528,8 +1529,8 @@ pub enum ValidationError {
     /// message then explains how to check the row again and remove it if it is still
     /// unfinished.
     #[error(
-        "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
-         (entries:bytes); {next_step}",
+        "profile '{profile}' audit log would be re-anchored: stored anchor (entries:bytes): {current}, \
+         log on disk (entries:bytes): {proposed}; {next_step}",
         next_step = reanchor_next_step(profile, *unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
@@ -4983,12 +4984,12 @@ mod tests {
                 "malformed",
                 "profile `ops` has a malformed `mcp_signer_default.account`; correct the profile \
                  file, then run `stellar-agent profile enroll-signer --profile ops --secret-env \
-                 SIGNER_SEED`",
+                 PAYMENT_KEY`",
             ),
             (
                 "placeholder",
                 "profile `ops` has no enrolled signer identity; run `stellar-agent profile \
-                 enroll-signer --profile ops --secret-env SIGNER_SEED` first",
+                 enroll-signer --profile ops --secret-env PAYMENT_KEY` first",
             ),
         ] {
             let error = AuthError::EnrolledSignerUnpinned {
@@ -5039,7 +5040,7 @@ mod tests {
             assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
-                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_SEED"
+                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_KEY"
                 ),
                 "{msg}"
             );
