@@ -414,7 +414,7 @@ async fn approval_detail_get(
     let csrf = crate::auth::compute_csrf(&session.csrf_key, &nonce);
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
     let revocation = if revocation_identity && view.awaits_decision() {
-        state.ctx.revocation_control(&nonce)
+        state.ctx.revocation_control(&nonce).0
     } else {
         RevocationControl::Absent
     };
@@ -754,7 +754,8 @@ mod tests {
         };
         let resolved = |consent| Outcome::AlreadyResolved { consent };
         let recorded = |state: &str| {
-            Outcome::Revocation(RevocationView {
+            Outcome::Revocation(Box::new(RevocationView {
+                business_id: None,
                 state: state.to_owned(),
                 expired: false,
                 waiting_expires_at_ms: 7,
@@ -763,7 +764,7 @@ mod tests {
                 revoked_at_ms: None,
                 closed_at_ms: None,
                 audit_row: None,
-            })
+            }))
         };
         for (outcome, status, message) in [
             (attested(None), "attested", APPROVED),

@@ -191,7 +191,13 @@ fn exact_selection(case: &str) {
                 "{case}: {result:?}"
             )
         }
-        "rejected" => assert!(matches!(result, Err(ApprovalError::Rejected)), "{result:?}"),
+        "rejected" => assert!(
+            matches!(
+                result,
+                Err(ApprovalError::Rejected(Some(PaymentRejection::Operation)))
+            ),
+            "{result:?}"
+        ),
         _ => assert!(
             matches!(result, Err(ApprovalError::RecoveryInconsistent)),
             "{case}: {result:?}"
@@ -401,8 +407,14 @@ fn selected_identity_case(case: &str) {
         "matching" => {}
         _ => panic!("case"),
     }
-    let result =
-        store.check_payment_recovery_identity(nonce, profile, expected_chain, operation, subject);
+    let result = store.checked_payment_recovery_entry(
+        nonce,
+        profile,
+        expected_chain,
+        operation,
+        subject,
+        START,
+    );
     if matches!(case, "profile" | "chain" | "operation" | "subject") {
         assert!(
             matches!(result, Err(ApprovalError::RecoveryInconsistent)),
@@ -1457,7 +1469,7 @@ fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
         for error in [retry.unwrap_err(), check.unwrap_err()] {
             assert!(
                 match mode {
-                    "rejected" => matches!(error, ApprovalError::Rejected),
+                    "rejected" => matches!(error, ApprovalError::Rejected(_)),
                     "consumed" => matches!(error, ApprovalError::Consumed),
                     _ => matches!(error, ApprovalError::Expired),
                 },
@@ -1733,7 +1745,7 @@ fn payment_recovery_check_at_persists_expiry_and_keeps_terminal_state() {
             assert!(
                 match case {
                     "expired" => matches!(error, ApprovalError::Expired),
-                    "rejected" => matches!(error, ApprovalError::Rejected),
+                    "rejected" => matches!(error, ApprovalError::Rejected(_)),
                     _ => matches!(error, ApprovalError::RecoveryInconsistent),
                 },
                 "{case} at {now}: {error:?}"
@@ -1823,10 +1835,8 @@ fn queue_with(
     )
 }
 
-/// An unlinked testnet binding (without an operation) is retained only for its
-/// approval interval: a retry after that end, with no other store traffic,
-/// receives fresh consent, and the same write drops the old binding and its
-/// expired payload.
+/// Selection names the cutoff only while the rejection is retained. At the
+/// cutoff, queuing a fresh approval removes the old binding and rejection.
 #[test]
 #[serial_test::serial]
 fn payment_recovery_standard_testnet_retry_after_retention_gets_fresh_consent() {
@@ -1842,6 +1852,23 @@ fn payment_recovery_standard_testnet_retry_after_retention_gets_fresh_consent() 
         (START, END, START),
     )
     .unwrap();
+    store.reject(&first.approval_nonce, START, 1).unwrap();
+    let context = recovery_context("recovery", Caip2::Testnet, None, &policy, None);
+    for now in [END - 1, END, END + 1] {
+        let error = store
+            .select_payment_recovery(
+                context,
+                &envelope(),
+                (START, END),
+                SubjectKind::EnvelopeText,
+                now,
+            )
+            .unwrap_err();
+        let ApprovalError::Rejected(payment) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(payment, (now < END).then_some(PaymentRejection::Until(END)));
+    }
     drop(store);
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
     let retry = queue_with(
@@ -1857,7 +1884,7 @@ fn payment_recovery_standard_testnet_retry_after_retention_gets_fresh_consent() 
     let store = PendingApprovalStore::open(path).unwrap();
     assert!(
         store.get(&first.approval_nonce).is_none(),
-        "expired payload"
+        "the rejected entry should have been collected"
     );
     assert_eq!(store.len(), 1);
     assert_eq!(store.image.payment_recovery.len(), 1);
@@ -2229,13 +2256,13 @@ fn payment_recovery_remove_after_reject_keeps_rejection() {
     assert!(
         matches!(
             queue(&mut store, &policy, START + 2),
-            Err(ApprovalError::Rejected)
+            Err(ApprovalError::Rejected(_))
         ),
         "removal keeps the terminal rejection"
     );
     assert!(matches!(
         store.check_payment_recovery(&first.approval_nonce),
-        Err(ApprovalError::Rejected)
+        Err(ApprovalError::Rejected(None))
     ));
 }
 

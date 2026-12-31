@@ -186,6 +186,7 @@ impl Harness {
     ) -> oneshot::Receiver<Result<VerifiedPresence, WalletError>> {
         let (sender, receiver) = oneshot::channel();
         Arc::get_mut(&mut self.state).unwrap().mode = Mode::OneShot {
+            business_id: None,
             intent: None,
             nonce: self.entry.approval_nonce.clone(),
             expires_at,
@@ -677,6 +678,7 @@ async fn mainnet_wait_releases_pending_lock() {
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
     let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -751,6 +753,7 @@ async fn mainnet_policy_revocation_during_ceremony_refuses() {
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
     let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -912,6 +915,7 @@ async fn mainnet_x402_presence_binds_the_authoritative_intent() {
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
         drop(store);
         let mut handle = start_presence(PresenceConfig {
+            business_id: Some("invoice-x402".into()),
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -925,6 +929,11 @@ async fn mainnet_x402_presence_binds_the_authoritative_intent() {
             test_support::PresenceClient::connect(handle.bootstrap_url(), &entry.approval_nonce)
                 .await
                 .unwrap();
+        assert!(
+            client
+                .html()
+                .contains("<dt>Reference from the agent</dt><dd>invoice-x402</dd>")
+        );
         let options = client.challenge().await.unwrap().json();
         assert_eq!(
             client
@@ -1038,6 +1047,7 @@ async fn start_refusals_keep_their_codes() {
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
     let config = |entry: &PendingApproval, store_path: PathBuf| PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1131,6 +1141,7 @@ async fn local_listener_admits_before_bind_on_both_chains() {
             let tokens = crate::auth::tokens_generated_on_this_thread();
             let error = start_presence_with(
                 PresenceConfig {
+                    business_id: None,
                     context,
                     entry,
                     intent: None,
@@ -1238,6 +1249,7 @@ async fn prebind_entry_case(defect: &str) {
         let tokens = crate::auth::tokens_generated_on_this_thread();
         let result = start_presence_with(
             PresenceConfig {
+                business_id: None,
                 context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
                 entry,
                 intent: (!matches!(defect, "missing-intent" | "rejected" | "consumed"))
@@ -1382,6 +1394,7 @@ async fn protected_prebind_scope_refusals_do_not_call_binder() {
             }
             let result = start_presence_with(
                 PresenceConfig {
+                    business_id: None,
                     context,
                     entry,
                     intent: None,
@@ -1736,6 +1749,7 @@ async fn presence_refuses_when_ipv6_is_held_and_mints_no_token() {
     let record = Arc::clone(&at_bind);
     let result = start_presence_with(
         PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1789,6 +1803,7 @@ async fn presence_serves_one_session_on_both_families() {
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
     let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -2644,6 +2659,7 @@ async fn signed_origin_one_shot_completes_without_persisting_consent() {
     let (gate, session) = HttpsSessionGate::open();
     let (router, completion) = signed_origin_consent(
         SignedOriginMode::OneShot(Box::new(PresenceConfig {
+            business_id: None,
             intent: None,
             entry: so.entry.clone(),
             context: ApprovalContext::from_profile(so.fixture.name(), so.fixture.profile()),
@@ -2699,6 +2715,7 @@ async fn signed_origin_one_shot_start_reports_a_stale_listener() {
         .sign_signed_origin_policy(&[&fixture_authenticator()], &[0xcd; 32]);
     let Err(error) = signed_origin_consent(
         SignedOriginMode::OneShot(Box::new(PresenceConfig {
+            business_id: None,
             intent: None,
             entry: so.entry.clone(),
             context: ApprovalContext::from_profile(so.fixture.name(), so.fixture.profile()),
@@ -2788,6 +2805,7 @@ async fn local_inbox_refuses_consent_under_signed_origin() {
         assert_eq!(error.to_string(), MESSAGE);
 
         let start = start_presence(PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),

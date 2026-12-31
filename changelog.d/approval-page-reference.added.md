@@ -1,0 +1,1 @@
+- Protected approval pages show the reference from the agent above the approval ID. Check it against your records to tell otherwise identical requests apart.

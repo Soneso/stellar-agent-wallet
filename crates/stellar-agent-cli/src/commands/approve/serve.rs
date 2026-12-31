@@ -670,13 +670,52 @@ pub(crate) mod tests {
 
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod canonical_tests {
-        pub(crate) fn durable_claim_context(
-            context: stellar_agent_approval_ui::DecisionContext,
-            name: &str,
-            profile: &stellar_agent_core::profile::Profile,
-        ) -> stellar_agent_approval_ui::DecisionContext {
-            super::super::install_durable_access(context, name, profile)
+        pub(crate) async fn open_inbox(
+            fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+            nonce: &str,
+        ) -> (
+            stellar_agent_approval_ui::ServeHandle,
+            stellar_agent_approval_ui::presence::test_support::PresenceClient,
+        ) {
+            use stellar_agent_approval_ui::{
+                DecisionContext, ServeConfig, presence::test_support::PresenceClient,
+            };
+            use stellar_agent_core::approval::{ApprovalContext, PresenceApprovalAuthority};
+            let profile = fixture.profile();
+            let audit = crate::commands::submission_record::accounting_audit_writer(
+                &profile,
+                fixture.name,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+            )
+            .unwrap();
+            let context = DecisionContext::new(
+                ApprovalContext::from_profile(fixture.name, &profile),
+                fixture.approval_store_path(),
+                profile.attestation_key_id.clone(),
+                stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
+                    fixture.name,
+                    &profile,
+                ),
+                stellar_agent_approval_ui::decision::shared_writer(audit),
+                None,
+            )
+            .with_presence_authority(PresenceApprovalAuthority::for_profile(fixture.name).unwrap());
+            let context = super::super::install_durable_access(context, fixture.name, &profile);
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let handle = stellar_agent_approval_ui::start_serve(ServeConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                context,
+                sender,
+                false,
+            ))
+            .await
+            .unwrap();
+            let browser = PresenceClient::connect_inbox(&handle.bootstrap_url(), nonce)
+                .await
+                .unwrap();
+            (handle, browser)
         }
+
         include!("canonical_serve_tests.rs");
     }
 
@@ -1712,6 +1751,7 @@ pub(crate) mod tests {
             &context,
             &fixture.authority(),
             &fixture.store_path(),
+            None,
         )
         .await
         .unwrap_err();

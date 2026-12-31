@@ -1273,7 +1273,7 @@ fn live_attested_x402_entry(
     match &entry.kind {
         _ if expired => Err(required()),
         ApprovalKind::Consumed { .. } => Err(approval_consumed_error()),
-        ApprovalKind::Rejected { .. } => Err(approval_rejected_error()),
+        ApprovalKind::Rejected { .. } => Err(approval_rejected_error(None)),
         ApprovalKind::X402Payment { .. } if entry.attestation_blob_b64.is_some() => {
             Ok(entry.clone())
         }

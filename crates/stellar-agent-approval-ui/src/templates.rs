@@ -683,12 +683,17 @@ pub(crate) enum ConsentPageMode {
 /// `data` goes to `/static/mainnet-presence.js`, which starts the passkey
 /// ceremony only on a trusted click.
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the agent reference stays separate from the signed terms"
+)]
 pub(crate) fn render_presence_consent_page(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     data: &serde_json::Value,
     intent_digest_hex: Option<&str>,
     intent: Option<&IntentView>,
+    reference_text: Option<&str>,
     mode: ConsentPageMode,
     identity: &PageIdentity,
 ) -> String {
@@ -696,8 +701,8 @@ pub(crate) fn render_presence_consent_page(
     let context_html = render_context_header_html(context);
     let reason_html = reason_block(view.reason.as_deref());
     let summary_html = intent.map_or_else(
-        || render_summary_html(view),
-        |intent| render_intent_html(&view.approval_nonce, intent),
+        || summary_with_reference(view, reference_text),
+        |intent| render_intent_html(&view.approval_nonce, intent, reference_text),
     );
     let intent_html = intent_digest_hex.map_or_else(String::new, |digest| {
         format!(
@@ -1056,9 +1061,12 @@ fn reason_block(reason: Option<&str>) -> String {
     })
 }
 
-fn facts_block(nonce: &str, rows: &str) -> String {
+fn facts_block(nonce: &str, rows: &str, reference_text: Option<&str>) -> String {
+    let reference = reference_text.map_or_else(String::new, |text| {
+        fact_row("Reference from the agent", text)
+    });
     format!(
-        "      <dl class=\"facts\">\n{rows}{}      </dl>\n",
+        "      <dl class=\"facts\">\n{rows}{reference}{}      </dl>\n",
         fact_row("Approval ID", nonce)
     )
 }
@@ -1106,7 +1114,11 @@ fn trustline_headline(code: &str, removal: bool) -> String {
 /// sequence number and no simulated fee. The destination, issuer or balance ID is
 /// shown in full. The asset and the memo come first in the grid, as in
 /// [`render_summary_html`].
-pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
+pub(crate) fn render_intent_html(
+    nonce: &str,
+    intent: &IntentView,
+    reference_text: Option<&str>,
+) -> String {
     let (kind, headline, address, asset, operation) = match intent.payload() {
         IntentPayloadView::Pay {
             destination,
@@ -1213,7 +1225,10 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
         fact_row("Policy digest", intent.policy_digest_short()),
     ]
     .concat();
-    format!("{headline}{address}{}", facts_block(nonce, &rows))
+    format!(
+        "{headline}{address}{}",
+        facts_block(nonce, &rows, reference_text)
+    )
 }
 
 /// Renders the terms of an entry from its view.
@@ -1227,7 +1242,11 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
 /// An entry whose envelope does not decode, or does not match its terms, is an
 /// [`ApprovalSummaryView::Inconsistent`] view and shows the reason.
 pub fn render_summary_html(view: &PendingApprovalView) -> String {
-    let facts = |rows: &str| facts_block(&view.approval_nonce, rows);
+    summary_with_reference(view, None)
+}
+
+fn summary_with_reference(view: &PendingApprovalView, reference_text: Option<&str>) -> String {
+    let facts = |rows: &str| facts_block(&view.approval_nonce, rows, reference_text);
 
     match &view.summary {
         ApprovalSummaryView::X402Payment {
@@ -1913,6 +1932,7 @@ mod tests {
                 &data,
                 Some("ab12"),
                 None,
+                None,
                 mode,
                 &marked(),
             );
@@ -1952,6 +1972,7 @@ mod tests {
             &view,
             &context,
             &data,
+            None,
             None,
             None,
             ConsentPageMode::OneShot,
@@ -2051,6 +2072,7 @@ mod tests {
             &serde_json::json!({"nonce": view.approval_nonce}),
             Some("ab12"),
             Some(&IntentView::new(&intent)),
+            None,
             ConsentPageMode::OneShot,
             &neutral(),
         );
@@ -2125,6 +2147,7 @@ mod tests {
         let html = render_intent_html(
             "nonce",
             &stellar_agent_core::approval::IntentView::new(&intent),
+            None,
         );
         let labels = fact_labels(&html);
         assert_eq!(
@@ -2170,6 +2193,7 @@ mod tests {
                 &serde_json::json!({"nonce": view.approval_nonce}),
                 Some("ab12"),
                 Some(&IntentView::new(&intent)),
+                None,
                 ConsentPageMode::OneShot,
                 &neutral(),
             );
@@ -2247,6 +2271,7 @@ mod tests {
                 &data,
                 Some("ab12"),
                 Some(&IntentView::new(&intent)),
+                None,
                 ConsentPageMode::Inbox,
                 &neutral(),
             );
@@ -2282,6 +2307,7 @@ mod tests {
                 &data,
                 Some("ab12"),
                 Some(&IntentView::new(intent)),
+                None,
                 ConsentPageMode::Inbox,
                 &neutral(),
             )
@@ -2411,6 +2437,7 @@ mod tests {
                     &serde_json::json!({"nonce": view.approval_nonce}),
                     Some("ab12"),
                     Some(&stellar_agent_core::approval::IntentView::new(&intent)),
+                    None,
                     mode,
                     &neutral(),
                 );
@@ -3688,6 +3715,7 @@ mod tests {
             &serde_json::json!({"nonce": view.approval_nonce}),
             None,
             renders_intent.then(|| IntentView::new(&intent)).as_ref(),
+            None,
             ConsentPageMode::OneShot,
             &neutral(),
         )
@@ -3818,6 +3846,7 @@ mod tests {
                 &serde_json::json!({}),
                 None,
                 None,
+                None,
                 ConsentPageMode::OneShot,
                 &neutral(),
             ),
@@ -3848,6 +3877,7 @@ mod tests {
             None,
             &neutral(),
         );
+        assert!(!html.contains("<dt>Reference from the agent</dt>"));
         assert!(
             html.contains(&format!(
                 "<dt>Approval ID</dt><dd>{}</dd>",
@@ -4380,6 +4410,7 @@ mod tests {
                     view,
                     &context,
                     &serde_json::json!({}),
+                    None,
                     None,
                     None,
                     ConsentPageMode::Inbox,

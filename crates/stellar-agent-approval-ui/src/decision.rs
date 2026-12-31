@@ -180,6 +180,9 @@ pub enum Decision {
 /// What a page may show of a durable approval; it holds no secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RevocationView {
+    /// Display only. The agent's reference never enters a revocation response.
+    #[serde(skip)]
+    pub business_id: Option<String>,
     /// The displayed state, such as `pending`; `revoked` takes precedence over
     /// expiry.
     pub state: String,
@@ -235,9 +238,10 @@ impl RevocationView {
 /// record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevocationControl {
-    /// Nothing. The page has no access to durable records, the record cannot be
-    /// read, or the inbox may not revoke it.
+    /// The page has no access to durable records, or the inbox may not revoke this one.
     Absent,
+    /// The lookup failed. A consent that needs a record must say so.
+    Unreadable,
     /// The button that revokes the record.
     Offered,
     /// The record is revoked, so the page of a blocked request is served
@@ -922,11 +926,25 @@ impl DecisionContext {
 
     /// What the durable record of the pending entry `nonce` lets its page offer.
     #[must_use]
-    pub(crate) fn revocation_control(&self, nonce: &str) -> RevocationControl {
-        match self.revocation.as_ref().map(|access| access.lookup(nonce)) {
-            Some(Ok(view)) if view.is_revoked() => RevocationControl::Revoked,
-            Some(Ok(view)) if view.permits_inbox_revocation() => RevocationControl::Offered,
-            _ => RevocationControl::Absent,
+    pub(crate) fn revocation_control(&self, nonce: &str) -> (RevocationControl, Option<String>) {
+        let Some(access) = &self.revocation else {
+            return (RevocationControl::Absent, None);
+        };
+        match access.lookup(nonce) {
+            Ok(view) => {
+                let control = if view.is_revoked() {
+                    RevocationControl::Revoked
+                } else if view.permits_inbox_revocation() {
+                    RevocationControl::Offered
+                } else {
+                    RevocationControl::Absent
+                };
+                (control, view.business_id)
+            }
+            Err(error) => {
+                tracing::debug!(code = %error.code, "approval reference lookup failed");
+                (RevocationControl::Unreadable, None)
+            }
         }
     }
 
@@ -1110,7 +1128,7 @@ impl DecisionContext {
 #[non_exhaustive]
 pub enum Outcome {
     /// The durable record after the revocation, or as it was when it needed none.
-    Revocation(RevocationView),
+    Revocation(Box<RevocationView>),
     /// The waiting action belongs to an earlier signature of the policy.
     PolicyResigned,
     /// The stored action belongs to a former signer.
@@ -1423,7 +1441,7 @@ fn apply_revoke(
         Err(error) => return Outcome::RevocationRefused(error),
     };
     if view.is_noop() {
-        return Outcome::Revocation(view);
+        return Outcome::Revocation(Box::new(view));
     }
     if !view.permits_inbox_revocation() {
         return Outcome::Unauthorized;
@@ -1433,7 +1451,7 @@ fn apply_revoke(
         None => access.revoke(nonce, resolved.surface, attribution.as_deref()),
     };
     match revoked {
-        Ok(view) => Outcome::Revocation(view),
+        Ok(view) => Outcome::Revocation(Box::new(view)),
         Err(error) => Outcome::RevocationRefused(error),
     }
 }
@@ -2631,7 +2649,10 @@ mod tests {
         let nonce = insert(&f.ctx, entry);
         let before = std::fs::read(&f.ctx.store_path).unwrap();
         let audit = std::fs::read(f._dir.path().join("audit.log")).unwrap();
-        assert_eq!(f.ctx.revocation_control(&nonce), RevocationControl::Absent);
+        assert_eq!(
+            f.ctx.revocation_control(&nonce).0,
+            RevocationControl::Absent
+        );
         assert_eq!(
             apply_decision(&f.ctx, Decision::Revoke { nonce }, RequestIdentity::Local),
             Outcome::Unavailable

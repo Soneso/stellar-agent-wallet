@@ -194,6 +194,7 @@ impl Routes {
         );
         let (gate, session) = HttpsSessionGate::open();
         let config = PresenceConfig {
+            business_id: Some("invoice-77".into()),
             entry: entry.clone(),
             intent: Some(intent.clone()),
             context: context.context.clone(),
@@ -229,12 +230,7 @@ impl Routes {
                 site: Site::Loopback,
                 challenges: Mutex::new(HashMap::new()),
                 mode: if one_shot {
-                    Mode::OneShot {
-                        nonce: entry.approval_nonce.clone(),
-                        intent: config.intent.map(Box::new),
-                        expires_at: entry.expires_at_unix_ms,
-                        completion: Mutex::new(Some(sender)),
-                    }
+                    Mode::one_shot(&config.entry, config.intent, config.business_id, sender)
                 } else {
                     Mode::Inbox(context.clone())
                 },
@@ -454,6 +450,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 let mut h = Routes::new(signed, one_shot, kind);
                 let (status, html) = page_text(h.send(None, json!({})).await).await;
                 assert_eq!(status, StatusCode::OK, "canonical page: {html}");
+                assert_eq!(html.contains("<dt>Reference from the agent</dt><dd>invoice-77</dd>"), one_shot, "{html}");
                 assert!(
                     html.contains("<dt>Fee cap per operation (stroops)</dt><dd>500</dd>"),
                     "canonical fee bound"

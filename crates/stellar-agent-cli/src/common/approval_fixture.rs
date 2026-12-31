@@ -157,6 +157,11 @@ pub(crate) fn seed_payment(
     Ok(record)
 }
 
+/// Keep the operation reference distinct from the approval nonce on the consent page.
+pub(crate) fn business_id(nonce: &str) -> String {
+    format!("invoice-{nonce}")
+}
+
 /// Opens the operation and its durable record for a consent fixture.
 pub(crate) fn open_record(
     name: &str,
@@ -242,7 +247,7 @@ pub(crate) fn open_record(
     };
     let opened = OperationRecorder::new(&window, profile, &mut Rows, "fixture")
         .open(&OpenRequest {
-            business_id: Some(BusinessId::parse(&entry.approval_nonce).unwrap()),
+            business_id: Some(BusinessId::parse(&business_id(&entry.approval_nonce)).unwrap()),
             tool,
             kind,
             intent,

@@ -2454,6 +2454,72 @@ fn mcp_server(fixture: &ProtectedWriteFixture) -> stellar_agent_mcp::server::Wal
     .unwrap()
 }
 
+async fn rejected_cli_payment() -> (ProtectedWriteFixture, Value) {
+    use stellar_agent_core::error::{ApprovalFailure, WalletError};
+
+    let verb = Verb::Pay;
+    let mut fixture = verb
+        .spec("rejected-cli-pay")
+        .rules(verb.rules())
+        .build()
+        .await;
+    let mut args = verb.prepare_args(&fixture);
+    // Match the CLI payment's automatic fee selection.
+    args.as_object_mut().unwrap().remove("fee");
+    fixture.present_with(|_: &crate::common::presence::driver::Ceremony| {
+        Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
+    });
+    let (_, first) = verb.run_as(&fixture, args["business_id"].as_str()).await;
+    assert_eq!(
+        first["error"]["code"], "approval.presence_canceled",
+        "{first}"
+    );
+    let entries = fixture.pending_entries();
+    let (handle, browser) = crate::commands::approve::serve::tests::canonical_tests::open_inbox(
+        &fixture,
+        &entries[0].approval_nonce,
+    )
+    .await;
+    let rejected = browser.post("reject", &json!({})).await.unwrap().json();
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    handle.shutdown().await.unwrap();
+    restart(&fixture);
+    (fixture, args)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn pay_refuses_the_business_id_of_a_rejected_cli_payment() {
+    let (fixture, args) = rejected_cli_payment().await;
+    let (exit, result) = Verb::Pay
+        .run_as(&fixture, args["business_id"].as_str())
+        .await;
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(result["error"]["code"], "approval.rejected", "{result}");
+    assert_eq!(
+        result["error"]["message"],
+        "you rejected this request, and its business ID cannot be approved again. \
+         To go on after all, run the command with another --business-id"
+    );
+    assert!(fixture.sent_envelopes().await.is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn mcp_refuses_the_business_id_of_a_rejected_cli_payment() {
+    let (fixture, args) = rejected_cli_payment().await;
+    let result = prepare(&mcp_server(&fixture), Verb::Pay.tool(), &args).await;
+    assert_eq!(
+        result["error"]["code"], "policy.approval_rejected",
+        "{result}"
+    );
+    assert_eq!(
+        result["error"]["message"],
+        "The owner rejected this payment. This business_id cannot be approved again. \
+         Do not ask again unless the owner wants it."
+    );
+}
+
 /// On every MCP classic commit row, a revoked approval refuses the commit,
 /// and its revocation leaves an audit row. The tool's preparation stores its
 /// approval, `approve --id` records the presence-verified consent, and

@@ -1249,7 +1249,7 @@ impl WalletServer {
                 entry_summary,
             ) = match &entry.kind {
                 stellar_agent_core::approval::ApprovalKind::Rejected { .. } => {
-                    return Ok(approval_rejected_error());
+                    return Ok(approval_rejected_error(None));
                 }
                 // A consumed rule proposal carries its spent state so the caller
                 // knows the install may have reached the network. Other consumed
@@ -1457,7 +1457,7 @@ impl WalletServer {
                         now_ms,
                     ) {
                         return Err(RuleCommitError::Business(match error {
-                            RuleProposalGateError::Rejected => approval_rejected_error(),
+                            RuleProposalGateError::Rejected => approval_rejected_error(None),
                             _ => required(),
                         }));
                     }
@@ -3316,7 +3316,11 @@ mod tests {
             .call_stellar_rule_create_commit(commit_args("stellar:testnet", nonce))
             .await;
         let result = result.expect("rejected tombstone must be surfaced as Ok(is_error) envelope");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(
+            message,
+            "The owner rejected this request. Do not ask again unless the owner wants it."
+        );
         assert_eq!(
             code, "policy.approval_rejected",
             "a live Rejected tombstone must be distinguishable"

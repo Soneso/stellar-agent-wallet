@@ -466,6 +466,7 @@ impl crate::decision::RevocationAccess for CountingRevocations {
         self.calls.fetch_add(1, SeqCst);
         let revoked = self.revoked.load(SeqCst);
         Ok(crate::decision::RevocationView {
+            business_id: None,
             state: if revoked { "revoked" } else { "pending" }.to_owned(),
             expired: false,
             waiting_expires_at_ms: u64::MAX,
@@ -815,6 +816,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
                     &data,
                     None,
                     None,
+                    None,
                     crate::templates::ConsentPageMode::Inbox,
                     &identity,
                 )
@@ -824,25 +826,29 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         (
             "intent_pay",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[0]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[0], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_trustline",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[1]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[1], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_unlimited",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[2]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[2], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_claim",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[3]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[3], None)
+                    .as_bytes(),
             ),
         ),
         (
@@ -854,6 +860,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
                     &data,
                     Some("ab12"),
                     Some(&intents[0]),
+                    None,
                     crate::templates::ConsentPageMode::Inbox,
                     &identity,
                 )

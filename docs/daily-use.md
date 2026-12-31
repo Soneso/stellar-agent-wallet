@@ -19,8 +19,8 @@ Your browser opens the list "Pending approvals". Open an entry, compare it
 with what you wanted, and choose "Approve payment" or "Reject". On mainnet, the
 button is "Approve with passkey". Then tell your agent to go on.
 
-The wallet builds the page from the payment itself, not from what the agent says
-about it. Look at these four:
+The wallet takes these four from the payment itself, not from what the agent
+says about it:
 
 - **Amount and asset**: the amount you expect, and really USDC or XLM. Anyone can
   create an asset with a known name. For a known asset, compare the address
@@ -30,6 +30,11 @@ about it. Look at these four:
   trick.
 - **Memo**: needed for most exchanges. A wrong memo can lose the money.
 - **Network**: `stellar:mainnet` is real money.
+
+On a protected profile, the page also shows "Reference from the agent". The
+agent chose this text, and the wallet does not check it. Use it only to tell
+similar payments apart. If it says "could not be read", the wallet could not
+read its record.
 
 Reject what you did not expect, and ask your agent why. An entry
 marked "INCONSISTENT" cannot be approved: what was stored does not match the

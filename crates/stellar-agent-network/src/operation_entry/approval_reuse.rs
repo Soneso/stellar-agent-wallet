@@ -11,6 +11,7 @@ use std::path::Path;
 use stellar_agent_core::approval::{
     ApprovalError, ApprovalKind, AttestationBinding, PendingApproval, PendingApprovalStore,
     attest::record_error,
+    error::PaymentRejection,
     presence_consent_subject,
     retry::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF},
     subject::SubjectKind,
@@ -87,23 +88,28 @@ pub fn validate_approval_winner(
     if copies > 1 {
         return Err(Inbox(ApprovalError::RecoveryInconsistent));
     }
-    inbox
-        .check_payment_recovery_identity(
+    let entry = inbox
+        .checked_payment_recovery_entry(
             &record.nonce,
             binding.profile_name,
             handle.provenance().chain(),
             *handle.id().as_bytes(),
             expected.subject,
+            now,
         )
-        .map_err(Inbox)?;
-    let entry = inbox.get(&record.nonce).cloned().ok_or_else(missing)?;
-    inbox.check_payment_recovery(&record.nonce).map_err(Inbox)?;
+        .map_err(Inbox)?
+        .cloned()
+        .ok_or_else(missing)?;
     let kind = match entry.kind {
         ApprovalKind::PaymentSimulated { .. } => ApprovedKind::Payment,
         ApprovalKind::ClaimSimulated { .. } => ApprovedKind::Claim,
         ApprovalKind::TrustlineSimulated { .. } => ApprovedKind::Trustline,
         ApprovalKind::X402Payment { .. } => ApprovedKind::X402Payment,
-        ApprovalKind::Rejected { .. } => return Err(Inbox(ApprovalError::Rejected)),
+        ApprovalKind::Rejected { .. } => {
+            return Err(Inbox(ApprovalError::Rejected(
+                (expected.kind == ApprovedKind::Payment).then_some(PaymentRejection::Operation),
+            )));
+        }
         ApprovalKind::Consumed { .. } => return Err(Inbox(ApprovalError::Consumed)),
         _ => return Err(Inbox(ApprovalError::RecoveryInconsistent)),
     };

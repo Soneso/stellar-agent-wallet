@@ -29,7 +29,6 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
 
 use clap::Args;
 use serde::Serialize;
@@ -52,7 +51,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
 use stellar_agent_core::error::{ApprovalFailure, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::timefmt;
+use stellar_agent_core::timefmt::{self, unix_ms_to_rfc3339};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use stellar_agent_network::operation_entry::{
     commit_consent, consent_completion, operation_refusal,
@@ -439,7 +438,10 @@ async fn approve_with_presence(
     };
     show_summary(format!("{consent_line}\n").as_bytes())
         .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
-    let presence = acquire_presence_with_mode(entry, context, &authority, store_path, mode).await?;
+    let business_id = durable.as_ref().and_then(|view| view.business_id.as_ref());
+    let presence =
+        acquire_presence_with_mode(entry, context, &authority, store_path, business_id, mode)
+            .await?;
     let data = PresenceData {
         method: "webauthn_uv",
         credential_fingerprint: presence.credential_fingerprint().to_owned(),
@@ -1494,14 +1496,6 @@ fn prompt_yn() -> bool {
     QUESTION.take().is_some_and(|answer| answer())
 }
 
-/// Falls back to `"<n> ms"` for a time that the system cannot represent.
-fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
-    let Some(dt) = UNIX_EPOCH.checked_add(Duration::from_millis(unix_ms)) else {
-        return format!("{unix_ms} ms");
-    };
-    timefmt::format_rfc3339_utc(dt)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(
@@ -1552,16 +1546,25 @@ pub(crate) mod tests {
     #[serial_test::serial]
     async fn approve_local_protected_testnet_uses_presence_in_both_builds() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_core::profile::caip2::Caip2;
-        for (operator, name) in [(false, "local-cli-private"), (true, "local-cli-operator")] {
+        for (operator, name, kind) in [
+            (false, "local-cli-private", ApprovedKind::Payment),
+            (true, "local-cli-operator", ApprovedKind::Payment),
+            (false, "local-cli-x402", ApprovedKind::X402Payment),
+        ] {
             let fixture = ProtectedConsentFixture::on_chain(name, Caip2::Testnet);
             let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name());
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
                 .unwrap();
-            let entry = fixture.payment(DEFAULT_TTL_MS);
+            let entry = fixture.entry(kind, DEFAULT_TTL_MS);
             park(&fixture, &entry);
-            let _driver = crate::common::presence::listener_driver::install(5);
+            let window = PersistedWindowStore::for_profile(fixture.name());
+            let status = ApprovalStatus::new(&window, fixture.profile());
+            let _driver = crate::common::presence::listener_driver::install_for_reference(
+                &crate::common::approval_fixture::business_id(&entry.approval_nonce),
+            );
             crate::common::render::take_rendered_for_test();
             let result = run(RunArgs {
                 id: Some(entry.approval_nonce.clone()),
@@ -1581,9 +1584,8 @@ pub(crate) mod tests {
                     .attestation_version,
                 5
             );
-            let window = PersistedWindowStore::for_profile(fixture.name());
             assert!(
-                ApprovalStatus::new(&window, fixture.profile())
+                status
                     .find_by_nonce(&entry.approval_nonce)
                     .unwrap()
                     .unwrap()
@@ -1891,6 +1893,7 @@ pub(crate) mod tests {
                 &context,
                 &authority,
                 &fixture.store_path(),
+                None,
                 OpenMode::Private,
             )
             .await
@@ -2555,6 +2558,8 @@ pub(crate) mod tests {
         #[test]
         #[serial]
         fn concurrent_approve_runs_keep_one_consent() {
+            use std::time::Duration;
+
             let fixture = fixture("approve-concurrent");
             let entry = fixture.payment(300_000);
             let before = park(&fixture, &entry);
@@ -3023,21 +3028,6 @@ pub(crate) mod tests {
         // Profile doesn't exist → profile load failure → exit 1
         let code = run(args).await;
         assert_eq!(code, 1, "absent store/profile must exit 1");
-    }
-
-    #[test]
-    fn unix_ms_to_rfc3339_known_date() {
-        // 2026-04-30T00:00:00Z = 1777507200000 ms
-        let result = unix_ms_to_rfc3339(1_777_507_200_000);
-        assert_eq!(result, "2026-04-30T00:00:00Z");
-    }
-
-    #[test]
-    fn unix_ms_to_rfc3339_matches_timefmt_helper() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let unix_ms = 1_777_552_496_000;
-        let expected = timefmt::format_rfc3339_utc(UNIX_EPOCH + Duration::from_secs(1_777_552_496));
-        assert_eq!(unix_ms_to_rfc3339(unix_ms), expected);
     }
 
     // ── Full run with mock profile+store (--yes path) ─────────────────────────

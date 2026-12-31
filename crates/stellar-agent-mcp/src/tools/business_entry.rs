@@ -1752,7 +1752,7 @@ mod tests {
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
             300_000,
-            Err(ApprovalError::Rejected),
+            Err(ApprovalError::Rejected(None)),
         );
         assert!(
             matches!(error, Err(crate::tools::common::ToolError::Protocol(error)) if error.message == "approval.store_error: approval was rejected")
@@ -2411,9 +2411,9 @@ mod tests {
                     (entry.created_at_unix_ms, entry.expires_at_unix_ms),
                     |_now| Staged {
                         build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                            Err(ApprovalError::Rejected)
+                            Err(ApprovalError::Rejected(None))
                         },
-                        insert: |_: PendingApproval| Err(ApprovalError::Rejected),
+                        insert: |_: PendingApproval| Err(ApprovalError::Rejected(None)),
                     },
                 );
                 assert!(

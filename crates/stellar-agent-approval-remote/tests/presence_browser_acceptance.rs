@@ -368,6 +368,7 @@ async fn presence_page_drives_real_webauthn() {
         .unwrap();
     drop(store);
     let mut presence = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: ceremony.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),

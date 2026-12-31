@@ -1297,7 +1297,9 @@ fn winner_terminal_payloads_keep_typed_refusals() {
         } else {
             matches!(
                 result,
-                Err(ApprovalWinnerError::Inbox(ApprovalError::Rejected))
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Rejected(Some(
+                    PaymentRejection::Operation
+                ))))
             )
         });
         assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
@@ -1380,7 +1382,7 @@ fn missing_payload_refusal(case: &str) {
                 (case, &recovery),
                 ("unbound-expired", Ok(()))
                     | ("expired" | "collected", Err(ApprovalError::Expired))
-                    | ("rejected", Err(ApprovalError::Rejected))
+                    | ("rejected", Err(ApprovalError::Rejected(None)))
                     | ("consumed", Err(ApprovalError::Consumed))
                     | (
                         "active" | "foreign",

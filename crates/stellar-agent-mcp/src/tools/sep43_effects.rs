@@ -1151,7 +1151,7 @@ impl WalletServer {
             ));
         }
         if matches!(entry.kind, ApprovalKind::Rejected { .. }) {
-            return Err(crate::tools::common::approval_rejected_error());
+            return Err(crate::tools::common::approval_rejected_error(None));
         }
         if matches!(entry.kind, ApprovalKind::Consumed { .. }) {
             return Err(crate::tools::common::approval_consumed_error());

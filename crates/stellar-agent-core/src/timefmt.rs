@@ -63,6 +63,19 @@ impl Clock for MockClock {
     }
 }
 
+/// The last full second with a four-digit RFC 3339 year.
+pub const LAST_RFC3339_MS: u64 = 253_402_300_799_000;
+
+/// Falls back to `"<n> ms"` for a time that the system cannot represent.
+#[must_use]
+pub fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
+    let Some(dt) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(unix_ms))
+    else {
+        return format!("{unix_ms} ms");
+    };
+    format_rfc3339_utc(dt)
+}
+
 /// Formats a time as `YYYY-MM-DDTHH:MM:SSZ`, dropping the fraction of a second.
 ///
 /// A time before the Unix epoch gives `1970-01-01T00:00:00Z`. A year above 9999
@@ -351,6 +364,13 @@ pub(crate) fn is_leap_year(year: u32) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only")]
     use super::*;
+
+    #[test]
+    fn unix_ms_to_rfc3339_known_date() {
+        // 2026-04-30T00:00:00Z = 1777507200000 ms
+        let result = unix_ms_to_rfc3339(1_777_507_200_000);
+        assert_eq!(result, "2026-04-30T00:00:00Z");
+    }
 
     #[test]
     fn parse_rfc3339_utc_inverts_format() {

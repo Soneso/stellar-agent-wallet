@@ -96,6 +96,8 @@ use stellar_agent_core::approval::{issue_presence, presence_consent_view_digest}
 
 /// What a consent ceremony for one pending entry needs.
 pub struct PresenceConfig {
+    /// The agent's reference from the authenticated operation, for display only.
+    pub business_id: Option<String>,
     /// The entry that the command presents; the stored entry must match it.
     pub entry: PendingApproval,
     /// The authenticated intent; `None` for an entry whose consent covers its
@@ -149,6 +151,7 @@ enum Mode {
     /// `expires_at` (Unix milliseconds).
     OneShot {
         nonce: String,
+        business_id: Option<String>,
         intent: Option<Box<ClassicIntent>>,
         expires_at: u64,
         completion: Mutex<Option<Completion>>,
@@ -156,6 +159,21 @@ enum Mode {
 }
 
 impl Mode {
+    fn one_shot(
+        entry: &PendingApproval,
+        intent: Option<ClassicIntent>,
+        business_id: Option<String>,
+        sender: Completion,
+    ) -> Self {
+        Self::OneShot {
+            nonce: entry.approval_nonce.clone(),
+            business_id,
+            intent: intent.map(Box::new),
+            expires_at: entry.expires_at_unix_ms,
+            completion: Mutex::new(Some(sender)),
+        }
+    }
+
     fn purpose(&self) -> SessionPurpose {
         match self {
             Self::Inbox(_) => SessionPurpose::Inbox,
@@ -769,12 +787,7 @@ where
         origin: presence_origin(address.port()),
         site: Site::Loopback,
         challenges: Mutex::new(HashMap::new()),
-        mode: Mode::OneShot {
-            nonce: config.entry.approval_nonce.clone(),
-            intent: config.intent.map(Box::new),
-            expires_at: config.entry.expires_at_unix_ms,
-            completion: Mutex::new(Some(sender)),
-        },
+        mode: Mode::one_shot(&config.entry, config.intent, config.business_id, sender),
     });
     let router = routes(state.clone())
         .route(
@@ -1020,12 +1033,7 @@ pub fn signed_origin_consent<G: ConsentSessionGate>(
                 origin: origin.to_owned(),
                 site: Site::Signed(listener),
                 challenges: Mutex::new(HashMap::new()),
-                mode: Mode::OneShot {
-                    nonce: config.entry.approval_nonce.clone(),
-                    intent: config.intent.map(Box::new),
-                    expires_at: config.entry.expires_at_unix_ms,
-                    completion: Mutex::new(Some(sender)),
-                },
+                mode: Mode::one_shot(&config.entry, config.intent, config.business_id, sender),
             });
             check_presented(&state, &config.entry)?;
             Ok(SignedOriginConsent {
@@ -1363,15 +1371,25 @@ fn render_detail<G: ConsentSessionGate>(
         _ => None,
     };
     let intent_view = intent.map(IntentView::new);
-    let (mode, offers_block) = match &state.mode {
-        Mode::Inbox(context) => match context.revocation_control(nonce) {
-            RevocationControl::Revoked => return Ok(blocked()),
-            control => (
-                ConsentPageMode::Inbox,
-                control == RevocationControl::Offered,
-            ),
-        },
-        Mode::OneShot { .. } => (ConsentPageMode::OneShot, false),
+    let (mode, control, business_id) = match &state.mode {
+        Mode::Inbox(context) => {
+            let (control, id) = context.revocation_control(nonce);
+            (ConsentPageMode::Inbox, control, id)
+        }
+        Mode::OneShot { business_id, .. } => (
+            ConsentPageMode::OneShot,
+            RevocationControl::Absent,
+            business_id.clone(),
+        ),
+    };
+    let reference_text = match control {
+        RevocationControl::Revoked => return Ok(blocked()),
+        RevocationControl::Unreadable
+            if crate::decision::needs_durable_consent(&state.context, &entry.kind) =>
+        {
+            Some("could not be read")
+        }
+        _ => business_id.as_deref(),
     };
     let page = render_presence_consent_page(
         &view,
@@ -1379,10 +1397,11 @@ fn render_detail<G: ConsentSessionGate>(
         &data,
         x402_intent.as_deref(),
         intent_view.as_ref(),
+        reference_text,
         mode,
         &state.identity,
     );
-    let page = if offers_block {
+    let page = if control == RevocationControl::Offered {
         with_revocation_control(&page, &data)
     } else {
         page

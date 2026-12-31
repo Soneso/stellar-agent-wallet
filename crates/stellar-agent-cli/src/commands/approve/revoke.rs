@@ -37,6 +37,7 @@ pub(crate) struct RevokeArgs {
 fn project(view: &ApprovalView) -> RevocationView {
     let record = &view.record;
     RevocationView {
+        business_id: view.business_id.as_ref().map(|id| id.as_str().to_owned()),
         state: match record.state {
             ApprovalState::Revoked => "revoked",
             _ if view.expired => "expired",

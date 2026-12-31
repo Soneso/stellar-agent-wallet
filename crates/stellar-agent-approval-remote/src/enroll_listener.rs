@@ -824,6 +824,7 @@ mod tests {
             .unwrap();
         let start = || async {
             crate::start_remote_presence(stellar_agent_approval_ui::presence::PresenceConfig {
+                business_id: None,
                 intent: None,
                 entry: entry.clone(),
                 context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
