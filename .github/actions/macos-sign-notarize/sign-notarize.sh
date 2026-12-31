@@ -16,6 +16,7 @@
 set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/common.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "${BASH_SOURCE[0]%/*}/common.sh"
 
 require_target

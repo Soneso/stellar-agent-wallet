@@ -44,6 +44,7 @@ done
 [ "$installed" -eq 1 ] || exit 1
 bin="$RUNNER_TEMP/verify-install/bin"
 # shellcheck source=SCRIPTDIR/copy-alias.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "$script_dir/release/copy-alias.sh"
 copy_alias "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 cmp "$bin/stellar-agent" "$bin/stellar-agent-mcp"

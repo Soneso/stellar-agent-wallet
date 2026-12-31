@@ -30,6 +30,7 @@ bash .github/scripts/check-binary-marker.sh "target/$target/release/stellar-agen
 cargo build --locked -p stellar-agent-cli
 mkdir -p target/tmp/host-alias
 # shellcheck source=SCRIPTDIR/copy-alias.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . .github/scripts/release/copy-alias.sh
 copy_alias target/debug/stellar-agent target/tmp/host-alias/stellar-agent-mcp
 cmp target/debug/stellar-agent target/tmp/host-alias/stellar-agent-mcp
