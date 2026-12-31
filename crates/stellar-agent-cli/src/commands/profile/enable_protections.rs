@@ -11,7 +11,7 @@
 //! Spending history that does not verify is refused before the preview. This
 //! command is no way out of that state.
 //!
-//! A refusal after the preview carries the preview at `error.details.preview`.
+//! When stderr is not a terminal, a later refusal carries the preview at `error.details.preview`.
 //!
 //! # Read-only modes
 //!

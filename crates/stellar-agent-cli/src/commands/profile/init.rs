@@ -963,8 +963,8 @@ fn render_table(data: &InitData) -> String {
 /// leaves no profile that needs it. The keys come before the signer, whose
 /// audit rows need them.
 ///
-/// The preview of the policy is shown before the first write. Every refusal
-/// after it carries the preview again, so that a script still gets it.
+/// The policy preview precedes the first write. When stderr is not a
+/// terminal, a later refusal repeats the preview so a script still gets it.
 async fn initialize<ReadLine, Line, ReadHidden, ReadSecret, InitKeyring, PinSigner>(
     args: &InitArgs,
     dependencies: Dependencies<'_, ReadLine, ReadHidden, ReadSecret, InitKeyring, PinSigner>,
@@ -4341,11 +4341,10 @@ pub(super) mod tests {
     }
 
     /// On a protected profile the signer prompt follows the preset questions
-    /// and precedes the preview. A failed enrollment carries that preview and
-    /// names the command that is left.
+    /// and precedes the preview. A failed enrollment names the command that is left.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_enrollment_carries_the_preview_and_its_remedy() {
+    async fn a_failed_enrollment_reports_the_remedy_without_repeating_the_terminal_preview() {
         let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let mut a = mainnet("late-refusal");
@@ -4372,10 +4371,7 @@ pub(super) mod tests {
         let position = |text: &str| out.stderr.find(text).unwrap();
         assert!(position("Limit total spending") < position(SIGNER_PROMPT));
         assert!(position(SIGNER_PROMPT) < position("before_write"));
-        assert_eq!(
-            out.envelope["error"]["details"]["preview"]["phase"],
-            "before_write"
-        );
+        assert!(out.envelope["error"]["details"].get("preview").is_none());
         for coordinate in key_coordinates("late-refusal") {
             assert!(stored(&coordinate).is_some(), "{coordinate:?}");
         }

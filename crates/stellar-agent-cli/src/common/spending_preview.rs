@@ -1,11 +1,13 @@
 //! The spending preview that a command shows before it writes a policy.
 //!
 //! The operator sees the limits before they take effect: a preview that cannot
-//! be written stops the command. A shown preview is kept, so a later refusal can
-//! repeat it at `error.details.preview`.
+//! be written stops the command. A later refusal repeats a shown preview at
+//! `error.details.preview` only when stderr is not a terminal.
 //!
 //! The preview goes to stderr as one JSON line, or as a summary table.
-//! The table prints an asset in full when rules differ:
+//! The table groups tools with the same rules and shows their differences.
+//! It prints the full asset for multiple identifiers, summed bounds, differing
+//! counter writers, or criteria the summary cannot model.
 //!
 //! ```text
 //! phase: before_write
@@ -43,7 +45,16 @@ const FEE_KEYS: [&str; 4] = [
 /// Each period has its window in the path, so only its amount needs a line.
 const PERIOD_CAPS: &str = "period_caps";
 
-/// Only agreed limits can stand in for the individual payment rules.
+/// Rate windows count calls, independent of the payment amount.
+const RATE_CAPS: &str = "rate_caps";
+
+/// Each listed address has its own treatment, even within a single tool.
+const RECIPIENTS: &str = "recipients";
+
+/// Exhaustion can differ between assets even when each asset's tools agree.
+const EXHAUSTION: &str = "unlisted_exhaustion";
+
+/// The limits shown even when all tools agree.
 const LIMIT_KEYS: [&str; 7] = [
     "approval_above",
     "per_tx_cap",
@@ -90,12 +101,14 @@ const PLAN_KEYS: [&str; 17] = [
 /// that holds a string wins.
 const ELEMENT_NAMES: [&str; 2] = ["tool", "recipient"];
 
-/// Adds the preview to a refusal, once one was shown.
+/// Repeats a shown preview for readers without a terminal on stderr.
 #[must_use]
 pub(crate) fn with_shown_preview(refusal: Envelope<()>, shown: Option<&Value>) -> Envelope<()> {
     match shown {
-        Some(shown) => render::with_preview_detail(refusal, shown.clone()),
-        None => refusal,
+        Some(shown) if !super::tty::stderr_is_terminal() => {
+            render::with_preview_detail(refusal, shown.clone())
+        }
+        _ => refusal,
     }
 }
 
@@ -223,34 +236,156 @@ fn table(summary: Option<&SpendingSummary>, preview: &Value) -> String {
 
 fn needs_tool_details(asset: &AssetLimits) -> bool {
     asset.counted_under_several_identifiers
-        || matches!(asset.per_tx_cap, Agreed::PerTool)
-        || matches!(asset.largest_payment, Agreed::PerTool)
-        || matches!(asset.unlisted_largest_payment, Agreed::PerTool)
-        || matches!(asset.total_budget, Agreed::PerTool)
-        || matches!(asset.approval_above, Agreed::PerTool)
-        || matches!(asset.unlisted_mode, Agreed::PerTool)
-        || matches!(asset.unlisted_per_tx_cap, Agreed::PerTool)
-        || matches!(asset.unlisted_period_cap, Agreed::PerTool)
         || asset
-            .period_caps
+            .counters
             .iter()
-            .any(|cap| matches!(cap.amount, Agreed::PerTool))
-        || asset.counters.iter().any(|counter| {
-            matches!(counter.limit, Agreed::PerTool) || matches!(counter.writers, Agreed::PerTool)
-        })
+            .any(|counter| matches!(counter.writers, Agreed::PerTool))
         || asset
             .bounds
             .iter()
             .chain(&asset.unlisted_bounds)
-            .any(|bound| bound.summed_over_counters || matches!(bound.amount, Agreed::PerTool))
+            .any(|bound| bound.summed_over_counters)
         || asset
             .tools
             .iter()
             .any(|tool| !tool.unmodeled_criteria.is_empty())
-        || asset.tools.windows(2).any(|pair| {
-            pair[0].decision != pair[1].decision
-                || pair[0].denies_every_call != pair[1].denies_every_call
-        })
+}
+
+/// Keep the serialized values in tool order. The agreed values can exclude
+/// tools that admit no unlisted payments.
+struct RuleRow<'a> {
+    key: &'static str,
+    label: String,
+    values: Vec<&'a Value>,
+}
+
+impl RuleRow<'_> {
+    fn append(&self, prefix: &str, value: &Value, unit: &str, lines: &mut Vec<String>) {
+        if self.key == RECIPIENTS {
+            lines.push(format!("{prefix}recipient {}: {}", self.label, leaf(value)));
+        } else {
+            flatten(&format!("{prefix}{}", self.label), value, Some(unit), lines);
+        }
+    }
+}
+
+fn rule_rows<'a>(tools: &[&'a Value]) -> Vec<RuleRow<'a>> {
+    // Only a table with differences needs the remaining rule fields.
+    const EXTRA_KEYS: [&str; 5] = [
+        "decision",
+        "denies_every_call",
+        RATE_CAPS,
+        EXHAUSTION,
+        RECIPIENTS,
+    ];
+    let mut rows = Vec::new();
+    for key in LIMIT_KEYS.into_iter().chain(EXTRA_KEYS) {
+        let field = match key {
+            PERIOD_CAPS => Some("amount"),
+            RATE_CAPS => Some("calls"),
+            RECIPIENTS => Some("treatment"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            // Align by address or window. A missing window leaves a null in its column.
+            let mut positions = std::collections::HashMap::new();
+            for (index, tool) in tools.iter().enumerate() {
+                for (i, item) in tool[key].as_array().into_iter().flatten().enumerate() {
+                    let name = element_name(item, i);
+                    let position = *positions.entry(name).or_insert_with_key(|name| {
+                        let label = if key == RECIPIENTS {
+                            name.clone()
+                        } else {
+                            format!("{key}[{name}].{field}")
+                        };
+                        rows.push(RuleRow {
+                            key,
+                            label,
+                            values: vec![&Value::Null; tools.len()],
+                        });
+                        rows.len() - 1
+                    });
+                    rows[position].values[index] = &item[field];
+                }
+            }
+            if !positions.is_empty() || key == RECIPIENTS {
+                continue;
+            }
+        }
+        rows.push(RuleRow {
+            key,
+            label: key.to_owned(),
+            values: tools.iter().map(|t| &t[key]).collect(),
+        });
+    }
+    rows
+}
+
+fn limit_lines(
+    asset: &AssetLimits,
+    entry: &Value,
+    per_tool_exhaustion: bool,
+    lines: &mut Vec<String>,
+) {
+    let path = format!("limits[{}]", asset.asset);
+    let unit = asset_code(&asset.asset);
+    if needs_tool_details(asset) {
+        flatten(&path, entry, Some(unit), lines);
+        return;
+    }
+    let tools: Vec<_> = (0..asset.tools.len()).map(|i| &entry["tools"][i]).collect();
+    let (common, differences): (Vec<_>, Vec<_>) = rule_rows(&tools)
+        .into_iter()
+        .partition(|row| row.values.windows(2).all(|pair| pair[0] == pair[1]));
+    let prefix = format!("{path}.");
+    for row in common {
+        if row.key == EXHAUSTION {
+            if per_tool_exhaustion {
+                for (tool, value) in asset.tools.iter().zip(row.values) {
+                    flatten(
+                        &format!("{prefix}tools[{}].{EXHAUSTION}", tool.tool),
+                        value,
+                        None,
+                        lines,
+                    );
+                }
+            }
+        } else if !differences.is_empty() || LIMIT_KEYS.contains(&row.key) {
+            // Agreed budgets exclude tools that deny unlisted payments. Period
+            // amounts already agree across every tool in the row's window.
+            let value = if differences.is_empty() && row.key != PERIOD_CAPS {
+                &entry[row.key]
+            } else {
+                row.values.first().copied().unwrap_or(&Value::Null)
+            };
+            row.append(&prefix, value, unit, lines);
+        }
+    }
+    if differences.is_empty() {
+        return;
+    }
+    let mut groups: Vec<(usize, Vec<&str>)> = Vec::new();
+    for (i, tool) in asset.tools.iter().enumerate() {
+        if let Some((_, names)) = groups.iter_mut().find(|(first, _)| {
+            differences
+                .iter()
+                .all(|row| row.values[*first] == row.values[i])
+        }) {
+            names.push(&tool.tool);
+        } else {
+            groups.push((i, vec![&tool.tool]));
+        }
+    }
+    for (i, names) in groups {
+        lines.push(format!("{path} for {}:", names.join(", ")));
+        let start = lines.len();
+        for row in &differences {
+            row.append("", row.values[i], unit, lines);
+        }
+        for line in &mut lines[start..] {
+            line.insert_str(0, "  ");
+        }
+    }
 }
 
 fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<String>) {
@@ -261,45 +396,14 @@ fn summary_lines(summary: &SpendingSummary, value: &Value, lines: &mut Vec<Strin
         flatten("limits", &value["limits"], None, lines);
     }
     for (index, asset) in summary.limits.iter().enumerate() {
-        let path = format!("limits[{}]", asset.asset);
-        let entry = &value["limits"][index];
-        let unit = Some(asset_code(&asset.asset));
-        if needs_tool_details(asset) {
-            flatten(&path, entry, unit, lines);
-            continue;
-        }
-        for key in LIMIT_KEYS {
-            let field = format!("{path}.{key}");
-            if key == PERIOD_CAPS && !asset.period_caps.is_empty() {
-                for (i, cap) in asset.period_caps.iter().enumerate() {
-                    flatten(
-                        &format!("{field}[{}].amount", cap.window),
-                        &entry[key][i]["amount"],
-                        unit,
-                        lines,
-                    );
-                }
-            } else {
-                flatten(&field, &entry[key], unit, lines);
-            }
-        }
-        if matches!(summary.unlisted_exhaustion, Agreed::PerTool) {
-            for (i, tool) in asset.tools.iter().enumerate() {
-                flatten(
-                    &format!("{path}.tools[{}].unlisted_exhaustion", tool.tool),
-                    &entry["tools"][i]["unlisted_exhaustion"],
-                    None,
-                    lines,
-                );
-            }
-        }
+        limit_lines(
+            asset,
+            &value["limits"][index],
+            matches!(summary.unlisted_exhaustion, Agreed::PerTool),
+            lines,
+        );
     }
-    flatten(
-        "unlisted_exhaustion",
-        &value["unlisted_exhaustion"],
-        None,
-        lines,
-    );
+    flatten(EXHAUSTION, &value[EXHAUSTION], None, lines);
     flatten(
         "balance_floor_xlm",
         &value["balance_floor_xlm"],
@@ -443,7 +547,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn derived(
+    pub(crate) fn derived(
         name: &str,
         asset: PresetAsset,
         unlisted_budget: bool,
@@ -684,7 +788,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn different_payment_caps_show_all_tools() {
+    fn different_payment_caps_keep_the_unit_in_each_block() {
         let (mut body, _) = derived("api-day", usdc(), false, false);
         let cap = body["rules"][0]["criteria"]
             .as_array_mut()
@@ -695,13 +799,66 @@ pub(crate) mod tests {
         cap.as_inline_table_mut().unwrap()["max_stroops"] = "1000000".into();
         let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
         assert_eq!(summary.limits[0].per_tx_cap, Agreed::PerTool);
-        let text = assert_tool_limits(&summary, "USDC");
-        assert!(text.contains(".per_tx_cap: per_tool\n"));
-        for field in [".calls:", ".counters["] {
-            let mut lines = text.lines().filter(|line| line.contains(field)).peekable();
-            assert!(lines.peek().is_some(), "{text}");
-            assert!(lines.all(|line| !line.ends_with(" USDC")));
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        let path = format!("limits[{}]", summary.limits[0].asset);
+        assert!(text.contains(&format!(
+            "{path} for stellar_pay:\n  per_tx_cap: 0.1 USDC\n\
+             {path} for stellar_pay_commit, stellar_x402_create_payment, stellar_x402_authenticated_payment:\n  per_tx_cap: 0.2 USDC\n"
+        )), "{text}");
+        for hidden in [
+            "largest_payment",
+            "bounds[",
+            ".counters[",
+            ".per_tx_cap: per_tool",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
         }
+    }
+
+    fn add_criterion_copy(
+        body: &mut toml_edit::DocumentMut,
+        kind: &str,
+        edit: impl Fn(&mut toml_edit::InlineTable),
+    ) {
+        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+            let criteria = rule["criteria"].as_array_mut().unwrap();
+            let Some(mut copy) = criteria
+                .iter()
+                .filter_map(toml_edit::Value::as_inline_table)
+                .find(|c| c["kind"].as_str() == Some(kind))
+                .cloned()
+            else {
+                continue;
+            };
+            edit(&mut copy);
+            criteria.push(copy);
+        }
+    }
+
+    #[test]
+    fn uniform_tools_omit_the_budget_excluded_by_a_second_allowlist() {
+        let (mut body, _) = derived("api-day", PresetAsset::Native, true, false);
+        add_criterion_copy(&mut body, "counterparty_allowlist", |list| {
+            list.remove("unlisted");
+        });
+        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+        let limits = &summary.limits[0];
+        assert!(
+            limits.tools.iter().all(
+                |tool| tool.unlisted_per_tx_cap.is_some() && tool.unlisted_period_cap.is_some()
+            )
+        );
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("limits[native].unlisted_"))
+                .collect::<Vec<_>>(),
+            [
+                "limits[native].unlisted_mode: deny",
+                "limits[native].unlisted_per_tx_cap: none",
+                "limits[native].unlisted_period_cap: none",
+            ]
+        );
     }
 
     #[test]
@@ -714,34 +871,38 @@ pub(crate) mod tests {
             .unwrap()
             .sac_contract_id(MAINNET_PASSPHRASE)
             .unwrap();
-        // Shared rate counters would couple the two groups of period caps.
-        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
-            rule["criteria"].as_array_mut().unwrap().retain(|c| {
-                matches!(
-                    c.as_inline_table().unwrap()["kind"].as_str(),
-                    Some("per_tx_cap" | "per_period_cap")
-                )
-            });
-        }
-        let first = body["rules"][0]["criteria"].as_array_mut().unwrap();
-        for cap in first.iter_mut() {
-            cap.as_inline_table_mut().unwrap()["asset"] = contract.clone().into();
-        }
+        add_criterion_copy(&mut body, "per_period_cap", |cap| {
+            cap["asset"] = contract.clone().into();
+        });
         let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
         let limits = &summary.limits[0];
         assert!(limits.counted_under_several_identifiers);
-        assert!(limits.bounds.iter().any(|b| b.summed_over_counters));
-        let text = assert_tool_limits(&summary, &contract);
-        assert!(text.contains(".bounds[1d].summed_over_counters: yes"));
+        assert!(
+            limits
+                .bounds
+                .iter()
+                .chain(&limits.unlisted_bounds)
+                .all(|bound| !bound.summed_over_counters)
+        );
+        assert_tool_limits(&summary, "USDC");
     }
 
     #[test]
-    fn denied_calls_show_all_tools() {
-        let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
-        // Isolate this flag from differences in the computed bounds.
-        summary.limits[0].tools[0].denies_every_call = true;
-        let text = assert_tool_limits(&summary, "USDC");
-        assert!(text.contains(".tools[stellar_pay].denies_every_call: yes"));
+    fn summed_bounds_and_different_counter_writers_each_show_all_tools() {
+        let (summary, _) = summary_and_plan("api-day", usdc(), true, false);
+        let mut summed = summary.clone();
+        summed.limits[0].unlisted_bounds[0].summed_over_counters = true;
+        let text = assert_tool_limits(&summed, "USDC");
+        assert!(text.contains(".summed_over_counters: yes"));
+        let mut writers = summary;
+        writers.limits[0].counters[0].writers = Agreed::PerTool;
+        let text = assert_tool_limits(&writers, "USDC");
+        assert!(text.contains(".writers: per_tool"));
+        for field in [".calls:", ".counters["] {
+            let mut lines = text.lines().filter(|line| line.contains(field)).peekable();
+            assert!(lines.peek().is_some(), "{text}");
+            assert!(lines.all(|line| !line.ends_with(" USDC")));
+        }
         for field in [
             "largest_payment",
             "unlisted_largest_payment",
@@ -771,11 +932,92 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn different_decisions_show_all_tools() {
-        let (mut body, _) = derived("api-day", usdc(), false, false);
-        body["rules"][0]["decision"] = toml_edit::value("require_approval");
-        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
-        assert_tool_limits(&summary, "USDC");
+    fn each_rule_difference_gets_its_own_line() {
+        use stellar_agent_core::audit_log::test_helpers::COLLIDING_ACCOUNTS;
+        use stellar_agent_core::policy::v1::presets::{RecipientTreatment, ToolLimits, Treatment};
+
+        let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
+        let [common, changed] = COLLIDING_ACCOUNTS;
+        for tool in &mut summary.limits[0].tools {
+            tool.recipients = COLLIDING_ACCOUNTS
+                .map(|address| RecipientTreatment {
+                    recipient: address.into(),
+                    treatment: Treatment::Allowed,
+                })
+                .into();
+        }
+        // Keep the agreed fields fixed. They need not cover every tool.
+        let check = |expected: &str, change: fn(&mut ToolLimits)| {
+            let mut case = summary.clone();
+            change(&mut case.limits[0].tools[0]);
+            let (text, _) = shown(OutputFormat::Table, &case, None);
+            let path = format!("limits[{}]", case.limits[0].asset);
+            assert!(text.contains(&format!(
+                "{path} for stellar_pay:\n  {expected}\n{path} for stellar_pay_commit, stellar_x402_create_payment, stellar_x402_authenticated_payment:\n"
+            )), "{expected}: {text}");
+        };
+        check("decision: require_approval", |t| {
+            t.decision = "require_approval"
+        });
+        check("denies_every_call: yes", |t| t.denies_every_call = true);
+        check("approval_above: 0.1 USDC", |t| {
+            t.approval_above = Some("0.1".into())
+        });
+        check("period_caps[1d].amount: none", |t| {
+            t.period_caps.remove(0);
+        });
+        check("period_caps[1d].amount: 3 USDC", |t| {
+            t.period_caps[0].amount = "3".into()
+        });
+        check("rate_caps[1m].calls: none", |t| {
+            t.rate_caps.remove(0);
+        });
+        check("rate_caps[1m].calls: 99", |t| t.rate_caps[0].calls = 99);
+        check("total_budget: 4 USDC", |t| {
+            t.total_budget = Some("4".into())
+        });
+        check("unlisted_mode: deny", |t| t.unlisted_mode = "deny");
+        check("unlisted_per_tx_cap: none", |t| {
+            t.unlisted_per_tx_cap = None
+        });
+        check(
+            "unlisted_period_cap.amount: 1 USDC\n  unlisted_period_cap.window: 1d",
+            |t| {
+                t.unlisted_period_cap.as_mut().unwrap().amount = "1".into();
+            },
+        );
+        check("unlisted_exhaustion: deny", |t| {
+            t.unlisted_exhaustion = "deny"
+        });
+        check(
+            &format!("recipient {changed}: approval_within_budget"),
+            |t| {
+                t.recipients[1].treatment = Treatment::ApprovalWithinBudget;
+            },
+        );
+
+        summary.unlisted_exhaustion = Agreed::PerTool;
+        let tools = &mut summary.limits[0].tools;
+        tools[0].unlisted_exhaustion = "deny";
+        tools[0].recipients[1].treatment = Treatment::Denied;
+        tools[2].recipients[1].treatment = Treatment::Denied;
+        let (text, _) = shown(OutputFormat::Table, &summary, None);
+        let path = format!("limits[{}]", summary.limits[0].asset);
+        assert!(text.contains(&format!(
+            "{path}.recipient {common}: allowed\n\
+             {path} for stellar_pay:\n  unlisted_exhaustion: deny\n  recipient {changed}: denied\n\
+             {path} for stellar_pay_commit, stellar_x402_authenticated_payment:\n  unlisted_exhaustion: approval\n  recipient {changed}: allowed\n\
+             {path} for stellar_x402_create_payment:\n  unlisted_exhaustion: approval\n  recipient {changed}: denied\n"
+        )), "{text}");
+        assert!(!text.contains(".tools["), "{text}");
+        for shared in [
+            "decision: allow",
+            "denies_every_call: no",
+            "rate_caps[1m].calls:",
+            common,
+        ] {
+            assert_eq!(text.matches(shared).count(), 1, "{shared}: {text}");
+        }
     }
 
     #[test]
@@ -939,12 +1181,14 @@ pub(crate) mod tests {
     fn table_lines_are_sanitized() {
         let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
         summary.limits[0].asset = "XLM\u{43e}:issuer".into();
+        summary.limits[0].tools[0].decision = "allow\nforged";
         summary.notes = vec!["a\u{1b}[2Jb\u{202e}c".to_owned()];
         let (text, _) = shown(OutputFormat::Table, &summary, None);
         assert!(
             text.contains("limits[XLM\\u{43e}:issuer].per_tx_cap: 0.2 XLM\\u{43e}\n"),
             "{text}"
         );
+        assert!(text.contains("  decision: allow\\nforged\n"), "{text}");
         assert!(
             text.ends_with("notes[0]: a\\u{1b}[2Jb\\u{202e}c\n"),
             "{text}"

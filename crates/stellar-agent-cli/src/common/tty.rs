@@ -12,6 +12,11 @@ pub(crate) fn stdin_and_stderr_are_terminals() -> bool {
     stdin && stderr
 }
 
+/// Whether the operator sees output on stderr, even with redirected input.
+pub(crate) fn stderr_is_terminal() -> bool {
+    terminal_streams().1
+}
+
 fn terminal_streams() -> (bool, bool) {
     #[cfg(test)]
     if let Some(streams) = tests::TEST_TTY.get() {
@@ -83,11 +88,11 @@ pub(crate) mod tests {
 
     thread_local! {
         /// The terminal state of stdin and stderr that
-        /// [`stdin_and_stderr_are_terminals`] reports in place of the real
+        /// [`terminal_streams`] reports in place of the real
         /// streams.
         pub(crate) static TEST_TTY: std::cell::Cell<Option<(bool, bool)>> =
             const { std::cell::Cell::new(None) };
-        /// How often [`stdin_and_stderr_are_terminals`] answered from
+        /// How often [`terminal_streams`] answered from
         /// [`TEST_TTY`] on this thread.
         pub(crate) static TEST_TTY_CHECKS: std::cell::Cell<u64> =
             const { std::cell::Cell::new(0) };
@@ -108,7 +113,7 @@ pub(crate) mod tests {
         TestTty(TEST_TTY.replace(Some((stdin, stderr))))
     }
 
-    /// How often [`stdin_and_stderr_are_terminals`] answered from the
+    /// How often [`terminal_streams`] answered from the
     /// reported terminal state on this thread.
     #[cfg(feature = "mainnet-write")]
     pub(crate) fn tty_checks_on_this_thread() -> u64 {

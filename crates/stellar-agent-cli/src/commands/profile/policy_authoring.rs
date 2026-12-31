@@ -328,7 +328,8 @@ struct Answer<T> {
     signed: bool,
     policy_path: String,
     updated_rules: Vec<usize>,
-    spending_summary: SpendingSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spending_summary: Option<SpendingSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     destination_note: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -374,7 +375,8 @@ pub(super) fn refuse(code: &str, message: impl Into<String>, shown: Option<&Valu
     render_refusal(Envelope::<()>::err_raw(code, message), shown)
 }
 
-/// Renders `refusal`, with the preview once one was shown, and returns `1`.
+/// Renders the refusal and returns `1`. Attaches the shown preview when stderr
+/// is not a terminal.
 pub(super) fn render_refusal(refusal: Envelope<()>, shown: Option<&Value>) -> i32 {
     render::render_json(&with_shown_preview(refusal, shown));
     1
@@ -544,7 +546,7 @@ where
                 AuthorityStatus::Draft
             };
             let summary = summarize_for_profile(&start.document, &start.profile, status);
-            return finish(self.stderr, &start, edit, summary, None);
+            return finish(self.stderr, &start, edit, Some(summary), None);
         };
         match enrolled {
             Some(owner) => self.signed::<C>(start, owner, body, edit).await,
@@ -585,10 +587,6 @@ where
     }
 
     /// Edits a signed policy and signs the result again.
-    ///
-    /// The printed summary is computed again from the previewed body, now as
-    /// verified. A field that depends on that status, such as the effective
-    /// `contract_transfer_fee_cap`, can therefore differ from the preview.
     async fn signed<C: EditCommand>(
         self,
         start: Start,
@@ -717,13 +715,12 @@ where
             C::LOG,
             start.profile_name
         );
-        let summary = summarize_for_profile(document, &start.profile, AuthorityStatus::Verified);
         C::signed(&mut edited.fields, owner_address, first.previous_sequence);
         finish(
             stderr,
             &start,
             edited,
-            summary,
+            None,
             Some(Publication {
                 sequence: first.sequence,
                 digest: stellar_agent_core::hex::encode(&body_digest),
@@ -815,7 +812,7 @@ where
             log,
             start.profile_name
         );
-        finish(stderr, start, edited, summary, None)
+        finish(stderr, start, edited, Some(summary), None)
     }
 }
 
@@ -1271,7 +1268,7 @@ fn finish(
     stderr: &mut dyn Write,
     start: &Start,
     edit: Edit<impl Serialize>,
-    summary: SpendingSummary,
+    summary: Option<SpendingSummary>,
     publication: Option<Publication>,
 ) -> i32 {
     let draft = !start.document.contains_key("signature");
@@ -1293,6 +1290,15 @@ fn finish(
         },
         warnings: edit.warnings,
     };
+    if let Some(sequence) = data.sequence {
+        write_note(
+            stderr,
+            format_args!(
+                "Signed: the rules of profile {}, sequence {sequence}.",
+                render::escape_for_terminal(&data.profile)
+            ),
+        );
+    }
     write_notes(
         stderr,
         data.destination_note.map(|note| ("Note", note)),
@@ -1764,14 +1770,8 @@ pub(super) mod tests {
             );
         }
 
-        fn assert_refusal_preview(&self) {
-            let preview = &self.envelope["error"]["details"]["preview"];
-            assert_eq!(preview["phase"], "before_write");
-            Self::assert_pay_scope(&preview["edit_scope"]);
-            assert_eq!(
-                preview["spending_summary"]["authority_status"],
-                "requires_signature"
-            );
+        fn assert_terminal_refusal(&self) {
+            assert!(self.envelope["error"]["details"].get("preview").is_none());
             assert!(
                 self.stderr
                     .starts_with("phase: before_write\nSpending summary\n")
@@ -1820,6 +1820,7 @@ pub(super) mod tests {
             hook,
             buffer,
         } = seams;
+        let _tty = crate::common::tty::tests::test_tty(terminal, terminal);
         let mut stderr = stderr.unwrap_or_else(|| {
             Box::new(TestStderr {
                 buffer: buffer.clone(),
@@ -1834,7 +1835,7 @@ pub(super) mod tests {
         let status = Dependencies {
             load_profile: load,
             init_keyring: || Ok::<(), WalletError>(()),
-            is_terminal: move || terminal,
+            is_terminal: stdin_and_stderr_are_terminals,
             read_policy,
             read_seed: move |prompt: &str, out: &mut dyn Write| {
                 crate::common::tty::read_hidden_line_with(prompt, out, || {
@@ -1972,6 +1973,45 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_limit_keeps_the_recipient_and_confirmation_on_one_screen() {
+        use crate::common::spending_preview::tests::derived;
+        use stellar_agent_core::policy::v1::presets::PresetAsset;
+
+        // Leave the confirmation visible in a 45-line terminal.
+        const MAX_LINES_BEFORE_PROMPT: usize = 45;
+        let (preset, _) = derived("compute-day", PresetAsset::Native, false, false);
+        let mut body = provisioning_body(false).parse::<DocumentMut>().unwrap();
+        body["rules"] = preset["rules"].clone();
+        let fixture = Fixture::with(provisioning_profile, &signed(&body.to_string()), true);
+        let recipient = contract(7);
+        let add = args_for(
+            "operator",
+            &recipient,
+            &["stellar_pay", "stellar_pay_commit"],
+        );
+        drive(&add, Seams::new(&fixture)).await.succeeded();
+        let args = limit_args("operator", "per-payment", "0.4").unwrap();
+        let outcome = drive(&args, Seams::new(&fixture)).await;
+        outcome.succeeded();
+        let (before, _) = outcome.stderr.split_once(SEED_PROMPT).unwrap();
+        assert!(
+            before.lines().count() <= MAX_LINES_BEFORE_PROMPT,
+            "{before}"
+        );
+        assert!(before.contains(&format!(
+            "limits[native] for stellar_pay, stellar_pay_commit:\n  recipient {recipient}: allowed\n\
+             limits[native] for stellar_x402_create_payment, stellar_x402_authenticated_payment:\n  recipient {recipient}: denied\n"
+        )), "{before}");
+        assert!(
+            before.ends_with(
+                "You change per-payment of profile operator from 5 to 0.4 XLM in 4 payment rules.\n"
+            ),
+            "{before}"
+        );
     }
 
     #[tokio::test]
@@ -2561,7 +2601,6 @@ pub(super) mod tests {
                 "recipient",
                 "sequence",
                 "signed",
-                "spending_summary",
                 "split_rules",
                 "ungated_tools",
                 "updated_rules",
@@ -2706,7 +2745,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn signed_counterparty_result_recomputes_authority_fields() {
+    async fn signed_counterparty_preview_shows_the_configured_fee() {
         let fixture = Fixture::signed(&format!(
             "contract_transfer_max_fee_stroops = 500000\n{}",
             body()
@@ -2727,20 +2766,6 @@ pub(super) mod tests {
             outcome
                 .stderr
                 .contains("contract_transfer_fee_cap.configured_stroops: 500000\n")
-        );
-        let returned = &outcome.data()["spending_summary"];
-        assert_eq!(
-            returned,
-            &serde_json::to_value(fixture.written_summary(AuthorityStatus::Verified)).unwrap()
-        );
-        assert_eq!(returned["contract_transfer_fee_cap"]["status"], "verified");
-        assert_eq!(
-            returned["contract_transfer_fee_cap"]["effective_stroops"],
-            500000
-        );
-        assert_eq!(
-            returned["contract_transfer_fee_cap"]["configured_stroops"],
-            500000
         );
     }
 
@@ -2767,12 +2792,14 @@ pub(super) mod tests {
                 let fixture = Fixture::with(|| protected_testnet_profile(NAME), &raw, signed_body);
                 let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
                 outcome.succeeded();
-                let summary = &outcome.data()["spending_summary"];
-                assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
-                assert_eq!(
-                    summary["authority_status"],
-                    if signed_body { "verified" } else { "draft" }
-                );
+                if !signed_body || listed {
+                    let summary = &outcome.data()["spending_summary"];
+                    assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
+                    assert_eq!(
+                        summary["authority_status"],
+                        if signed_body { "verified" } else { "draft" }
+                    );
+                }
                 // This table holds a passkey, so a draft needs the signature only.
                 assert_eq!(
                     outcome.data().get("next_steps"),
@@ -2791,23 +2818,6 @@ pub(super) mod tests {
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn envelope_summary_label_is_verified() {
-        let fixture = Fixture::signed(&body());
-        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
-        outcome.succeeded();
-        assert_eq!(
-            outcome.data()["spending_summary"]["authority_status"],
-            "verified"
-        );
-        assert!(
-            outcome
-                .stderr
-                .contains("authority_status: requires_signature\n")
-        );
     }
 
     #[tokio::test]
@@ -2863,12 +2873,12 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn refusal_after_preview_carries_it() {
+    async fn terminal_refusal_does_not_repeat_the_preview() {
         let fixture = Fixture::signed(&body());
         let _guard = acquire(&fixture.path).unwrap();
         let outcome = drive(&args(&account(7)), Seams::new(&fixture).seed_panics()).await;
         outcome.refused("sign_policy.authoring_lock_busy");
-        outcome.assert_refusal_preview();
+        outcome.assert_terminal_refusal();
     }
 
     // ── Listed recipients ────────────────────────────────────────────────────
@@ -3231,8 +3241,14 @@ pub(super) mod tests {
     async fn draft_edit_takes_the_guard() {
         let fixture = Fixture::draft(&body());
         let _guard = acquire(&fixture.path).unwrap();
-        let outcome = drive(&args(&account(7)), Seams::new(&fixture).write_panics()).await;
+        let mut seams = Seams::new(&fixture).write_panics();
+        seams.terminal = false;
+        let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused("sign_policy.authoring_lock_busy");
+        let preview = &outcome.envelope["error"]["details"]["preview"];
+        assert_eq!(preview["phase"], "before_write");
+        Outcome::assert_pay_scope(&preview["edit_scope"]);
+        assert_eq!(preview["spending_summary"]["authority_status"], "draft");
         assert_eq!(fixture.contents(), body());
     }
 
@@ -3449,7 +3465,7 @@ pub(super) mod tests {
             let outcome = drive(&args(&account(7)), seams).await;
             outcome.refused(CHANGED_DURING_EDIT);
             assert_eq!(outcome.message(), "policy_state: changed during edit");
-            outcome.assert_refusal_preview();
+            outcome.assert_terminal_refusal();
             assert_eq!(fixture.contents(), before);
         }
     }
@@ -4170,7 +4186,7 @@ criteria = []
                  stellar_create_account_commit: the rules deny this tool\n  \
                  stellar_x402_create_payment: the rules deny this tool\n  \
                  stellar_x402_authenticated_payment: the rules deny this tool\n\
-                 Owner key (hidden): Next: {RESTART}\n",
+                 Owner key (hidden): Signed: the rules of profile {NAME}, sequence 2.\nNext: {RESTART}\n",
                 account(7)
             )
         );
@@ -4215,7 +4231,7 @@ criteria = []
                  rule 3: every tool that reaches this rule\n  \
                  stellar_create_account: its first matching rule has no address allowlist\n  \
                  stellar_x402_create_payment: the rules deny this tool\n\
-                 The total budget of these rules starts again at zero.\n{SEED_PROMPT}Next: {RESTART}\n",
+                 The total budget of these rules starts again at zero.\n{SEED_PROMPT}Signed: the rules of profile {NAME}, sequence 2.\nNext: {RESTART}\n",
                 account(7)
             )
         );
@@ -4241,14 +4257,13 @@ criteria = []
         assert_eq!(
             outcome.addition(),
             format!(
-                "You add {} as a recipient to the rules of profile {NAME}:\n{changed}{SEED_PROMPT}Next: {RESTART}\n",
+                "You add {} as a recipient to the rules of profile {NAME}:\n{changed}{SEED_PROMPT}Signed: the rules of profile {NAME}, sequence 2.\nNext: {RESTART}\n",
                 account(7)
             )
         );
     }
 
-    /// Lines that the owner may not have seen stop the command before the
-    /// prompt, and the refusal repeats the JSON preview.
+    /// Lines that the owner may not have seen stop the command before the prompt.
     #[tokio::test]
     #[serial]
     async fn unwritable_addition_text_refuses_before_the_prompt() {
@@ -4264,7 +4279,7 @@ criteria = []
             let outcome = drive(&args(&account(7)), seams).await;
             outcome.refused("profile.spending_preview_unwritable");
             assert!(outcome.message().contains(cause), "{}", outcome.message());
-            outcome.assert_refusal_preview();
+            outcome.assert_terminal_refusal();
             assert!(!outcome.stderr.contains(SEED_PROMPT));
             assert_eq!(fixture.contents(), before);
         }
@@ -4338,6 +4353,7 @@ criteria = []
         seams.read_seed = Box::new(move || Ok(Zeroizing::new(other_seed.clone())));
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused("sign_policy.owner_key_mismatch");
+        outcome.assert_terminal_refusal();
         let message = outcome.message();
         assert!(
             message.starts_with("the entered key belongs to owner "),
