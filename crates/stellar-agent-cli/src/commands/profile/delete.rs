@@ -1201,7 +1201,7 @@ fn show_preview(
             .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     }
     for item in &record.inventory.unlocatable {
-        writeln!(stderr, "Cannot locate: {item}")
+        writeln!(stderr, "Not removed: {item}")
             .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     }
     writeln!(stderr, "Stop every MCP server and command using this profile before continuing. This command cannot stop them.").map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;

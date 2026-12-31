@@ -665,7 +665,8 @@ pub(super) async fn payment_signer(
         }
         (false, None) => {
             return Err(ValidationError::SignerSourceRequired {
-                detail: "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger"
+                detail: "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger, \
+                         because this command does not use the enrolled key of a standard profile"
                     .to_owned(),
             }
             .into());
@@ -3875,6 +3876,26 @@ pub(crate) mod tests {
             signature: None,
         };
         PolicyEngineV1::new(doc, "alice".to_owned())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standard_pay_requires_an_explicit_signer() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let mut args = minimal_args();
+        args.source = Some(SOURCE_G.into());
+        let result =
+            payment_signer(&args.flags(), &staged_test_profile(), "alice", "pay-commit").await;
+        let Err(WalletError::Validation(ValidationError::SignerSourceRequired { detail })) = result
+        else {
+            panic!("expected a missing signer refusal");
+        };
+        assert_eq!(
+            detail,
+            "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger, \
+             because this command does not use the enrolled key of a standard profile"
+        );
     }
 
     fn staged_test_profile() -> Profile {

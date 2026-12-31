@@ -380,6 +380,7 @@ where
     Handle: EnrollCeremony<Kind = PresenceApprovalEnrollment>,
     Code: Future<Output = io::Result<Option<String>>>,
 {
+    let interrupt = crate::common::presence::register_interrupt(interrupt).await;
     let handoff = match mode.open(&handle.enroll_url(), opener) {
         Ok(handoff) => handoff,
         Err(error) => {
@@ -492,8 +493,8 @@ fn print_enrollment_code(code: &str) {
 /// Tells the operator what happens next. It must not contain the URL, which carries a secret.
 fn startup_notice(profile: &str) -> String {
     format!(
-        "stellar-agent: approval credential enrollment for profile {} is opening in the \
-         browser.\n  Create the passkey there, then type the code the page shows here.",
+        "stellar-agent: approval credential enrollment for profile {}.\n  \
+         Create the passkey in the browser, then type the code the page shows here.",
         crate::common::render::escape_for_terminal(profile)
     )
 }
@@ -887,9 +888,11 @@ pub(crate) mod tests {
                     .contains("policies/private-enroll.toml"),
                 "{stderr}"
             );
-            assert!(
-                stderr.find("Payments that need").unwrap() < stderr.find("is opening").unwrap()
-            );
+            let startup = stderr
+                .find("approval credential enrollment for profile")
+                .unwrap();
+            assert!(stderr.find("Payments that need").unwrap() < startup);
+            assert!(startup < stderr.find(private_open::PRIVATE_NOTICE).unwrap());
             return;
         }
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -996,7 +999,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 hex::encode(Sha256::digest(transcript.as_bytes())),
-                "f803d718df20a7a200e46d12c8bdb4b3cc33555b8371eed093c224961d09f2c2",
+                "ccffb375ebb5525c1e39b65b3d2ec8a659809e7075f02ab51a7c8cacb37d0a39",
                 "transcript:\n{transcript}"
             );
             return;
@@ -1395,7 +1398,7 @@ pub(crate) mod tests {
                 crate::common::presence::OpenMode::Private,
                 probe.opener(Ok(())),
                 Instant::now() + Duration::from_secs(3600),
-                probe.interrupt(),
+                probe.registered_interrupt(),
                 never_typed,
             ),
         )
@@ -1416,9 +1419,9 @@ pub(crate) mod tests {
             enroll_until_done(
                 handle,
                 crate::common::presence::OpenMode::Private,
-                probe.opener(Err(io::Error::other("no browser"))),
+                |url| probe.refuse_after_registration(url),
                 Instant::now() + Duration::from_secs(3600),
-                std::future::pending(),
+                probe.registered_interrupt(),
                 never_typed,
             ),
         )

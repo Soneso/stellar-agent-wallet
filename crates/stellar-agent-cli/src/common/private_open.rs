@@ -31,9 +31,11 @@ const DIRECTORY_SUFFIX_BYTES: usize = 16;
 const PRINTED_URL_HINT: &str =
     "If it does not open, use the address the command printed in the terminal.";
 
+/// A remote terminal can be on a different computer from the browser.
+pub(crate) const PRIVATE_NOTICE: &str = "The page opens in the browser of this computer.";
+
 /// The terminal shows no address here, so only a new run gives the operator another one.
-#[cfg(any(unix, windows))]
-const PRIVATE_HINT: &str =
+pub(crate) const PRIVATE_HINT: &str =
     "If it does not open, press Ctrl-C in the terminal and run the command again.";
 
 /// Whether the command that opens a redirect file also printed the URL. The redirect page tells the
@@ -345,9 +347,8 @@ fn not_private() -> io::Error {
 /// Test probe for the command sites' handoff phases.
 ///
 /// A phase takes its opener and its interrupt as parameters. The probe's
-/// opener records every URL it receives; the probe's interrupt future, polled
-/// only while the phase waits, records whether the redirect file is present
-/// at that moment and what it holds, then ends the wait.
+/// opener records every URL it receives. The interrupt records the redirect
+/// file during the wait, after any initial poll to register the handler.
 #[cfg(test)]
 pub(crate) mod handoff_probe {
     #![allow(
@@ -371,6 +372,7 @@ pub(crate) mod handoff_probe {
     /// while the phase waited.
     #[derive(Default)]
     pub(crate) struct HandoffProbe {
+        registered: std::cell::Cell<bool>,
         launched: RefCell<Vec<String>>,
         during_wait: RefCell<Option<Option<String>>>,
     }
@@ -385,6 +387,23 @@ pub(crate) mod handoff_probe {
                 self.launched.borrow_mut().push(url.to_owned());
                 result
             }
+        }
+
+        /// Models a Ctrl-C handler installed on the first poll. The redirect
+        /// file only exists when the command polls again after the launch.
+        pub(crate) async fn registered_interrupt(&self) -> io::Result<()> {
+            self.registered.set(true);
+            tokio::task::yield_now().await;
+            self.interrupt().await
+        }
+
+        /// Even a failed browser launch must start with the handler installed.
+        pub(crate) fn refuse_after_registration(&self, url: &str) -> io::Result<()> {
+            assert!(
+                self.registered.get(),
+                "interrupt not polled before browser launch"
+            );
+            self.opener(Err(io::Error::other("no browser")))(url)
         }
 
         /// An interrupt that, once the phase waits on it, records the redirect

@@ -114,12 +114,12 @@ impl OpenMode {
                     eprintln!("Browser launch attempted in test mode.");
                     return Err(std::io::Error::other("test browser unavailable"));
                 }
-                crate::common::private_open::open_private(
-                    url,
-                    crate::common::private_open::Handoff::Private,
-                    opener,
-                )
-                .map(Some)
+                use crate::common::private_open::{
+                    Handoff, PRIVATE_HINT, PRIVATE_NOTICE, open_private,
+                };
+                let guard = open_private(url, Handoff::Private, opener)?;
+                eprintln!("{PRIVATE_NOTICE} {PRIVATE_HINT}");
+                Ok(Some(guard))
             }
         }
     }
@@ -365,6 +365,7 @@ async fn presence_until_done(
     opener: impl FnOnce(&str) -> std::io::Result<()>,
     interrupt: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> Result<VerifiedPresence, WalletError> {
+    let interrupt = register_interrupt(interrupt).await;
     let handoff = match mode.open(handle.bootstrap_url(), opener) {
         Ok(handoff) => handoff,
         Err(_) => {
@@ -1227,13 +1228,34 @@ mod tests {
         }
     }
 
-    /// Private mode prints no URL, so its redirect page sends the operator to a
-    /// new run and not to an address in the terminal.
+    /// The private redirect page and the terminal both advise a new run without
+    /// disclosing the address. Only a successful private launch prints that advice.
     #[test]
-    fn a_private_redirect_page_names_a_new_run() {
+    fn private_redirect_and_terminal_advise_a_new_run() {
+        use crate::common::private_open::PRIVATE_HINT;
+        use crate::common::test_support::capture;
+        const PRIVATE_URL: &str = "http://localhost:4100/approve/token";
+        if let Some((_, stderr)) = capture("private_redirect_and_terminal_advise_a_new_run") {
+            assert_eq!(
+                stderr,
+                format!(
+                    "Open this URL in your browser: operator-url\n\
+                     The page opens in the browser of this computer. {PRIVATE_HINT}\n"
+                )
+            );
+            return;
+        }
+        assert!(
+            OpenMode::Private
+                .open(PRIVATE_URL, |_| Err(std::io::Error::other("refused")))
+                .is_err()
+        );
+        OpenMode::Operator
+            .open("operator-url", |_| panic!("unexpected launch"))
+            .unwrap();
         let mut page = None;
         let guard = OpenMode::Private
-            .open("http://localhost:4100/approve/token", |file_url| {
+            .open(PRIVATE_URL, |file_url| {
                 page = crate::common::private_open::handoff_probe::page_at(file_url);
                 Ok(())
             })
@@ -1307,12 +1329,13 @@ mod tests {
             .await
             .unwrap();
         let listener_tasks = handle.listener_tasks().unwrap();
+        let probe = crate::common::private_open::handoff_probe::HandoffProbe::default();
         let error = presence_until_done(
             handle,
             OpenMode::Private,
             entry.expires_at_unix_ms,
-            |_| Err(std::io::Error::other("synthetic opener refusal")),
-            std::future::pending(),
+            |url| probe.refuse_after_registration(url),
+            probe.registered_interrupt(),
         )
         .await
         .unwrap_err();

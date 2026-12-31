@@ -356,10 +356,10 @@ async fn deploy_threshold_policy_wasm(
         let upload_tx_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_tx_sim = rpc_server
-            .simulate_transaction_envelope(&upload_tx_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_tx_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_tx_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_tx_resource_fee = u32::try_from(upload_tx_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -434,10 +434,10 @@ async fn deploy_threshold_policy_wasm(
     let deploy_tx_envelope_pre = deploy_tx
         .to_envelope()
         .expect("deploy to_envelope (pre-sim) must succeed");
-    let deploy_tx_sim = rpc_server
-        .simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
-        .await
-        .expect("deploy simulate_transaction_envelope must succeed");
+    let deploy_tx_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
+    )
+    .expect("deploy simulate_transaction_envelope must succeed");
     let deploy_tx_resource_fee = u32::try_from(deploy_tx_sim.min_resource_fee)
         .expect("deploy min_resource_fee must fit u32");
     let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = deploy_tx_sim
@@ -667,10 +667,10 @@ async fn fetch_rule_decoded(smart_account_addr: &ScAddress, rule_id: u32) -> Dec
         .to_envelope()
         .expect("to_envelope must succeed");
 
-    let sim = server
-        .simulate_transaction_envelope(&sim_envelope, None)
-        .await
-        .expect("get_context_rule simulation must succeed");
+    let sim = stellar_agent_test_support::retry_rpc!(
+        server.simulate_transaction_envelope(&sim_envelope, None)
+    )
+    .expect("get_context_rule simulation must succeed");
 
     assert!(
         sim.error.is_none(),

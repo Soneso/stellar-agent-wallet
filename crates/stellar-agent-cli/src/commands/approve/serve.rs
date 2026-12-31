@@ -359,6 +359,8 @@ async fn serve_protected(
     opener: impl FnOnce(&str) -> io::Result<()>,
     interrupt: impl Future<Output = io::Result<()>>,
 ) -> i32 {
+    // Ctrl-C after either the browser notice or the inbox notice must stop the server cleanly.
+    let interrupt = register_interrupt(interrupt).await;
     let handoff = match mode.open(url, opener) {
         Ok(handoff) => handoff,
         Err(_) => {
@@ -368,8 +370,6 @@ async fn serve_protected(
             return 1;
         }
     };
-    // Before the notice, so that a Ctrl-C right after it still stops the server cleanly.
-    let interrupt = register_interrupt(interrupt).await;
     #[allow(
         clippy::print_stderr,
         reason = "CLI startup notice excludes bearer material"
@@ -1439,11 +1439,22 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        let (handle, url, _) = start_test_inbox(&dir).await;
-        let opener = |_: &str| Err(io::Error::other("no browser"));
-        let wait = async { Ok(()) };
-        let code = serve_protected("main", handle, &url, 0, OpenMode::Private, opener, wait).await;
+        let (handle, url, token) = start_test_inbox(&dir).await;
+        let listener_tasks = handle.listener_tasks();
+        let probe = crate::common::private_open::handoff_probe::HandoffProbe::default();
+        let code = serve_protected(
+            "main",
+            handle,
+            &url,
+            0,
+            OpenMode::Private,
+            |url| probe.refuse_after_registration(url),
+            probe.registered_interrupt(),
+        )
+        .await;
         assert_eq!(code, 1);
+        probe.assert_failed_open_left_nothing(&token);
+        crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
         let error = refusal();
         assert_eq!(error["code"], "approval.presence_browser_required");
         assert_eq!(error["message"], format!("{REFUSAL} {}", operator("main")));

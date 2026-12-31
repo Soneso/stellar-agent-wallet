@@ -642,10 +642,10 @@ async fn agent_delegation_full_flow_testnet_acceptance() {
     let cc_envelope = cc_tx
         .to_envelope()
         .expect("CreateContractV2 to_envelope must succeed");
-    let cc_sim = rpc_server
-        .simulate_transaction_envelope(&cc_envelope, None)
-        .await
-        .expect("CreateContractV2 simulate_transaction_envelope must succeed (RPC reachable)");
+    let cc_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&cc_envelope, None)
+    )
+    .expect("CreateContractV2 simulate_transaction_envelope must succeed (RPC reachable)");
 
     assert!(
         cc_sim.error.is_none(),

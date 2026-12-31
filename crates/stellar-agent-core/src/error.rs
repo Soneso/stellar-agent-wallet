@@ -1267,10 +1267,10 @@ pub enum ValidationError {
     },
 
     /// The deletion of a protected profile needs `--protected`.
-    #[error("this profile carries mainnet protections; pass --protected to delete it")]
+    #[error("this profile is protected; pass --protected to delete it")]
     ProfileDeleteRequiresProtected,
 
-    /// `--protected` was given for a profile without mainnet protections.
+    /// `--protected` was given for a standard profile.
     #[error("--protected is unused for this standard profile")]
     ProfileDeleteUnusedProtected,
 

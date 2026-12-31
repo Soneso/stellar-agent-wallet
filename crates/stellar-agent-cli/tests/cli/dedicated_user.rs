@@ -325,7 +325,7 @@ fn enrollment_operator_flag_reaches_the_listener() {
         !output["stderr"]
             .as_str()
             .unwrap()
-            .contains("is opening in the browser")
+            .contains("approval credential enrollment for profile")
     );
     assert!(
         !output["stderr"]
