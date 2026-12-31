@@ -875,7 +875,7 @@ pub fn render_expiry_html(view: &PendingApprovalView, renders_intent: bool) -> S
                 _ => format!("{minutes} {minute_unit} {seconds} {second_unit}"),
             };
             format!(
-                "\n        <p class=\"expiry\">After approval, the action must run within {window}.</p>"
+                "\n        <p class=\"expiry\" id=\"execution-minutes\">After approval, the action must run within {window}.</p>"
             )
         } else {
             String::new()
@@ -3738,7 +3738,7 @@ mod tests {
         assert!(!html.contains("data-execution-minutes"));
         assert!(
             html.contains(&format!(
-                "After approval, the action must run within {window}."
+                r#"id="execution-minutes">After approval, the action must run within {window}."#
             )),
             "{html}"
         );

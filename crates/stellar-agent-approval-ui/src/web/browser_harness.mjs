@@ -46,10 +46,10 @@ export const FINAL_ANSWERS = [
   ["revoked", BLOCKED_MESSAGE],
 ];
 
-// Every button and note that a page may show only while its request is open.
+// Every button, note, and deadline that a page may show only while its request is open.
 export const OPEN_REQUEST_ELEMENTS = [
   "approve-btn", "reject-btn", "presence-approve", "presence-reject", "presence-cancel",
-  "revoke-btn", "approve-note", "revoke-note",
+  "revoke-btn", "approve-note", "revoke-note", "expiry-line",
 ];
 export const openElements = (page) => OPEN_REQUEST_ELEMENTS.filter((id) => id in page.byId);
 

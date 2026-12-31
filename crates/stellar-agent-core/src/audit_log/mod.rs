@@ -64,6 +64,12 @@ pub const TESTNET_PRACTICE_GUIDE: &str = concat!(
     "/blob/main/docs/rules.md#practice-on-testnet"
 );
 
+/// How an owner changes signed rules, from the released docs on main.
+pub const CHANGE_LIMIT_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/rules.md#change-a-limit"
+);
+
 /// Setup steps for a protected profile, from the released docs on main.
 pub const MAINNET_WRITES_GUIDE: &str = concat!(
     env!("CARGO_PKG_REPOSITORY"),
@@ -151,6 +157,7 @@ mod tests {
         const GUIDES: &[&str] = &[
             AUDIT_RECOVERY_GUIDE,
             TESTNET_PRACTICE_GUIDE,
+            CHANGE_LIMIT_GUIDE,
             MAINNET_WRITES_GUIDE,
         ];
         let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");

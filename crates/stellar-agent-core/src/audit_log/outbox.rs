@@ -1862,7 +1862,7 @@ impl PreparedOutboxAppend<'_> {
         reference: impl FnOnce() -> Result<(T, Option<OutboxRowRef>), WriterError>,
     ) -> Result<T, WriterError> {
         #[cfg(test)]
-        if test_seam::take_oversized(&self.outbox.path) {
+        if super::writer::take_path_fault(&test_seam::OVERSIZED, &self.outbox.path) {
             use super::writer::MAX_ROW_BYTES;
             return Err(WriterError::OutboxRowTooLarge {
                 bytes: MAX_ROW_BYTES + 1,
@@ -4382,7 +4382,7 @@ pub mod test_seam {
 
     /// Outboxes whose next append refuses its row as oversized.
     #[cfg(test)]
-    static OVERSIZED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub(super) static OVERSIZED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     /// Arms the seam for `outbox_path`: its next append refuses with
     /// [`super::WriterError::OutboxRowTooLarge`] before writing, as a row over
@@ -4392,17 +4392,6 @@ pub mod test_seam {
         if let Ok(mut armed) = OVERSIZED.lock() {
             armed.push(outbox_path.to_path_buf());
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn take_oversized(path: &Path) -> bool {
-        OVERSIZED.lock().is_ok_and(|mut armed| {
-            armed
-                .iter()
-                .position(|armed_path| armed_path == path)
-                .map(|index| armed.swap_remove(index))
-                .is_some()
-        })
     }
 
     /// A hook one append runs once, keyed by a path.

@@ -63,7 +63,7 @@
     if (!reply.ok) {
       throw new Error(typeof reply.data.message === 'string' ? reply.data.message : UNAVAILABLE);
     }
-    if (shared.isFinal(reply.data)) { shared.finish(); }
+    if (shared.isFinal(reply.data)) { shared.finish(reply.data.status); }
     return reply.data;
   }
   function failed(error) {
@@ -120,12 +120,12 @@
       var response = await post('assertion', signed);
       if (inbox || shared.isFinal(response)) {
         shared.renderResult(result, response);
-      } else if (response.status === 'presence_verified') {
+      } else if (response.status === shared.PRESENCE_VERIFIED) {
         result.className = 'result';
         result.textContent = signedOrigin
           ? 'Presence verified. You can close this page.'
           : 'Presence verified. Check the command result.';
-        shared.finish();
+        shared.finish(response.status);
       } else {
         shared.renderRefusal(result, response, UNAVAILABLE);
       }
@@ -161,7 +161,7 @@
         var reply = await send('reject', body);
         if (reply.ok) {
           shared.renderResult(result, reply.data);
-          if (shared.isFinal(reply.data)) { shared.finish(); }
+          if (shared.isFinal(reply.data)) { shared.finish(reply.data.status); }
         } else {
           shared.renderRefusal(result, reply.data, 'HTTP ' + reply.status);
         }

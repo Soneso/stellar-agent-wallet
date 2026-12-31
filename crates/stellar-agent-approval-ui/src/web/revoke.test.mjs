@@ -149,7 +149,7 @@ for (const [name, answer, text, ends] of [
   test(`${name} shows "${text}" and ${ends ? 'ends' : 'keeps'} the page`, async () => {
     const page = browser({
       islands: { 'revoke-data': { nonce: 'nonce', csrf: 'csrf', storageKey: 'proof-key' } },
-      elements: ['revoke-result', ...OPEN_REQUEST_ELEMENTS],
+      elements: ['revoke-result', 'execution-minutes', ...OPEN_REQUEST_ELEMENTS],
       reply: () => jsonReply(answer.error ? 409 : 200, answer)
     });
     page.run('./app_shared.js');
@@ -157,6 +157,7 @@ for (const [name, answer, text, ends] of [
     await page.byId['revoke-btn'].listeners.click[0]({ isTrusted: true });
     assert.equal(page.byId['revoke-result'].textContent, text);
     assert.deepEqual(openElements(page), ends ? [] : OPEN_REQUEST_ELEMENTS);
+    assert.equal('execution-minutes' in page.byId, !ends);
     if (!ends) { assert.equal(page.byId['revoke-btn'].disabled, false); }
   });
 }
