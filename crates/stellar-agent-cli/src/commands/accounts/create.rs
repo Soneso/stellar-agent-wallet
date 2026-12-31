@@ -3284,16 +3284,7 @@ pub(crate) mod tests {
                 .primary(sponsor_ledger())
                 .build()
                 .await;
-            let profile = fixture.profile();
-            // The enrollment ceremony left this process's registry holding the
-            // writer; dropping that entry leaves the log to the handle below.
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
-                &profile,
-                fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
+            let _held = crate::common::test_support::hold_writer(&fixture.profile(), fixture.name);
             let resolutions = signer_resolutions_on_this_thread();
 
             let run = run(&fixture, &protected_args(&fixture)).await;

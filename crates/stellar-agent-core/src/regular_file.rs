@@ -40,6 +40,8 @@ pub enum FileAccess {
     ///
     /// [`HeldFileLock::identity`]: crate::file_lock::HeldFileLock::identity
     Lock,
+    /// The same lock access as [`Self::Lock`], without creating a missing file.
+    ExistingLock,
 }
 
 /// Why [`open_regular_file`] or [`read_regular_file`] returned no file.
@@ -66,7 +68,7 @@ impl From<RegularFileError> for io::Error {
 
 /// Opens `path` with `access` only when it is a regular file.
 ///
-/// An existing file keeps its bytes and its mode. [`FileAccess::Lock`] opens as
+/// An existing file keeps its bytes and its mode. Both lock modes open as
 /// under [`FinalLink::Refuse`].
 ///
 /// On Unix the open never waits (`O_NONBLOCK`) and under
@@ -87,7 +89,8 @@ pub fn open_regular_file(
     access: FileAccess,
 ) -> Result<File, RegularFileError> {
     let create = access == FileAccess::Lock;
-    let link = if create { FinalLink::Refuse } else { link };
+    let lock = matches!(access, FileAccess::Lock | FileAccess::ExistingLock);
+    let link = if lock { FinalLink::Refuse } else { link };
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -112,7 +115,7 @@ pub fn open_regular_file(
         if link == FinalLink::Refuse {
             options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        if access == FileAccess::Lock {
+        if lock {
             options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         }
     }
@@ -206,6 +209,10 @@ mod tests {
         std::fs::write(&target, b"bytes").unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            open_regular_file(&link, FinalLink::Follow, FileAccess::ExistingLock),
+            Err(RegularFileError::NotRegular)
+        ));
         let read = |cap| read_regular_file(&link, FinalLink::Follow, cap).unwrap();
         assert_eq!(read(5).as_deref(), Some(&b"bytes"[..]));
         assert!(read(4).is_none(), "one byte past the cap");
@@ -251,6 +258,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("a.lock");
+        assert!(matches!(
+            open_regular_file(&path, FinalLink::Refuse, FileAccess::ExistingLock),
+            Err(RegularFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(!path.try_exists().unwrap());
         let open = || open_regular_file(&path, FinalLink::Refuse, FileAccess::Lock).unwrap();
         let mode = open().metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

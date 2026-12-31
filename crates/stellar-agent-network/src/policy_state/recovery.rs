@@ -10209,6 +10209,26 @@ mod tests {
                 "{label}: no stranded holds"
             );
 
+            let hash = stellar_agent_core::hex::encode(&tx_hash);
+            let servers = [primary, oracle];
+            let locked_status = || {
+                crate::submission_flow::tests::selection_status(
+                    &fx, "ops", &hash, &servers, false, false, None,
+                )
+            };
+            let pending = locked_status().await;
+            assert_eq!(pending.chain_status, "SUCCESS", "{label}");
+            assert!(
+                pending
+                    .recovery
+                    .refusal
+                    .unwrap()
+                    .message
+                    .unwrap()
+                    .contains("audit.writer_locked"),
+                "{label}"
+            );
+
             // Crash-safe non-operation projection & acknowledgement after reopen.
             let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
                 fx.store.path().parent().unwrap(),
@@ -10248,6 +10268,9 @@ mod tests {
                     .projected,
                 "{label}: projection must be acknowledged once"
             );
+            let settled = locked_status().await;
+            assert_eq!(settled.chain_status, "SUCCESS", "{label}");
+            assert!(settled.recovery.refusal.is_none(), "{label}: {settled:?}");
             let gen_after_ack = after_repair.generation;
             // Repeating repair after reopen is idempotent (no new window generation).
             crate::submission_flow::recovery::repair_committed_receipts(

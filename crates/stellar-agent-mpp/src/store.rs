@@ -1522,14 +1522,18 @@ fn emit_state_audit(
     binding: BindingCheck,
     entry: AuditEntry,
 ) -> Result<(), MppError> {
-    let unavailable = || {
-        MppError::new(
-            MppErrorCode::StateUnavailable,
-            "MPP authorization state audit is unavailable",
-        )
-    };
     stellar_agent_network::audit_acquisition::write_strict(profile, profile_name, binding, entry)
-        .map_err(|_| unavailable())
+        .map_err(|error| {
+            tracing::warn!(
+                code = %error.code(),
+                error = %error,
+                "MPP authorization state audit failed"
+            );
+            MppError::new(
+                MppErrorCode::StateUnavailable,
+                "MPP authorization state audit is unavailable",
+            )
+        })
 }
 
 fn profile_state_path(profile_name: &str) -> Result<PathBuf, MppError> {

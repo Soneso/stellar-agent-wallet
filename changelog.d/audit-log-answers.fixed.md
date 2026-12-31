@@ -1,0 +1,2 @@
+- `tx status` and `stellar_transaction_status` no longer warn about a held audit writer when a checked decision already has its receipt. If work remains, the answer explains how to release the lock and retry.
+- `profile enable-protections --check` now verifies the audit log and reports a failed check if the log is damaged or missing after use.

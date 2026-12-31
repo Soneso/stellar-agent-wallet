@@ -48,6 +48,9 @@
 //! The handoff names the archive its own file was renamed to, so a file put in
 //! the place of another fails verification.
 
+/// Log sub-code for contention, which shares its wire code with other writer refusals.
+pub const AUDIT_WRITER_LOCKED: &str = "audit.writer_locked";
+
 /// Where the refusals of the audit log send the operator: the page of the
 /// repository and its section, from which every repair of the log starts.
 pub const AUDIT_RECOVERY_GUIDE: &str = concat!(

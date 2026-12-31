@@ -35,7 +35,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audit_log::AUDIT_RECOVERY_GUIDE;
+use crate::audit_log::{AUDIT_RECOVERY_GUIDE, AUDIT_WRITER_LOCKED};
 use crate::profile::name::{
     ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
     shell_word,
@@ -1491,8 +1491,19 @@ pub enum ValidationError {
         evidence: String,
     },
 
-    /// The audit log itself cannot be used, for example because another process
-    /// writes it or its chain is broken.
+    /// Another wallet process holds the profile's audit writer.
+    #[error(
+        "profile '{profile}' cannot be audited: {AUDIT_WRITER_LOCKED}: another wallet process \
+         holds this profile's audit log, usually the running stellar-agent-mcp server. \
+         The log is not damaged. \
+         Stop that process, retry the command, then restart the server."
+    )]
+    AuditWriterLocked {
+        /// The profile.
+        profile: String,
+    },
+
+    /// The audit log itself cannot be used, for example because its chain is broken.
     ///
     /// It has the code of [`Self::AuditChainKeyUnavailable`]. A caller reads the
     /// condition from `detail`; neither a new key nor a restart is the general
@@ -2216,7 +2227,9 @@ impl ValidationError {
             Self::AuditCarrierIdentityUnavailable { .. } => "audit.carrier_identity_unavailable",
             Self::AuditCarriersBusy { .. } => "audit.carriers_busy",
             Self::AuditCarrierBindingIncomplete { .. } => "audit.carrier_binding_incomplete",
-            Self::AuditLogUnusable { .. } => "audit.chain_key_unavailable",
+            Self::AuditWriterLocked { .. } | Self::AuditLogUnusable { .. } => {
+                "audit.chain_key_unavailable"
+            }
             Self::AuditReanchorNotAcknowledged { .. }
             | Self::AuditUnauthenticatedTailNotAcknowledged { .. }
             | Self::AuditBindingChangeNotAcknowledged { .. } => {
@@ -4128,9 +4141,15 @@ mod tests {
                 "audit.carrier_binding_incomplete",
             ),
             (
+                ValidationError::AuditWriterLocked {
+                    profile: "default".to_owned(),
+                },
+                "audit.chain_key_unavailable",
+            ),
+            (
                 ValidationError::AuditLogUnusable {
                     profile: "default".to_owned(),
-                    detail: "audit.writer_locked: the lock is held".to_owned(),
+                    detail: "audit.chain_broken: broken chain".to_owned(),
                 },
                 "audit.chain_key_unavailable",
             ),

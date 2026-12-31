@@ -1030,7 +1030,17 @@ pub fn check_outbox_commitment(
     utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
         detail: detail.to_owned(),
     })?;
-    let batch = OutboxBatch::read_locked(log_path, store)?;
+    let path = outbox_lock_path(log_path);
+    let lock = wait_for_outbox(&path, || {
+        AuditWriterLock::acquire_checked(
+            &path,
+            Carrier::Outbox,
+            store,
+            true,
+            FileAccess::ExistingLock,
+        )
+    })?;
+    let batch = OutboxBatch::read_bound(log_path, store, lock)?;
     let key = if store.reads_audit_key() {
         reload_stored_key(store)?
     } else {
@@ -2269,6 +2279,14 @@ impl OutboxBatch {
             detail: detail.to_owned(),
         })?;
         let lock = lock_outbox(&outbox_lock_path(log_path), store)?;
+        Self::read_bound(log_path, store, lock)
+    }
+
+    fn read_bound(
+        log_path: &Path,
+        store: &dyn TipAnchorStore,
+        lock: BoundCarrierLock,
+    ) -> Result<Self, WriterError> {
         let generation = lock.generation();
         Self::read_generation(
             outbox_path(log_path),

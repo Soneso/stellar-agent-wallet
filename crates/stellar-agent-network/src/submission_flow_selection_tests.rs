@@ -349,8 +349,8 @@ fn no_writer() -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
 }
 
 /// One status lookup of `tx_hash` against `servers`: the primary, then the
-/// oracle when there is one. Without `writer` no audit writer is available.
-async fn selection_status(
+/// oracle when there is one. Without `writer` another process holds the lock.
+pub(crate) async fn selection_status(
     fx: &Fx,
     profile_name: &str,
     tx_hash: &str,
@@ -374,13 +374,34 @@ async fn selection_status(
         surface: RecoverySurface::CliStatus,
     };
     let approval_dir = || -> Result<PathBuf, StateDirError> { Err(StateDirError) };
-    let writer = || writer.map_or_else(no_writer, |writer| Ok(Arc::clone(writer)));
+    let writer = || {
+        writer.cloned().ok_or_else(|| {
+            stellar_agent_core::audit_log::audit_writer_refusal(
+                profile_name,
+                &stellar_agent_core::audit_log::WriterError::FileLocked,
+            )
+        })
+    };
     if settle {
         transaction_status(request, approval_dir, writer).await
     } else {
         transaction_status_unsettled(request, approval_dir, writer).await
     }
     .unwrap()
+}
+
+fn assert_writer_locked(outcome: &StatusOutcome, context: &str) {
+    assert!(
+        outcome
+            .recovery
+            .refusal
+            .as_ref()
+            .and_then(|refusal| refusal.message.as_deref())
+            .is_some_and(|message| {
+                message.contains(stellar_agent_core::audit_log::AUDIT_WRITER_LOCKED)
+            }),
+        "{context}: expected a held writer refusal: {outcome:?}"
+    );
 }
 
 /// A dispatch pass whose stored business-id read fails runs the legacy
@@ -536,6 +557,7 @@ async fn a_window_owned_hash_uses_checked_recovery_only() {
                 selection_status(&fx, "owned", &target, &servers, false, false, None).await;
             let (hashes, _) = lookups(&servers[0]).await;
             if owned {
+                assert_writer_locked(&outcome, &target);
                 assert_eq!(outcome.chain_status, "UNKNOWN", "{outcome:?}");
                 assert!(hashes.is_empty(), "{hashes:?}");
             } else {
@@ -1293,6 +1315,7 @@ async fn protected_testnet_status_reads_cached_results() {
                     assert_eq!(asked, vec![target.clone()], "{label}: {outcome:?}");
                     continue;
                 }
+                assert_writer_locked(&outcome, &label);
                 assert_eq!(requests, 0, "{label}: {outcome:?}");
                 assert_eq!(outcome.chain_status, "UNKNOWN", "{label}");
                 assert_eq!(outcome.ledger, None, "{label}");
@@ -1325,9 +1348,9 @@ async fn protected_testnet_status_reads_cached_results() {
 /// (success, failure, and non-inclusion) project their cached chain status
 /// and ledger with zero primary requests in both settling and unsettled
 /// lookups, before and after a switch to standard, without invoking any
-/// recovery engine. When an audit writer is unavailable, `projection_pending`
-/// stays true; once a writer is available, owed receipt repair writes and
-/// acknowledges all three receipts and restores them if removed. After
+/// recovery engine. A held writer blocks only outstanding repairs. Once a
+/// writer is available, repair writes and acknowledges all three receipts
+/// and restores them if removed. After
 /// compaction, both lookup modes report UNKNOWN without recovery or requests.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(clock)]
@@ -1355,6 +1378,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
             Some(120_u32),
             ReceiptStatus::Success,
             None,
+            true,
         ),
         (
             "failed",
@@ -1366,6 +1390,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
                 code: FAILED_CODE.to_owned(),
             },
             None,
+            false,
         ),
         (
             "not_included",
@@ -1375,6 +1400,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
             None,
             ReceiptStatus::Ambiguous,
             Some(ReleaseEvidence::ReleasedOnEvidence),
+            true,
         ),
     ];
 
@@ -1384,7 +1410,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
     for profile_protected in [true, false] {
         switch(&mut fx, name, profile_protected);
         for settle in [true, false] {
-            for &(label, n, commit_id, expected_chain, expected_ledger, _, _) in &cases {
+            for &(label, n, commit_id, expected_chain, expected_ledger, ..) in &cases {
                 let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
                 let servers = [selection_primary().await];
                 let outcome =
@@ -1422,6 +1448,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
                         "{ctx}: {attempt:?}"
                     ),
                 }
+                assert_writer_locked(&outcome, &ctx);
                 let progress = outcome
                     .progress
                     .as_ref()
@@ -1436,20 +1463,45 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
     }
 
     // Phase 2: with an audit writer on the switched-to-standard profile,
-    // settling status performs owed receipt repair and acknowledges every
+    // both lookups perform owed receipt repair and acknowledge each
     // committed decision with zero primary requests.
     switch(&mut fx, name, false);
     let writer = Arc::new(Mutex::new(
         AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
     ));
-    for (label, n, commit_id, expected_chain, expected_ledger, expected_status, expected_release) in
-        &cases
+    for (
+        label,
+        n,
+        commit_id,
+        expected_chain,
+        expected_ledger,
+        expected_status,
+        expected_release,
+        settle,
+    ) in &cases
     {
         let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
         let env_hex = envelope_id(*n);
         let servers = [selection_primary().await];
-        let outcome =
-            selection_status(&fx, name, &tx_hex, &servers, true, true, Some(&writer)).await;
+        let outcome = selection_status(
+            &fx,
+            name,
+            &tx_hex,
+            &servers,
+            *settle,
+            true,
+            Some(&writer),
+        )
+        .await;
+        for settle in [true, false] {
+            let locked = selection_status(&fx, name, &tx_hex, &servers, settle, true, None).await;
+            assert_eq!(locked.chain_status, *expected_chain, "{label}");
+            assert!(locked.recovery.refusal.is_none(), "{locked:?}");
+            assert!(
+                !locked.progress.unwrap().projection_pending,
+                "{label} settle={settle}"
+            );
+        }
         assert_eq!(
             lookups(&servers[0]).await.1,
             0,
@@ -1493,7 +1545,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
         .join(format!("{name}.json"));
     std::fs::remove_file(&receipt_file).unwrap();
     switch(&mut fx, name, true);
-    for (label, n, commit_id, _, expected_ledger, expected_status, expected_release) in &cases {
+    for (label, n, commit_id, _, expected_ledger, expected_status, expected_release, _) in &cases {
         let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
         let env_hex = envelope_id(*n);
         let servers = [selection_primary().await];

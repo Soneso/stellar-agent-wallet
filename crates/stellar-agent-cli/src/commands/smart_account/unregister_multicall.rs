@@ -60,7 +60,7 @@ use stellar_agent_smart_account::verifiers::default_networks_toml_path;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    emit_multicall_registry_error, emit_sa_error, open_audit_writer,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer, warn_multicall_audit_refusal,
 };
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
 use crate::common::profile_access::{load_profile_or_synthesize_testnet, profile_access_envelope};
@@ -167,10 +167,10 @@ pub(super) async fn run(args: &UnregisterMulticallArgs) -> i32 {
     let network_safename = network_safename_from_passphrase(&network_passphrase);
     let request_id = Uuid::new_v4().to_string();
 
-    // Open the audit writer best effort: an open failure leaves no writer and
-    // is not logged. The normal path then proceeds without its row; the force
-    // path refuses.
-    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name).ok();
+    // Without a writer the normal path proceeds and the force path refuses.
+    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name)
+        .inspect_err(warn_multicall_audit_refusal)
+        .ok();
 
     // Load the registry.
     let networks_toml_path = match default_networks_toml_path() {
@@ -494,6 +494,18 @@ mod tests {
             !refused,
             "force with yes flag on non-TTY must not be refused"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_missing_entry_warns_about_the_held_audit_writer() {
+        let args = UnregisterMulticallArgs {
+            network: Some(TargetNetwork::Testnet),
+            force: false,
+            yes_i_have_verified_the_prior_values: false,
+            profile: None,
+        };
+        crate::commands::smart_account::common::assert_multicall_writer_warning(run(&args)).await;
     }
 
     /// Unregisters a planted testnet entry through `run` and returns the audit

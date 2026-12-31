@@ -882,6 +882,16 @@ pub(in crate::commands) fn open_audit_writer(
     Ok((writer, log_path))
 }
 
+/// The registry commands handle a missing writer locally, so the refusal
+/// never reaches their output envelope.
+pub(super) fn warn_multicall_audit_refusal(error: &WalletError) {
+    tracing::warn!(
+        code = %error.code(),
+        error = %error,
+        "multicall registry: audit writer unavailable"
+    );
+}
+
 /// Maps a profile-access failure onto the typed error the audit-writer helpers
 /// return.
 ///
@@ -981,6 +991,30 @@ pub(super) fn submission_admission(
         context.chain_id.caip2_str(),
         now_ms,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test fixture and assertions")]
+pub(super) async fn assert_multicall_writer_warning(command: impl Future<Output = i32>) {
+    use crate::common::test_support::{hold_writer, save_profile};
+    use stellar_agent_core::audit_log::{WriterError, audit_writer_refusal};
+
+    let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+    let _store = stellar_agent_test_support::keyring_mock::DefaultStoreGuard::install(
+        keyring_core::mock::Store::new().expect("mock keyring"),
+    );
+    let name = crate::common::resolve_profile_name(None).name;
+    let profile = save_profile(fixture.sandbox.path(), &name, false, false);
+    crate::test_rpc::mint_audit_key(&profile);
+    let _holder = hold_writer(&profile, &name);
+    let (warnings, _guard) =
+        stellar_agent_test_support::WarningCapture::capture(Some(module_path!()));
+    assert_eq!(command.await, 1);
+    let refusal = audit_writer_refusal(&name, &WriterError::FileLocked);
+    let seen = warnings.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["code"], refusal.code());
+    assert_eq!(seen[0]["error"], refusal.message());
 }
 
 #[cfg(test)]

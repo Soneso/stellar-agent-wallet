@@ -366,6 +366,26 @@ async fn adoption_and_reset_require_a_durable_audit_row() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-audit-required", 1, 0).await;
+    {
+        use stellar_agent_core::audit_log::{WriterError, audit_writer_refusal};
+        let _holder = stellar_agent_network::audit_acquisition::open_unregistered(
+            &fx.profile,
+            &fx.name,
+            stellar_agent_core::profile::loader::ProfileOrigin::Persisted,
+        )
+        .expect("hold the audit writer");
+        let (warnings, _guard) =
+            stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_mpp::store"));
+        assert_eq!(
+            fx.open().expect_err("held audit writer").code(),
+            "mpp.state_unavailable"
+        );
+        let refusal = audit_writer_refusal(&fx.name, &WriterError::FileLocked);
+        let seen = warnings.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["code"], refusal.code());
+        assert_eq!(seen[0]["error"], refusal.message());
+    }
     let coord = &fx.profile.audit_log_hash_chain_key_id;
     keyring_core::Entry::new(&coord.service, &coord.account)
         .expect("entry")

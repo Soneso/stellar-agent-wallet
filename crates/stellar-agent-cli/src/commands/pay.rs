@@ -7732,12 +7732,19 @@ pub(crate) mod tests {
         /// the fixture's profile, with no signer flag: a mainnet profile
         /// signs with the enrolled seed in the keyring.
         pub(crate) fn protected_args(fixture: &ProtectedWriteFixture) -> PayArgs {
+            protected_args_to(fixture, DESTINATION)
+        }
+
+        pub(crate) fn protected_args_to(
+            fixture: &ProtectedWriteFixture,
+            destination: &str,
+        ) -> PayArgs {
             let mut args = minimal_args();
             args.profile = Some(fixture.name.to_owned());
             args.network = None;
             args.rpc_url = None;
             args.source = Some(fixture.agent.g.clone());
-            args.destination = DESTINATION.to_owned();
+            args.destination = destination.to_owned();
             args.amount = "1 XLM".to_owned();
             args.business_id = Some(crate::common::business_entry::fresh_business_id());
             args
@@ -8856,17 +8863,7 @@ pub(crate) mod tests {
         async fn the_writer_preflight_refuses_a_held_audit_writer_before_the_summary() {
             the_preflight_refuses_a_writer_taken_after_the_lookup().await;
             let fixture = Spec::new("mainnet-pay-held-writer").build().await;
-            let profile = fixture.profile();
-            // The enrollment ceremony left this process's registry holding the
-            // writer; dropping that entry leaves the log to the handle below,
-            // as a writer of another process would hold it.
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
-                &profile,
-                fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
+            let _held = crate::common::test_support::hold_writer(&fixture.profile(), fixture.name);
             let resolutions = signer_resolutions_on_this_thread();
 
             let run = run(&fixture, &memo_args(&fixture)).await;

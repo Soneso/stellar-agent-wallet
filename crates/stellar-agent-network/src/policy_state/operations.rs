@@ -2982,6 +2982,7 @@ pub(super) struct DetachedDecision {
 /// decision.
 #[derive(Debug, Clone)]
 pub(crate) struct DetachedProjection {
+    pub(crate) projected: bool,
     pub(crate) subject: [u8; 32],
     pub(crate) commit: CommitId,
     pub(crate) projection: CheckedReceiptProjection,
@@ -3031,6 +3032,7 @@ impl DetachedRecovery {
             stellar_agent_core::profile::receipt::EnvelopeIdentity::LegacySigned(_) => None,
         };
         Some(DetachedProjection {
+            projected: decision.checked.projected,
             subject: self.key,
             commit: decision.checked.commit_id,
             state: decision.state,
@@ -7225,6 +7227,19 @@ impl<'a> OperationStatus<'a> {
             StatusBackend::Ephemeral(_) => false,
         };
         detached_subjects(wire, self.profile, stored_protection, tx_hash)
+    }
+
+    /// A subject without a projectable decision is absent from the repair
+    /// list, but still prevents reporting that all receipts are complete.
+    pub(crate) fn detached_receipts_projected(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<bool, WindowStoreError> {
+        let (_, subjects) = self.detached_snapshot(Some(hash))?;
+        Ok(!subjects.is_empty()
+            && subjects
+                .iter()
+                .all(|subject| subject.projection().is_some_and(|p| p.projected)))
     }
 
     pub(crate) fn detached_projections(
