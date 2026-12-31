@@ -4516,47 +4516,9 @@ decision = "allow"
 
         async fn inbox_claim_consent(fixture: &ProtectedWriteFixture, nonce: &str) {
             use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-            use stellar_agent_approval_ui::{
-                DecisionContext, ServeConfig, presence::test_support::PresenceClient,
-            };
-            use stellar_agent_core::approval::{ApprovalContext, PresenceApprovalAuthority};
-            let profile = fixture.profile();
-            let audit = crate::commands::submission_record::accounting_audit_writer(
-                &profile,
-                fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .unwrap();
-            let context = DecisionContext::new(
-                ApprovalContext::from_profile(fixture.name, &profile),
-                fixture.approval_store_path(),
-                profile.attestation_key_id.clone(),
-                stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
-                    fixture.name,
-                    &profile,
-                ),
-                stellar_agent_approval_ui::decision::shared_writer(audit),
-                None,
-            )
-            .with_presence_authority(PresenceApprovalAuthority::for_profile(fixture.name).unwrap());
-            let context =
-                crate::commands::approve::serve::tests::canonical_tests::durable_claim_context(
-                    context,
-                    fixture.name,
-                    &profile,
-                );
-            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-            let handle = stellar_agent_approval_ui::start_serve(ServeConfig::new(
-                "127.0.0.1:0".parse().unwrap(),
-                context,
-                sender,
-                false,
-            ))
-            .await
-            .unwrap();
-            let browser = PresenceClient::connect_inbox(&handle.bootstrap_url(), nonce)
-                .await
-                .unwrap();
+            let (handle, browser) =
+                crate::commands::approve::serve::tests::canonical_tests::open_inbox(fixture, nonce)
+                    .await;
             assert!(
                 browser
                     .html()
@@ -5566,17 +5528,7 @@ decision = "allow"
         async fn the_audit_preflight_refuses_a_held_writer_before_the_signer() {
             the_preflight_refuses_a_writer_taken_after_the_lookup().await;
             let fixture = spec("mainnet-claim-held-writer").build().await;
-            let profile = fixture.profile();
-            // The enrollment ceremony left this process's registry holding the
-            // writer; dropping that entry leaves the log to the handle below,
-            // as a writer of another process would hold it.
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
-                &profile,
-                fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
+            let _held = crate::common::test_support::hold_writer(&fixture.profile(), fixture.name);
             let resolutions = signer_resolutions_on_this_thread();
 
             let run = run(&fixture, &protected_args(&fixture)).await;

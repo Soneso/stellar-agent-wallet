@@ -1230,6 +1230,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ];
     let rows: Vec<_> = items
         .iter()
@@ -1266,6 +1267,7 @@ fn passed_check() -> serde_json::Value {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ]
     .map(|item| json!({"item":item,"status":"passed"}))
     .into();

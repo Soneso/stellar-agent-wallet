@@ -665,7 +665,8 @@ pub(super) async fn payment_signer(
         }
         (false, None) => {
             return Err(ValidationError::SignerSourceRequired {
-                detail: "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger"
+                detail: "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger, \
+                         because this command does not use the enrolled key of a standard profile"
                     .to_owned(),
             }
             .into());
@@ -3875,6 +3876,26 @@ pub(crate) mod tests {
             signature: None,
         };
         PolicyEngineV1::new(doc, "alice".to_owned())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standard_pay_requires_an_explicit_signer() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let mut args = minimal_args();
+        args.source = Some(SOURCE_G.into());
+        let result =
+            payment_signer(&args.flags(), &staged_test_profile(), "alice", "pay-commit").await;
+        let Err(WalletError::Validation(ValidationError::SignerSourceRequired { detail })) = result
+        else {
+            panic!("expected a missing signer refusal");
+        };
+        assert_eq!(
+            detail,
+            "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger, \
+             because this command does not use the enrolled key of a standard profile"
+        );
     }
 
     fn staged_test_profile() -> Profile {
@@ -7711,12 +7732,19 @@ pub(crate) mod tests {
         /// the fixture's profile, with no signer flag: a mainnet profile
         /// signs with the enrolled seed in the keyring.
         pub(crate) fn protected_args(fixture: &ProtectedWriteFixture) -> PayArgs {
+            protected_args_to(fixture, DESTINATION)
+        }
+
+        pub(crate) fn protected_args_to(
+            fixture: &ProtectedWriteFixture,
+            destination: &str,
+        ) -> PayArgs {
             let mut args = minimal_args();
             args.profile = Some(fixture.name.to_owned());
             args.network = None;
             args.rpc_url = None;
             args.source = Some(fixture.agent.g.clone());
-            args.destination = DESTINATION.to_owned();
+            args.destination = destination.to_owned();
             args.amount = "1 XLM".to_owned();
             args.business_id = Some(crate::common::business_entry::fresh_business_id());
             args
@@ -8835,17 +8863,7 @@ pub(crate) mod tests {
         async fn the_writer_preflight_refuses_a_held_audit_writer_before_the_summary() {
             the_preflight_refuses_a_writer_taken_after_the_lookup().await;
             let fixture = Spec::new("mainnet-pay-held-writer").build().await;
-            let profile = fixture.profile();
-            // The enrollment ceremony left this process's registry holding the
-            // writer; dropping that entry leaves the log to the handle below,
-            // as a writer of another process would hold it.
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
-            let _held = stellar_agent_network::audit_acquisition::open_unregistered(
-                &profile,
-                fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
+            let _held = crate::common::test_support::hold_writer(&fixture.profile(), fixture.name);
             let resolutions = signer_resolutions_on_this_thread();
 
             let run = run(&fixture, &memo_args(&fixture)).await;
@@ -9100,7 +9118,7 @@ pub(crate) mod tests {
                     run.message(),
                     "pay on mainnet requires a signed policy with a [protections] or [mainnet] \
                      table. Enroll a passkey in version 2 rules, then run `stellar-agent profile \
-                     enable-protections --profile mainnet-pay-no-table --secret-env OWNER_SEED` \
+                     enable-protections --profile mainnet-pay-no-table --secret-env OWNER_KEY` \
                      (alias profile enable-mainnet). Add --rotate for an existing installation.",
                     "enabled: {enabled}"
                 );

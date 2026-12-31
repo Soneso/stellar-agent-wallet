@@ -509,6 +509,7 @@ fn passed_check() -> serde_json::Value {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ]
     .map(|item| json!({"item": item, "status": "passed"}))
     .into();
@@ -6264,6 +6265,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
             Box::pin(async move {
                 let _ = permit;
                 let config = PresenceConfig {
+                    business_id: None,
                     entry: self.subject.entry.clone(),
                     intent: self.subject.intent.clone(),
                     context: ApprovalContext::from_profile(self.profile_name, self.profile),
@@ -7217,6 +7219,7 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         .unwrap();
         let target = subject.target("", None, &cred_id);
         let mut handle = start_presence(PresenceConfig {
+            business_id: None,
             entry: subject.entry.clone(),
             intent: subject.intent.clone(),
             context: ApprovalContext::from_profile(fixture.name(), &profile),

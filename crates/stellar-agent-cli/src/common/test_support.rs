@@ -1,4 +1,4 @@
-//! Output capture and filesystem snapshots for CLI tests.
+//! Output capture, audit writers, and filesystem snapshots for CLI tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
@@ -8,6 +8,27 @@ pub(crate) fn assert_listeners_stopped(tasks: &[tokio::task::AbortHandle], expec
     for task in tasks {
         assert!(task.is_finished(), "the listener task must have stopped");
     }
+}
+
+/// Holds the persisted profile's log as another process would. Enrollment
+/// can leave a writer in the registry that the command would otherwise reuse.
+pub(crate) fn hold_writer(
+    profile: &stellar_agent_core::profile::schema::Profile,
+    name: &str,
+) -> stellar_agent_core::audit_log::AuditWriter {
+    stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+    stellar_agent_network::audit_acquisition::open_unregistered(
+        profile,
+        name,
+        stellar_agent_core::profile::loader::ProfileOrigin::Persisted,
+    )
+    .expect("hold the audit writer")
+}
+
+/// Removes the closing brace and newline of the last audit entry.
+pub(crate) fn cut_last_audit_row(path: &std::path::Path) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 2).unwrap();
 }
 
 /// Snapshot entry recorded by [`tree`].

@@ -5156,16 +5156,17 @@ fn remove_pruned_sidecar(log_path: &Path, sidecar: &Path) {
 /// contention gives `false`, because the wait must not hide a file that is
 /// really gone.
 ///
-/// The check takes the lock for a moment and has two side effects. It creates a
-/// missing lock file, so `audit verify` can change a copied directory. A writer
-/// that opens at that moment is refused with [`WriterError::FileLocked`] and
-/// can try again.
+/// The probe takes an existing lock for a moment. A writer that opens then
+/// can retry after [`WriterError::FileLocked`]. A missing file stays absent.
 ///
 /// The carrier record is not read, because the answer only ends or continues a
 /// wait.
 fn sidecar_lock_is_held(log_path: &Path) -> bool {
     matches!(
-        crate::audit_log::lock::AuditWriterLock::acquire(&lock_sidecar_path(log_path)),
+        crate::audit_log::lock::AuditWriterLock::acquire_with_access(
+            &lock_sidecar_path(log_path),
+            FileAccess::ExistingLock
+        ),
         Err(WriterError::FileLocked)
     )
 }
@@ -6619,7 +6620,10 @@ pub enum WriterError {
     /// Another handle holds the sidecar or the drain lock of the log, in this
     /// process or another. It is a writer, or for a moment a check whether one of
     /// the locks is held. Readers are not blocked.
-    #[error("audit log file is locked by another process (audit.writer_locked)")]
+    #[error(
+        "audit log file is locked by another process ({})",
+        super::AUDIT_WRITER_LOCKED
+    )]
     FileLocked,
 
     /// The log path is a root or empty path, or its file name is missing or not
@@ -7004,7 +7008,7 @@ fn partial_rotation_remedy(create_error: io::ErrorKind) -> &'static str {
 /// message of the error itself keeps the link for a caller that shows it alone.
 ///
 /// `None` means that the caller must report the error itself. That applies to
-/// an anchor mismatch, a missing anchor, a writer without an anchor store and
+/// a held lock, an anchor mismatch, a missing anchor, a writer without an anchor store, and
 /// the registry conflicts. [`audit_writer_refusal`] covers them all.
 ///
 /// [`ValidationError::AuditLogUnusable`]: crate::error::ValidationError::AuditLogUnusable
@@ -7013,12 +7017,7 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
     use super::verify::{VerifyError, partial_rotation_condition};
 
     match e {
-        WriterError::FileLocked => Some(
-            "audit.writer_locked: an active audit writer holds this profile's lock \
-             (for example, a running stellar-agent-mcp server); stop the process using \
-             this profile, retry the command, then restart the server if needed"
-                .to_owned(),
-        ),
+        WriterError::FileLocked => None,
         WriterError::IntegrityViolation(VerifyError::PartialRotation {
             state,
             recovery_hint,
@@ -7088,6 +7087,7 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
 /// Returns the [`WalletError`] for a caller that refuses because it cannot
 /// write a required audit row.
 ///
+/// - A held lock needs no log repair and has its own message.
 /// - A mismatched or missing anchor has its own error, because only
 ///   `audit reanchor` resolves it.
 /// - A full outbox, an oversized outbox row and unusable consent evidence have
@@ -7103,6 +7103,11 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
 pub fn audit_writer_refusal(profile: &str, e: &WriterError) -> crate::error::WalletError {
     use crate::error::{ValidationError, WalletError};
 
+    if matches!(e, WriterError::FileLocked) {
+        return WalletError::Validation(ValidationError::AuditWriterLocked {
+            profile: profile.to_owned(),
+        });
+    }
     if let WriterError::TipAnchorMismatch { reason, .. } = e {
         return WalletError::Validation(ValidationError::AuditTipAnchorMismatch {
             profile: profile.to_owned(),
@@ -10318,6 +10323,7 @@ mod tests {
     /// names a recovery step must not print it too.
     #[test]
     fn an_unusable_log_refusal_names_the_recovery_page_once() {
+        assert!(audit_log_unusable_detail(&WriterError::FileLocked).is_none());
         // Without bytes, the planted entry is a directory.
         let refused_open = |name: &str, bytes: Option<&[u8]>| {
             let dir = TempDir::new().unwrap();
@@ -10355,7 +10361,6 @@ mod tests {
                 ),
                 "the retained audit history does not verify (audit.log_not_found)",
             ),
-            (WriterError::FileLocked, "stop the process using"),
             (
                 WriterError::PartialRotation {
                     archive_name: "audit.jsonl.20260101T000000000".into(),
@@ -11597,6 +11602,7 @@ mod tests {
             },
         );
 
+        assert!(!lock_sidecar_path(&path).exists());
         assert_eq!(out.unwrap(), 1, "the latest scan is returned unchanged");
         assert_eq!(
             rescan_calls, 0,

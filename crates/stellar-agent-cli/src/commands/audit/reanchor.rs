@@ -641,7 +641,9 @@ mod tests {
         assert!(
             refused
                 .to_string()
-                .contains(&format!("re-anchored from {current} to {proposed} ")),
+                .contains(&format!(
+                    "stored anchor (entries:bytes): {current}, log on disk (entries:bytes): {proposed}; this accepts"
+                )),
             "{refused}"
         );
         assert!(
@@ -681,12 +683,15 @@ mod tests {
 
         let mut log = std::fs::read(&profile.audit_log_path).expect("read log");
         let complete = log.len();
+        let stored = anchor_coordinates(&profile);
+        let proposed = format!("{}:{complete}", log_rows(&profile).len());
         log.extend_from_within(..complete / 4);
         std::fs::write(&profile.audit_log_path, &log).unwrap();
         let unfinished = report();
         assert!(
             unfinished.contains(&format!(
-                ":{complete} (entries:bytes); the last row, which starts at byte {complete}, is \
+                "stored anchor (entries:bytes): {stored}, log on disk (entries:bytes): {proposed}; \
+                 the last row, which starts at byte {complete}, is \
                  not complete, and --acknowledge-rollback refuses such a log: stop the processes"
             )),
             "{unfinished}"
@@ -736,7 +741,9 @@ mod tests {
         let refused = run_reanchor(&args_with(name, false, false), &profile).unwrap_err();
         assert_eq!(refused.code(), "validation.acknowledgement_required");
         assert!(
-            refused.to_string().contains("from none to none "),
+            refused.to_string().contains(
+                "stored anchor (entries:bytes): none, log on disk (entries:bytes): none; this accepts"
+            ),
             "{refused}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

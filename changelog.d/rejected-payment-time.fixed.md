@@ -1,0 +1,1 @@
+- After a rejection, MCP tells the agent when the same payment can be approved again or that its business ID cannot be reused. Ask again only if the owner wants it. On a protected profile, the CLI tells you to use another `--business-id` if you decide to proceed.

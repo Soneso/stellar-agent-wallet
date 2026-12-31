@@ -325,7 +325,7 @@ fn enrollment_operator_flag_reaches_the_listener() {
         !output["stderr"]
             .as_str()
             .unwrap()
-            .contains("is opening in the browser")
+            .contains("approval credential enrollment for profile")
     );
     assert!(
         !output["stderr"]
@@ -441,7 +441,7 @@ fn policy_check_stdin_codes_and_tree() {
             assert_eq!(envelope["ok"], true);
             assert_eq!(
                 envelope["data"],
-                serde_json::json!({"valid": true, "signed_origin": signed,
+                serde_json::json!({"valid": true, "signed_origin": signed, "signature_checked": false,
                     "contract_transfer_fee_cap": {"configured_stroops": null,
                         "effective_stroops": null, "status": "required"}})
             );

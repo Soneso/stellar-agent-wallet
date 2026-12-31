@@ -613,6 +613,7 @@ pub(crate) async fn confirm_protected_write(
         &approval_context,
         &authority,
         store_path,
+        operation.business_id(),
     ))
     .await?;
     persist_confirmation(
@@ -871,15 +872,20 @@ fn linked_durable_start(
 
 fn cli_winner_refusal(error: ApprovalWinnerError) -> WalletError {
     match error {
-        stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(error) => error,
-        stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(
-            ApprovalError::RecoveryInconsistent,
-        ) => WalletError::Approval(ApprovalFailure::AttestationInvalid {
-            detail: "the approval does not match the signed inbox facts".to_owned(),
-        }),
-        stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(error) => {
-            store_error(error)
+        ApprovalWinnerError::Durable(error) => error,
+        ApprovalWinnerError::Inbox(ApprovalError::RecoveryInconsistent) => {
+            WalletError::Approval(ApprovalFailure::AttestationInvalid {
+                detail: "the approval does not match the signed inbox facts".to_owned(),
+            })
         }
+        ApprovalWinnerError::Inbox(ApprovalError::Rejected(_)) => {
+            WalletError::Approval(ApprovalFailure::Rejected {
+                detail: "you rejected this request, and its business ID cannot be approved again. \
+                         To go on after all, run the command with another --business-id"
+                    .to_owned(),
+            })
+        }
+        ApprovalWinnerError::Inbox(error) => store_error(error),
     }
 }
 

@@ -359,6 +359,8 @@ async fn serve_protected(
     opener: impl FnOnce(&str) -> io::Result<()>,
     interrupt: impl Future<Output = io::Result<()>>,
 ) -> i32 {
+    // Ctrl-C after either the browser notice or the inbox notice must stop the server cleanly.
+    let interrupt = register_interrupt(interrupt).await;
     let handoff = match mode.open(url, opener) {
         Ok(handoff) => handoff,
         Err(_) => {
@@ -368,8 +370,6 @@ async fn serve_protected(
             return 1;
         }
     };
-    // Before the notice, so that a Ctrl-C right after it still stops the server cleanly.
-    let interrupt = register_interrupt(interrupt).await;
     #[allow(
         clippy::print_stderr,
         reason = "CLI startup notice excludes bearer material"
@@ -670,13 +670,52 @@ pub(crate) mod tests {
 
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod canonical_tests {
-        pub(crate) fn durable_claim_context(
-            context: stellar_agent_approval_ui::DecisionContext,
-            name: &str,
-            profile: &stellar_agent_core::profile::Profile,
-        ) -> stellar_agent_approval_ui::DecisionContext {
-            super::super::install_durable_access(context, name, profile)
+        pub(crate) async fn open_inbox(
+            fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+            nonce: &str,
+        ) -> (
+            stellar_agent_approval_ui::ServeHandle,
+            stellar_agent_approval_ui::presence::test_support::PresenceClient,
+        ) {
+            use stellar_agent_approval_ui::{
+                DecisionContext, ServeConfig, presence::test_support::PresenceClient,
+            };
+            use stellar_agent_core::approval::{ApprovalContext, PresenceApprovalAuthority};
+            let profile = fixture.profile();
+            let audit = crate::commands::submission_record::accounting_audit_writer(
+                &profile,
+                fixture.name,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+            )
+            .unwrap();
+            let context = DecisionContext::new(
+                ApprovalContext::from_profile(fixture.name, &profile),
+                fixture.approval_store_path(),
+                profile.attestation_key_id.clone(),
+                stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
+                    fixture.name,
+                    &profile,
+                ),
+                stellar_agent_approval_ui::decision::shared_writer(audit),
+                None,
+            )
+            .with_presence_authority(PresenceApprovalAuthority::for_profile(fixture.name).unwrap());
+            let context = super::super::install_durable_access(context, fixture.name, &profile);
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let handle = stellar_agent_approval_ui::start_serve(ServeConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                context,
+                sender,
+                false,
+            ))
+            .await
+            .unwrap();
+            let browser = PresenceClient::connect_inbox(&handle.bootstrap_url(), nonce)
+                .await
+                .unwrap();
+            (handle, browser)
         }
+
         include!("canonical_serve_tests.rs");
     }
 
@@ -1439,11 +1478,22 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = tempfile::tempdir().unwrap();
-        let (handle, url, _) = start_test_inbox(&dir).await;
-        let opener = |_: &str| Err(io::Error::other("no browser"));
-        let wait = async { Ok(()) };
-        let code = serve_protected("main", handle, &url, 0, OpenMode::Private, opener, wait).await;
+        let (handle, url, token) = start_test_inbox(&dir).await;
+        let listener_tasks = handle.listener_tasks();
+        let probe = crate::common::private_open::handoff_probe::HandoffProbe::default();
+        let code = serve_protected(
+            "main",
+            handle,
+            &url,
+            0,
+            OpenMode::Private,
+            |url| probe.refuse_after_registration(url),
+            probe.registered_interrupt(),
+        )
+        .await;
         assert_eq!(code, 1);
+        probe.assert_failed_open_left_nothing(&token);
+        crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
         let error = refusal();
         assert_eq!(error["code"], "approval.presence_browser_required");
         assert_eq!(error["message"], format!("{REFUSAL} {}", operator("main")));
@@ -1701,6 +1751,7 @@ pub(crate) mod tests {
             &context,
             &fixture.authority(),
             &fixture.store_path(),
+            None,
         )
         .await
         .unwrap_err();

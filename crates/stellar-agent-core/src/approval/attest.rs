@@ -1840,7 +1840,7 @@ pub fn store_busy_or(
 #[must_use]
 pub fn record_error(e: &ApprovalError) -> WalletError {
     match e {
-        ApprovalError::Rejected => rejected_error(),
+        ApprovalError::Rejected(_) => rejected_error(),
         ApprovalError::Consumed => consumed_error(),
         ApprovalError::WrongKind { .. } => WalletError::Approval(ApprovalFailure::WrongKind {
             detail: e.to_string(),

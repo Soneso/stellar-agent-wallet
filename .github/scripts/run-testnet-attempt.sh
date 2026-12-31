@@ -25,6 +25,7 @@ clear_execution_environment() {
       *) unset "$name" ;;
     esac
   done < <(compgen -e)
+  # shellcheck disable=SC2163 # -f takes the function that name holds.
   while IFS= read -r name; do export -n -f "$name"; done < <(compgen -A function)
 }
 
@@ -36,6 +37,7 @@ run_aux() (
 )
 
 run_harness() (
+  # shellcheck disable=SC2030 # The harness gets a TMPDIR of its own.
   TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME:-$TESTNET_ATTEMPT_DIR}}
   export TMPDIR
   clear_execution_environment harness
@@ -156,6 +158,7 @@ assess_attempt() {
   # Last harness summary line, e.g.:
   #   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; ...
   summary=$(run_aux grep -E '^test result:' "$log" | run_aux tail -1 || true)
+  # shellcheck disable=SC2016 # $1 and $2 belong to awk.
   executed=$(printf '%s\n' "$summary" | run_aux sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
     | run_aux awk '{ print $1 + $2 }' || true)
   LAST_SKIPS=$(run_aux grep -cE '\bSKIP\b' "$log" || true)
@@ -180,6 +183,7 @@ assess_attempt() {
 # Fixed Linux session adapter. Public validation and actual provider probes run
 # before session storage is allocated. No manifest value is a command or path.
 run_private_session() {
+  # shellcheck disable=SC2031 # This reads the TMPDIR of the caller, not of a subshell.
   local ambient_tmp=${TMPDIR:-/tmp}
   TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME-}}
   export TMPDIR

@@ -2082,6 +2082,11 @@ async fn payment_recovery_public_terminal_statuses_survive_restart() {
 
 async fn payment_recovery_terminal_statuses_on_route(toolset: bool) {
     use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
+    // A one-day approval starting at 2026-04-29T12:34:55.123Z ends between seconds.
+    const START_MS: u64 = 1_777_466_095_123;
+    // The first whole second after the fractional cutoff.
+    const RETRY_MS: u64 = 1_777_552_496_000;
+    let start = Arc::new(MockClock::new(|| Ok(START_MS)));
     for (mode, code) in [
         ("expired", "policy.approval_required"),
         ("rejected", "policy.approval_rejected"),
@@ -2091,14 +2096,22 @@ async fn payment_recovery_terminal_statuses_on_route(toolset: bool) {
     ] {
         let mut h = Harness::new("queue-terminal", "require_approval", Outcome::Success).await;
         h.install_payment_toolset();
+        let clock = set_query_time_for_test(START_MS);
+        h.server.set_clock_for_test(start.clone());
         let sim = h.simulate_pay_route(AMOUNT, toolset).await;
-        let approval = h.attest(&sim["data"]);
+        assert_eq!(sim["ok"], true, "{sim}");
+        let approval = {
+            // The store checks expiry on its own wall clock.
+            let _wall = stellar_agent_core::timefmt::test_clock::install(start.clone());
+            h.attest(&sim["data"])
+        };
         let args = h.pay_args(&sim["data"], AMOUNT, Some(approval));
         let nonce = args.approval_nonce.as_ref().unwrap();
         let path = h.approval_dir.path().join(format!("{}.toml", h.name));
         let mut store = PendingApprovalStore::open(path.clone()).unwrap();
         let original = store.get(nonce).unwrap().clone();
         let end = original.expires_at_unix_ms;
+        drop(clock);
         match mode {
             "rejected" => {
                 store
@@ -2166,11 +2179,39 @@ async fn payment_recovery_terminal_statuses_on_route(toolset: bool) {
         assert_eq!(retried["error"]["code"], code, "{mode}: {retried}");
         assert_eq!(h.nonce_reads.load(Ordering::SeqCst), nonce_reads);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        let original_nonce = nonce.clone();
         let committed = h.commit_pay_route(args, !toolset).await;
         assert_eq!(
             committed["error"]["code"], code,
             "{mode}: public commit after rollback"
         );
+        if mode == "rejected" {
+            assert_eq!(
+                retried["error"]["message"],
+                "The owner rejected this payment. The same payment stays refused until 2026-04-30T12:34:56Z. Do not ask again unless the owner wants it."
+            );
+            assert_eq!(
+                committed["error"]["message"],
+                "The owner rejected this request. Do not ask again unless the owner wants it."
+            );
+            let other = h.simulate_pay_route(AMOUNT + 1, toolset).await;
+            let changed = h.pay_args(&other["data"], AMOUNT + 1, Some(original_nonce.clone()));
+            let wrong = h.commit_pay_route(changed, !toolset).await;
+            assert_eq!(
+                wrong["error"]["message"], committed["error"]["message"],
+                "{wrong}"
+            );
+            _clock.set(RETRY_MS);
+            h.server
+                .set_clock_for_test(Arc::new(MockClock::new(|| Ok(RETRY_MS))));
+            let fresh = h.simulate_pay_route(AMOUNT, toolset).await;
+            assert_ne!(
+                fresh["data"]["approval"]["approval_nonce"]
+                    .as_str()
+                    .unwrap(),
+                original_nonce
+            );
+        }
         assert_eq!(h.sends.lock().unwrap().len(), 0);
         assert_eq!(h.signer_reads.load(Ordering::SeqCst), 0);
         assert_eq!(h.window().pending, 0);

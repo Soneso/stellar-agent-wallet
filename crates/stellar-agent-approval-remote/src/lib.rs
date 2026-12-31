@@ -1085,6 +1085,7 @@ mod presence_tests {
             &leaf.pin,
         );
         let one = PresenceConfig {
+            business_id: None,
             intent: None,
             entry: fixture.payment(600_000),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1254,6 +1255,7 @@ mod presence_tests {
             stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new("scope");
         let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
         let mut one = PresenceConfig {
+            business_id: None,
             intent: None,
             entry: fixture.payment(600_000),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),

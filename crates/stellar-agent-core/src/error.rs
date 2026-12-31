@@ -35,7 +35,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audit_log::AUDIT_RECOVERY_GUIDE;
+use crate::audit_log::{AUDIT_RECOVERY_GUIDE, AUDIT_WRITER_LOCKED};
 use crate::profile::name::{
     ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
     shell_word,
@@ -1120,7 +1120,8 @@ pub enum ValidationError {
     /// command can finish an interrupted setup. A place that cannot be read counts
     /// as different, so this error does not prove that a file exists.
     #[error(
-        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
+        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `{}`, otherwise choose a different --profile name, or check the file before you remove it",
+        enroll_signer_command("NAME", ENROLL_SIGNER_OPTIONS)
     )]
     ProfileAlreadyExists,
 
@@ -1267,10 +1268,10 @@ pub enum ValidationError {
     },
 
     /// The deletion of a protected profile needs `--protected`.
-    #[error("this profile carries mainnet protections; pass --protected to delete it")]
+    #[error("this profile is protected; pass --protected to delete it")]
     ProfileDeleteRequiresProtected,
 
-    /// `--protected` was given for a profile without mainnet protections.
+    /// `--protected` was given for a standard profile.
     #[error("--protected is unused for this standard profile")]
     ProfileDeleteUnusedProtected,
 
@@ -1491,8 +1492,19 @@ pub enum ValidationError {
         evidence: String,
     },
 
-    /// The audit log itself cannot be used, for example because another process
-    /// writes it or its chain is broken.
+    /// Another wallet process holds the profile's audit writer.
+    #[error(
+        "profile '{profile}' cannot be audited: {AUDIT_WRITER_LOCKED}: another wallet process \
+         holds this profile's audit log, usually the running stellar-agent-mcp server. \
+         The log is not damaged. \
+         Stop that process, retry the command, then restart the server."
+    )]
+    AuditWriterLocked {
+        /// The profile.
+        profile: String,
+    },
+
+    /// The audit log itself cannot be used, for example because its chain is broken.
     ///
     /// It has the code of [`Self::AuditChainKeyUnavailable`]. A caller reads the
     /// condition from `detail`; neither a new key nor a restart is the general
@@ -1517,8 +1529,8 @@ pub enum ValidationError {
     /// message then explains how to check the row again and remove it if it is still
     /// unfinished.
     #[error(
-        "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
-         (entries:bytes); {next_step}",
+        "profile '{profile}' audit log would be re-anchored: stored anchor (entries:bytes): {current}, \
+         log on disk (entries:bytes): {proposed}; {next_step}",
         next_step = reanchor_next_step(profile, *unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
@@ -2216,7 +2228,9 @@ impl ValidationError {
             Self::AuditCarrierIdentityUnavailable { .. } => "audit.carrier_identity_unavailable",
             Self::AuditCarriersBusy { .. } => "audit.carriers_busy",
             Self::AuditCarrierBindingIncomplete { .. } => "audit.carrier_binding_incomplete",
-            Self::AuditLogUnusable { .. } => "audit.chain_key_unavailable",
+            Self::AuditWriterLocked { .. } | Self::AuditLogUnusable { .. } => {
+                "audit.chain_key_unavailable"
+            }
             Self::AuditReanchorNotAcknowledged { .. }
             | Self::AuditUnauthenticatedTailNotAcknowledged { .. }
             | Self::AuditBindingChangeNotAcknowledged { .. } => {
@@ -4128,9 +4142,15 @@ mod tests {
                 "audit.carrier_binding_incomplete",
             ),
             (
+                ValidationError::AuditWriterLocked {
+                    profile: "default".to_owned(),
+                },
+                "audit.chain_key_unavailable",
+            ),
+            (
                 ValidationError::AuditLogUnusable {
                     profile: "default".to_owned(),
-                    detail: "audit.writer_locked: the lock is held".to_owned(),
+                    detail: "audit.chain_broken: broken chain".to_owned(),
                 },
                 "audit.chain_key_unavailable",
             ),
@@ -4964,12 +4984,12 @@ mod tests {
                 "malformed",
                 "profile `ops` has a malformed `mcp_signer_default.account`; correct the profile \
                  file, then run `stellar-agent profile enroll-signer --profile ops --secret-env \
-                 SIGNER_SEED`",
+                 PAYMENT_KEY`",
             ),
             (
                 "placeholder",
                 "profile `ops` has no enrolled signer identity; run `stellar-agent profile \
-                 enroll-signer --profile ops --secret-env SIGNER_SEED` first",
+                 enroll-signer --profile ops --secret-env PAYMENT_KEY` first",
             ),
         ] {
             let error = AuthError::EnrolledSignerUnpinned {
@@ -5020,7 +5040,7 @@ mod tests {
             assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
-                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_SEED"
+                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_KEY"
                 ),
                 "{msg}"
             );

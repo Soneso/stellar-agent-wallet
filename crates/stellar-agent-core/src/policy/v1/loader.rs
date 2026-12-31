@@ -1915,7 +1915,7 @@ mod tests {
                 load_signed_policy(&path, "alice", &pk, network),
                 &format!(
                     "policy file has no `[signature]` table; the owner signs it with \
-                 `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`"
+                 `stellar-agent profile {command} --profile alice --secret-env OWNER_KEY`"
                 ),
             );
         }

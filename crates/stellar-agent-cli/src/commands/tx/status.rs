@@ -16,9 +16,9 @@
 //! answers with exit code 0. Checked recovery does not run, and an owed audit event stays owed. The
 //! reconciliation needs no writer, so it can still end a hold whose accounting horizon has passed.
 //!
-//! For a mainnet or protected testnet target that may settle, `recovery.refusal.code` names the
-//! writer refusal, and `recovery.refusal.message` says why and what to do. For every other target
-//! only the log names it. Stop that process and run the verb again.
+//! When the lock prevents recovery or receipt repair, `recovery.refusal` explains how to retry.
+//! A checked decision whose receipt is already projected needs no writer. Owed audit events
+//! are reported separately by the accounting drain.
 
 use clap::Args;
 use serde::Serialize;
@@ -2324,6 +2324,7 @@ pub(crate) mod tests {
         use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, PinnedClock, ProtectedWriteFixture, Spec, pay_rule,
         };
+        use crate::common::test_support::hold_writer;
         use crate::test_rpc::ClassicRpc;
 
         /// The latest ledger the primary reports in its transaction answer.
@@ -2392,21 +2393,32 @@ pub(crate) mod tests {
 
         impl Paid {
             async fn new(name: &'static str) -> Self {
+                Self::to(name, DESTINATION).await
+            }
+
+            async fn to(name: &'static str, destination: &str) -> Self {
                 let answers = Answers::default();
                 let endpoints = [
                     scripted(funded(), &answers, 0),
                     scripted(funded(), &answers, 1),
                 ];
+                let mut rule = pay_rule("require_approval", "");
+                if destination != DESTINATION {
+                    // The cap covers the simulated transfer and the inclusion bid.
+                    const TRANSFER_CAP: u32 = 100_000;
+                    rule = stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                        &rule,
+                        destination,
+                        TRANSFER_CAP,
+                    );
+                }
                 let fixture = Spec::new(name)
-                    .rules(vec![
-                        pay_rule("require_approval", ""),
-                        super::STATUS_RULE.to_owned(),
-                    ])
+                    .rules(vec![rule, super::STATUS_RULE.to_owned()])
                     .primary(endpoints[0].clone())
                     .oracle(endpoints[1].clone())
                     .build()
                     .await;
-                let paid = pay::run(&fixture, &pay::protected_args(&fixture)).await;
+                let paid = pay::run(&fixture, &pay::protected_args_to(&fixture, destination)).await;
                 assert_eq!(paid.code, 0, "{}", paid.envelope);
                 let tx_hash = paid.envelope["data"]["tx_hash"]
                     .as_str()
@@ -2580,6 +2592,27 @@ pub(crate) mod tests {
                     }
                 }
                 rows
+            }
+
+            async fn assert_projected_while_locked(&self) {
+                let server = super::status_server(&self.fixture);
+                let _holder = hold_writer(&self.fixture.profile(), self.fixture.name);
+                let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(None);
+                let (code, cli) = self.cli().await;
+                assert_eq!(code, 0, "{cli}");
+                let (failed, mcp) = super::mcp_status(&server, &self.tx_hash).await;
+                assert!(!failed, "{mcp}");
+                for answer in [cli, mcp] {
+                    assert_eq!(answer["ok"], true, "{answer}");
+                    let data = &answer["data"];
+                    assert_eq!(data["chain_status"], "SUCCESS", "{answer}");
+                    assert_eq!(
+                        data["recovery"].get("refusal"),
+                        Some(&Value::Null),
+                        "{answer}"
+                    );
+                }
+                assert!(capture.seen().is_empty(), "{:?}", capture.seen());
             }
 
             /// Runs `tx status` on the payment's hash.
@@ -2833,7 +2866,7 @@ pub(crate) mod tests {
         /// While another writer holds the profile's audit log, `tx status`
         /// at maxTime + 6 s refuses recovery with
         /// `audit.chain_key_unavailable` and the message of the held lock,
-        /// logs `audit.writer_locked`, exits 0 with UNKNOWN and keeps the
+        /// exits 0 with UNKNOWN without a writer warning, and keeps the
         /// hold. After the holder releases the log, the same command settles
         /// it.
         #[tokio::test(flavor = "current_thread")]
@@ -2843,13 +2876,7 @@ pub(crate) mod tests {
             let paid = Paid::new("settle-cli-locked").await;
             let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(paid.fixture.name);
-            let holder = stellar_agent_network::audit_acquisition::open_unregistered(
-                &paid.fixture.profile(),
-                paid.fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .expect("the holder opens the audit writer");
+            let holder = hold_writer(&paid.fixture.profile(), paid.fixture.name);
 
             let (capture, guard) = stellar_agent_test_support::WarningCapture::capture(None);
             let (code, cli) = paid.cli().await;
@@ -2871,12 +2898,7 @@ pub(crate) mod tests {
                 "{cli}"
             );
             paid.assert_open(&cli["data"], "locked", "RecoveryRequired");
-            let seen = capture.seen();
-            assert!(
-                seen.iter()
-                    .any(|fields| fields.values().any(|v| v.contains("audit.writer_locked"))),
-                "the refusal names the held lock: {seen:?}"
-            );
+            assert!(capture.seen().is_empty(), "{:?}", capture.seen());
 
             drop(holder);
             let (code, cli) = paid.cli().await;
@@ -2889,6 +2911,35 @@ pub(crate) mod tests {
                 &digest,
                 "released",
             );
+            paid.assert_projected_while_locked().await;
+
+            let path = paid.fixture.profile().audit_log_path;
+            crate::common::test_support::cut_last_audit_row(&path);
+            let (code, cli) = paid.cli().await;
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["data"]["chain_status"], "SUCCESS", "{cli}");
+            let message = cli["data"]["recovery"]["refusal"]["message"]
+                .as_str()
+                .expect("damaged log");
+            assert!(
+                message.contains("refuses to proceed unaudited")
+                    && message.contains(stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE),
+                "{message}"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn contract_status_with_a_held_writer_reports_the_projected_payment() {
+            let contract = stellar_strkey::Contract([2; 32]).to_string();
+            let paid = Paid::to("settle-contract-locked", &contract).await;
+            paid.arm_agreeing(RecoveryInclusion::Success);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+            let (code, cli) = paid.cli().await;
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["data"]["chain_status"], "SUCCESS", "{cli}");
+            paid.assert_projected_while_locked().await;
         }
 
         /// One second before maxTime + 6 s neither surface sends a request:

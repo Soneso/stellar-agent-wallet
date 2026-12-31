@@ -160,9 +160,12 @@ fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
                 AuthorityStatus::Draft,
                 profile.protection_requirements().is_protected(),
             );
-            render_json(&Envelope::ok(
-                serde_json::json!({"valid": true, "signed_origin": signed_origin, "contract_transfer_fee_cap": contract_transfer_fee_cap}),
-            ));
+            render_json(&Envelope::ok(serde_json::json!({
+                "valid": true,
+                "signature_checked": false,
+                "signed_origin": signed_origin,
+                "contract_transfer_fee_cap": contract_transfer_fee_cap,
+            })));
             if args.origin && signed_origin { 3 } else { 0 }
         }
     }
@@ -278,8 +281,10 @@ pub(crate) mod tests {
             ),
             0
         );
+        let rendered = take_rendered_for_test();
+        assert_eq!(rendered[0]["data"]["signature_checked"], false);
         assert_eq!(
-            take_rendered_for_test()[0]["data"]["contract_transfer_fee_cap"],
+            rendered[0]["data"]["contract_transfer_fee_cap"],
             serde_json::json!({"configured_stroops": null, "effective_stroops": null, "status": "required"})
         );
     }
@@ -315,6 +320,7 @@ pub(crate) mod tests {
                         0
                     );
                     let rendered = take_rendered_for_test();
+                    assert_eq!(rendered[0]["data"]["signature_checked"], false);
                     assert_eq!(
                         rendered[0]["data"]["contract_transfer_fee_cap"],
                         match cap {
@@ -413,6 +419,7 @@ pub(crate) mod tests {
         };
         let (exit, envelope) = check(true);
         assert_eq!(exit, 3, "{envelope}");
+        assert_eq!(envelope["data"]["signature_checked"], false, "{envelope}");
         assert_eq!(envelope["data"]["signed_origin"], true, "{envelope}");
         let (exit, envelope) = check(false);
         assert_eq!(exit, super::super::INVALID_INPUT_EXIT_CODE, "{envelope}");
@@ -881,6 +888,7 @@ pub(crate) mod tests {
         );
         let rendered = take_rendered_for_test();
         assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["signature_checked"], false);
         assert_eq!(rendered[0]["data"]["signed_origin"], true);
 
         // Explicit invalid sequences on v2 and any sequence on v1 stay refused.

@@ -11,7 +11,7 @@
 //! Spending history that does not verify is refused before the preview. This
 //! command is no way out of that state.
 //!
-//! A refusal after the preview carries the preview at `error.details.preview`.
+//! When stderr is not a terminal, a later refusal carries the preview at `error.details.preview`.
 //!
 //! # Read-only modes
 //!
@@ -132,6 +132,28 @@ enum Status {
     NotEvaluated,
 }
 
+fn audit_log_check(name: &str, profile: &Profile) -> Check {
+    use crate::commands::audit::verify::{VerifyFailure, check_profile_log};
+    let (status, code, detail) = match check_profile_log(profile, name) {
+        Ok(true) => (Status::Passed, None, None),
+        Ok(false) => (
+            Status::NotEvaluated,
+            None,
+            Some("no audit row has been written yet".into()),
+        ),
+        Err(VerifyFailure::Wallet(error)) => {
+            (Status::Failed, Some(error.code()), Some(error.message()))
+        }
+        Err(VerifyFailure::Raw { code, message }) => (Status::Failed, Some(code), Some(message)),
+    };
+    Check {
+        item: "audit_log".into(),
+        status,
+        code,
+        detail,
+    }
+}
+
 /// Checks the oracle that every protected write requires.
 ///
 /// The profile file and the merged profile must agree on it, so an environment
@@ -178,9 +200,7 @@ struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// The code of the policy error behind the row, or of the reason why
-    /// `total_budget_usage` could not report the use. An ordinary failed
-    /// requirement has none.
+    /// The policy, budget, or audit error behind the row, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
 }
@@ -572,6 +592,7 @@ pub(super) async fn execute(
         checks.push(oracle_check(name, profile, profile_dir));
         let (total_budget_usage, usage_check) = total_budget_usage(window, profile, &inspection);
         checks.push(usage_check);
+        checks.push(audit_log_check(name, profile));
         let valid = checks.iter().all(|c| c.status != Status::Failed);
         return Ok(serde_json::json!({
             "profile": name,
@@ -2097,7 +2118,7 @@ mod tests {
                      pin, and no wallet command establishes the pin of an enabled installation; \
                      remove the keyring entry with service '{}' and account '{}' with the \
                      platform keyring tool, then run `stellar-agent profile enable-protections \
-                     --profile operator --secret-env OWNER_SEED` (alias enable-mainnet). Nothing was written",
+                     --profile operator --secret-env OWNER_KEY` (alias enable-mainnet). Nothing was written",
                     nonce.service, nonce.account
                 );
                 (remedy, see_pin_row("failed"))
@@ -2186,7 +2207,7 @@ mod tests {
         assert!(detail.contains("(unbound)"), "{detail}");
         assert!(
             detail.contains(
-                "stellar-agent profile bind-signer --profile operator --owner-secret-env OWNER_SEED"
+                "stellar-agent profile bind-signer --profile operator --owner-secret-env OWNER_KEY"
             ),
             "{detail}"
         );
@@ -3090,11 +3111,16 @@ mod tests {
         );
         expected_items.push("oracle_provider_url".to_owned());
         expected_items.push("total_budget_usage".to_owned());
+        expected_items.push("audit_log".to_owned());
         assert_eq!(items, expected_items);
         assert_eq!(output["valid"], false);
         for item in &expected_items {
             let (status, detail) = check_of(&output, item);
             let expected = match item.as_str() {
+                "audit_log" => (
+                    "not_evaluated",
+                    Some("no audit row has been written yet".to_owned()),
+                ),
                 "total_budget_usage" => (
                     "not_evaluated",
                     Some("the verified policy did not load".to_owned()),
@@ -3272,7 +3298,7 @@ mod tests {
                     Some(
                         "policy.policy_file_parse_failed: policy file parse failed: policy file has \
                          no `[signature]` table; the owner signs it with `stellar-agent profile \
-                         enable-protections --profile operator --secret-env OWNER_SEED`"
+                         enable-protections --profile operator --secret-env OWNER_KEY`"
                             .to_owned()
                     )
                 )
@@ -4469,6 +4495,80 @@ mod tests {
 
     #[test]
     #[serial]
+    fn check_verifies_the_enabled_log_without_changing_files() {
+        use crate::common::test_support::{cut_last_audit_row, tree};
+        use stellar_agent_network::keyring::rotate_keyring_secret_32;
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let mut fixture = Fixture::new();
+        let path = fixture.profile.audit_log_path.clone();
+        let coord = &fixture.profile.audit_log_hash_chain_key_id;
+        rotate_keyring_secret_32(&coord.service, &coord.account).unwrap();
+        let writer =
+            audit_acquisition::require_keyed(&fixture.profile, "operator", BindingCheck::Enforce)
+                .unwrap();
+        fixture
+            .run_with(
+                |entry| {
+                    audit_acquisition::append_strict(&mut writer.lock().unwrap(), "operator", entry)
+                        .map_err(|error| (error.code(), error.message()))
+                },
+                atomic_write_string,
+            )
+            .unwrap();
+        fixture.args.check = true;
+        let check = |fixture: &Fixture, expected: Option<&str>| {
+            let snapshot = || (tree(home.path()), tree(fixture.dir.path()));
+            let before = snapshot();
+            let result = fixture.run();
+            assert_eq!(snapshot(), before);
+            assert_eq!(
+                exit_code(&result),
+                i32::from(expected.is_some()),
+                "{result:?}"
+            );
+            let output = result.unwrap();
+            assert_eq!(output["valid"], expected.is_none(), "{output}");
+            let row = check_row(&output, "audit_log");
+            assert_eq!(
+                row["status"],
+                if expected.is_some() {
+                    "failed"
+                } else {
+                    "passed"
+                },
+                "{row}"
+            );
+            assert_eq!(check_code(&output, "audit_log"), expected, "{row}");
+            if expected.is_some() {
+                assert!(
+                    row["detail"].as_str().is_some_and(|text| !text.is_empty()),
+                    "{row}"
+                );
+            }
+        };
+        check(&fixture, None);
+        drop(writer);
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+        check(&fixture, None);
+        cut_last_audit_row(&path);
+        check(&fixture, Some("audit.parse_error"));
+        std::fs::remove_file(&path).unwrap();
+        check(&fixture, Some("audit.log_not_found"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            check(&fixture, Some("audit.non_regular_file_log_path"));
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        check(&fixture, Some("audit.log_not_found"));
+        fixture.profile.audit_log_path = home.path().join("elsewhere.jsonl");
+        check(&fixture, Some("audit.log_binding_changed"));
+    }
+
+    #[test]
+    #[serial]
     fn check_output_unchanged() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -4508,6 +4608,12 @@ mod tests {
                 .remove("total_budget_usage")
                 .unwrap();
             assert!(usage.is_null(), "{usage}");
+            assert_eq!(
+                data["checks"].as_array_mut().unwrap().pop().unwrap(),
+                serde_json::json!({
+                    "item": "audit_log", "status": "not_evaluated", "detail": "no audit row has been written yet"
+                })
+            );
             let usage_check = data["checks"].as_array_mut().unwrap().pop().unwrap();
             assert_eq!(
                 usage_check,
@@ -7046,6 +7152,6 @@ mod tests {
         let refusal = absent_pin_detail(NAME_TO_QUOTE, &fixture.nonce_ref());
         assert_commands_quote_the_name(&refusal);
         assert!(refusal.contains("profile enable-protections"));
-        assert!(refusal.contains("--secret-env OWNER_SEED"));
+        assert!(refusal.contains("--secret-env OWNER_KEY"));
     }
 }

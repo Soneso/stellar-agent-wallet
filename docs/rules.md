@@ -64,7 +64,11 @@ In this order: when the wallet asks you, the limit per payment, per day, and in
 total, the two limits for unlisted addresses, and the loss you accept. The last
 line is the XLM that the account needs for fees and its minimum balance.
 
-When rules differ between tools, the table lists each tool. `--output json` shows everything.
+When rules differ between tools, the table shows shared limits once and groups
+tools that have the same rules. Each group lists what differs, including how
+the tools treat each recipient. If the table cannot summarize an asset safely,
+it shows the full details for that asset. `profile init --output json` shows
+the full preview.
 
 ## Allow a recipient
 

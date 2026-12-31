@@ -1,4 +1,4 @@
-//! Verification of a hash-chained audit log.
+//! Verification reads the hash-chained audit log without creating files.
 //!
 //! [`verify_log`] walks the rotated archives, oldest first, and then the active
 //! file. It checks that:
@@ -242,8 +242,8 @@ pub enum VerifyWarning {
 ///
 /// A missing active file beside archives can be a rotation in progress. The walk
 /// then probes the writer lock `<log>.lock` and looks again a few times. The
-/// probe can create the lock file, and a writer that starts at that moment can
-/// refuse as locked. Neither changes a verdict.
+/// probe takes an existing lock briefly, so a writer that starts then can
+/// refuse as locked. It leaves a missing lock file absent.
 ///
 /// # Errors
 ///
@@ -755,6 +755,23 @@ struct VerifySingleFileContext<'a> {
     byte_limit: Option<u64>,
 }
 
+/// Whether the log has no active file, archive, or trace of earlier rows on disk.
+/// The caller must also rule out a stored anchor and carrier record.
+///
+/// # Errors
+///
+/// Returns path, directory scan, and metadata errors when absence cannot be established.
+pub fn audit_files_absent(log_path: &Path) -> Result<bool, VerifyError> {
+    if entry_exists(log_path)?
+        || entry_exists(&hmac_sidecar_path(log_path))?
+        || entry_exists(&super::outbox::outbox_path(log_path))?
+        || entry_exists(&prune_marker_path(log_path))?
+    {
+        return Ok(false);
+    }
+    Ok(collect_nonempty_chain(log_path)?.0.is_empty())
+}
+
 /// The files of the log, archives oldest first and the active file last.
 ///
 /// Archive names sort in the order of their creation.
@@ -777,7 +794,7 @@ fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &st
         detail: "log path has no UTF-8 file name".to_owned(),
     })?;
 
-    let rotated = if dir.exists() {
+    let rotated = if entry_exists(dir)? {
         let entries = fs::read_dir(dir)
             .map_err(VerifyError::Io)?
             .map(|entry| entry.map(|e| log_path.with_file_name(e.file_name())));

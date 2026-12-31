@@ -139,6 +139,19 @@ async fn confirm_staged(
     .await
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_write_shows_the_operation_reference() {
+    let (fixture, context, _) = confirmation_fixture("confirm-reference");
+    let (_, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let _browser = crate::common::presence::listener_driver::install_for_reference(
+        handle.business_id().unwrap().as_str(),
+    );
+    confirm_staged(&fixture, &context, &summary, &handle)
+        .await
+        .unwrap();
+}
+
 pub(crate) fn park_staged(
     fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,

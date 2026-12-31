@@ -322,9 +322,16 @@ impl WireApproval {
             .map_or(self.waiting_expires_at_ms, |c| c.execution_expires_at_ms)
     }
 
-    pub(super) fn view(&self, now: u64) -> ApprovalView {
+    pub(super) fn view(
+        &self,
+        now: u64,
+        operations: Option<&super::operations::OperationsSection>,
+    ) -> ApprovalView {
         ApprovalView {
             record: self.clone(),
+            business_id: operations
+                .and_then(|section| section.records.iter().find(|op| self.linked_to(op)))
+                .and_then(|op| op.business_id.clone()),
             expired: now >= self.expiry(),
         }
     }
@@ -350,6 +357,8 @@ impl WireApproval {
 pub struct ApprovalView {
     /// The record. A released payload is absent.
     pub record: WireApproval,
+    /// The agent's reference from the linked operation in the same authenticated image.
+    pub business_id: Option<super::operations::BusinessId>,
     /// Whether the waiting window ended or, after consent, the execution window.
     pub expired: bool,
 }
@@ -924,7 +933,7 @@ impl<'a> ApprovalRecorder<'a> {
                     && existing.operation_id == operation_id
                     && existing.facts() == *facts
                 {
-                    return Ok(existing.view(session.now));
+                    return Ok(existing.view(session.now, session.wire.operations.as_ref()));
                 }
                 return Err(unexpected(
                     "the approval ID or operation already names another record",
@@ -956,7 +965,7 @@ impl<'a> ApprovalRecorder<'a> {
                 revoked_at_ms: None,
                 closed_at_ms: None,
             };
-            let view = record.view(session.now);
+            let view = record.view(session.now, session.wire.operations.as_ref());
             session
                 .wire
                 .approvals
@@ -1134,7 +1143,7 @@ impl<'a> ApprovalRecorder<'a> {
                     ));
                 }
                 if consent.receipt_sha256 == digest {
-                    return Ok(record.view(session.now));
+                    return Ok(record.view(session.now, session.wire.operations.as_ref()));
                 }
                 return Err(unexpected("the approval already holds another consent"));
             }
@@ -1162,7 +1171,7 @@ impl<'a> ApprovalRecorder<'a> {
                 expected = Some(record.clone());
             }
             session.changed = true;
-            Ok(record.view(session.now))
+            Ok(record.view(session.now, session.wire.operations.as_ref()))
         });
         result.or_else(|error| {
             let Some(expected) = expected else {
@@ -1273,7 +1282,7 @@ pub fn seed_existing_consent_delivery_for_test(
         payload.row_provenance = outbox_row.is_none().then_some(RowProvenance::Written);
         consent.delivery = Some(delivery);
         session.changed = true;
-        Ok(record.view(session.now))
+        Ok(record.view(session.now, session.wire.operations.as_ref()))
     })
 }
 
@@ -1289,7 +1298,7 @@ fn revoke_step(session: &mut Session<'_>, id: [u8; 32]) -> Result<ApprovalView, 
     if record.state == ApprovalState::Revoked
         || (record.state != ApprovalState::Pending && session.now >= record.expiry())
     {
-        return Ok(record.view(session.now));
+        return Ok(record.view(session.now, session.wire.operations.as_ref()));
     }
     if session.now < record.created_at_ms
         || record.consumed_at_ms.is_some_and(|at| session.now < at)
@@ -1300,7 +1309,7 @@ fn revoke_step(session: &mut Session<'_>, id: [u8; 32]) -> Result<ApprovalView, 
     record.revoked_at_ms = Some(session.now);
     record.closed_at_ms = Some(session.now);
     session.changed = true;
-    Ok(record.view(session.now))
+    Ok(record.view(session.now, session.wire.operations.as_ref()))
 }
 
 /// Verifies the consent attestation over the record's own facts, so a payload made for
@@ -1844,7 +1853,7 @@ impl<'a> ApprovalStatus<'a> {
         Ok(records(&wire)
             .iter()
             .find(|r| predicate(r))
-            .map(|r| r.view(now)))
+            .map(|r| r.view(now, wire.operations.as_ref())))
     }
 
     /// The state for display and collection from one verified read. A record with

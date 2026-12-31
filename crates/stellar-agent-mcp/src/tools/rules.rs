@@ -362,7 +362,8 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_rules_list",
-        description = "Enumerate active context rules on a smart account (read-only). Returns \
+        description = "Enumerate active context rules on a smart-account contract (read-only). \
+                       The profile's spending rules are separate and this tool does not show them. Returns \
                        each rule's id, name, context_type_label, valid_until, signer_count, \
                        policy_count and baseline (the rule's signer-set baseline in the \
                        profile's audit log: none, v1, v2, unreadable or unknown; a rule \
@@ -550,7 +551,9 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_rules_get",
-        description = "Read a single context rule's metadata (name, context_type_label, \
+        description = "Read one context rule on a smart-account contract. \
+                       The profile's spending rules are separate and this tool does not show them. \
+                       Returns the rule's metadata (name, context_type_label, \
                        valid_until, expires_in_ledgers, signer_count, policy_count, and \
                        baseline: the rule's signer-set baseline in the profile's audit log, \
                        none, v1, v2, unreadable or unknown), its \

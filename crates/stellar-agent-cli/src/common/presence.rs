@@ -16,6 +16,7 @@ use stellar_agent_core::approval::{
     ApprovalContext, PendingApproval, PresenceApprovalAuthority, VerifiedPresence,
 };
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
+use stellar_agent_network::policy_state::BusinessId;
 
 /// Reads the authenticated intent of an entry for the pages that outlive one request.
 pub(crate) struct StoredIntents {
@@ -114,12 +115,12 @@ impl OpenMode {
                     eprintln!("Browser launch attempted in test mode.");
                     return Err(std::io::Error::other("test browser unavailable"));
                 }
-                crate::common::private_open::open_private(
-                    url,
-                    crate::common::private_open::Handoff::Private,
-                    opener,
-                )
-                .map(Some)
+                use crate::common::private_open::{
+                    Handoff, PRIVATE_HINT, PRIVATE_NOTICE, open_private,
+                };
+                let guard = open_private(url, Handoff::Private, opener)?;
+                eprintln!("{PRIVATE_NOTICE} {PRIVATE_HINT}");
+                Ok(Some(guard))
             }
         }
     }
@@ -131,8 +132,17 @@ pub(crate) async fn acquire_presence(
     context: &ApprovalContext,
     authority: &PresenceApprovalAuthority,
     store_path: &Path,
+    business_id: Option<&BusinessId>,
 ) -> Result<VerifiedPresence, WalletError> {
-    acquire_presence_with_mode(entry, context, authority, store_path, OpenMode::Private).await
+    acquire_presence_with_mode(
+        entry,
+        context,
+        authority,
+        store_path,
+        business_id,
+        OpenMode::Private,
+    )
+    .await
 }
 
 /// Waits for the operator's verified presence for `entry`.
@@ -150,11 +160,13 @@ pub(crate) async fn acquire_presence_with_mode(
     context: &ApprovalContext,
     authority: &PresenceApprovalAuthority,
     store_path: &Path,
+    business_id: Option<&BusinessId>,
     mode: OpenMode,
 ) -> Result<VerifiedPresence, WalletError> {
     let current = authority.load_current()?;
     context.check_policy(&current)?;
     let config = stellar_agent_approval_ui::PresenceConfig {
+        business_id: business_id.map(|id| id.as_str().to_owned()),
         entry: entry.clone(),
         intent: stored_intent(entry, &context.profile_name, &current)?,
         context: context.clone(),
@@ -365,6 +377,7 @@ async fn presence_until_done(
     opener: impl FnOnce(&str) -> std::io::Result<()>,
     interrupt: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> Result<VerifiedPresence, WalletError> {
+    let interrupt = register_interrupt(interrupt).await;
     let handoff = match mode.open(handle.bootstrap_url(), opener) {
         Ok(handoff) => handoff,
         Err(_) => {
@@ -428,16 +441,25 @@ mod expiry_trace {
 pub(crate) mod listener_driver {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    thread_local! { static FLAGS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) }; }
+    thread_local! {
+        static FLAGS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        static EXPECTED_REFERENCE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    }
     pub(crate) struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
             FLAGS.set(None);
+            EXPECTED_REFERENCE.set(None);
         }
     }
     pub(crate) fn install(flags: u8) -> Guard {
         FLAGS.set(Some(flags));
         Guard
+    }
+    pub(crate) fn install_for_reference(id: &str) -> Guard {
+        use stellar_agent_test_support::webauthn::{FLAG_UP, FLAG_UV};
+        EXPECTED_REFERENCE.set(Some(id.to_owned()));
+        install(FLAG_UP | FLAG_UV)
     }
     pub(super) fn is_installed() -> bool {
         FLAGS.get().is_some()
@@ -493,6 +515,14 @@ pub(crate) mod listener_driver {
             stellar_agent_approval_ui::presence::test_support::PresenceClient::connect(url, nonce)
                 .await
                 .map_err(|_| unavailable())?;
+        if let Some(id) = EXPECTED_REFERENCE.take() {
+            assert!(
+                client
+                    .html()
+                    .contains(&format!("<dt>Reference from the agent</dt><dd>{id}</dd>")),
+                "missing operation reference {id}"
+            );
+        }
         let parsed = url::Url::parse(url).map_err(|_| unavailable())?;
         let addr =
             std::net::SocketAddr::from(([127, 0, 0, 1], parsed.port().ok_or_else(unavailable)?));
@@ -810,6 +840,7 @@ mod tests {
                 .unwrap();
             let handle = stellar_agent_approval_remote::start_remote_presence(
                 stellar_agent_approval_ui::PresenceConfig {
+                    business_id: None,
                     intent: None,
                     entry: entry.clone(),
                     context: context(&fixture),
@@ -1014,6 +1045,7 @@ mod tests {
             .unwrap();
         drop(store);
         stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: context(fixture),
@@ -1227,13 +1259,34 @@ mod tests {
         }
     }
 
-    /// Private mode prints no URL, so its redirect page sends the operator to a
-    /// new run and not to an address in the terminal.
+    /// The private redirect page and the terminal both advise a new run without
+    /// disclosing the address. Only a successful private launch prints that advice.
     #[test]
-    fn a_private_redirect_page_names_a_new_run() {
+    fn private_redirect_and_terminal_advise_a_new_run() {
+        use crate::common::private_open::PRIVATE_HINT;
+        use crate::common::test_support::capture;
+        const PRIVATE_URL: &str = "http://localhost:4100/approve/token";
+        if let Some((_, stderr)) = capture("private_redirect_and_terminal_advise_a_new_run") {
+            assert_eq!(
+                stderr,
+                format!(
+                    "Open this URL in your browser: operator-url\n\
+                     The page opens in the browser of this computer. {PRIVATE_HINT}\n"
+                )
+            );
+            return;
+        }
+        assert!(
+            OpenMode::Private
+                .open(PRIVATE_URL, |_| Err(std::io::Error::other("refused")))
+                .is_err()
+        );
+        OpenMode::Operator
+            .open("operator-url", |_| panic!("unexpected launch"))
+            .unwrap();
         let mut page = None;
         let guard = OpenMode::Private
-            .open("http://localhost:4100/approve/token", |file_url| {
+            .open(PRIVATE_URL, |file_url| {
                 page = crate::common::private_open::handoff_probe::page_at(file_url);
                 Ok(())
             })
@@ -1278,6 +1331,7 @@ mod tests {
             &context(&fixture),
             &fixture.authority(),
             &fixture.store_path(),
+            None,
         )
         .await
         .unwrap_err();
@@ -1296,6 +1350,7 @@ mod tests {
             .unwrap();
         drop(store);
         let config = stellar_agent_approval_ui::PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: context(&fixture),
@@ -1307,12 +1362,13 @@ mod tests {
             .await
             .unwrap();
         let listener_tasks = handle.listener_tasks().unwrap();
+        let probe = crate::common::private_open::handoff_probe::HandoffProbe::default();
         let error = presence_until_done(
             handle,
             OpenMode::Private,
             entry.expires_at_unix_ms,
-            |_| Err(std::io::Error::other("synthetic opener refusal")),
-            std::future::pending(),
+            |url| probe.refuse_after_registration(url),
+            probe.registered_interrupt(),
         )
         .await
         .unwrap_err();
@@ -1331,6 +1387,7 @@ mod tests {
         drop(store);
         let handle =
             stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
+                business_id: None,
                 intent: None,
                 entry: entry.clone(),
                 context: context(&fixture),
@@ -1394,6 +1451,7 @@ mod tests {
         drop(store);
         let handle =
             stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
+                business_id: None,
                 intent: None,
                 entry: entry.clone(),
                 context: context(&fixture),
@@ -1429,7 +1487,7 @@ mod tests {
         let context = context(&fixture);
         let authority = fixture.authority();
         let store_path = fixture.store_path();
-        let acquire = || acquire_presence(&entry, &context, &authority, &store_path);
+        let acquire = || acquire_presence(&entry, &context, &authority, &store_path, None);
 
         let guard = driver::install(driver::fixture_credential());
         acquire().await.unwrap();

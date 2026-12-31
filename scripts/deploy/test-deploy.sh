@@ -4033,7 +4033,7 @@ WRITER_LOCKED_ENVELOPE='{
   "ok": false,
   "error": {
     "code": "audit.chain_key_unavailable",
-    "message": "profile '"'"'mainnet'"'"' cannot be audited: audit.writer_locked: an active audit writer holds this profile'"'"'s lock (for example, a running stellar-agent-mcp server); stop the process using this profile, retry the command, then restart the server if needed; the command refuses to proceed unaudited. See https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/when-something-goes-wrong.md#the-log-does-not-verify"
+    "message": "profile '"'"'mainnet'"'"' cannot be audited: audit.writer_locked: another wallet process holds this profile'"'"'s audit log, usually the running stellar-agent-mcp server. The log is not damaged. Stop that process, retry the command, then restart the server."
   },
   "request_id": "req-writer"
 }'

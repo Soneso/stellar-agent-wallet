@@ -517,13 +517,13 @@ async fn protection_flags_and_preview_follow_stored_identity_without_readiness()
                 "profile.delete_unused_protected"
             }
         );
-        assert!(
-            refused
-                .error
-                .as_ref()
-                .unwrap()
-                .message
-                .contains("--protected")
+        assert_eq!(
+            refused.error.as_ref().unwrap().message,
+            if protected {
+                "this profile is protected; pass --protected to delete it"
+            } else {
+                "--protected is unused for this standard profile"
+            }
         );
         assert_eq!(tree(fixture.home.path()), before);
         assert!(mutations.mutations().is_empty());
@@ -567,7 +567,23 @@ async fn protection_flags_and_preview_follow_stored_identity_without_readiness()
         }
         let signer = coordinate_label(&fixture.profile.mcp_signer_default);
         assert_eq!(display.contains(&format!("Delete: {signer}")), seeded);
-        assert!(display.contains("Cannot locate: anonymous temporary files"));
+        let temporary = format!(
+            "temporary files that name no profile, in {}: profiles, policies, passkeys, approvals, \
+             operator-approval-credentials, receipts, mpp, remote-approval-tls, audit",
+            fixture.home.path().display()
+        );
+        assert_eq!(
+            envelope.data.as_ref().unwrap().unlocatable,
+            std::slice::from_ref(&temporary)
+        );
+        assert_eq!(
+            display
+                .lines()
+                .filter(|line| line.starts_with("Not removed: "))
+                .collect::<Vec<_>>(),
+            [format!("Not removed: {temporary}")]
+        );
+        assert!(!display.contains("Cannot locate:"));
         assert!(display.contains("Stop every MCP server"));
         assert!(!display.contains("signer seed") && !display.contains("does not hold"));
         assert!(!display.contains("replaced earlier"), "{display}");
@@ -2754,12 +2770,10 @@ async fn symlinked_data_root_removes_document_before_entries() {
             !preview.contains(fixture.home.path().to_str().unwrap()),
             "{preview}"
         );
-        for relative in ["profiles", "receipts", "remote-approval-tls"] {
-            assert!(preview.contains(&format!(
-                "anonymous temporary files in {}",
-                root.join(relative).display()
-            )));
-        }
+        assert!(preview.contains(&format!(
+            "temporary files that name no profile, in {}: ",
+            root.display()
+        )));
         let data = result.data.unwrap();
         if shared_document {
             assert!(

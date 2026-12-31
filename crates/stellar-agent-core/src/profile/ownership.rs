@@ -391,16 +391,14 @@ pub fn profile_inventory(
             key.clone(),
         ]);
     }
+    let mut temporary_directories = Vec::new();
     for &(dir, _) in PROFILE_STORAGE_DIRECTORIES {
         if dir == "audit" && default_audit == Some(false) {
             continue;
         }
         let path = root.join(dir);
         if dir != "policy" && dir != "counterparty" {
-            inventory.unlocatable.push(format!(
-                "anonymous temporary files in {}",
-                configured_root.join(dir).display()
-            ));
+            temporary_directories.push(dir);
         }
         match dir {
             "audit" => {}
@@ -491,6 +489,14 @@ pub fn profile_inventory(
             }
         }
     }
+    inventory.unlocatable.insert(
+        0,
+        format!(
+            "temporary files that name no profile, in {}: {}",
+            configured_root.display(),
+            temporary_directories.join(", ")
+        ),
+    );
     for paths in [&mut inventory.files, &mut inventory.locks] {
         let mut locations = Vec::new();
         for path in paths.drain(..) {

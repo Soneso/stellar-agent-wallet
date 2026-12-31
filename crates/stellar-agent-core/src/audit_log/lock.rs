@@ -241,7 +241,14 @@ impl AuditWriterLock {
     ///   another reason. The kind is `InvalidInput` when the path names
     ///   something other than a regular file.
     pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
-        let file = open_regular_file_io(path, FileAccess::Lock)?;
+        Self::acquire_with_access(path, FileAccess::Lock)
+    }
+
+    pub(super) fn acquire_with_access(
+        path: &Path,
+        access: FileAccess,
+    ) -> Result<Self, WriterError> {
+        let file = open_regular_file_io(path, access)?;
 
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => WriterError::FileLocked,
@@ -296,7 +303,13 @@ impl AuditWriterLock {
         carrier: Carrier,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
-        Self::acquire_checked(path, carrier, store, carrier == Carrier::Outbox)
+        Self::acquire_checked(
+            path,
+            carrier,
+            store,
+            carrier == Carrier::Outbox,
+            FileAccess::Lock,
+        )
     }
 
     /// Locks the outbox carrier for a keyed queue append, without the retired
@@ -314,19 +327,30 @@ impl AuditWriterLock {
         path: &Path,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
-        Self::acquire_checked(path, Carrier::Outbox, store, false)
+        Self::acquire_checked(path, Carrier::Outbox, store, false, FileAccess::Lock)
     }
 
-    fn acquire_checked(
+    pub(super) fn acquire_checked(
         path: &Path,
         carrier: Carrier,
         store: &dyn TipAnchorStore,
         watch_retired: bool,
+        access: FileAccess,
     ) -> Result<BoundCarrierLock, WriterError> {
-        let lock = Self::acquire(path)?;
+        let lock = match Self::acquire_with_access(path, access) {
+            Ok(lock) => Some(lock),
+            Err(WriterError::Io(error))
+                if access == FileAccess::ExistingLock
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
+        let lock = lock.ok_or(WriterError::CarrierReplaced { carrier })?;
         lock.check_identity(carrier, &record, running_boot())?;
         if watch_retired {
             check_retired(store, &record)?;

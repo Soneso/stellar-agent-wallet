@@ -45,7 +45,7 @@ use stellar_agent_smart_account::verifiers::default_networks_toml_path;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    emit_multicall_registry_error, emit_sa_error, open_audit_writer,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer, warn_multicall_audit_refusal,
 };
 use crate::commands::value_audit::write_row_logged;
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
@@ -139,9 +139,9 @@ pub(super) async fn run(args: &RegisterMulticallArgs) -> i32 {
     let network_safename = network_safename_from_passphrase(&network_passphrase);
     let request_id = Uuid::new_v4().to_string();
 
-    // Open the audit writer best effort: an open failure leaves no writer, is
-    // not logged, and no audit row of this command is written.
-    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name).ok();
+    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name)
+        .inspect_err(warn_multicall_audit_refusal)
+        .ok();
     // Writes the `SaMulticallRegistrationRefused` row for `reason` when a
     // writer is open.
     let write_refusal = |reason: &'static str| {
@@ -372,6 +372,13 @@ mod tests {
             wasm_sha256: wasm_sha256.to_owned(),
             profile: None,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_digest_mismatch_warns_about_the_held_audit_writer() {
+        let args = register_args(&"0".repeat(64));
+        crate::commands::smart_account::common::assert_multicall_writer_warning(run(&args)).await;
     }
 
     /// The `refusal_reason` of every registration-refused row of the default

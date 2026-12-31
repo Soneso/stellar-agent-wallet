@@ -1,5 +1,14 @@
 //! The errors of the approval stores and their redaction rule.
 
+/// Display information from a matching payment binding. The inbox cannot grant authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentRejection {
+    /// The standard payment stays refused until this Unix millisecond.
+    Until(u64),
+    /// The operation cannot reopen under the same business id.
+    Operation,
+}
+
 /// Failures of the approval, toolset grant and operator credential stores.
 ///
 /// An error must never carry an attestation blob. A nonce or a credential ID
@@ -69,7 +78,7 @@ pub enum ApprovalError {
 
     /// The operator rejected the retained payment approval.
     #[error("approval was rejected")]
-    Rejected,
+    Rejected(Option<PaymentRejection>),
 
     /// The retained payment approval was already spent.
     #[error("approval was consumed")]

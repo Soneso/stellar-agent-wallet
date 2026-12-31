@@ -37,7 +37,9 @@ pub enum KeyedAcquireError {
 }
 
 impl KeyedAcquireError {
-    /// Maps the failure to the error a caller returns, and logs one warning.
+    /// Maps the failure to the error a caller returns. A held lock is logged
+    /// at debug level because callers return or log the refusal. A status
+    /// lookup drops it when no receipt is owed.
     ///
     /// A [`Self::KeyUnavailable`] becomes
     /// [`ValidationError::AuditChainKeyUnavailable`]; only the log line keeps
@@ -433,6 +435,12 @@ fn write_strict_locked(
 /// [`ValidationError::AuditLogUnusable`] carries its `audit.*` sub-code before
 /// the first `:` of its detail. The rest of the detail stays out of the log.
 fn refusal_log_code(refusal: &WalletError) -> &str {
+    if matches!(
+        refusal,
+        WalletError::Validation(ValidationError::AuditWriterLocked { .. })
+    ) {
+        return stellar_agent_core::audit_log::AUDIT_WRITER_LOCKED;
+    }
     if let WalletError::Validation(ValidationError::AuditLogUnusable { detail, .. }) = refusal
         && let Some((sub_code, _)) = detail.split_once(':')
         && sub_code.starts_with("audit.")
@@ -444,11 +452,12 @@ fn refusal_log_code(refusal: &WalletError) -> &str {
 
 fn audit_writer_acquisition_error(profile_name: &str, e: &WriterError) -> WalletError {
     let refusal = audit_writer_refusal(profile_name, e);
-    tracing::warn!(
-        profile = %profile_name,
-        code = refusal_log_code(&refusal),
-        "value audit: audit writer unavailable; refusing"
-    );
+    let code = refusal_log_code(&refusal);
+    if matches!(e, WriterError::FileLocked) {
+        tracing::debug!(profile = %profile_name, code, "value audit: audit writer locked");
+    } else {
+        tracing::warn!(profile = %profile_name, code, "value audit: audit writer unavailable; refusing");
+    }
     refusal
 }
 
@@ -722,25 +731,22 @@ mod tests {
         let mapped =
             KeyedAcquireError::Writer(WriterError::FileLocked).into_wallet_error("default");
         assert_eq!(mapped.code(), "audit.chain_key_unavailable");
-        let WalletError::Validation(ValidationError::AuditLogUnusable { profile, detail }) =
-            &mapped
+        let WalletError::Validation(ValidationError::AuditWriterLocked { profile }) = &mapped
         else {
-            panic!("writer lock must map to AuditLogUnusable");
+            panic!("expected a held writer: {mapped:?}");
         };
         assert_eq!(profile, "default");
-        assert_eq!(
-            detail,
-            "audit.writer_locked: an active audit writer holds this profile's lock \
-            (for example, a running stellar-agent-mcp server); stop the process using \
-            this profile, retry the command, then restart the server if needed"
-        );
-        assert_eq!(
-            mapped.message(),
-            format!(
-                "profile 'default' cannot be audited: {detail}; the command refuses to proceed \
-             unaudited. See {AUDIT_RECOVERY_GUIDE}"
-            )
-        );
+        let text = mapped.message();
+        for phrase in [
+            "audit.writer_locked",
+            "stellar-agent-mcp",
+            "log is not damaged",
+            "retry the command",
+            "restart the server",
+        ] {
+            assert!(text.contains(phrase), "{text}");
+        }
+        assert!(!text.contains(AUDIT_RECOVERY_GUIDE), "{text}");
     }
 
     #[test]
@@ -1966,12 +1972,15 @@ mod tests {
         let _storage_home = StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().expect("mock keyring store");
 
-        let locked_logs = with_captured_logs(|| {
+        let locked_logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
             let err =
                 KeyedAcquireError::Writer(WriterError::FileLocked).into_wallet_error("log-locked");
             assert_eq!(err.code(), "audit.chain_key_unavailable");
         });
-        assert!(locked_logs.contains("log-locked"), "{locked_logs}");
+        assert!(
+            locked_logs.contains("DEBUG") && locked_logs.contains("log-locked"),
+            "{locked_logs}"
+        );
         assert!(locked_logs.contains("audit.writer_locked"), "{locked_logs}");
 
         let mismatch_logs = with_captured_logs(|| {

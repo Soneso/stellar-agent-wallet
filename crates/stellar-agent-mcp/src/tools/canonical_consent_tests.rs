@@ -517,11 +517,11 @@ fn producer_clock_failures_precede_writes() {
             Staged {
                 build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                     built.set(true);
-                    Err(ApprovalError::Rejected)
+                    Err(ApprovalError::Rejected(None))
                 },
                 insert: |_: PendingApproval| {
                     inserted.set(true);
-                    Err(ApprovalError::Rejected)
+                    Err(ApprovalError::Rejected(None))
                 },
             }
         });

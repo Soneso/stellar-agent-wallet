@@ -7,6 +7,7 @@
 //! recovery support drops the bindings when it writes the file.
 
 use super::super::durable_write::refuse_unconfirmed;
+use super::super::error::PaymentRejection;
 use super::{ApprovalError, ApprovalKind, PendingApproval, PendingApprovalStore, StoreImage};
 use crate::profile::caip2::Caip2;
 use crate::profile::{ProtectionRequirements, ProtectionSetting};
@@ -201,10 +202,17 @@ impl Recovery {
         Ok(())
     }
 
-    fn status(&self) -> Result<(), ApprovalError> {
+    /// Only a caller that compared the payment can supply the time of that comparison.
+    fn status(&self, matched_at: Option<u64>) -> Result<(), ApprovalError> {
         match self.disposition {
             Disposition::Active => Ok(()),
-            Disposition::Rejected => Err(ApprovalError::Rejected),
+            Disposition::Rejected => Err(ApprovalError::Rejected(matched_at.and_then(|now| {
+                if self.key.operation.is_some() {
+                    Some(PaymentRejection::Operation)
+                } else {
+                    (now < self.retain_until).then_some(PaymentRejection::Until(self.retain_until))
+                }
+            }))),
             Disposition::Consumed => Err(ApprovalError::Consumed),
             Disposition::Expired | Disposition::Collected => Err(ApprovalError::Expired),
         }
@@ -366,7 +374,7 @@ impl PendingApprovalStore {
             return Err(ApprovalError::RecoveryInconsistent);
         }
         binding.check_link(&self.image.entries)?;
-        binding.status()?;
+        binding.status(Some(now))?;
         if now < binding.created || now >= binding.expires || now < created || now >= expires {
             return Err(ApprovalError::Expired);
         }
@@ -404,33 +412,44 @@ impl PendingApprovalStore {
         Ok(entry)
     }
 
-    /// Checks that the binding of `nonce`, if any, belongs to this payment.
+    /// Returns the entry after checking that its binding, if any, belongs to this payment.
     ///
     /// A binding without an operation is compared by profile, chain and subject
-    /// only. The caller must also run [`Self::check_payment_recovery`], which
-    /// checks the entry and whether it was decided.
+    /// only. For a present entry, also check its link and disposition. A missing
+    /// payload stays the caller's not-found refusal.
     ///
     /// # Errors
     /// Returns [`ApprovalError::RecoveryInconsistent`] when the binding names
-    /// another payment.
-    pub fn check_payment_recovery_identity(
+    /// another payment, or the refusals of [`Self::check_payment_recovery`].
+    pub fn checked_payment_recovery_entry(
         &self,
         nonce: &str,
         profile: &str,
         chain: Caip2,
         operation: [u8; 16],
         subject: [u8; 32],
-    ) -> Result<(), ApprovalError> {
-        if self.image.payment_recovery.iter().any(|binding| {
-            binding.nonce == nonce
-                && (binding.key.profile != profile
-                    || binding.key.chain != chain
-                    || binding.key.operation.is_some_and(|id| id != operation)
-                    || binding.key.subject != subject)
-        }) {
-            return Err(ApprovalError::RecoveryInconsistent);
+        now: u64,
+    ) -> Result<Option<&PendingApproval>, ApprovalError> {
+        let entry = self.get(nonce);
+        for binding in self
+            .image
+            .payment_recovery
+            .iter()
+            .filter(|b| b.nonce == nonce)
+        {
+            if binding.key.profile != profile
+                || binding.key.chain != chain
+                || binding.key.operation.is_some_and(|id| id != operation)
+                || binding.key.subject != subject
+            {
+                return Err(ApprovalError::RecoveryInconsistent);
+            }
+            if entry.is_some() {
+                binding.check_link(&self.image.entries)?;
+                binding.status(Some(now))?;
+            }
         }
-        Ok(())
+        Ok(entry)
     }
 
     /// Refuses an approval whose recovery binding is decided or disagrees with
@@ -452,7 +471,7 @@ impl PendingApprovalStore {
             .find(|b| b.nonce == nonce)
         {
             binding.check_link(&self.image.entries)?;
-            binding.status()?;
+            binding.status(None)?;
         }
         Ok(())
     }
@@ -481,7 +500,7 @@ impl PendingApprovalStore {
         };
         self.image.payment_recovery[index].check_link(&self.image.entries)?;
         self.observe_recovery_expiry(index, now)?;
-        self.image.payment_recovery[index].status()
+        self.image.payment_recovery[index].status(None)
     }
 
     /// Whether a recovery binding names `nonce`, in any state. Cleanup must not
@@ -597,7 +616,7 @@ impl PendingApprovalStore {
             self.image.payment_recovery[index].check_link(&self.image.entries)?;
             self.observe_recovery_expiry(index, now)?;
             let binding = &self.image.payment_recovery[index];
-            binding.status()?;
+            binding.status(Some(now))?;
             if now < binding.created || now < created || now >= expires {
                 return Err(ApprovalError::Expired);
             }

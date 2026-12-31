@@ -67,9 +67,9 @@ pub(crate) enum ProfileSubcommand {
     Delete(delete::DeleteArgs),
     /// Check a draft of the rules before you sign it.
     ///
-    /// Reads the draft from stdin and changes nothing. Exit code 65 means that the draft is
-    /// invalid, and 1 that the profile or the input could not be read. With `--origin`, a valid
-    /// draft that names an approval address ends with exit code 3.
+    /// Reads the draft from stdin and changes nothing. It does not check the signature.
+    /// Exit code 65 means that the draft is invalid, and 1 that the profile or the input could
+    /// not be read. With `--origin`, a valid draft that names an approval address ends with exit code 3.
     PolicyCheck(policy_check::PolicyCheckArgs),
     /// Change single entries in the rules of a profile.
     Policy(PolicyArgs),

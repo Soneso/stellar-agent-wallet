@@ -166,6 +166,7 @@ impl Fixture {
         .await?;
         Ok(if one_shot {
             config.with_one_shot(PresenceConfig {
+                business_id: None,
                 intent: None,
                 entry: self.entry.clone(),
                 context,
@@ -451,6 +452,7 @@ fn edit_profile(
 
 fn one_shot(f: &Fixture) -> PresenceConfig {
     PresenceConfig {
+        business_id: None,
         intent: None,
         entry: f.entry.clone(),
         context: ApprovalContext::from_profile(f.fixture.name(), f.fixture.profile()),

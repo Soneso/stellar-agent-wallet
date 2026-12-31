@@ -897,8 +897,8 @@ mod tests {
                 build_failure_next_step(&err, "alice", protected),
                 Some(format!(
                     "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-                 --profile alice --secret-env OWNER_SEED`, then sign the policy file with \
-                 `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`; to run without rules, create a profile under \
+                 --profile alice --secret-env OWNER_KEY`, then sign the policy file with \
+                 `stellar-agent profile {command} --profile alice --secret-env OWNER_KEY`; to run without rules, create a profile under \
                  another name with `stellar-agent profile init --profile NEW_NAME --engine \
                  noop`"
                 ))
@@ -950,7 +950,7 @@ mod tests {
             });
             let expected = format!(
                 "the policy file could not be read; create it if it is missing, \
-                 then sign it with `stellar-agent profile {command} --profile alice --secret-env OWNER_SEED`"
+                 then sign it with `stellar-agent profile {command} --profile alice --secret-env OWNER_KEY`"
             );
             assert!(output.contains(&expected), "{output}");
         }
@@ -982,7 +982,7 @@ mod tests {
             (
                 BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
                 "re-enrol the owner public key with `stellar-agent profile enroll-owner-key \
-                 --profile 'it'\"'\"'s mine' --secret-env OWNER_SEED --force`",
+                 --profile 'it'\"'\"'s mine' --secret-env OWNER_KEY --force`",
             ),
             (
                 BuildRegistryError::OwnerKeyDecodeFailed {
@@ -991,7 +991,7 @@ mod tests {
                 },
                 "the stored owner key is not a usable ed25519 public key; re-enrol it with \
                  `stellar-agent profile enroll-owner-key --profile 'it'\"'\"'s mine' \
-                 --secret-env OWNER_SEED --force`",
+                 --secret-env OWNER_KEY --force`",
             ),
         ] {
             assert_eq!(

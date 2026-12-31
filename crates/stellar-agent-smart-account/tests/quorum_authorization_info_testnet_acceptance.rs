@@ -265,10 +265,10 @@ async fn deploy_threshold_policy_wasm(
         let upload_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_sim = rpc_server
-            .simulate_transaction_envelope(&upload_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_resource_fee = u32::try_from(upload_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -343,10 +343,10 @@ async fn deploy_threshold_policy_wasm(
     let create_envelope_pre = create_tx
         .to_envelope()
         .expect("create to_envelope (pre-sim) must succeed");
-    let create_sim = rpc_server
-        .simulate_transaction_envelope(&create_envelope_pre, None)
-        .await
-        .expect("create simulate_transaction_envelope must succeed");
+    let create_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&create_envelope_pre, None)
+    )
+    .expect("create simulate_transaction_envelope must succeed");
     let create_resource_fee =
         u32::try_from(create_sim.min_resource_fee).expect("create min_resource_fee must fit u32");
     let create_sim_auth: VecM<SorobanAuthorizationEntry> = create_sim

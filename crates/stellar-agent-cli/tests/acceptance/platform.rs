@@ -2363,6 +2363,7 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ] {
         if checks
             .iter()

@@ -1687,7 +1687,7 @@ mod signed {
             &mut *writer.lock().unwrap(),
             "signed-origin-commit",
         )
-        .lookup(&BusinessId::parse(&home.nonce).unwrap())
+        .lookup(&BusinessId::parse(&crate::approval_fixture::business_id(&home.nonce)).unwrap())
         .unwrap();
         let Some(LookupOutcome::Resumable(handle)) = looked_up else {
             panic!("the minted operation is resumable: {looked_up:?}")

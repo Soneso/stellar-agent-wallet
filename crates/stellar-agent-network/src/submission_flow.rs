@@ -1828,12 +1828,17 @@ pub(crate) fn warn_status_recovery_refusal(
 struct OnceWriter<F> {
     acquire: F,
     state: WriterState,
+    writer_locked: bool,
 }
 
 enum WriterState {
     Unacquired,
     Acquired(Arc<Mutex<AuditWriter>>),
-    Refused(Option<WalletError>),
+    Refused {
+        error: Option<WalletError>,
+        // The drain takes the error before the receipt repair reports it.
+        refusal: crate::policy_state::RecoveryRefusal,
+    },
 }
 
 impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
@@ -1841,7 +1846,22 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
         if matches!(self.state, WriterState::Unacquired) {
             self.state = match (self.acquire)() {
                 Ok(writer) => WriterState::Acquired(writer),
-                Err(error) => WriterState::Refused(Some(error)),
+                Err(error) => {
+                    self.writer_locked = matches!(
+                        error,
+                        WalletError::Validation(
+                            stellar_agent_core::ValidationError::AuditWriterLocked { .. }
+                        )
+                    );
+                    WriterState::Refused {
+                        refusal: crate::policy_state::RecoveryRefusal {
+                            code: error.code(),
+                            state_unavailable: false,
+                            message: Some(error.message()),
+                        },
+                        error: Some(error),
+                    }
+                }
             };
         }
         &mut self.state
@@ -1862,7 +1882,7 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
     fn for_drain(&mut self) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
         let result = match self.result() {
             WriterState::Acquired(writer) => Some(Ok(Arc::clone(writer))),
-            WriterState::Refused(refusal) => refusal.take().map(Err),
+            WriterState::Refused { error, .. } => error.take().map(Err),
             WriterState::Unacquired => None,
         };
         // The drain takes its writer at most once, so the refusal is still
@@ -1927,9 +1947,8 @@ pub(crate) async fn transaction_status_committed(
 ///
 /// The call still writes. It delivers owed accounting and repairs the receipts
 /// of committed decisions and the approval's consumption. Without the audit
-/// writer it repairs no committed-decision receipt, and the recovery report then
-/// names no refusal. Only [`StatusOutcome::progress`] marks the receipt as
-/// pending, when it holds a decision.
+/// writer it reports the refusal in recovery. A held lock needs no action
+/// when the checked decision already has its receipt projection.
 ///
 /// # Errors
 ///
@@ -2022,12 +2041,14 @@ async fn status_lookup(
     let mut writer = OnceWriter {
         acquire: writer,
         state: WriterState::Unacquired,
+        writer_locked: false,
     };
     let mut sequences = "not run";
     let mut recovery_report = crate::policy_state::RecoveryReport::default();
-    if selection.cached
-        && status_recovery_enabled()
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
+    let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
+    let cached_hash = hash.filter(|_| selection.cached);
+    if status_recovery_enabled()
+        && let Some(hash) = cached_hash
     {
         let status = crate::policy_state::OperationStatus::new(window, profile);
         recovery_report = crate::policy_state::RecoveryReport::read(
@@ -2074,12 +2095,12 @@ async fn status_lookup(
                     warn_status_recovery_refusal(profile_name, &error);
                 }
             }
-        } else if let WriterState::Refused(Some(error)) = &writer.state {
+        } else if let WriterState::Refused { refusal, .. } = &mut writer.state {
             recovery_report = crate::policy_state::RecoveryReport::refused(
                 &status,
                 Some(&hash),
-                error.code(),
-                Some(error.message()),
+                refusal.code,
+                refusal.message.take(),
             );
         }
     }
@@ -2087,15 +2108,18 @@ async fn status_lookup(
     let _ = drain_accounting_obligations(window, profile, profile_name, Some(&receipts), || {
         writer.for_drain()
     });
-    let repair = if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
+    let repair = if let Some(hash) = cached_hash {
         writer.handle().map(|writer| {
             recovery::repair_committed_receipts(window, profile, &receipts, &writer, Some(&hash))
         })
     } else {
         Some(Ok(()))
     };
+    if repair.is_none()
+        && let WriterState::Refused { refusal, .. } = writer.state
+    {
+        recovery_report.refusal.get_or_insert(refusal);
+    }
     if let Some(Err(refused)) = &repair {
         recovery_report
             .refusal
@@ -2130,24 +2154,31 @@ async fn status_lookup(
         )
         .map_err(StatusFailure::RepairRefused)?;
     }
-    if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
-        recovery_report.refresh_settlements(
-            &crate::policy_state::OperationStatus::new(window, profile),
-            Some(&hash),
-        );
-    }
-    let mut progress = if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
-        crate::policy_state::OperationStatus::new(window, profile)
+    let (mut progress, complete) = if let Some(hash) = cached_hash {
+        let status = crate::policy_state::OperationStatus::new(window, profile);
+        recovery_report.refresh_settlements(&status, Some(&hash));
+        let progress = status
             .submission_progress(&hash)
-            .map_err(StatusFailure::WindowUnreadable)?
+            .map_err(StatusFailure::WindowUnreadable)?;
+        // A failed state read takes precedence over the writer refusal.
+        let complete = writer.writer_locked
+            && !recovery_report
+                .refusal
+                .as_ref()
+                .is_some_and(|r| r.state_unavailable)
+            && match &progress {
+                Some(p) => p.decision.is_some() && !p.projection_pending,
+                None => status
+                    .detached_receipts_projected(&hash)
+                    .map_err(StatusFailure::WindowUnreadable)?,
+            };
+        (progress, complete)
     } else {
-        None
+        (None, false)
     };
-    if let Some(progress) = &mut progress
+    if complete {
+        recovery_report.refusal = None;
+    } else if let Some(progress) = &mut progress
         && progress.decision.is_some_and(|decision| {
             repair.as_ref().is_none_or(|result| {
                 result
@@ -2176,7 +2207,6 @@ async fn status_lookup(
             let (status, ledger) = subject.chain_status();
             (status.to_owned(), ledger)
         } else {
-            let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
             let checked = crate::policy_state::OperationStatus::new(window, profile)
                 .detached_projections(hash.as_ref())
                 .map_err(StatusFailure::WindowUnreadable)?;
@@ -2246,7 +2276,7 @@ pub fn is_tx_hash(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,

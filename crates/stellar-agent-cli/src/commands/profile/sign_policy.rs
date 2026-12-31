@@ -1731,10 +1731,7 @@ pub(super) mod tests {
                     "Nothing was signed. The file is unchanged."
                 );
             }
-            assert!(
-                error["details"]["preview"]["spending_summary"].is_object(),
-                "{error}"
-            );
+            assert!(error["details"].get("preview").is_none(), "{error}");
             assert_eq!(fixture.contents(), before);
             assert_eq!(pin(), pinned);
         }
@@ -1833,7 +1830,7 @@ pub(super) mod tests {
                 },
                 "{change}: {error}"
             );
-            assert!(error["details"]["preview"].is_object());
+            assert!(error["details"].get("preview").is_none());
             assert_eq!(
                 fixture.contents(),
                 if change == "file" {
@@ -2008,26 +2005,13 @@ pub(super) mod tests {
             "{envelope}"
         );
         let text = String::from_utf8(out).unwrap();
-        let retained: Vec<_> = envelope["error"]["details"]["preview"]["signing_details"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|line| line.as_str().unwrap())
-            .skip_while(|line| !line.starts_with("scope = "))
-            .map(str::to_owned)
-            .collect();
-        let expected: Vec<_> = retained
-            .iter()
-            .map(|line| render::signing_detail_for_terminal(line))
-            .collect();
-        let shown: Vec<_> = text
-            .strip_suffix(CANCELED_END)
-            .unwrap()
-            .lines()
-            .skip_while(|line| !line.starts_with("scope = "))
-            .collect();
-        assert_eq!(expected, shown);
-        (text, retained)
+        assert!(envelope["error"]["details"].get("preview").is_none());
+        let raw = std::fs::read_to_string(arguments.file.as_ref().unwrap()).unwrap();
+        let details = signing_details(&raw.parse().unwrap()).unwrap();
+        let expected = render::preview_lines(&details, render::signing_detail_for_terminal);
+        let shown = text.strip_suffix(CANCELED_END).unwrap();
+        assert!(shown.contains(&expected), "{shown}");
+        (text, details)
     }
 
     async fn preview_of(body: &str) -> (String, Vec<String>) {
@@ -2066,12 +2050,12 @@ pub(super) mod tests {
             let (before, _) = preview_of(&body).await;
             assert!(before.lines().any(|shown| shown == line), "{before}");
 
-            let (after, retained) = preview_of(&body.replace(ascii, changed)).await;
+            let (after, details) = preview_of(&body.replace(ascii, changed)).await;
             let expected = line.replace(ascii, visible);
             assert!(after.lines().any(|shown| shown == expected), "{after}");
             assert!(
-                retained.contains(&line.replace(ascii, changed)),
-                "{retained:?}"
+                details.contains(&line.replace(ascii, changed)),
+                "{details:?}"
             );
         }
     }
@@ -3371,7 +3355,7 @@ pub(super) mod tests {
             err.contains("no owner key is enrolled")
                 && err.ends_with(
                     "run `stellar-agent profile enroll-owner-key --profile \
-                     sign-policy-owner-absent-test --secret-env OWNER_SEED` first"
+                     sign-policy-owner-absent-test --secret-env OWNER_KEY` first"
                 ),
             "absence must keep the not-enrolled message, got: {err}"
         );
@@ -3577,11 +3561,19 @@ pub(super) mod tests {
         let var = unique_var("WRONGSEED");
         let _guard = EnvGuard::set(var.clone(), &wrong_s);
         let profile = profile_for(PROFILE_NAME);
-        let code = run_unattended(&args(&path, &var), &profile).await;
-        assert_eq!(
-            code, 1,
-            "a seed not matching the enrolled owner key must refuse"
-        );
+        for stderr in [true, false] {
+            let _tty = test_tty(false, stderr);
+            render::take_rendered_for_test();
+            let code = run_unattended(&args(&path, &var), &profile).await;
+            let error = &render::take_rendered_for_test()[0]["error"];
+            assert_eq!(code, 1, "{error}");
+            assert_eq!(error["code"], "sign_policy.owner_key_mismatch");
+            if stderr {
+                assert!(error["details"].get("preview").is_none());
+            } else {
+                assert!(error["details"]["preview"]["spending_summary"].is_object());
+            }
+        }
 
         // The file was left untouched; no [signature] table was added.
         let after = std::fs::read_to_string(&path).unwrap();
@@ -3591,7 +3583,7 @@ pub(super) mod tests {
 
     /// The command that replaces the owner key of [`PROFILE_NAME`].
     const ENROLL_AGAIN: &str = "stellar-agent profile enroll-owner-key --profile \
-                                sign-policy-test --secret-env OWNER_SEED --force";
+                                sign-policy-test --secret-env OWNER_KEY --force";
 
     async fn owner_refusal(stored: &str, previous: bool) -> serde_json::Value {
         keyring_mock::install().unwrap();

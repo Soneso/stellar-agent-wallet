@@ -171,6 +171,76 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn consent_references_follow_the_operation_despite_an_inbox_edit() {
+    use super::super::super::revoke::tests::{Browser, Fixture, signed_fixture_with};
+    use crate::common::protected_confirm::tests::canonical_consent_tests::staged_as;
+    use stellar_agent_core::approval::{
+        protected_fixtures::set_fixture_signer, witness::ApprovedKind,
+    };
+    use stellar_agent_network::policy_state::BusinessId;
+
+    // Fill the longest accepted reference with markup.
+    let reference = "<&>".repeat(21) + "!";
+    assert!(BusinessId::parse(&format!("{reference}!")).is_err());
+    let escaped = "&lt;&amp;&gt;".repeat(21) + "!";
+    for signed in [false, true] {
+        let (f, _files) = if signed {
+            let (f, files) = signed_fixture_with(ApprovedKind::Payment, set_fixture_signer);
+            (f, Some(files))
+        } else {
+            (
+                Fixture::from_core(ProtectedConsentFixture::with_profile(
+                    "revocation",
+                    set_fixture_signer,
+                )),
+                None,
+            )
+        };
+        let context = fixture_write_context(&f.core);
+        let (listener, browser) =
+            Browser::start_with_context(&f, signed, f.serving_context()).await;
+        for (id, shown) in [
+            ("invoice-1", "invoice-1"),
+            (reference.as_str(), escaped.as_str()),
+        ] {
+            let (intent, summary, handle) =
+                staged_as(&f.core, &context, 0, MemoFact::None, 0, id, 37);
+            let entry = park_staged(&f.core, &context, &intent, &summary, &handle);
+            f.clock.set(entry.created_at_unix_ms);
+            let nonce = &entry.approval_nonce;
+            let path = f.core.store_path();
+            let mut inbox = std::fs::read_to_string(&path)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            let pending = inbox["pending"]
+                .as_array_of_tables_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["approval_nonce"].as_str() == Some(nonce))
+                .unwrap();
+            pending["reason"] = toml_edit::value("invoice-forged");
+            std::fs::write(path, inbox.to_string()).unwrap();
+            let page = browser.page(nonce).await;
+            assert!(page.contains("<dt>Reason</dt><dd>invoice-forged</dd>"));
+            assert!(page.contains(&format!("<dt>Reference from the agent</dt><dd>{shown}</dd>\n        <dt>Approval ID</dt><dd>{nonce}</dd>")), "{page}");
+            assert_eq!(page.matches("<dt>Reference from the agent</dt>").count(), 1);
+        }
+        // The envelope entry needs no stored intent. Its page can still open.
+        std::fs::write(f.store.path(), "unreadable").unwrap();
+        let page = browser.page(&f.entry.approval_nonce).await;
+        assert!(
+            page.contains("<dt>Reference from the agent</dt><dd>could not be read</dd>"),
+            "{page}"
+        );
+        assert!(!page.contains("id=\"revoke-btn\""));
+        listener.shutdown().await;
+    }
+}
+
 /// How a request of [`closed_requests_say_so`] ends while its page is open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum End {

@@ -3,7 +3,7 @@
 mod acknowledge_outbox_loss;
 mod bind_carriers;
 pub mod reanchor;
-mod verify;
+pub(super) mod verify;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::audit_log::{TipAnchorStoreError, WriterError};

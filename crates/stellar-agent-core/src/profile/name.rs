@@ -32,26 +32,26 @@ pub fn shell_word(word: &str) -> String {
 }
 
 // A shell reads `<VAR>` as a redirection, so omit angle brackets.
-const OWNER_SEED_PLACEHOLDER: &str = "OWNER_SEED";
+const OWNER_KEY_PLACEHOLDER: &str = "OWNER_KEY";
 
 /// The command that signs the rules of `profile_name`.
 ///
-/// `OWNER_SEED` stands for the environment variable with the owner's secret
+/// `OWNER_KEY` stands for the environment variable with the owner's secret
 /// key, which only the user knows.
 #[must_use]
 pub fn sign_policy_command(profile_name: &str) -> String {
     format!(
-        "stellar-agent profile sign-policy --profile {} --secret-env {OWNER_SEED_PLACEHOLDER}",
+        "stellar-agent profile sign-policy --profile {} --secret-env {OWNER_KEY_PLACEHOLDER}",
         shell_word(profile_name)
     )
 }
 
 /// The command that binds and signs the rules of a protected installation.
-/// `OWNER_SEED` stands as in [`sign_policy_command`].
+/// `OWNER_KEY` stands as in [`sign_policy_command`].
 #[must_use]
 pub fn enable_protections_command(profile_name: &str) -> String {
     format!(
-        "stellar-agent profile enable-protections --profile {} --secret-env {OWNER_SEED_PLACEHOLDER}",
+        "stellar-agent profile enable-protections --profile {} --secret-env {OWNER_KEY_PLACEHOLDER}",
         shell_word(profile_name)
     )
 }
@@ -69,10 +69,10 @@ pub fn first_signature_command(profile_name: &str, protected: bool) -> String {
 /// The command that enrolls the owner key of `profile_name`. A caller adds
 /// `--force` where an enrolled key is replaced.
 ///
-/// `OWNER_SEED` stands as in [`sign_policy_command`].
+/// `OWNER_KEY` stands as in [`sign_policy_command`].
 #[must_use]
 pub fn enroll_owner_key_command(profile_name: &str) -> String {
-    enroll_owner_key_command_with_env(profile_name, OWNER_SEED_PLACEHOLDER)
+    enroll_owner_key_command_with_env(profile_name, OWNER_KEY_PLACEHOLDER)
 }
 
 /// Like [`enroll_owner_key_command`], using the name of the owner's secret variable.
@@ -92,10 +92,10 @@ pub const ENROLL_OWNER_KEY_HELP_COMMAND: &str = "stellar-agent profile enroll-ow
 
 /// The command that binds the signer of `profile_name` to its owner.
 ///
-/// `OWNER_SEED` stands as in [`sign_policy_command`].
+/// `OWNER_KEY` stands as in [`sign_policy_command`].
 #[must_use]
 pub fn bind_signer_command(profile_name: &str) -> String {
-    bind_signer_command_with_env(profile_name, OWNER_SEED_PLACEHOLDER)
+    bind_signer_command_with_env(profile_name, OWNER_KEY_PLACEHOLDER)
 }
 
 /// Like [`bind_signer_command`], using the name of the owner's secret variable.
@@ -110,9 +110,9 @@ pub fn bind_signer_command_with_env(profile_name: &str, secret_env: &str) -> Str
 
 /// The options of [`enroll_signer_command`] that enroll a key.
 ///
-/// `SIGNER_SEED` stands for the environment variable with the signer's secret
-/// key, as `OWNER_SEED` does in [`sign_policy_command`] for the owner's.
-pub const ENROLL_SIGNER_OPTIONS: &str = "--secret-env SIGNER_SEED";
+/// `PAYMENT_KEY` stands for the environment variable with the signer's secret
+/// key, as `OWNER_KEY` does in [`sign_policy_command`] for the owner's.
+pub const ENROLL_SIGNER_OPTIONS: &str = "--secret-env PAYMENT_KEY";
 
 /// The option of [`enroll_signer_command`] that writes the identity record of
 /// the stored key.
@@ -1291,11 +1291,11 @@ mod tests {
                 .ends_with(r#"--owner-secret-env 'owner'"'"'s seed'"#)
         );
         assert_eq!(
-            enroll_owner_key_command_with_env("p", OWNER_SEED_PLACEHOLDER),
+            enroll_owner_key_command_with_env("p", OWNER_KEY_PLACEHOLDER),
             enroll_owner_key_command("p")
         );
         assert_eq!(
-            bind_signer_command_with_env("p", OWNER_SEED_PLACEHOLDER),
+            bind_signer_command_with_env("p", OWNER_KEY_PLACEHOLDER),
             bind_signer_command("p")
         );
     }

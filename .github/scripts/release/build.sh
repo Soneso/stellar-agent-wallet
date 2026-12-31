@@ -40,6 +40,7 @@ case "$TARGET" in
 esac
 release="target/$TARGET/release"
 # shellcheck source=SCRIPTDIR/copy-alias.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . .github/scripts/release/copy-alias.sh
 copy_alias "$release/stellar-agent$suffix" "$release/stellar-agent-mcp$suffix"
 cmp "$release/stellar-agent$suffix" "$release/stellar-agent-mcp$suffix"

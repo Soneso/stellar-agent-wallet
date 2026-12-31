@@ -2095,6 +2095,22 @@ mod producers {
                 .unwrap();
         }
 
+        fn retention_end(run: &ClassicRun) -> u64 {
+            let stored = std::fs::read_to_string(store_path(&run.f))
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            let retained = stored["payment_recovery"]
+                .as_array_of_tables()
+                .unwrap()
+                .iter()
+                .find(|b| b["nonce"].as_str() == Some(run.entry.approval_nonce.as_str()))
+                .unwrap()["retain_until"]
+                .as_integer()
+                .unwrap();
+            u64::try_from(retained).unwrap()
+        }
+
         fn set_clocks(run: &mut ClassicRun, now: u64) {
             run.f.server.clock =
                 std::sync::Arc::new(stellar_agent_core::timefmt::MockClock::new(move || Ok(now)));
@@ -2283,20 +2299,8 @@ mod producers {
             let consent = record.consent.as_ref().unwrap();
             let end = run.entry.expires_at_unix_ms + 1;
             assert!(end < consent.execution_expires_at_ms);
-            let stored = std::fs::read_to_string(store_path(&run.f))
-                .unwrap()
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            let retained = stored["payment_recovery"]
-                .as_array_of_tables()
-                .unwrap()
-                .iter()
-                .find(|b| b["nonce"].as_str() == Some(run.entry.approval_nonce.as_str()))
-                .unwrap()["retain_until"]
-                .as_integer()
-                .unwrap();
             assert!(
-                end < u64::try_from(retained).unwrap(),
+                end < retention_end(&run),
                 "the observation stays inside retained history"
             );
             let window_time = stellar_agent_network::clock::set_now_ms_for_test(end);
@@ -2491,13 +2495,24 @@ mod producers {
                         .unwrap();
                     "approval.revoked"
                 };
-                for clock in [now, run.entry.created_at_unix_ms + 1] {
+                let mut clocks = vec![now, run.entry.created_at_unix_ms + 1];
+                if decision == "rejected" {
+                    // Keep the linked record available while the recovery clock crosses retention.
+                    clocks.push(retention_end(&run) + 1);
+                }
+                for clock in clocks {
                     set_clocks(&mut run, clock);
                     let refused = wire(&Tool::Pay.prepare(&run.f.server, &run.args).await);
                     assert_eq!(
                         refused["error"]["code"], expected,
-                        "{decision} survives an earlier clock: {refused}"
+                        "{decision} survives a clock change: {refused}"
                     );
+                    if decision == "rejected" {
+                        assert_eq!(
+                            refused["error"]["message"],
+                            "The owner rejected this payment. This business_id cannot be approved again. Do not ask again unless the owner wants it."
+                        );
+                    }
                 }
                 if decision == "rejected" {
                     PendingApprovalStore::open(store_path(&run.f))
@@ -2623,6 +2638,8 @@ mod producers {
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_winners_pass_the_linked_check() {
+            use stellar_agent_core::approval::error::PaymentRejection;
+
             let run = ClassicRun::new(Tool::Pay).await;
             let pending = || {
                 approval_for(
@@ -2735,7 +2752,12 @@ mod producers {
             });
             drop(observer);
             assert!(
-                matches!(result, Ok(Err(ApprovalError::Rejected))),
+                matches!(
+                    result,
+                    Ok(Err(ApprovalError::Rejected(Some(
+                        PaymentRejection::Operation
+                    ))))
+                ),
                 "a rejection during the open refuses the opened entry: {result:?}"
             );
             let record = status(&run)
@@ -4168,6 +4190,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
     let context = ApprovalContext::from_profile(PROFILE, profile);
     let authority = PresenceApprovalAuthority::for_profile(PROFILE).unwrap();
     let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: context.clone(),

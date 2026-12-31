@@ -2153,14 +2153,31 @@ pub(super) fn approval_required_indistinguishable(
     )
 }
 
-/// The refusal of an approval that the owner rejected. Its own code tells the
-/// agent to stop, where `policy.approval_required` tells it to wait.
-pub(super) fn approval_rejected_error() -> rmcp::model::CallToolResult {
+/// A distinct code tells the agent to stop asking after the owner's refusal.
+const APPROVAL_REJECTED_CODE: &str = "policy.approval_rejected";
+
+/// Only an identical payment can carry display information from recovery.
+pub(super) fn approval_rejected_error(
+    payment: Option<stellar_agent_core::approval::error::PaymentRejection>,
+) -> rmcp::model::CallToolResult {
+    use stellar_agent_core::approval::error::PaymentRejection;
+    use stellar_agent_core::timefmt::{LAST_RFC3339_MS, unix_ms_to_rfc3339};
+
+    // The formatter drops fractions, so round up before showing the first retry second.
+    const SECOND_MS: u64 = 1_000;
+    let decision = match payment {
+        Some(PaymentRejection::Operation) => {
+            "payment. This business_id cannot be approved again.".to_owned()
+        }
+        Some(PaymentRejection::Until(end)) if end <= LAST_RFC3339_MS => {
+            let time = unix_ms_to_rfc3339(end.div_ceil(SECOND_MS) * SECOND_MS);
+            format!("payment. The same payment stays refused until {time}.")
+        }
+        _ => "request.".to_owned(),
+    };
     business_error_result(
-        "policy.approval_rejected",
-        "the operator explicitly rejected this pending approval; \
-         a retained payment request keeps this refusal until its retention ends, \
-         and another request needs a new simulation if this action is still desired",
+        APPROVAL_REJECTED_CODE,
+        format!("The owner rejected this {decision} Do not ask again unless the owner wants it."),
     )
 }
 
@@ -2185,7 +2202,7 @@ pub(super) fn payment_recovery_wire_error(
         ApprovalError::Expired | ApprovalError::NotFound => Some(
             approval_required_indistinguishable(profile_name, SENDS_NONCE),
         ),
-        ApprovalError::Rejected => Some(approval_rejected_error()),
+        ApprovalError::Rejected(payment) => Some(approval_rejected_error(*payment)),
         ApprovalError::Consumed => Some(approval_consumed_error()),
         ApprovalError::RecoveryInconsistent => Some(ledger_err_result(
             &stellar_agent_core::approval::attest::record_error(error),
@@ -4260,7 +4277,7 @@ pub(super) async fn verify_attestation_subject_gate(
             tool = tool_name,
             "approval entry was rejected by the operator"
         );
-        return Err(approval_rejected_error());
+        return Err(approval_rejected_error(None));
     }
 
     // A spent entry keeps its attestation, which would verify again. The spend
@@ -4650,7 +4667,7 @@ fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::Cal
         .join(format!("{}.toml", server.profile_name_for_approval()));
     let now = stellar_agent_network::clock::now_ms().ok()?;
     stellar_agent_core::approval::inspection::read_live_rejection(&path, nonce, now)
-        .map(|_| approval_rejected_error())
+        .map(|_| approval_rejected_error(None))
 }
 
 impl WalletServer {
@@ -8282,7 +8299,7 @@ pub(crate) mod tests {
                 "required",
                 approval_required_indistinguishable("default", SENDS_NONCE),
             ),
-            ("rejected", approval_rejected_error()),
+            ("rejected", approval_rejected_error(None)),
             ("consumed", approval_consumed_error()),
         ] {
             let v: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
@@ -9735,20 +9752,20 @@ pub(crate) mod tests {
         );
         let nonce = entry.approval_nonce.as_str();
         assert_eq!(
-            gate_code(&server, &dispatch, nonce).await,
+            gate_refusal(&server, &dispatch, nonce).await.0,
             "policy.approval_consumed",
             "the entry is absent"
         );
         let held = PendingApprovalStore::open(inbox_path.clone()).unwrap();
         assert_eq!(
-            gate_code(&server, &dispatch, nonce).await,
+            gate_refusal(&server, &dispatch, nonce).await.0,
             "policy.approval_consumed",
             "the store is locked"
         );
         drop(held);
         std::fs::write(&inbox_path, "not = [valid").unwrap();
         assert_eq!(
-            gate_code(&server, &dispatch, nonce).await,
+            gate_refusal(&server, &dispatch, nonce).await.0,
             "policy.approval_consumed",
             "the store is malformed"
         );
@@ -9845,7 +9862,31 @@ pub(crate) mod tests {
         }
     }
 
-    async fn gate_code(server: &WalletServer, dispatch: &DispatchOutcome, nonce: &str) -> String {
+    #[test]
+    fn payment_rejection_stops_at_the_last_rfc3339_second() {
+        use stellar_agent_core::approval::error::PaymentRejection;
+        let last =
+            stellar_agent_core::timefmt::parse_rfc3339_utc("9999-12-31T23:59:59Z").unwrap() * 1_000;
+        for (end, expected) in [
+            (
+                last,
+                "The owner rejected this payment. The same payment stays refused until 9999-12-31T23:59:59Z. Do not ask again unless the owner wants it.",
+            ),
+            (
+                last + 1,
+                "The owner rejected this request. Do not ask again unless the owner wants it.",
+            ),
+        ] {
+            let result = approval_rejected_error(Some(PaymentRejection::Until(end)));
+            assert_eq!(assert_business_envelope(&result).1, expected);
+        }
+    }
+
+    async fn gate_refusal(
+        server: &WalletServer,
+        dispatch: &DispatchOutcome,
+        nonce: &str,
+    ) -> (String, String, String) {
         let refusal = verify_attestation_gate(
             server,
             dispatch,
@@ -9856,7 +9897,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap_err();
-        assert_business_envelope(&refusal).0
+        assert_business_envelope(&refusal)
     }
 
     /// Every state of an approval nonce that the owner has not approved, with
@@ -9900,8 +9941,15 @@ pub(crate) mod tests {
         let path = dir
             .path()
             .join(format!("{}.toml", server.profile_name_for_approval()));
-        for (state, expected) in UNAPPROVED_STATES {
-            let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        for (state, expected) in UNAPPROVED_STATES
+            .into_iter()
+            .chain([("expired", "policy.approval_required")])
+        {
+            let mut entry = envelope_gate_entry(GatedApprovalKind::Payment);
+            if state == "expired" {
+                entry.created_at_unix_ms -= 10_000;
+                entry.expires_at_unix_ms = entry.created_at_unix_ms + 1_000;
+            }
             let mut nonce = entry.approval_nonce.as_str();
             PendingApprovalStore::open(path.clone())
                 .unwrap()
@@ -9918,11 +9966,18 @@ pub(crate) mod tests {
                 ApprovalRequest::new(nonce.to_owned(), 120).into(),
             );
             let before = std::fs::read(&path).unwrap();
-            assert_eq!(
-                gate_code(&server, &dispatch, nonce).await,
-                expected,
-                "{state}"
-            );
+            let (code, message, _) = gate_refusal(&server, &dispatch, nonce).await;
+            assert_eq!(code, expected, "{state}");
+            if state != "rejected" {
+                assert_eq!(
+                    message,
+                    format!(
+                        "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile {}`, then repeat the call with approval_nonce",
+                        server.profile_name_for_approval()
+                    ),
+                    "{state}"
+                );
+            }
             assert_eq!(std::fs::read(&path).unwrap(), before, "{state}");
         }
     }

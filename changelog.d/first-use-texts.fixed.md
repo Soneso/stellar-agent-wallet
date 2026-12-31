@@ -1,0 +1,5 @@
+- `audit reanchor` labels the stored anchor and the log on disk. Each pair shows entries and bytes.
+- `profile policy-check` reports `signature_checked: false` even for signed files. It does not verify signatures.
+- For protected profiles, `profile init` lists the next steps in the order of the mainnet setup guide.
+- `stellar_rules_get` and `stellar_rules_list` explain that they show smart-account contract rules. The profile's spending rules are separate.
+- Suggested commands now use `OWNER_KEY`, `PREVIOUS_OWNER_KEY`, and `PAYMENT_KEY`. Substitute your own environment variable names if they differ.
