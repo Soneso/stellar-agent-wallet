@@ -6,6 +6,7 @@
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
+use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
 use crate::policy::v1::loader::ScopeId;
@@ -61,6 +62,15 @@ impl BundleRateLimitCriterion {
 impl Criterion for BundleRateLimitCriterion {
     fn windowed(&self) -> bool {
         true
+    }
+
+    fn descriptors(&self) -> Vec<BucketDescriptor> {
+        vec![BucketDescriptor::calls(
+            BucketKind::BundleCalls,
+            self.max_calls,
+            self.window.label(),
+            &self.state_key(""),
+        )]
     }
 
     fn kind(&self) -> &'static str {

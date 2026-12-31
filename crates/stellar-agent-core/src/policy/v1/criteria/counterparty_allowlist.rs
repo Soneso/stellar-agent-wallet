@@ -441,6 +441,7 @@ impl Criterion for CounterpartyAllowlistCriterion {
                     BucketKind::UnlistedPeriod,
                     budget.asset(),
                     budget.per_period_stroops(),
+                    Some(budget.window().label()),
                     &StateKey::new(
                         "",
                         ScopeId::AllProfiles.specificity(),

@@ -615,12 +615,12 @@ fn wallet_server_registry_matches_inventory() {
 /// The count assertion guards against a tool being accidentally added or dropped.
 /// When the tool set changes, update the expected count and the name list below.
 #[test]
-fn registry_contains_forty_five_tools() {
+fn registry_contains_forty_six_tools() {
     let registry = collect_registry_names();
     assert_eq!(
         registry.len(),
-        45,
-        "registry must contain exactly 45 tools \
+        46,
+        "registry must contain exactly 46 tools \
          (stellar_balances + stellar_friendbot + stellar_create_account \
          + stellar_create_account_commit + stellar_pay + stellar_pay_commit \
          + stellar_fee_stats + stellar_sep43_get_address + stellar_sep43_get_network \
@@ -641,7 +641,7 @@ fn registry_contains_forty_five_tools() {
          + stellar_mpp_charge_prepare + stellar_mpp_charge_commit \
          + stellar_mpp_record_receipt + stellar_mpp_reconcile_transaction \
          + stellar_mpp_authorization_status + stellar_transaction_status \
-         + stellar_signed_intents_list + stellar_approval_status); \
+         + stellar_signed_intents_list + stellar_approval_status + stellar_policy_usage); \
          got: {registry:?}"
     );
     assert!(

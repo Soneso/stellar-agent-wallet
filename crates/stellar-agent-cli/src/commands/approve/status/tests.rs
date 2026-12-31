@@ -75,7 +75,7 @@ fn attest(entry: &mut PendingApproval, profile: &Profile) {
     )));
 }
 
-/// Runs an approval or transaction command and captures its JSON envelope.
+/// Runs an approval, transaction, or profile command and captures its JSON envelope.
 pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
     let (code, output) = dispatch_raw(name, words).await;
     (code, serde_json::from_str(&output).unwrap())
@@ -100,7 +100,8 @@ pub(crate) async fn dispatch_raw(name: &str, words: &[&str]) -> (i32, String) {
             crate::commands::approve::dispatch(args).await
         }
         crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
-        _ => panic!("expected an approval or transaction command: {words:?}"),
+        crate::Commands::Profile(args) => crate::commands::profile::run(&args).await,
+        _ => panic!("unexpected command: {words:?}"),
     };
     let envelope = crate::common::render::take_rendered_raw_for_test()
         .pop()

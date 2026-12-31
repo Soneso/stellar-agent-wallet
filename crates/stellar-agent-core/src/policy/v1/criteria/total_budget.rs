@@ -94,6 +94,7 @@ impl Criterion for TotalBudgetCriterion {
             BucketKind::Total,
             &self.asset,
             self.max_stroops,
+            None,
             &StateKey::new(
                 "",
                 TOTAL_BUDGET_SCOPE_SPECIFICITY,

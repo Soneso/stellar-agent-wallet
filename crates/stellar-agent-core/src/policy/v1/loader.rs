@@ -184,7 +184,7 @@ pub struct PolicyRule {
 }
 
 impl PolicyRule {
-    /// Returns the amount limits of this rule's criteria, in criterion order.
+    /// Returns the limits of this rule's criteria, in criterion order.
     #[must_use]
     pub fn descriptors(&self) -> Vec<crate::policy::v1::criteria::descriptor::BucketDescriptor> {
         self.criteria
@@ -236,8 +236,13 @@ impl RuleMatch {
     #[must_use]
     pub fn matches(&self, tool: &crate::policy::ToolDescriptor) -> bool {
         let tool_match = self.tool == "*" || self.tool == tool.name;
-        let chain_match = self.chain == "*" || self.chain == tool.chain_id;
-        tool_match && chain_match
+        tool_match && self.matches_chain(&tool.chain_id)
+    }
+
+    /// Whether this rule governs calls on the given chain.
+    #[must_use]
+    pub fn matches_chain(&self, chain: &str) -> bool {
+        self.chain == "*" || self.chain == chain
     }
 }
 

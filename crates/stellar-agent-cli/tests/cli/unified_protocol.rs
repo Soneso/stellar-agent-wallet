@@ -143,6 +143,18 @@ fn tool_set_equals_library_registry() {
         let binary = Binary::new(name);
         let (responses, _) = session(&binary, args);
         let served = names(&responses);
+        let usage = responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "stellar_policy_usage")
+            .unwrap();
+        assert_eq!(usage["inputSchema"]["additionalProperties"], false);
+        assert!(
+            usage["inputSchema"]["properties"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty)
+        );
         let trace = std::fs::read_to_string(binary.home.path().join("trace"))
             .expect("server registry trace");
         let registered: BTreeSet<_> = trace

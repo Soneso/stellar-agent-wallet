@@ -7,6 +7,22 @@ did, and stop everything. To change a limit or a recipient, see
 `STELLAR_AGENT_PROFILE` can replace `--profile` in most commands. An existing mainnet
 profile needs `--profile`.
 
+## Check how much is left
+
+To see how much of each rolling limit and total budget you have used, run
+
+```bash
+stellar-agent profile policy usage --profile main --output table
+```
+
+You can also ask your agent, "How much of my daily limit is left?"
+The agent needs a rule that allows `stellar_policy_usage`. The command works
+even if your rules leave the tool out.
+
+Payments with an open result count as used. A daily limit covers the past
+24 hours. Signing the rules again restarts the total budget. The wallet checks
+each payment when you make it, even if it fits the amount shown.
+
 ## Approve a payment
 
 Open the approval page, and leave it running while the agent works:

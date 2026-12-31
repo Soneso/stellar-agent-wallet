@@ -9,6 +9,7 @@ pub(super) fn before_usage_read() {
     }
 }
 
+use stellar_agent_network::policy_state::TotalUsage;
 use stellar_agent_network::policy_state::store::total_intent_test_helpers::{
     EARLIER_BUILD_VERSION, TOTAL_INTENTS_VERSION, seal_total_rows,
 };
@@ -52,12 +53,61 @@ fn pinned_total_fixture() -> (Fixture, [u8; 32]) {
     (fixture, pin.digest())
 }
 
+#[test]
+#[serial]
+fn check_reports_signed_totals_outside_the_project() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let _project = ScopedEnvVar::new("STELLAR_AGENT_PROJECT", None);
+    let (fixture, _) = pinned_total_fixture();
+    let mut body = fixture
+        .rewritten_body(3, 1)
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    body["scope"] = toml_edit::value("profile:operator,project:other");
+    fixture.sign(&body.to_string());
+    let policy = fixture.verify_signed(3);
+    assert!(!policy.engine().in_scope());
+    let output = fixture.run().unwrap();
+    assert_eq!(usage_check(&output), ("passed".into(), None), "{output}");
+    assert_eq!(
+        output["total_budget_usage"],
+        usage_of(["0", "0"], ["10", "20"])
+    );
+}
+
+#[test]
+#[serial]
+fn check_reports_an_invalid_signature_before_a_busy_lock() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (fixture, _) = pinned_total_fixture();
+    let mut doc = parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+    doc["sequence"] = toml_edit::value(3);
+    std::fs::write(fixture.path(), doc.to_string()).unwrap();
+    let _held =
+        WindowStoreLock::acquire_for(&fixture.window, &fixture.profile.policy_window_state_key_id)
+            .unwrap();
+    let output = fixture.run().unwrap();
+    assert_eq!(
+        usage_check(&output),
+        (
+            "not_evaluated".into(),
+            Some("policy.owner_signature_invalid".into())
+        ),
+        "{output}"
+    );
+    assert!(output["total_budget_usage"].is_null());
+}
+
 /// The expected rows of the two bounds.
 fn usage_of(used: [&str; 2], remaining: [&str; 2]) -> serde_json::Value {
     serde_json::json!([
-        {"asset": "native", "scope_specificity": 1, "rule_indexes": [1],
+        {"asset": "native", "scope_specificity": 1, "rule_indexes": [1], "signed_assets": ["native"],
          "max_stroops": "10", "used_stroops": used[0], "remaining_stroops": remaining[0]},
-        {"asset": "native", "scope_specificity": 1, "rule_indexes": [2],
+        {"asset": "native", "scope_specificity": 1, "rule_indexes": [2], "signed_assets": [native_contract()],
          "max_stroops": "20", "used_stroops": used[1], "remaining_stroops": remaining[1]},
     ])
 }
@@ -104,57 +154,29 @@ fn wallet_state(
     )
 }
 
-/// Each bound joins the use of its own scope and canonical bucket; remaining
-/// is the checked difference, floored at zero, in exact decimal stroops.
+/// The check preserves the exact stroops and both forms of the asset name.
 #[test]
-fn usage_rows_join_scope_and_floor() {
-    let bound = |max_stroops: i128, rule_indexes: Vec<usize>| TotalBound {
-        scope_specificity: 1,
-        asset: "native".to_owned(),
-        max_stroops,
-        rule_indexes,
+fn usage_rows_render_signed_assets_and_exact_stroops() {
+    use stellar_agent_core::policy::v1::criteria::{descriptor::BucketKind, state_store::StateKey};
+    let row = UsageRow {
+        kind: BucketKind::Total,
+        key: StateKey::new("", 1, "total:native", 0),
+        window: None,
+        signed_assets: vec!["XLM".into(), native_contract()],
+        rules: vec![0, 2],
+        limit: i128::MAX,
+        used: 1,
+        left: i128::MAX - 1,
     };
-    let used = |scope_specificity: u8, used_stroops: i128| TotalUsage {
-        scope_specificity,
-        bucket: "total:native".to_owned(),
-        used_stroops,
-    };
-    let row = |max: &str, used: &str, remaining: &str, rules: serde_json::Value| {
-        serde_json::json!({"asset": "native", "scope_specificity": 1, "rule_indexes": rules,
-            "max_stroops": max, "used_stroops": used, "remaining_stroops": remaining})
-    };
-    let rule_zero = || serde_json::json!([0]);
     assert_eq!(
-        usage_rows(
-            &[bound(10, vec![0, 2]), bound(20, vec![1])],
-            &[used(1, 6), used(9, 9)]
-        ),
-        serde_json::json!([
-            row("10", "6", "4", serde_json::json!([0, 2])),
-            row("20", "6", "14", serde_json::json!([1])),
-        ])
+        usage_rows(&[row]),
+        serde_json::json!([{
+            "asset":"native","signed_assets":["XLM",native_contract()],"scope_specificity":1,"rule_indexes":[0,2],
+            "max_stroops":"170141183460469231731687303715884105727","used_stroops":"1",
+            "remaining_stroops":"170141183460469231731687303715884105726"
+        }])
     );
-    for (use_stroops, remaining) in [(8, "2"), (10, "0"), (12, "0")] {
-        assert_eq!(
-            usage_rows(&[bound(10, vec![0])], &[used(1, use_stroops)]),
-            serde_json::json!([row("10", &use_stroops.to_string(), remaining, rule_zero())]),
-            "use {use_stroops}"
-        );
-    }
-    assert_eq!(
-        usage_rows(&[bound(i128::MAX, vec![0])], &[used(1, 1)]),
-        serde_json::json!([row(
-            "170141183460469231731687303715884105727",
-            "1",
-            "170141183460469231731687303715884105726",
-            rule_zero()
-        )])
-    );
-    assert_eq!(
-        usage_rows(&[bound(10, vec![0])], &[used(9, 9)]),
-        serde_json::json!([row("10", "0", "10", rule_zero())])
-    );
-    assert_eq!(usage_rows(&[], &[used(1, 6)]), serde_json::json!([]));
+    assert_eq!(usage_rows(&[]), serde_json::json!([]));
 }
 
 /// `--check` reports committed use only for trusted current state. A pin
@@ -165,6 +187,7 @@ fn usage_rows_join_scope_and_floor() {
 /// fails the check with `null` on corrupt bytes. No case creates or changes a
 /// file, a keyring value, or the counter, and the exit code follows `valid`.
 #[test]
+#[serial(clock)]
 #[serial]
 fn check_reports_usage_only_for_trusted_current_state() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -195,6 +218,15 @@ fn check_reports_usage_only_for_trusted_current_state() {
     );
     assert_eq!(usage_check(&output), ("passed".to_owned(), None));
 
+    {
+        let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+        let output = checked("clock");
+        assert!(output["total_budget_usage"].is_null());
+        assert_eq!(
+            usage_check(&output),
+            ("not_evaluated".into(), Some("wallet.clock_error".into()))
+        );
+    }
     let contract = format!("total:{}", native_contract());
     let issuer = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     let classic = format!("total:USDC:{issuer}");
@@ -264,19 +296,23 @@ fn check_reports_usage_only_for_trusted_current_state() {
 
     let sealed = std::fs::read(&fixture.window).unwrap();
     std::fs::write(&fixture.window, b"{").unwrap();
-    let output = checked("corrupt state");
-    assert_eq!(output["valid"], false, "{output}");
+    let check_corrupt = |label: &str| {
+        let output = checked(label);
+        assert!(output["total_budget_usage"].is_null(), "{label}: {output}");
+        assert_eq!(
+            usage_check(&output),
+            (
+                "failed".to_owned(),
+                Some("policy.window_state_unverifiable".to_owned())
+            ),
+            "{label}: {output}"
+        );
+        assert_eq!(output["valid"], false, "{label}: {output}");
+        output
+    };
+    let output = check_corrupt("corrupt state");
     assert_eq!(check_of(&output, "verified_policy").0, "passed");
-    assert!(output["total_budget_usage"].is_null(), "{output}");
-    assert_eq!(
-        usage_check(&output),
-        (
-            "failed".to_owned(),
-            Some("policy.window_state_unverifiable".to_owned())
-        )
-    );
 
-    std::fs::write(&fixture.window, &sealed).unwrap();
     let raw = std::fs::read_to_string(fixture.path()).unwrap();
     let mut document = raw.parse::<toml_edit::DocumentMut>().unwrap();
     let rules = document["rules"].as_array_of_tables_mut().unwrap();
@@ -284,6 +320,13 @@ fn check_reports_usage_only_for_trusted_current_state() {
     rules.remove(2);
     rules.remove(1);
     std::fs::write(fixture.path(), document.to_string()).unwrap();
+    let output = check_corrupt("corrupt state and invalid signature");
+    assert_eq!(
+        check_code(&output, "verified_policy"),
+        Some("policy.owner_signature_invalid")
+    );
+
+    std::fs::write(&fixture.window, &sealed).unwrap();
     fixture.sign_rewritten_and_verify(3);
     let output = checked("no bound");
     assert_eq!(output["valid"], true, "{output}");
@@ -291,17 +334,12 @@ fn check_reports_usage_only_for_trusted_current_state() {
     assert_eq!(usage_check(&output), ("passed".to_owned(), None));
 
     std::fs::write(&fixture.window, b"{").unwrap();
-    let output = checked("no bound, corrupt state");
-    assert_eq!(output["valid"], false, "{output}");
+    let output = check_corrupt("no bound, corrupt state");
     assert_eq!(check_of(&output, "verified_policy").0, "passed");
-    assert!(output["total_budget_usage"].is_null(), "{output}");
-    assert_eq!(
-        usage_check(&output),
-        (
-            "failed".to_owned(),
-            Some("policy.window_state_unverifiable".to_owned())
-        )
-    );
+    {
+        let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+        check_corrupt("corrupt state and clock error");
+    }
 
     std::fs::write(&fixture.window, sealed).unwrap();
     let coordinate = stellar_agent_core::profile::schema::policy_pin_entry_ref(

@@ -18360,6 +18360,35 @@ pub(crate) mod tests {
             (linked, minted)
         }
 
+        #[test]
+        #[serial(clock)]
+        #[serial]
+        fn usage_keeps_a_live_link_and_follows_the_proven_outcome() {
+            let (_guard, _home) = progress::homed();
+            let usage = |fx: &Fx| {
+                fx.store
+                    .total_usage(&fx.profile, P7)
+                    .unwrap()
+                    .iter()
+                    .map(|u| u.used_stroops)
+                    .sum::<i128>()
+            };
+            let mut fx = Fx::new();
+            let (_, minted) = live_linked_hold(&mut fx);
+            fx.clock.set(minted.expires_at_ms);
+            assert_eq!(usage(&fx), 6, "an expired but live link still counts");
+            drop(fx);
+            for shape in ["held", "consumed"] {
+                let mut fx = Fx::new();
+                let (_, attempt, _) = decided_total_attempt(&mut fx, 1, shape);
+                assert_eq!(usage(&fx), 6, "unknown outcome, {shape}");
+                fx.recorder()
+                    .commit_decision(&decide(&attempt, failed()))
+                    .unwrap();
+                assert_eq!(usage(&fx), 0, "proven failure, {shape}");
+            }
+        }
+
         fn claim_result(
             fx: &Fx,
             request: &MintRequest,

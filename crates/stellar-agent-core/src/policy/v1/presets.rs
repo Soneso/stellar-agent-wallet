@@ -3525,52 +3525,6 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
     notes
 }
 
-/// One signed total-budget allocation of an asset and the rules that state it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TotalBound {
-    /// The scope specificity of the bound's bucket.
-    pub scope_specificity: u8,
-    /// The asset's total-budget identity on the network.
-    pub asset: String,
-    /// The signed allocation in stroops.
-    pub max_stroops: i128,
-    /// The index of every rule that states this bound, ascending.
-    pub rule_indexes: Vec<usize>,
-}
-
-/// Returns the distinct total-budget bounds of `body`, in the order of first
-/// appearance. Equal allocations of one asset share a bound, and different
-/// ones stay separate.
-///
-/// Returns `None` when a `total_budget` criterion has no readable asset or
-/// amount. The caller must not read that as a body without a budget.
-#[must_use]
-pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<TotalBound>> {
-    let mut bounds: Vec<TotalBound> = Vec::new();
-    for (index, rule) in read_rules(body).iter().enumerate() {
-        for criterion in rule.of_kind("total_budget") {
-            let asset = criterion.get("asset").and_then(Value::as_str)?;
-            let asset = total_budget_identity(asset, network_passphrase);
-            let max_stroops = stroops_of(criterion.get("max_stroops"))?;
-            match bounds
-                .iter_mut()
-                .find(|bound| bound.asset == asset && bound.max_stroops == max_stroops)
-            {
-                Some(bound) if bound.rule_indexes.contains(&index) => {}
-                Some(bound) => bound.rule_indexes.push(index),
-                None => bounds.push(TotalBound {
-                    scope_specificity:
-                        super::criteria::total_budget::TOTAL_BUDGET_SCOPE_SPECIFICITY,
-                    asset,
-                    max_stroops,
-                    rule_indexes: vec![index],
-                }),
-            }
-        }
-    }
-    Some(bounds)
-}
-
 /// Summarizes the spending bounds of a policy body.
 ///
 /// The chain decides the protections: mainnet counts as protected and testnet
@@ -4266,7 +4220,7 @@ mod tests {
     /// Observation age before `now_ms` for fresh test account snapshots.
     const FRESH_OBSERVATION_AGE_MS: u64 = 5_000;
 
-    const READ_ONLY: [&str; 18] = [
+    const READ_ONLY: [&str; 19] = [
         "stellar_balances",
         "stellar_fee_stats",
         "stellar_dex_quote",
@@ -4285,6 +4239,7 @@ mod tests {
         "stellar_transaction_status",
         "stellar_signed_intents_list",
         "stellar_approval_status",
+        "stellar_policy_usage",
     ];
 
     fn usdc() -> PresetAsset {
@@ -7502,7 +7457,7 @@ mod tests {
             usdc.tools.uncovered,
             ["stellar_create_account", "stellar_create_account_commit"]
         );
-        assert_eq!(usdc.tools.covered.len(), 26);
+        assert_eq!(usdc.tools.covered.len(), 27);
         let native = summary_of(&policy_body(
             PROFILE,
             Caip2::Mainnet,
@@ -10141,64 +10096,6 @@ mod tests {
         }
     }
 
-    /// Every distinct signed total bound keeps its exact stroops and its
-    /// rules. Equivalent spellings of one asset share a bound only at an
-    /// equal maximum; a repeated criterion lists its rule once.
-    #[test]
-    fn total_bounds_keep_exact_separate_maxima() {
-        let sac = CanonicalAsset::Native
-            .sac_contract_id(MAINNET_PASSPHRASE)
-            .unwrap();
-        let rule = |criteria: &str| {
-            format!(
-                "[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"stellar:mainnet\" }}\n\
-                 criteria = [{criteria}]\ndecision = \"allow\"\n"
-            )
-        };
-        let body = [
-            "version = 2\nscope = \"profile:agent\"\nsequence = 1\n".to_owned(),
-            rule(r#"{ kind = "total_budget", asset = "native", max_stroops = "10" }"#),
-            rule(&format!(
-                r#"{{ kind = "total_budget", asset = "{sac}", max_stroops = 20 }}"#
-            )),
-            rule(
-                r#"{ kind = "total_budget", asset = "XLM", max_stroops = 10 }, { kind = "total_budget", asset = "native", max_stroops = "10" }"#,
-            ),
-            rule(r#"{ kind = "per_tx_cap", asset = "native", max_stroops = "5" }"#),
-            rule(
-                r#"{ kind = "total_budget", asset = "native", max_stroops = "123456789012345678901" }"#,
-            ),
-        ]
-        .concat();
-        let bound = |max_stroops: i128, rule_indexes: Vec<usize>| TotalBound {
-            scope_specificity: 1,
-            asset: "native".to_owned(),
-            max_stroops,
-            rule_indexes,
-        };
-        assert_eq!(
-            total_bounds(&doc(&body), MAINNET_PASSPHRASE),
-            Some(vec![
-                bound(10, vec![0, 2]),
-                bound(20, vec![1]),
-                bound(123_456_789_012_345_678_901, vec![4]),
-            ])
-        );
-        let unreadable = format!(
-            "{}{}",
-            "version = 2\nscope = \"profile:agent\"\nsequence = 1\n",
-            rule(r#"{ kind = "total_budget", asset = "native", max_stroops = "ten" }"#)
-        );
-        assert_eq!(total_bounds(&doc(&unreadable), MAINNET_PASSPHRASE), None);
-        assert_eq!(
-            total_bounds(
-                &doc(&rule(r#"{ kind = "rate_limit" }"#)),
-                MAINNET_PASSPHRASE
-            ),
-            Some(Vec::new())
-        );
-    }
-
     #[test]
     fn preset_bytes_per_branch() {
         const MAINNET_LITERAL: &str = concat!(
@@ -10385,6 +10282,11 @@ mod tests {
             "allow_opaque_signing = false\n",
             "\n[[rules]]\n",
             "match = { tool = \"stellar_approval_status\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_policy_usage\", chain = \"stellar:mainnet\" }\n",
             "criteria = []\n",
             "decision = \"allow\"\n",
             "allow_opaque_signing = false\n",

@@ -144,6 +144,7 @@ impl Criterion for PerPeriodCapCriterion {
             BucketKind::Period,
             &self.asset,
             self.max_stroops,
+            Some(self.window.label()),
             &self.state_key(""),
         )]
     }

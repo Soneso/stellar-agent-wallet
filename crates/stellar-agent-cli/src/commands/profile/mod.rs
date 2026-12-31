@@ -17,6 +17,7 @@ mod list;
 mod migrate;
 mod owner_seed;
 mod policy_authoring;
+mod usage;
 pub(super) use policy_authoring::{EnrollmentChanges, EnrollmentPolicy};
 pub(crate) mod policy_check;
 mod reset_mpp_state;
@@ -71,7 +72,7 @@ pub(crate) enum ProfileSubcommand {
     /// Exit code 65 means that the draft is invalid, and 1 that the profile or the input could
     /// not be read. With `--origin`, a valid draft that names an approval address ends with exit code 3.
     PolicyCheck(policy_check::PolicyCheckArgs),
-    /// Change single entries in the rules of a profile.
+    /// Check spending against limits or edit the rules of a profile.
     Policy(PolicyArgs),
     /// Change settings of a profile from a TOML snippet on stdin.
     ///
@@ -213,6 +214,8 @@ pub(crate) struct PolicyArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum PolicySubcommand {
+    /// Show how much of each rolling limit and total budget is used and left.
+    Usage(usage::UsageArgs),
     /// Allow payments to one more address.
     ///
     /// Signed rules are shown with the change, and the terminal asks for the owner key
@@ -237,6 +240,7 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
         ProfileSubcommand::Policy(policy) => match &policy.subcommand {
+            PolicySubcommand::Usage(a) => usage::run(a),
             PolicySubcommand::AddCounterparty(a) => policy_authoring::run(a).await,
             PolicySubcommand::SetLimit(a) => policy_authoring::run(a).await,
         },
@@ -276,6 +280,7 @@ impl ProfileArgs {
         match &self.subcommand {
             ProfileSubcommand::PolicyCheck(a) => Some(&a.profile),
             ProfileSubcommand::Policy(policy) => match &policy.subcommand {
+                PolicySubcommand::Usage(a) => Some(&a.profile),
                 PolicySubcommand::AddCounterparty(a) => Some(&a.profile),
                 PolicySubcommand::SetLimit(a) => Some(&a.profile),
             },
