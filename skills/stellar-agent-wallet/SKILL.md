@@ -21,6 +21,9 @@ The owner decides, and you carry out. Leave the rules and the approvals alone:
 - Never lift a stop with `stellar-agent profile resume`, and never change a profile
   or a rule. If the owner wants a change, use the skill `stellar-agent-wallet-setup`.
 
+When the owner asks how much of a limit is used or left, call `stellar_policy_usage`.
+The amount left gives no permission to pay.
+
 ## Before a payment
 
 Compare recipient, amount, asset, and memo with what the owner asked for. Nobody can

@@ -2473,26 +2473,26 @@ impl WalletServer {
             .map(|error| error.code())
     }
 
-    /// Evaluates an approval status call on the image that its answer comes from,
-    /// at `now_ms`, the instant that image was read.
-    pub(super) async fn dispatch_approval_status(
+    /// Evaluates an inspection on the image and instant of its answer.
+    pub(super) async fn dispatch_inspection(
         &self,
         args: &Value,
-        snapshot: &Result<
-            stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'_>,
-            stellar_agent_network::policy_state::WindowStoreError,
-        >,
+        inspection: Inspection<'_>,
         now_ms: u64,
     ) -> Result<DispatchOutcome, ToolError> {
+        let tool = match inspection {
+            Inspection::ApprovalStatus(_) => "stellar_approval_status",
+            Inspection::Usage(_) => "stellar_policy_usage",
+        };
         self.dispatch_gate_inner(
-            "stellar_approval_status",
+            tool,
             args,
             self.security_profile().chain_id.caip2_str(),
             None,
             None,
             None,
             EvaluationScope::Classic,
-            GateMode::ApprovalStatus(snapshot, now_ms),
+            GateMode::Inspection(inspection, now_ms),
         )
         .await
     }
@@ -2895,15 +2895,16 @@ impl WalletServer {
             .map_err(|error| engine_required(&error))
     }
 
-    /// Captures the frame of one gate at `now_ms`. An approval status call uses
-    /// the image and the instant that its answer was read at.
+    /// Captures the frame of one gate at `now_ms`.
+    /// Approval status and policy usage evaluate the gate on the image and
+    /// at the instant used for the answer.
     ///
     /// A counterparty cache that cannot be read is left out, and the criteria
     /// that need it refuse.
     ///
     /// # Errors
     ///
-    /// The refusals of [`window_refresh_refusal`].
+    /// Usage preserves the counter error. Other gates use [`window_refresh_refusal`].
     async fn capture_gate_snapshot(
         &self,
         tool: &str,
@@ -2913,10 +2914,19 @@ impl WalletServer {
         let state = stellar_agent_core::policy::v1::PolicyStateStore::new();
         if self.policy_engine.window_state_store().is_some() {
             match mode {
-                GateMode::ApprovalStatus(Ok(image), _) => image
+                GateMode::Inspection(Inspection::Usage(image), _) => {
+                    image.hydrate_counters(&state).map_err(|e| {
+                        ToolError::Business(super::approval_status::usage_error(
+                            &stellar_agent_network::policy_state::TotalUsageError::State(e),
+                        ))
+                    })?
+                }
+                GateMode::Inspection(Inspection::ApprovalStatus(Ok(image)), _) => image
                     .hydrate_into(&state)
                     .map_err(|e| window_refresh_error(&e))?,
-                GateMode::ApprovalStatus(Err(error), _) => return Err(window_refresh_error(error)),
+                GateMode::Inspection(Inspection::ApprovalStatus(Err(error)), _) => {
+                    return Err(window_refresh_error(error));
+                }
                 _ => self
                     .window_store
                     .load_into_at(
@@ -2928,10 +2938,6 @@ impl WalletServer {
                     .map_err(|e| window_refresh_error(&e))?,
             }
         }
-        let now_ms = match mode {
-            GateMode::ApprovalStatus(_, read_ms) => read_ms,
-            _ => now_ms,
-        };
         let cache = match stellar_agent_network::CounterpartyCacheSnapshot::from_resolver(
             &*self.counterparty_resolver,
         )
@@ -3346,7 +3352,10 @@ impl WalletServer {
                 .await;
         }
 
-        let now_ms = policy_now_ms().map_err(|error| policy_clock_refusal(&error))?;
+        let now_ms = match mode {
+            GateMode::Inspection(_, read_ms) => read_ms,
+            _ => policy_now_ms().map_err(|error| policy_clock_refusal(&error))?,
+        };
         let snapshot = self
             .capture_gate_snapshot(&descriptor.name, now_ms, mode)
             .await?;
@@ -3414,14 +3423,21 @@ enum GateMode<'a> {
     Strict,
     Preparation,
     Provisional,
-    /// Reads the verified image of an approval status call at its own instant.
+    /// The answer and the gate share one verified image and instant.
+    Inspection(Inspection<'a>, u64),
+}
+
+/// Usage must gate before checking the pin. Approval status keeps its
+/// existing engine refusal when the image cannot be read or hydrated.
+#[derive(Clone, Copy)]
+pub(super) enum Inspection<'a> {
     ApprovalStatus(
-        &'a Result<
-            stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'a>,
-            stellar_agent_network::policy_state::WindowStoreError,
+        Result<
+            &'a stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'a>,
+            &'a stellar_agent_network::policy_state::WindowStoreError,
         >,
-        u64,
     ),
+    Usage(&'a stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot<'a>),
 }
 
 fn window_refresh_error(e: &stellar_agent_network::policy_state::WindowStoreError) -> ToolError {

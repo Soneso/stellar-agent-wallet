@@ -70,6 +70,9 @@ the tools treat each recipient. If the table cannot summarize an asset safely,
 it shows the full details for that asset. `profile init --output json` shows
 the full preview.
 
+Run `stellar-agent profile policy usage --profile main` to see how much of each
+rolling limit and total budget is used and how much is left.
+
 ## Allow a recipient
 
 ```bash

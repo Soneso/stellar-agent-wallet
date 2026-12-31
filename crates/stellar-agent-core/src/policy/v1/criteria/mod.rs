@@ -196,10 +196,10 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
         Ok(Vec::new())
     }
 
-    /// The amount limits this criterion configures, from its signed fields.
+    /// The limits this criterion configures, from its signed fields.
     ///
     /// The default is none. [`descriptor::BucketKind`] names the limits that
-    /// are reported; the `bundle_*` caps are not among them.
+    /// are reported.
     fn descriptors(&self) -> Vec<descriptor::BucketDescriptor> {
         Vec::new()
     }

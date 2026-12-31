@@ -38,6 +38,7 @@ pub const PROTECTED_READ_ONLY_TOOLS: &[&str] = &[
     "stellar_transaction_status",
     "stellar_signed_intents_list",
     "stellar_approval_status",
+    "stellar_policy_usage",
 ];
 /// Tools that move value out of the account and need every value limit.
 pub const PROTECTED_VALUE_OUT_TOOLS: &[&str] = &[

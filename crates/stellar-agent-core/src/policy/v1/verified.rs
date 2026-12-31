@@ -562,12 +562,7 @@ pub fn with_pin_without_creating<T>(
     profile: &Profile,
     compare: impl FnOnce(PinState) -> T,
 ) -> Result<T, PolicyError> {
-    match WindowStoreReadLock::acquire_existing_for_with_retry(
-        window_path,
-        &profile.policy_window_state_key_id,
-    )
-    .map_err(state_lock_error)?
-    {
+    match acquire_inspection_lock(window_path, profile)? {
         Some(lock) => compare_under(&lock, window_path, profile, compare),
         None => Ok(compare(PinState::Absent)),
     }
@@ -587,19 +582,46 @@ fn with_pin_for_comparison<T>(
     profile: &Profile,
     compare: impl FnOnce(PinState) -> T,
 ) -> Result<T, PolicyError> {
-    match WindowStoreReadLock::acquire_existing_for_with_retry(
+    let lock = acquire_inspection_lock(window_path, profile)?;
+    Ok(compare(inspection_pin(
+        lock.as_ref(),
+        window_path,
+        profile,
+    )?))
+}
+
+/// Keeps a non-creating shared read open across an asynchronous policy gate.
+///
+/// # Errors
+/// Returns the lock errors of [`with_pin_without_creating`].
+pub fn acquire_inspection_lock(
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<Option<WindowStoreReadLock>, PolicyError> {
+    WindowStoreReadLock::acquire_existing_for_with_retry(
         window_path,
         &profile.policy_window_state_key_id,
     )
-    .map_err(state_lock_error)?
-    {
-        Some(lock) => compare_under(&lock, window_path, profile, compare),
+    .map_err(state_lock_error)
+}
+
+/// Reads the pin under the lock from [`acquire_inspection_lock`].
+///
+/// # Errors
+/// Refuses an unreadable pin or a pin whose lock file is missing.
+pub fn inspection_pin(
+    lock: Option<&WindowStoreReadLock>,
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<PinState, PolicyError> {
+    match lock {
+        Some(lock) => compare_under(lock, window_path, profile, |pin| pin),
         None if pin::entry_present(&profile.policy_window_state_key_id)
             .map_err(PolicyError::from)? =>
         {
             Err(PolicyError::PinAbsent)
         }
-        None => Ok(compare(PinState::Absent)),
+        None => Ok(PinState::Absent),
     }
 }
 
@@ -626,6 +648,21 @@ pub fn read_pin_without_creating(
     with_pin_without_creating(window_path, profile, |state| state)
 }
 
+/// Checks that a missing pin is consistent with first use.
+///
+/// # Errors
+/// Refuses a lost pin or an unreadable enablement entry.
+pub fn check_unpinned_profile(profile: &Profile) -> Result<(), PolicyError> {
+    if crate::protected::enablement::has_enablement_nonce(profile).map_err(|_| {
+        PolicyError::PinUnusable {
+            detail: "enablement unreadable".into(),
+        }
+    })? {
+        return Err(PolicyError::PinAbsent);
+    }
+    Ok(())
+}
+
 /// Decides whether a verified policy advances the pin, keeps it, or is refused.
 ///
 /// - Absent pin: version 2 advances and version 1 changes nothing. An
@@ -647,13 +684,7 @@ fn advances(
 ) -> Result<bool, PolicyError> {
     match state {
         PinState::Absent => {
-            if crate::protected::enablement::has_enablement_nonce(profile).map_err(|_| {
-                PolicyError::PinUnusable {
-                    detail: "enablement unreadable".into(),
-                }
-            })? {
-                return Err(PolicyError::PinAbsent);
-            }
+            check_unpinned_profile(profile)?;
             Ok(sequence > 0)
         }
         PinState::Present(pin) => {

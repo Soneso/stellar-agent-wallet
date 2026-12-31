@@ -55,9 +55,7 @@ use stellar_agent_core::{
         pin::PinState,
         v1::{
             PolicyStateStore, parse_approval_credentials,
-            presets::{
-                AuthorityStatus, SpendingSummary, TotalBound, summarize_for_profile, total_bounds,
-            },
+            presets::{AuthorityStatus, SpendingSummary, summarize_for_profile},
             protected_minimum::{self, RequirementStatus},
             schema::{
                 DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, LEGACY_PROTECTIONS_TABLE,
@@ -88,7 +86,10 @@ use stellar_agent_core::{
 use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::{
     keyring::{EnrolledRole, KeyringOperation, enrolled_signer, map_keyring_operation_error},
-    policy_state::{PersistedWindowStore, TotalUsage, TotalUsageError, WindowStoreError},
+    policy_state::{
+        PersistedWindowStore, TotalUsageError, WindowStoreError,
+        usage::{UsageRow, UsageSnapshot},
+    },
 };
 
 /// `window_state` when neither the window state file nor its generation counter
@@ -1171,57 +1172,49 @@ fn total_budget_usage(
         let failed = matches!(error, TotalUsageError::State(_));
         unavailable(Some(error.code()), error.to_string(), failed)
     };
-    if let Err(error) = window.chain_scope(profile) {
-        return refused(TotalUsageError::State(error));
-    }
-    let (verified, document, pin) = match inspection {
+    #[cfg(test)]
+    tests::before_usage_read();
+    // A policy, pin, clock, or lock failure can prevent the snapshot read.
+    // In that case the window's integrity still determines whether the check fails.
+    let before_snapshot = |code, text| match window.chain_scope(profile) {
+        Ok(_) => unavailable(code, text, false),
+        Err(error) => refused(TotalUsageError::State(error)),
+    };
+    let (verified, pin) = match inspection {
         Ok(PolicyInspection {
             verified: Ok(verified),
-            document: Some(document),
             pin,
-        }) => (verified, document, pin),
+            ..
+        }) => (verified, pin),
         Ok(PolicyInspection {
             verified: Err(error),
             ..
         }) => {
-            return unavailable(
-                Some(error.wire_code()),
-                policy_failure_beside_pin(error),
-                false,
-            );
+            return before_snapshot(Some(error.wire_code()), policy_failure_beside_pin(error));
         }
-        _ => return unavailable(None, "the verified policy did not load".into(), false),
+        _ => return before_snapshot(None, "the verified policy did not load".into()),
     };
     let digest = verified.digest();
-    #[cfg(test)]
-    tests::before_usage_read();
     match pin {
         Some(PinState::Present(pin)) if pin.digest() == digest => {}
         Some(PinState::Present(_)) => {
-            return refused(TotalUsageError::Unavailable(
-                WindowStoreError::TotalEpochStale,
-            ));
+            let error = TotalUsageError::Unavailable(WindowStoreError::TotalEpochStale);
+            return before_snapshot(Some(error.code()), error.to_string());
         }
         // Before the first use of signed rules nothing is lost.
         _ => {
             let error = PolicyError::PinAbsent;
-            return unavailable(
-                Some(error.wire_code()),
-                policy_failure_beside_pin(&error),
-                false,
-            );
+            return before_snapshot(Some(error.wire_code()), policy_failure_beside_pin(&error));
         }
     }
-    let Some(bounds) = total_bounds(document, &profile.network_passphrase) else {
-        return refused(TotalUsageError::Policy(
-            PolicyError::PolicyFileParseFailed {
-                detail: "a total_budget criterion has no readable asset or amount".into(),
-            },
-        ));
+    let snapshot = match UsageSnapshot::read_now(window, profile, "") {
+        Ok(snapshot) => snapshot,
+        Err(error @ TotalUsageError::State(_)) => return refused(error),
+        Err(error) => return before_snapshot(Some(error.code()), error.to_string()),
     };
-    match window.total_usage(profile, digest) {
+    match snapshot.signed_totals(verified) {
         Ok(usage) => (
-            usage_rows(&bounds, &usage),
+            usage_rows(&usage),
             Check {
                 item: "total_budget_usage".into(),
                 status: Status::Passed,
@@ -1237,31 +1230,21 @@ fn total_budget_usage(
 ///
 /// The remaining amount is 0 when the use exceeds the bound. This is for
 /// display only and admits no payment.
-fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> serde_json::Value {
-    bounds
+fn usage_rows(usage: &[UsageRow]) -> serde_json::Value {
+    usage
         .iter()
-        .map(|bound| {
-            let bucket = format!("total:{}", bound.asset);
-            let used = usage
-                .iter()
-                .find(|u| u.scope_specificity == bound.scope_specificity && u.bucket == bucket)
-                .map_or(0, |u| u.used_stroops);
-            let remaining = if used > bound.max_stroops {
-                0
-            } else {
-                bound.max_stroops.saturating_sub(used)
-            };
+        .map(|row| {
             serde_json::json!({
-                "asset": bound.asset,
-                "scope_specificity": bound.scope_specificity,
-                "rule_indexes": bound.rule_indexes,
-                "max_stroops": bound.max_stroops.to_string(),
-                "used_stroops": used.to_string(),
-                "remaining_stroops": remaining.to_string(),
+                "asset": row.key.bucket().trim_start_matches("total:"),
+                "signed_assets": row.signed_assets,
+                "scope_specificity": row.key.scope_specificity(),
+                "rule_indexes": row.rules,
+                "max_stroops": row.limit.to_string(),
+                "used_stroops": row.used.to_string(),
+                "remaining_stroops": row.left.to_string(),
             })
         })
-        .collect::<Vec<_>>()
-        .into()
+        .collect()
 }
 
 /// Whether `table` names a complete installation binding.
@@ -1403,7 +1386,7 @@ fn rewrite_policy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1941,20 +1924,24 @@ mod tests {
         }
         /// Every path under the fixture directory, relative and sorted.
         fn listing(&self) -> Vec<std::path::PathBuf> {
-            fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-                for entry in std::fs::read_dir(dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    out.push(path.strip_prefix(root).unwrap().to_path_buf());
-                    if path.is_dir() {
-                        walk(root, &path, out);
-                    }
+            listing(self.dir.path())
+        }
+    }
+
+    fn listing(root: &Path) -> Vec<std::path::PathBuf> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                out.push(path.strip_prefix(root).unwrap().to_path_buf());
+                if path.is_dir() {
+                    walk(root, &path, out);
                 }
             }
-            let mut out = Vec::new();
-            walk(self.dir.path(), self.dir.path(), &mut out);
-            out.sort();
-            out
         }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
     }
     fn put(coordinate: &KeyringEntryRef, raw: &str) {
         keyring_core::Entry::new(&coordinate.service, &coordinate.account)
@@ -5109,12 +5096,24 @@ mod tests {
     }
 
     fn persisted(fixture: &Fixture) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        fixture
-            .listing()
+        persisted_files(fixture.dir.path())
             .into_iter()
-            .filter(|path| fixture.dir.path().join(path).is_file())
+            .filter(|(path, _)| fixture.dir.path().join(path).is_file())
+            .collect()
+    }
+
+    pub(in crate::commands::profile) fn persisted_files(
+        root: &Path,
+    ) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        listing(root)
+            .into_iter()
             .map(|path| {
-                let bytes = std::fs::read(fixture.dir.path().join(&path)).unwrap();
+                let full = root.join(&path);
+                let bytes = if full.is_dir() {
+                    Vec::new()
+                } else {
+                    std::fs::read(full).unwrap()
+                };
                 (path, bytes)
             })
             .collect()

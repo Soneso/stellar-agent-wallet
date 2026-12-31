@@ -29,6 +29,8 @@ pub struct BuiltPolicyEngine {
     pub engine: Arc<dyn PolicyEngine>,
     /// The verified signed policy, absent for a Noop engine.
     pub verified: Option<VerifiedPolicy>,
+    /// The signed no-op selection, kept apart from proofs used to authorize payments.
+    pub noop_digest: Option<[u8; 32]>,
     /// Installation evidence, present only for a selected protected profile whose
     /// policy has a protection table. It grants no signing capability.
     pub enablement: Option<EnablementRecord>,
@@ -93,6 +95,30 @@ pub enum PolicyEngineBuildError {
     Configuration(String),
 }
 
+/// Reads the owner who must have signed a no-op selection, if enrolled.
+///
+/// # Errors
+/// Refuses an unreadable owner or a lost enrollment beside a policy pin.
+pub fn noop_owner(
+    profile: &Profile,
+    store_name: &str,
+    has_pin: impl FnOnce() -> Result<bool, PolicyError>,
+) -> Result<Option<[u8; 32]>, PolicyEngineBuildError> {
+    let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
+        .map_err(PolicyEngineBuildError::OwnerKeyring)?;
+    if owner.is_none()
+        && keyring_core::get_default_store().is_some()
+        && has_pin().map_err(PolicyEngineBuildError::Policy)?
+    {
+        return Err(PolicyEngineBuildError::Policy(
+            PolicyError::MissingOwnerKey {
+                profile: store_name.to_owned(),
+            },
+        ));
+    }
+    Ok(owner)
+}
+
 /// Hydrates the window state, verifies the signed policy and verifies the
 /// installation binding.
 ///
@@ -134,28 +160,16 @@ pub fn build_policy_engine(
             // Without a registered backend there is no owner entry, and the host serves
             // read-only. With one, `read_enrolled_owner` reports its failures.
             let _ = crate::keyring::ensure_platform_keyring_store();
-            let enrolled = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
-                .map_err(PolicyEngineBuildError::OwnerKeyring)?;
-            match enrolled {
+            match noop_owner(profile, store_name, || {
+                stellar_agent_core::policy::pin::entry_present(&profile.policy_window_state_key_id)
+                    .map_err(PolicyError::from)
+            })? {
                 Some(owner) => owner_key = owner,
                 None => {
-                    // A pin without an owner entry means the enrollment was lost. A Noop engine
-                    // would then silently drop the signed policy.
-                    if keyring_core::get_default_store().is_some()
-                        && stellar_agent_core::policy::pin::entry_present(
-                            &profile.policy_window_state_key_id,
-                        )
-                        .map_err(|error| PolicyEngineBuildError::Policy(error.into()))?
-                    {
-                        return Err(PolicyEngineBuildError::Policy(
-                            PolicyError::MissingOwnerKey {
-                                profile: store_name.to_owned(),
-                            },
-                        ));
-                    }
                     return Ok(BuiltPolicyEngine {
                         engine: Arc::new(NoopPolicyEngine),
                         verified: None,
+                        noop_digest: None,
                         enablement: None,
                         policy_path: None,
                     });
@@ -203,6 +217,7 @@ pub fn build_policy_engine(
         return Ok(BuiltPolicyEngine {
             engine: Arc::new(NoopPolicyEngine),
             verified: None,
+            noop_digest: Some(verified.digest()),
             enablement: None,
             policy_path: Some(path),
         });
@@ -228,6 +243,7 @@ pub fn build_policy_engine(
     Ok(BuiltPolicyEngine {
         engine: verified.engine(),
         verified: Some(verified),
+        noop_digest: None,
         enablement,
         policy_path: Some(path),
     })

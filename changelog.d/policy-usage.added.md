@@ -1,0 +1,1 @@
+- Run `stellar-agent profile policy usage --profile NAME` to see how much of each rolling limit and total budget is used and left. To let the agent check, allow `stellar_policy_usage` in your rules.

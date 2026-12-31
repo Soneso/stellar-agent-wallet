@@ -101,11 +101,11 @@ impl<'a> InvalidationCheck<'a> {
 /// One verified window image, so the policy that admits a status read and the status
 /// itself come from the same state. It writes nothing.
 pub struct ApprovalStatusSnapshot<'a> {
-    wire: Option<store::WireFile>,
-    store: &'a PersistedWindowStore,
-    profile: &'a Profile,
-    name: &'a str,
-    now_ms: u64,
+    pub(in crate::policy_state) wire: Option<store::WireFile>,
+    pub(in crate::policy_state) store: &'a PersistedWindowStore,
+    pub(in crate::policy_state) profile: &'a Profile,
+    pub(in crate::policy_state) name: &'a str,
+    pub(in crate::policy_state) now_ms: u64,
 }
 
 impl<'a> ApprovalStatusSnapshot<'a> {
@@ -156,7 +156,19 @@ impl<'a> ApprovalStatusSnapshot<'a> {
             store::retire_earlier_build(&mut copy, pinned)?;
             return PersistedWindowStore::hydrate_inspected(&copy, self.name, dest, self.now_ms);
         }
-        PersistedWindowStore::hydrate_inspected(wire, self.name, dest, self.now_ms)
+        self.hydrate_counters(dest)
+    }
+
+    /// Hydrates the gate before the usage read checks the pin. Retirement
+    /// marks an epoch for durable admission and leaves these counters intact.
+    ///
+    /// # Errors
+    /// Returns the hydration failures of [`Self::hydrate_into`].
+    pub fn hydrate_counters(&self, dest: &PolicyStateStore) -> Result<(), WindowStoreError> {
+        if let Some(wire) = &self.wire {
+            PersistedWindowStore::hydrate_inspected(wire, self.name, dest, self.now_ms)?;
+        }
+        Ok(())
     }
 
     /// The status of the approval `nonce`: from its durable record, or from the inbox

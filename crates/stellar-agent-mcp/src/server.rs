@@ -518,6 +518,7 @@ pub struct WalletServer {
     pub(crate) context: stellar_agent_network::NetworkContext,
     pub(crate) policy_engine: Arc<dyn PolicyEngine>,
     pub(crate) write_context: Option<Arc<WriteContext>>,
+    pub(crate) noop_digest: Option<[u8; 32]>,
     pub(crate) verified_policy:
         Option<Arc<stellar_agent_core::protected::verified_policy::VerifiedPolicy>>,
     pub(crate) enablement: Option<Arc<stellar_agent_core::protected::enablement::EnablementRecord>>,
@@ -834,6 +835,7 @@ impl WalletServer {
             policy_engine: built.engine,
             write_context,
             verified_policy: built.verified.map(Arc::new),
+            noop_digest: built.noop_digest,
             enablement: built.enablement.map(Arc::new),
             selection: resolved,
             profiles_dir: selection.map(|(_, dir)| dir.to_path_buf()),
@@ -1189,6 +1191,7 @@ impl WalletServer {
     pub fn set_policy_engine_for_test(&mut self, engine: Arc<dyn PolicyEngine>) {
         self.write_context = None;
         self.verified_policy = None;
+        self.noop_digest = None;
         self.enablement = None;
         self.policy_engine = engine;
     }

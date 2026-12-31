@@ -856,6 +856,14 @@ fn accounting_expiry_decision_id(
 const ACCOUNTING_EXPIRED_DISPOSITION: &str = "accounting_expired";
 
 impl WireFile {
+    pub(super) fn empty(profile: &Profile) -> Self {
+        Self {
+            version: WIRE_VERSION_TOTAL_EPOCH,
+            chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
+            ..Self::default()
+        }
+    }
+
     fn latest_expiry_for(&self, envelope_hash: &str) -> Option<&AccountingExpiryRecord> {
         self.accounting_expiries
             .iter()
@@ -5217,11 +5225,7 @@ impl PersistedWindowStore {
         gen_entry: &KeyringEntryRef,
     ) -> Result<WireFile, WindowStoreError> {
         match load_generation(gen_entry)? {
-            None => Ok(WireFile {
-                version: WIRE_VERSION_TOTAL_EPOCH,
-                chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
-                ..WireFile::default()
-            }),
+            None => Ok(WireFile::empty(profile)),
             Some(_) => Err(protected_loading_error(
                 profile,
                 WindowStoreError::GenerationMismatch,
@@ -7219,7 +7223,7 @@ pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, Wi
 /// # Errors
 ///
 /// The errors of [`window_shares`] and [`accounting::Tally::add_all`].
-fn window_in_file_with(
+pub(super) fn window_in_file_with(
     wire: &WireFile,
     key: &StateKey,
     now_ms: u64,
@@ -7845,7 +7849,7 @@ fn is_total_key(key: &StateKey) -> bool {
 
 /// The bucket a total-budget row or hold stored under `bucket` counts in. Every
 /// spelling of one asset names the same bucket, so none opens a second budget.
-fn canonical_total_bucket(bucket: &str, wire: &WireFile) -> String {
+pub(super) fn canonical_total_bucket(bucket: &str, wire: &WireFile) -> String {
     canonical_bucket_in(bucket, wire.chain_scope)
 }
 
@@ -8068,6 +8072,14 @@ pub struct TotalUsage {
 /// Why [`PersistedWindowStore::total_usage`] reports no use.
 #[derive(Debug, thiserror::Error)]
 pub enum TotalUsageError {
+    /// The reading has no trustworthy instant.
+    #[error("{0}")]
+    Clock(WalletError),
+    /// The rules do not cover the current profile or project.
+    #[error(
+        "No rule covers this profile and project. Check the signed scope and STELLAR_AGENT_PROJECT."
+    )]
+    OutsideScope,
     /// The authenticated window-state read failed.
     #[error("{0}")]
     State(WindowStoreError),
@@ -8086,6 +8098,8 @@ impl TotalUsageError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Policy(error) => error.wire_code(),
+            Self::Clock(error) => error.code(),
+            Self::OutsideScope => DenyReason::NoMatchingRule.wire_code(),
             Self::State(error) | Self::Unavailable(error) => inspection_code(error),
         }
     }
@@ -8118,44 +8132,17 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// [`TotalUsageError::Policy`] for an unreadable pin or lock and for an
-    /// absent pin or lock file. [`TotalUsageError::State`] when the
-    /// authenticated read fails. [`TotalUsageError::Unavailable`] when the pin
-    /// names another digest, an earlier build wrote the history, `epoch` is
-    /// retired, or a bucket holds a negative row or overflows.
+    /// absent pin beside a history. [`TotalUsageError::State`] when the
+    /// authenticated read fails. An unreadable clock, a stale or retired
+    /// epoch, and a sum that cannot be represented also refuse.
     pub fn total_usage(
         &self,
         profile: &Profile,
         epoch: [u8; 32],
     ) -> Result<Vec<TotalUsage>, TotalUsageError> {
-        use stellar_agent_core::policy::{PolicyError, v1::verified::with_pin_without_creating};
-        with_pin_without_creating(&self.path, profile, |state| match state {
-            PinState::Present(pin) if pin.digest() == epoch => {
-                self.total_usage_read(profile, epoch)
-            }
-            PinState::Present(_) => Err(TotalUsageError::Unavailable(
-                WindowStoreError::TotalEpochStale,
-            )),
-            PinState::Absent => Err(TotalUsageError::Policy(PolicyError::PinAbsent)),
-        })
-        .map_err(TotalUsageError::Policy)?
-    }
-
-    fn total_usage_read(
-        &self,
-        profile: &Profile,
-        epoch: [u8; 32],
-    ) -> Result<Vec<TotalUsage>, TotalUsageError> {
-        let Some(wire) = self
-            .read_for_inspection(profile)
-            .map_err(TotalUsageError::State)?
-        else {
-            return Ok(Vec::new());
-        };
-        if earlier_build(&wire) || wire.retired_total_epoch == Some(epoch) {
-            return Err(TotalUsageError::Unavailable(
-                WindowStoreError::TotalEpochRetired,
-            ));
-        }
+        let mut snapshot = super::usage::UsageSnapshot::read_now(self, profile, "")?;
+        let wire = snapshot.accounting(epoch, super::usage::PinRequirement::WithHistory)?;
+        wire.require_total_epoch(epoch)?;
         let rows = wire
             .entries
             .iter()
@@ -9174,33 +9161,6 @@ mod tests {
     }
 
     impl PersistedWindowStore {
-        /// Writes `wire` as the profile's committed file, under its key and
-        /// generation, without the snapshot checks a commit applies, so a
-        /// test can present a file the writer never produces.
-        pub(in crate::policy_state) fn seal_unchecked_for_test(
-            &self,
-            profile: &Profile,
-            wire: &WireFile,
-        ) {
-            let (key, _) = self.load_or_mint_key(profile).unwrap();
-            self.write_atomic(&key, wire).unwrap();
-            write_generation(&generation_entry_ref(profile), wire).unwrap();
-        }
-
-        /// Applies `edit` to the committed file's JSON and seals the result, so a
-        /// test outside this module can present a file the writer never produces.
-        #[allow(dead_code, reason = "used by the mainnet-write tests")]
-        pub(crate) fn reseal_edited_for_test(
-            &self,
-            profile: &Profile,
-            edit: impl FnOnce(&mut serde_json::Value),
-        ) {
-            let wire = self.read_for_inspection(profile).unwrap().unwrap();
-            let mut value = serde_json::to_value(wire).unwrap();
-            edit(&mut value);
-            self.seal_unchecked_for_test(profile, &serde_json::from_value(value).unwrap());
-        }
-
         /// Writes `body` under the profile's key with `wire`'s generation, so a
         /// test can present an authentic body no serializer produces.
         pub(in crate::policy_state) fn seal_body_unchecked_for_test(

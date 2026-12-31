@@ -842,6 +842,20 @@ impl PolicyEngineV1 {
         }
     }
 
+    /// Whether this engine's profile and project fall within its signed scope.
+    #[must_use]
+    pub fn in_scope(&self) -> bool {
+        self.document
+            .scope
+            .matches(&self.profile_name, self.project_id.as_deref())
+    }
+
+    /// All rules in document order, including those outside the current project.
+    #[must_use]
+    pub fn signed_rules(&self) -> &[PolicyRule] {
+        &self.document.rules
+    }
+
     /// Returns the rules that apply to the profile and project of this engine.
     #[must_use]
     pub fn effective_rules(&self) -> Vec<&PolicyRule> {

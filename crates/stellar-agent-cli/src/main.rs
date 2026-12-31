@@ -609,6 +609,7 @@ fn run_profile_startup_advisory(
 /// Whether `command` skips the startup advisory.
 ///
 /// Profile creation, signing, enablement, and policy edits show a preview before writing.
+/// Policy usage must leave the audit log untouched.
 /// Profile deletion asks for confirmation. The advisory can append an audit row
 /// and write to stderr, so it would come before that preview or question.
 /// `accounts generate-key` and `toolsets pack` must never touch a profile, even through

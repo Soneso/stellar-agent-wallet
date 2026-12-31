@@ -3457,6 +3457,34 @@ pub(in crate::policy_state) mod tests {
     #[test]
     #[serial(clock)]
     #[serial]
+    fn usage_does_not_charge_a_preparation_or_an_approval_request() {
+        let mut fx = Fx::new(300_000);
+        let policy = fx.fixture.current_policy();
+        let unused = |fx: &Fx| {
+            let view = crate::policy_state::usage::UsageSnapshot::read(
+                &fx.store,
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                fx.facts.created_at_ms,
+            )
+            .unwrap()
+            .report(crate::policy_state::usage::UsagePolicy::Signed(&policy))
+            .unwrap();
+            let rows = view["limits"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter()
+                    .all(|row| row["used"] == 0 || row["used"] == "0")
+            );
+        };
+        unused(&fx);
+        fx.open();
+        unused(&fx);
+    }
+
+    #[test]
+    #[serial(clock)]
+    #[serial]
     fn open_pending_links_and_awaits_in_one_commit() {
         let mut fx = Fx::new(300_000);
         let before = fx.wire();

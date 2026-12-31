@@ -1020,6 +1020,7 @@ fn every_cli_write_has_a_protected_profile_path() {
             | "pool list"
             | "pool status"
             | "profile policy-check"
+            | "profile policy usage"
             | "profile list"
             | "profile show"
             | "credentials list"

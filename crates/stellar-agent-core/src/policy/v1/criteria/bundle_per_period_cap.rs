@@ -10,6 +10,7 @@ use crate::policy::v1::EvalContext;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::Criterion;
+use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
 use crate::policy::v1::loader::ScopeId;
@@ -83,6 +84,16 @@ impl BundlePerPeriodCapCriterion {
 impl Criterion for BundlePerPeriodCapCriterion {
     fn windowed(&self) -> bool {
         true
+    }
+
+    fn descriptors(&self) -> Vec<BucketDescriptor> {
+        vec![BucketDescriptor::accumulating(
+            BucketKind::BundlePeriod,
+            &self.asset,
+            self.max_stroops,
+            Some(self.window.label()),
+            &self.state_key(""),
+        )]
     }
 
     fn kind(&self) -> &'static str {

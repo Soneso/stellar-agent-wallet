@@ -197,11 +197,11 @@ pub(super) fn load_v1_policy_engine(
     })
 }
 
-struct OwnerKeyPrelude {
-    public_key: [u8; 32],
-    source: OwnerKeySource,
+pub(super) struct OwnerKeyPrelude {
+    pub(super) public_key: [u8; 32],
+    pub(super) source: OwnerKeySource,
     policy_dir: std::path::PathBuf,
-    policy_path: std::path::PathBuf,
+    pub(super) policy_path: std::path::PathBuf,
     /// The name in the owner-key coordinate. It selects the policy file.
     profile_name: String,
 }
@@ -210,7 +210,7 @@ struct OwnerKeyPrelude {
 ///
 /// Each V1 loader starts here, so the standard and the protected loader verify
 /// the policy under the same key.
-fn resolve_owner_key(
+pub(super) fn resolve_owner_key(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Result<OwnerKeyPrelude, String> {
