@@ -1,9 +1,0 @@
-- The approval page tells the owner what each decision did and what to do next. A rejected, expired, or closed request each has its own sentence in place of a bare status.
-- The approval page removes its buttons after a final answer and keeps the sentence of that answer, also when another answer arrives later. After an error or a lost answer of a decision, the buttons stay active.
-- The button `Revoke approval` on a pending request is now `Block this request`, and its text says that nothing is approved yet. A block ends the request: the page shows `Blocked. This request can no longer be approved.` and has no button left. A later visit shows the page `Request blocked` with the same sentence and a link back to the inbox.
-- A request that is approved, rejected, or spent opens its page and answers every later click with `This request is no longer open.`, in place of a technical error.
-- A page that is still open when its request is blocked elsewhere says so at the next attempt to approve it and ends.
-- The approval page lists the asset and the memo of a payment first and its nonce last.
-- The terminal shows every amount of a classic asset in units and in stroops, for example `200 USDC (2000000000 stroops)`. This covers both sides of a path payment, both bounds of a toolset grant, starting balances, claims, trustline limits, and the rows of `approve list`.
-- The terminal summary of a stored request starts with the action, the amount, the asset, the destination, and the memo. The chain, the source, the policy, and the fee follow.
-- The passkey enrollment page says that the terminal shows the result and that the page itself does not change.

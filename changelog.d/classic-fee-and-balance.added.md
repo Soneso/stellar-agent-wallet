@@ -1,1 +1,0 @@
-- Expose `default_classic_fee`, `BUILT_IN_DEFAULT_LABEL`, `AccountView::check_native_spendable`, and `BalanceView::check_spendable` in the network crate.

@@ -27,6 +27,7 @@ For a manual install, run
 from it into the skills folder of the program, for example:
 
 ```bash
+mkdir -p ~/.codex/skills
 cp -R stellar-agent-wallet/skills/stellar-agent-wallet stellar-agent-wallet/skills/stellar-agent-wallet-setup ~/.codex/skills/
 ```
 

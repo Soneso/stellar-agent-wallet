@@ -84,7 +84,7 @@ account, create another one as in the block of step 2, and print only its `accou
 1. **Install.**
 
    ```bash
-   cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2
+   cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.3
    ```
 
    Without `cargo binstall`, follow
@@ -100,6 +100,9 @@ account, create another one as in the block of step 2, and print only its `accou
    `validation.profile_not_found`. A profile that is there already holds keys: never overwrite
    or delete it. Ask the owner. To keep using it, skip the block and go on with step 3. For a
    new one, take another name in every step, also as `scope` in a copy of the rules.
+
+   On a server without a desktop, first do what
+   [server.md](references/server.md#a-practice-wallet-on-a-server) says.
 
    Run this block in one call, with the full path of `practice.toml`. The keys do not appear
    in this chat. If the deny rules of step 3 are there already, the owner runs it:
@@ -152,8 +155,19 @@ account, create another one as in the block of step 2, and print only its `accou
    claude mcp add stellar-agent -- /full/path/to/stellar-agent mcp serve --profile practice
    ```
 
+   On a Linux desktop, Codex CLI starts the server without the address of the session bus, and
+   the wallet then finds no keyring. So pass it on, and in the same way `XDG_DATA_HOME` if it
+   is set. On a Mac or Windows, leave out the `--env` part:
+
+   ```bash
+   codex mcp add stellar-agent --env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" -- /full/path/to/stellar-agent mcp serve --profile practice
+   ```
+
    For another program, add a server with this command and these arguments to its MCP
-   settings.
+   settings, on a Linux desktop also with this variable.
+
+   On a server without a desktop, the entry needs the two variables from
+   [server.md](references/server.md#a-practice-wallet-on-a-server) instead.
 
    Now the agent program needs a restart, and the new session knows nothing of this one. Send
    the owner this message, with the two addresses from step 2 and their four answers:

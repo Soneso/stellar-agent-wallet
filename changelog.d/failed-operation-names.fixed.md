@@ -1,1 +1,0 @@
-- When the network refuses a payment because a trustline or the destination account is missing, the error names the account in short form, and for a missing trustline also the asset. Thanks to @KBVKarthik.

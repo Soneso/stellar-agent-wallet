@@ -3,7 +3,7 @@
 Installs `stellar-agent`, a command-line Stellar wallet for people and their agents. Policies and approvals of the owner limit what an agent can do. The same executable runs the MCP server with `stellar-agent mcp serve`.
 
 ```
-cargo install --locked stellar-agent-cli@0.2.0-alpha.2
+cargo install --locked stellar-agent-cli@0.2.0-alpha.3
 ```
 
 Give the version, because a bare crate name matches stable versions only.

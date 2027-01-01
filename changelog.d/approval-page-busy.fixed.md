@@ -1,1 +1,0 @@
-- An approval page that meets a busy wallet says so and loads itself again every two seconds.

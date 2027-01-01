@@ -59,6 +59,41 @@ In the terminal, a Ledger hardware wallet can sign `pay`, `claim`, and `accounts
 with `--sign-with-ledger`. On mainnet, it must hold the payment key. The agent cannot use
 it.
 
+## A testnet wallet on a server
+
+A server without a desktop has no keyring. A normal testnet wallet can keep its keys in
+an encrypted file there. Mainnet and rehearsal profiles refuse this file; on a server,
+mainnet needs a [dedicated user](dedicated-user.md).
+
+Before you create the profile, write the two settings into a file and load it:
+
+```bash
+(umask 077; cat > ~/.stellar-agent-env <<END
+export STELLAR_AGENT_KEYRING_BACKEND=headless-env
+export STELLAR_AGENT_HEADLESS_KEYRING_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+END
+)
+. ~/.stellar-agent-env
+```
+
+Run the last line again in every new terminal, before you start the wallet or the agent
+program. Codex CLI needs both variables in its entry as well. Write the name of your
+profile in place of `NAME`:
+
+```bash
+codex mcp add stellar-agent --env STELLAR_AGENT_KEYRING_BACKEND="$STELLAR_AGENT_KEYRING_BACKEND" --env STELLAR_AGENT_HEADLESS_KEYRING_KEY="$STELLAR_AGENT_HEADLESS_KEYRING_KEY" -- /full/path/to/stellar-agent mcp serve --profile NAME
+```
+
+Keep `~/.stellar-agent-env`: without it, the wallet cannot open its keys. Every program
+that can read this file or the entry of Codex can read the keys.
+
+To approve a payment, run this on your own computer, and open the address that it prints
+there:
+
+```bash
+ssh -t -L 8420:127.0.0.1:8420 YOUR_USER@SERVER '. ~/.stellar-agent-env; /full/path/to/stellar-agent approve serve --profile NAME --port 8420'
+```
+
 ## Protections in the rules file
 
 `approve credential enroll` edits the installed rules. With `--origin-from PATH`,

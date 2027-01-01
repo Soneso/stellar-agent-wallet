@@ -1,1 +1,0 @@
-- `profile policy-check` names what is wrong in the file.

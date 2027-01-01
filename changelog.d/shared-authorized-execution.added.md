@@ -1,1 +1,0 @@
-- The network library exposes `sign_and_submit_authorized`, which signs and submits a minted authorization and cleans up after a refusal.

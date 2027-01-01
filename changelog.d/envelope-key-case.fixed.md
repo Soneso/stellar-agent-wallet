@@ -1,1 +1,0 @@
-- Release a source account and sequence number held by a receipt whose envelope key is uppercase or mixed-case hex once matching release evidence exists. Thanks to @ifaizk5.

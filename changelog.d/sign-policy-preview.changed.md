@@ -1,2 +1,0 @@
-- `profile sign-policy` shows the rules on stderr and asks you to type `yes` before it reads the owner key.
-- Breaking: Scripts without a terminal on stdin and stderr need `--yes` to skip the question. The preview still appears on stderr.

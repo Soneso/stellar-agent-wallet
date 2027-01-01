@@ -27,8 +27,8 @@ The line with your file must end with `OK`.
 In PowerShell, download the archive, check it, and unpack it:
 
 ```powershell
-$release = 'https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.2'
-$archive = 'stellar-agent-0.2.0-alpha.2-x86_64-pc-windows-msvc.zip'
+$release = 'https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.3'
+$archive = 'stellar-agent-0.2.0-alpha.3-x86_64-pc-windows-msvc.zip'
 curl.exe -fLO "$release/$archive"
 curl.exe -fLO "$release/SHA256SUMS"
 (Get-FileHash -Algorithm SHA256 $archive).Hash

@@ -1,1 +1,0 @@
-- On Mainnet, `trustline` reads the clawback opt-in again after the confirmation and refuses with `trustline.clawback_opt_in_required` before it loads the signer if no valid opt-in is left.

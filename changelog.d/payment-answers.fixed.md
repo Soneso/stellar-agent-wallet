@@ -1,4 +1,0 @@
-- The text after a sent transaction on a protected profile says that the transaction is sent, that it must not be sent again, and when to check it. The MCP server gives this text in the new field `next_step` of the four classic commits.
-- A refusal with `account.unread` that only needs time names the estimated wait, such as `repeat the operation after about 310 seconds`, instead of always 300 seconds.
-- A refusal by the rules says in words what was refused, such as `150 XLM is above the limit of 100 XLM per transaction`. The CLI gives this reason, too, and the MCP server no longer puts JSON into the message. Some refusals of `mpp charge authorize` and of the commands for smart accounts still leave the reason out.
-- `operation.business_id_conflict` no longer advises to choose another `business_id` at once. It says to check the status of the operation under this `business_id` first, because that operation may still go through.

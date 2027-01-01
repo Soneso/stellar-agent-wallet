@@ -1,2 +1,0 @@
-- Owners review and sign the final rules once with `profile enable-protections`. Enroll a passkey and set any custom thresholds in the draft first.
-- Breaking: Scripts must pass `--secret-env VAR` on first use and with `--rotate`, plus `--yes` without a terminal. Read `owner_address`, `digest`, `sequence`, and optional `warnings` in place of `policy_needs_signature`.

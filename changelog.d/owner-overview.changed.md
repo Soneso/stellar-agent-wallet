@@ -1,2 +1,0 @@
-- The spending preview groups tools with the same rules and shows shared limits once. It keeps the full details for assets whose rules or counters need them.
-- Breaking: A signed `profile policy add-counterparty` edit omits `spending_summary` from its JSON answer. When stderr is a terminal, refusals after a spending preview omit `error.details.preview`. Read the preview on stderr before signing.

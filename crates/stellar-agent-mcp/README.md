@@ -5,7 +5,7 @@ The MCP server of the Stellar agent wallet, as a library. It offers the wallet t
 This crate is a part of the wallet and has no executable. To run the server, install the wallet and start `stellar-agent mcp serve`:
 
 ```
-cargo install --locked stellar-agent-cli@0.2.0-alpha.2
+cargo install --locked stellar-agent-cli@0.2.0-alpha.3
 ```
 
 Give the version, because a bare crate name matches stable versions only.

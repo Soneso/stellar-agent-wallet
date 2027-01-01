@@ -1,1 +1,0 @@
-- Print tables from `pool list` and `pool status` with `--output table`. Thanks to @ifaizk5.

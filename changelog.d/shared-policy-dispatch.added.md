@@ -1,1 +1,0 @@
-- `stellar_agent_network::counterparty::resolver_for_profile` builds the counterparty resolver of a profile.

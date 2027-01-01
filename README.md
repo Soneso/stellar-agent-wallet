@@ -73,7 +73,7 @@ You need [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), or
 [download an archive](docs/getting-started.md#1-install-the-wallet) instead.
 
 ```bash
-cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2
+cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.3
 stellar-agent accounts create --generate --fund-with-friendbot
 stellar-agent profile init --profile trial --engine noop
 ```

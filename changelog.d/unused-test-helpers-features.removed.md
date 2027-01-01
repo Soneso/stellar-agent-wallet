@@ -1,1 +1,0 @@
-- Breaking: `stellar-agent-claimable`, `stellar-agent-stablecoin`, `stellar-agent-dex`, and `stellar-agent-sep53` no longer have the `test-helpers` feature, which enabled no code. Remove the feature name from dependencies on these four crates.

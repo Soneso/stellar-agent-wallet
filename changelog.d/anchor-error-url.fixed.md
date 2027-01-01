@@ -1,1 +1,0 @@
-- Anchor connection errors no longer include the request URL path or query. Thanks to @KBVKarthik.

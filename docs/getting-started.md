@@ -24,20 +24,20 @@ Words used on all pages:
 **Agent.** With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
 
 ```bash
-cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2
+cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.3
 ```
 
-With a Rust toolchain only, `cargo install --locked stellar-agent-cli@0.2.0-alpha.2`
+With a Rust toolchain only, `cargo install --locked stellar-agent-cli@0.2.0-alpha.3`
 builds the same version from source.
 
 Without either, download an archive. This is the one for a Mac with an Apple
 chip:
 
 ```bash
-curl -fLO https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.2/stellar-agent-0.2.0-alpha.2-aarch64-apple-darwin.tar.xz
-curl -fLO https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.2/SHA256SUMS
+curl -fLO https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.3/stellar-agent-0.2.0-alpha.3-aarch64-apple-darwin.tar.xz
+curl -fLO https://github.com/Soneso/stellar-agent-wallet/releases/download/v0.2.0-alpha.3/SHA256SUMS
 shasum -a 256 --ignore-missing --check SHA256SUMS
-tar -xJf stellar-agent-0.2.0-alpha.2-aarch64-apple-darwin.tar.xz
+tar -xJf stellar-agent-0.2.0-alpha.3-aarch64-apple-darwin.tar.xz
 ```
 
 For another system, replace `aarch64-apple-darwin`:
@@ -71,6 +71,9 @@ payment. You need only the address of that one.
 
 ## 3. Create a test profile
 
+On a server without a desktop, first create
+[the file for the keys](settings.md#a-testnet-wallet-on-a-server).
+
 **Owner.**
 
 ```bash
@@ -93,7 +96,26 @@ prints:
 claude mcp add stellar-agent -- /full/path/to/stellar-agent mcp serve --profile trial
 ```
 
-Other programs take this entry in their MCP settings:
+For Codex CLI on a Mac or Windows:
+
+```bash
+codex mcp add stellar-agent -- /full/path/to/stellar-agent mcp serve --profile trial
+```
+
+On a Linux desktop, Codex starts the server without the address of your session bus, and
+the wallet then finds no keyring. Pass the address on, and in the same way `XDG_DATA_HOME`
+if you set it:
+
+```bash
+codex mcp add stellar-agent --env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" -- /full/path/to/stellar-agent mcp serve --profile trial
+```
+
+On a server without a desktop, take the
+[entry for a server](settings.md#a-testnet-wallet-on-a-server).
+
+Other programs take this entry in their MCP settings. On a Linux desktop, add
+`"env": { "DBUS_SESSION_BUS_ADDRESS": "..." }` to it, with the value that
+`echo "$DBUS_SESSION_BUS_ADDRESS"` prints:
 
 ```json
 {
@@ -106,16 +128,19 @@ Other programs take this entry in their MCP settings:
 }
 ```
 
-Then install the two [agent skills](../skills/README.md#install). They teach your
-agent how to pay, how to check a payment, and how to help you later.
+**Agent.** Before the restart, install the two
+[agent skills](../skills/README.md#install), `stellar-agent-wallet` and
+`stellar-agent-wallet-setup`. They tell you when to ask the owner before a payment,
+how to check one, and how to help the owner later.
 
 Restart the agent program. The new session can know nothing of this one: before the
 restart, the agent gives you a message for it with the link to this guide, the next
 step, and both addresses. One server serves one profile, and it reads the rules when
 it starts. Restart it after every change to the profile or its rules.
 
-**Agent.** Check that you now have tools whose names start with `stellar_`. If not,
-stop here and see
+**Agent.** Check that you now have both skills, and tools whose names start with
+`stellar_`. If a skill is missing, install it and restart again. If the tools are
+missing, stop here and see
 [The agent does not see the wallet](when-something-goes-wrong.md#the-agent-does-not-see-the-wallet).
 Do not start the server from a script to pay.
 

@@ -1,1 +1,0 @@
-- `stellar-agent smart-account list-intents` reports an intent window it cannot read as `the authenticated intent window is unavailable`. The message previously said that a submission could not be recorded and that nothing was sent.

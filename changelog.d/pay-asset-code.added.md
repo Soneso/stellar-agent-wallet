@@ -1,1 +1,0 @@
-- `pay`, `stellar_pay`, and `stellar_pay_commit` take `USDC` and `EURC` without an issuer and pay Circle's asset on the network of the profile. Rules still need `CODE:ISSUER`.

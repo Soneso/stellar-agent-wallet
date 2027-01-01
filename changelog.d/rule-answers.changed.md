@@ -1,2 +1,0 @@
-- Breaking: `profile policy add-counterparty` shows the edited rules on stderr as text, no longer as a line of JSON. The JSON answer on stdout keeps its fields and names the next step after a signature.
-- `profile init`, `profile sign-policy`, and `profile policy add-counterparty` name more of the next steps. Previews show the asset beside each spending limit, and warnings come before the prompt for the owner key.

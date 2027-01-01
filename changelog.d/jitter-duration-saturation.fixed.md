@@ -1,1 +1,0 @@
-- Harden the network crate's internal retry jitter for delay settings longer than `u64::MAX` nanoseconds; public retry behavior is unchanged. Thanks to @Beehtrix.

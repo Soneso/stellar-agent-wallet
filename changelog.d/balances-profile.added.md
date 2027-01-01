@@ -1,1 +1,0 @@
-- Read balances through the endpoint of a profile with `stellar-agent balances --profile NAME`. Without a profile name the command still reads testnet, or the endpoint in `--rpc-url`.

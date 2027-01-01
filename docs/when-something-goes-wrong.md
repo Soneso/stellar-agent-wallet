@@ -61,8 +61,9 @@ stellar-agent mcp serve --profile main
 ```
 
 If it keeps running, press Ctrl-C and check the path and the
-profile name in the settings of the agent program. "owner key not found in keyring"
-means that the keyring is locked, or that you did not
+profile name in the settings of the agent program. On a Linux desktop, these settings
+must also [pass on the address of your session bus](getting-started.md#4-connect-your-agent).
+"owner key not found in keyring" means that the keyring is locked, or that you did not
 [register the owner](getting-started.md#4-register-the-owner).
 
 ## The keyring is locked or missing
@@ -73,8 +74,11 @@ answer too late.
 
 - **Mac**: allow the access. The dialog can come again after an update, once for
   each stored key.
-- **Linux**: log in to the desktop, or unlock the keyring. On a server without a
-  desktop, set up a [dedicated user](dedicated-user.md).
+- **Linux**: log in to the desktop, or unlock the keyring. If the wallet works in your
+  terminal but not for the agent, check that the agent program
+  [passes on the address of your session bus](getting-started.md#4-connect-your-agent). On a
+  server without a desktop, set up a [dedicated user](dedicated-user.md), or for a normal
+  testnet profile [a file for the keys](settings.md#a-testnet-wallet-on-a-server).
 - **Windows**: run the wallet in a normal login session, not as a service.
 
 Your agent must not search the keyring itself. Commands such as

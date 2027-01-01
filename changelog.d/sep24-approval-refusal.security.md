@@ -1,1 +1,0 @@
-- `stellar_sep24_interactive_url` now refuses with `policy.approval_required_unsupported` when the policy requires approval, before any request to the anchor, instead of opening a session. A policy whose last rule requires approval for every tool needs an `allow` rule for this tool before that rule.

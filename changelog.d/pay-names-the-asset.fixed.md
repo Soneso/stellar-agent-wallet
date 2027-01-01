@@ -1,1 +1,0 @@
-- Payment results show the amount and full asset, and balance refusals name the issuer.

@@ -1,1 +1,0 @@
-- The CLI reference lists the `data` fields that `stellar-agent counterparty list` and `stellar-agent counterparty refresh` return on success.

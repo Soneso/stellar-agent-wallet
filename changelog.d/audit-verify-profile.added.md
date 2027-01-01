@@ -1,1 +1,0 @@
-- Run `stellar-agent audit verify --profile main` to check the configured log without copying its path.

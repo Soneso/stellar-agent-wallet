@@ -1,1 +1,0 @@
-- After a restart, the wallet could mistake its audit lock files for replacements and refuse payments, approvals, `audit verify`, `profile resume` during a halt, and audit key rotation. The first open now records the new device numbers without `audit bind-carriers`. An earlier version of the wallet can no longer open the audit log after that.
