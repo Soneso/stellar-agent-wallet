@@ -1,1 +1,0 @@
-- Each release archive includes THIRD-PARTY-LICENSES with the license texts for bundled software.

@@ -1,1 +1,0 @@
-- The `wallet.mlock_required` docs and the invalid-value error list every accepted value: `true`, `false`, `"true"`, `"false"`, and `"warn"`. Thanks to @mydd7.

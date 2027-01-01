@@ -1,1 +1,0 @@
-- Bind MCP x402 payment creation to the profile's protection level and retain the operation for retries. Protected testnet writes remain unavailable.

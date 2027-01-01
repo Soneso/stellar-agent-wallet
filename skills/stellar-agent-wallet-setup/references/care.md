@@ -175,7 +175,7 @@ empty folders, and your notes about the wallet stay in place unless removed sepa
    stellar-agent profile delete main --protected
    ```
 
-   For a normal testnet profile, leave out `--protected`.
+   Leave out `--protected` only for a normal testnet profile. A rehearsal needs it.
 3. **Agent**, after a restart. Delete the program. If cargo installed it, run
    `cargo uninstall stellar-agent-cli`. For an archive install, remove whichever programs you
    copied to a folder on `PATH`: `stellar-agent` and, if installed, `stellar-agent-mcp`

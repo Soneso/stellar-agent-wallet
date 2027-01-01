@@ -1,1 +1,0 @@
-- Use `stellar-agent profile policy set-limit per-day 3 --profile main` to change a payment limit across your payment rules. For signed rules, review the change and enter your owner key in the terminal.

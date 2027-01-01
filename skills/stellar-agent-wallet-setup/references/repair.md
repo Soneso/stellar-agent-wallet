@@ -28,7 +28,9 @@ stellar-agent mcp serve --profile main < /dev/null
 
 It always ends here, because no agent program is connected. If the last error says that "the
 MCP client must stay connected", the wallet itself is fine: check the path and the profile
-name in the MCP settings, and restart the agent program. Any other error names the cause:
+name in the MCP settings, on a Linux desktop also `DBUS_SESSION_BUS_ADDRESS` as in step 4 of
+[SKILL.md](../SKILL.md#set-up-on-testnet), and restart the agent program. Any other error
+names the cause:
 
 - **Owner key not found in the keyring**: the keyring is locked, or the owner is not
   registered yet. See step 4 of [mainnet.md](mainnet.md#4-register-the-owner-owner).
@@ -42,12 +44,15 @@ name in the MCP settings, and restart the agent program. Any other error names t
 
 - **Mac**: the system asks for permission, in a window that only the owner sees. They allow
   it.
-- **Linux**: the owner logs in to the desktop or unlocks the keyring. A server without a
-  desktop needs [its own setup](server.md).
+- **Linux**: the owner logs in to the desktop or unlocks the keyring. If the wallet works in
+  the terminal but not for you, check `DBUS_SESSION_BUS_ADDRESS` in the MCP settings, as in
+  step 4 of [SKILL.md](../SKILL.md#set-up-on-testnet). A server without a desktop needs
+  [its own setup](server.md).
 - **Windows**: the wallet must run in a normal login session, not as a service.
 
-Do not switch to a keyring in a variable or a file to get around this. A mainnet profile
-refuses it, and any program that reads the variable can read every key.
+Do not move an existing wallet to a keyring in a variable or a file to get around this. A
+mainnet or rehearsal profile refuses it, and any program that reads the variable can read
+every key.
 
 ## The log does not verify
 
@@ -63,7 +68,8 @@ only shows one.
    `stellar-agent mcp serve` of this profile is left.
 2. **Copy first.** Copy the whole `audit` folder of the
    [wallet folder](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#where-the-files-are)
-   to a place outside it. Change nothing before that, and keep the copy.
+   to a place outside it. If `audit_log_path` in `stellar-agent profile show main` names a file
+   outside that folder, copy this file too. Change nothing before that, and keep the copy.
 3. **Read the code.** Check the configured log by profile name.
 
    ```bash
@@ -121,7 +127,8 @@ If the command refuses, start a new log as below.
 A write may have stopped midway, or someone may have shortened a complete last line. The owner
 runs `stellar-agent audit reanchor --profile main` without another option. If it names the byte where
 an incomplete last row starts, the owner cuts the log to exactly that number of bytes, and you verify
-again. On macOS and Linux, with the number and both full paths filled in:
+again. On macOS and Linux, fill in the number and both full paths. Copy the second path from
+`audit_log_path` in `stellar-agent profile show main`:
 
 ```bash
 head -c BYTES "/path/to/the/copy/main.jsonl" > "/path/to/audit/main.jsonl"

@@ -61,7 +61,8 @@ or an approval threshold. It never removes a limit.
 every payment.
 
 Have the owner check the asset, issuer, and amounts before entering the owner
-key. Explain any warnings. Signing starts the total budget at zero again.
+key. Explain any warnings. For signed rules, this command signs the change itself:
+do not run `sign-policy` afterwards. Signing starts the total budget at zero again.
 Give the owner the line for the new session in step 4 below. After signing,
 they restart as in step 5.
 

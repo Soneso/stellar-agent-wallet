@@ -1,2 +1,0 @@
-- `vault deposit` and `vault withdraw` apply the profile's `submit_timeout_seconds`. They previously used 60 seconds.
-- A vault operation with `--override-upgradable` logs `vault.upgradable_override` once. It previously logged the warning twice.

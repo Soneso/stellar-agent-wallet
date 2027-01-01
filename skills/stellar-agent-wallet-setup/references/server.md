@@ -3,6 +3,19 @@
 Read when the wallet runs on a computer without a desktop, or when an agent with a terminal
 should not be able to reach the wallet's keys.
 
+## A practice wallet on a server
+
+A server without a desktop has no keyring. A normal testnet profile can keep its keys in an
+encrypted file. Create the two settings for it as in
+[A testnet wallet on a server](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/settings.md#a-testnet-wallet-on-a-server),
+and load them at the start of every shell call. The owner loads them in their own terminal too,
+before a command of the wallet and before they start the agent program. Then follow
+[SKILL.md](../SKILL.md#set-up-on-testnet), with two commands from the settings page: the entry for
+Codex CLI in step 4, and in step 5 the command with which the owner approves from their own
+computer. Mainnet and rehearsal profiles refuse this file.
+
+## The wallet under its own user
+
 The scripts create a separate system user for the wallet, on Linux or a Mac. Tell the owner
 before they start:
 

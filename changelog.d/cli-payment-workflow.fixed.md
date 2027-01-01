@@ -1,1 +1,0 @@
-- On standard testnet, `pay` now stops before submission if the signed policy changes between evaluation and recording.

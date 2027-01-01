@@ -1,1 +1,0 @@
-- Breaking: `stellar-agent-approval-ui` no longer exports `asset_code`. Call `stellar_agent_core::asset_id::asset_code` instead, which also returns `XLM` for `native`.

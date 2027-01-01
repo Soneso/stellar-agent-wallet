@@ -1,1 +1,0 @@
-- A payment whose approval was revoked is no longer sent, even when new rules allow it without an approval. Before this change, a protected profile could still send it under its business ID.

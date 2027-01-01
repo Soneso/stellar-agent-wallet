@@ -11,7 +11,7 @@
       "name": "stellar-agent-wallet",
       "source": "./skills",
       "description": "Two skills for the Stellar Agent Wallet, which lets AI agents pay on the Stellar network within rules that the owner signs. stellar-agent-wallet pays and checks payments, pays x402 and MPP services, and handles approvals, refusals, and unclear outcomes. stellar-agent-wallet-setup installs the wallet, sets it up on testnet or mainnet, changes its rules, and repairs it, together with the owner.",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "author": {
         "name": "Soneso"
       },

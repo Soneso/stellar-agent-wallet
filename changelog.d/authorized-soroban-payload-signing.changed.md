@@ -1,1 +1,0 @@
-- `AuthorizedSorobanAuthPayload::sign` signs checked Testnet payloads in both builds. It previously signed only Mainnet payloads.

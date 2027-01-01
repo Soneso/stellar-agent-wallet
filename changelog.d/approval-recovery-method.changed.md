@@ -1,1 +1,0 @@
-- In `stellar-agent-core`, `PendingApprovalStore::check_payment_recovery_identity` is now `checked_payment_recovery_entry`. It returns the entry if present and checks its link and decision when a recovery binding exists.

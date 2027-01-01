@@ -1,1 +1,0 @@
-- Authorized CLI signing with a Ledger opens the device only after the wallet claims signing authority. It previously opened the device while preparing the signer; a missing or locked device now refuses after the claim, as an unavailable keyring signer does.

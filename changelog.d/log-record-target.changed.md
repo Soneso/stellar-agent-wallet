@@ -1,1 +1,0 @@
-- `InitError::Init` of `stellar-agent-core` holds a `tracing::subscriber::SetGlobalDefaultError` instead of a `TryInitError`.

@@ -1,1 +1,0 @@
-- When `stellar_create_account` or `stellar_create_account_commit` cannot read `starting_balance`, for example `"2"` without the unit `XLM`, the error names the field and the reason. It is a JSON-RPC error, and `data.code` holds the code, such as `validation.amount_units_required`.

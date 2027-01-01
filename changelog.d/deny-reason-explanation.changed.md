@@ -1,1 +1,0 @@
-- Breaking: `DenyReason::AccountCoveragePending` has the field `retry_after_seconds`, which also counts for equality, and `DenyReason::retry_hint` returns a `String`. Match the variant with `{ .. }` where the seconds do not matter.

@@ -1,1 +1,0 @@
-- The instructions of the MCP server name the command that serves the approval page and the command that stops the wallet, both with the name of the profile.

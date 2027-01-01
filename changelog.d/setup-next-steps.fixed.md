@@ -1,1 +1,0 @@
-- `profile policy add-counterparty` names the passkey step before the signature when the unsigned draft of a protected profile has no passkey. It named only the signature before, although such rules lack the passkey that `sign-policy` or the first protected payment needs.

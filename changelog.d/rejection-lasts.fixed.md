@@ -1,4 +1,0 @@
-- Approval status remembers a rejection until the request expires. The inbox keeps the rejection for at least one hour.
-- The MCP server directs agents to the setup skill and signed rules when you ask to change a limit.
-- If the last log entry is incomplete, the wallet tells you to check your payments and copy the audit folder before cutting it off.
-- Approval pages remove the approval deadline after a final answer. The time to run the action stays visible only after approval.

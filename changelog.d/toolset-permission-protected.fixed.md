@@ -1,1 +1,0 @@
-- On a profile with mainnet protections, the wallet refuses a toolset payment without a permission at once with `toolset.first_invoke_unavailable`. It no longer queues a request there that nobody can approve.

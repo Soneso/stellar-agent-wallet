@@ -1,1 +1,0 @@
-- Refuse a `transfer_server` or `transfer_server_sep0024` URL that contains a username or password.

@@ -1,1 +1,0 @@
-- `stellar_agent_smart_account::SaError` implements `From<stellar_agent_core::approval::webauthn::WebAuthnAssertionError>`, so code that calls the core pre-verification can return its error as an `SaError`.

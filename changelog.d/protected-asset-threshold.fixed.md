@@ -1,1 +1,0 @@
-- `profile enable-protections` adds a cross-check threshold for each asset that the rules allow, so the missing entry no longer blocks USDC payments of a protected profile. On a profile that is already enabled, add the entry that the refusal names and sign the policy again.

@@ -1,1 +1,0 @@
-- Breaking: Exhaustive matches on `InspectionReason` must handle `EnrolledSignerMismatch` when a prepared action belongs to a former signer.

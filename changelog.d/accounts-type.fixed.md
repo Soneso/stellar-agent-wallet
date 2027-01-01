@@ -1,1 +1,0 @@
-- Refuse a fetched `stellar.toml` whose `ACCOUNTS` field is present but is not an array, instead of caching it with no accounts; `stellar-agent counterparty refresh` and `warm-up` now report the failure. Thanks to @ifaizk5.

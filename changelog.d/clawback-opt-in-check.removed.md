@@ -1,1 +1,0 @@
-- Breaking: `PendingApprovalStore::verify_attested_trustline_clawback_opt_in` and `PendingApprovalStore::verify_mainnet_trustline_clawback_opt_in` are no longer public. Call `PendingApprovalStore::verified_trustline_clawback_opt_in` with the profile's `ProtectionRequirements` instead.

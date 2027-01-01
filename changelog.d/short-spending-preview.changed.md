@@ -1,1 +1,0 @@
-- `profile init --output table` shows the spending limits on one screen. `--output json` shows everything.

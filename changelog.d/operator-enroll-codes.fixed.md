@@ -1,1 +1,0 @@
-- `approve operator enroll` now answers `approve.operator_credential_already_enrolled` for a credential that is already enrolled and `approve.operator_credential_invalid` for an ID, public key, or label that the credential store refuses, no longer `internal.unexpected_state`. Thanks to @KBVKarthik.

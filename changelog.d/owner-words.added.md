@@ -1,1 +1,0 @@
-- `profile enroll-owner-key` reports `keyring_contents` with the value `owner_public_key`, because the keyring entry holds the public key and never the secret key.
