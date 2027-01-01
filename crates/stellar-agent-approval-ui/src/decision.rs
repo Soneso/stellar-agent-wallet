@@ -99,11 +99,8 @@ use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_core::timefmt;
 
-/// How long a rejected entry stays in the store as a tombstone: one hour, in
-/// milliseconds.
-///
-/// A repeated reject finds the tombstone and answers as already resolved. The
-/// time is short, so the normal expiry collection of the store soon removes it.
+/// Keep a rejection for at least one hour so retries still see a settled
+/// decision even when the owner rejects the request near or after expiry.
 pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 
 /// Who decides, as authenticated by the HTTP layer.
@@ -2206,7 +2203,11 @@ fn apply_reject(
 
     // If the store fails here, the row can record a rejection that did not take
     // effect.
-    match store.reject(nonce, now_ms, REJECT_TOMBSTONE_TTL_MS) {
+    let ttl_ms = entry
+        .expires_at_unix_ms
+        .saturating_sub(now_ms)
+        .max(REJECT_TOMBSTONE_TTL_MS);
+    match store.reject(nonce, now_ms, ttl_ms) {
         Ok(true) => Outcome::Rejected,
         Ok(false) => {
             // Not expected: the store lock is held since the entry was read.
@@ -3431,29 +3432,45 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("reject");
-        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
-        let outcome = apply_decision(
-            &fx.ctx,
-            Decision::Reject {
-                nonce: nonce.clone(),
-            },
-            RequestIdentity::Local,
-        );
-        assert_eq!(outcome, Outcome::Rejected);
+        // A short request ends well before the minimum retention time.
+        const TEN_MINUTES_MS: u64 = 10 * 60 * 1_000;
+        let mut expired = payment_entry(TEN_MINUTES_MS);
+        expired.expires_at_unix_ms = expired.created_at_unix_ms - 1;
+        expired.created_at_unix_ms = expired.expires_at_unix_ms - TEN_MINUTES_MS;
+        for request in [
+            payment_entry(DEFAULT_TTL_MS),
+            payment_entry(TEN_MINUTES_MS),
+            expired,
+        ] {
+            let deadline = request.expires_at_unix_ms;
+            let nonce = insert(&fx.ctx, request);
+            let outcome = apply_decision(
+                &fx.ctx,
+                Decision::Reject {
+                    nonce: nonce.clone(),
+                },
+                RequestIdentity::Local,
+            );
+            assert_eq!(outcome, Outcome::Rejected);
 
-        let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
-        let entry = store.get(&nonce).expect("tombstone present");
-        assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
-        drop(store);
+            let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            let entry = store.get(&nonce).expect("tombstone present");
+            assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
+            assert_eq!(
+                entry.expires_at_unix_ms,
+                deadline.max(entry.created_at_unix_ms + REJECT_TOMBSTONE_TTL_MS)
+            );
+            drop(store);
 
-        // Second reject is idempotent.
-        let again = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
-        assert_eq!(
-            again,
-            Outcome::AlreadyResolved {
-                consent: ConsentState::NotSettled
-            }
-        );
+            // Second reject is idempotent.
+            let again = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
+            assert_eq!(
+                again,
+                Outcome::AlreadyResolved {
+                    consent: ConsentState::NotSettled
+                }
+            );
+        }
     }
 
     #[test]

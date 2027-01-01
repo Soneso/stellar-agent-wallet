@@ -111,7 +111,7 @@
           shared.renderResult(result, res.data);
           shared.setPageState("ok");
           if (shared.isFinal(res.data)) {
-            shared.finish();
+            shared.finish(res.data.status);
           }
           return;
         }

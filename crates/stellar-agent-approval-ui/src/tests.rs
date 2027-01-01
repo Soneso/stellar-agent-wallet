@@ -914,19 +914,19 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent_intent",
-        "888b25774c513ae1d8c287a6bd523b788c04ab553bd1d8d90c6bcccff1d0e5cf",
+        "7960e205ddd5cc8adf28e25e0b9ef693c77b11cc377356ca0c6c63ea87bfb7d0",
     ),
     (
         "app.js",
-        "ddc7ef3f38c86969f0e9243306e067813e745b517910b7178e57fd4c4fa14eb6",
+        "d9e5a19d51685af8cd6d1cbdfaa7223ebf733d566acad3c9b1153fbf73d5dccd",
     ),
     (
         "app_shared.js",
-        "e4def5707e9f74016f8e8513553eeafcaab61f3f06dd6d0f3022ec825fda9562",
+        "b424f78574004755bfd2ecb736202944176da4b6914f2cbfe4a3048aacba3c5c",
     ),
     (
         "mainnet-presence.js",
-        "cfe2072324e0e05d1584e2eb9bc0200503a6a79f20d1a42727c9e51ccb3867e1",
+        "cba5641d0e52ed47858617ae4fe1e7db9d16fb2c6ccca7d29d7deee2b8b0867b",
     ),
 ];
 

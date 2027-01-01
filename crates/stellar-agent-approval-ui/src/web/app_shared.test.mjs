@@ -1214,7 +1214,7 @@ const CHANGED = {
 };
 
 const STANDARD_PAGE_ELEMENTS = [
-  "approve-btn", "reject-btn", "approve-note", "revoke-btn", "revoke-note", "revoke-result", "result",
+  "approve-btn", "reject-btn", "approve-note", "revoke-btn", "revoke-note", "expiry-line", "revoke-result", "result",
 ];
 
 function digestDetailPage(reply) {

@@ -44,7 +44,7 @@
   }
   function end(reply) {
     result.textContent = reply.message;
-    shared.finish();
+    shared.finish(reply.status);
   }
   button.addEventListener('click', async function (event) {
     if (!event.isTrusted || busy || button.disabled) { return; }

@@ -250,7 +250,7 @@ function consentPage({ webauthn = true, failure, mode = "one_shot", replies = {}
   const page = browser({
     webauthn,
     islands: { "presence-data": island, "revoke-data": island },
-    elements: allElements ? [...OPEN_REQUEST_ELEMENTS, "presence-result", "revoke-result"]
+    elements: allElements ? [...OPEN_REQUEST_ELEMENTS, "execution-minutes", "presence-result", "revoke-result"]
       : ["presence-approve", mode === "inbox" ? "presence-reject" : "presence-cancel", "presence-result"],
     storage: { [storageKey]: PROOF },
     reply: (url) => {
@@ -537,11 +537,12 @@ for (const [outcome, setup, clicked] of [
   ["authenticator_canceled", { failure: "NotAllowedError" }, "approve"],
   ["rejected", { mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected" }) } }, "reject"],
 ]) {
-  test(`every button and note is gone after ${outcome}`, async () => {
+  test(`the page keeps only the applicable timing after ${outcome}`, async () => {
     const page = consentPage({ ...setup, allElements: true });
     page.run("./presence.js");
     await page.byId[`presence-${clicked}`].listeners.click[0]({ isTrusted: true });
     assert.deepEqual(openElements(page), []);
+    assert.equal("execution-minutes" in page.byId, ["attested", "grant_active", "presence_verified"].includes(outcome));
   });
 }
 

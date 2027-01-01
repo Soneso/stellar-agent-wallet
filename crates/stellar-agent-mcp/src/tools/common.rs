@@ -13020,6 +13020,71 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
+        async fn protected_rejection_lasts_until_the_waiting_deadline() {
+            use stellar_agent_approval_ui::decision::{
+                Decision, DecisionContext, Outcome, RequestIdentity, apply_decision, shared_writer,
+            };
+            use stellar_agent_core::approval::{ApprovalContext, DEFAULT_TTL_MS};
+            use stellar_agent_core::profile::owner_key::OwnerKeyContext;
+            use stellar_agent_network::policy_state::approvals::status::ApprovalStatusSnapshot;
+
+            let run = ClassicRun::new(Tool::Pay).await;
+            let server = &run.f.server;
+            let entry = approval_for(
+                Tool::Pay,
+                &run.f,
+                run.args["envelope_xdr"].as_str().unwrap(),
+                DEFAULT_TTL_MS,
+            );
+            run.record_pending(&run.bind_new_business_id(), &entry);
+            let name = server.profile_name_for_approval();
+            let profile = server.security_profile();
+            let writer = crate::tools::value_audit::require_value_audit_writer(
+                profile,
+                &name,
+                server.audit_binding,
+            )
+            .unwrap();
+            let ctx = DecisionContext::new(
+                ApprovalContext::from_profile(&name, profile),
+                crate::tools::presence_tests::store_path(&run.f),
+                profile.attestation_key_id.clone(),
+                OwnerKeyContext::for_profile(&name, profile),
+                shared_writer(writer),
+                None,
+            );
+            let nonce = entry.approval_nonce;
+            assert_eq!(
+                apply_decision(
+                    &ctx,
+                    Decision::Reject {
+                        nonce: nonce.clone()
+                    },
+                    RequestIdentity::Local,
+                ),
+                Outcome::Rejected
+            );
+
+            // Two hours crosses the minimum retention time while the record still waits.
+            const TWO_HOURS_MS: u64 = 2 * 60 * 60 * 1_000;
+            let end = entry.expires_at_unix_ms;
+            for (now, expected) in [
+                (entry.created_at_unix_ms + TWO_HOURS_MS, "rejected"),
+                (end - 1, "rejected"),
+                (end, "expired"),
+            ] {
+                let view = ApprovalStatusSnapshot::read(&server.window_store, profile, &name, now)
+                    .unwrap()
+                    .inspect(&nonce, &ctx.store_path)
+                    .unwrap();
+                assert_eq!(view["state"], expected, "{now}");
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
             use stellar_agent_approval_ui::decision::REJECT_TOMBSTONE_TTL_MS;
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};

@@ -541,21 +541,22 @@ var stellarAgentApproval = (function () {
 
   var TIMESTAMP_REFRESH_MS = 1000;
 
-  // The statuses after which no further decision changes the request.
-  var FINAL_STATUSES = [
-    "attested", "grant_active", "rejected", "already_resolved", "expired", "not_found",
-    "revoked",
-  ];
+  // A one-shot ceremony handles its own success message outside isFinal.
+  var PRESENCE_VERIFIED = "presence_verified";
+  var APPROVED_STATUSES = ["attested", "grant_active"];
+  var FINAL_STATUSES = APPROVED_STATUSES.concat([
+    "rejected", "already_resolved", "expired", "not_found", "revoked",
+  ]);
 
   function isFinal(data) {
     return FINAL_STATUSES.indexOf(data.status) !== -1;
   }
 
   // What only an open request shows: the buttons of the standard page, of the
-  // protected consent page and of /static/revoke.js, and the notes beside them.
+  // protected consent page and of /static/revoke.js, the notes, and the deadline.
   var OPEN_REQUEST_ELEMENTS = [
     "approve-btn", "reject-btn", "presence-approve", "presence-reject", "presence-cancel",
-    "revoke-btn", "approve-note", "revoke-note",
+    "revoke-btn", "approve-note", "revoke-note", "expiry-line",
   ];
 
   // Whether the page has its final answer. All scripts of the page share it.
@@ -564,9 +565,13 @@ var stellarAgentApproval = (function () {
   // Ends the page after a final answer, a block or a canceled ceremony. The
   // buttons go, because nothing is left to decide. The caller shows the final
   // sentence, and no script writes another one after it.
-  function finish() {
+  // The deadline goes too, and the time for the action stays only if status
+  // names an approval, so a missing status removes both.
+  function finish(status) {
     finished = true;
-    OPEN_REQUEST_ELEMENTS.forEach(function (id) {
+    var approved = status === PRESENCE_VERIFIED || APPROVED_STATUSES.indexOf(status) !== -1;
+    var elements = approved ? OPEN_REQUEST_ELEMENTS : OPEN_REQUEST_ELEMENTS.concat("execution-minutes");
+    elements.forEach(function (id) {
       var el = document.getElementById(id);
       if (el) {
         el.remove();
@@ -714,6 +719,7 @@ var stellarAgentApproval = (function () {
     TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,
     renderRefusal: renderRefusal,
+    PRESENCE_VERIFIED: PRESENCE_VERIFIED,
     isFinal: isFinal,
     finish: finish,
     isFinished: isFinished,

@@ -101,8 +101,9 @@ use crate::timefmt::current_iso8601_utc;
 
 pub use super::rotation::{MAX_ROTATED_FILES, ROTATION_THRESHOLD_BYTES};
 
+/// Each parallel test can fail the next creation of its own log after rotation.
 #[cfg(test)]
-static FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static ROTATION_CREATE_FAILURE_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Test-only fault seam of the appends: the next `allowed` appends succeed, the
 /// `refused` appends after them fail, and every later append succeeds.
@@ -157,10 +158,10 @@ fn take_appends_before_fault_at_open(path: &Path) -> Option<usize> {
 #[cfg(test)]
 static ROOT_SIDECAR_FAULT_AT_OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Takes the chain-root sidecar fault armed for this path only.
+/// Removes the fault armed for `path` and returns whether there was one. Other paths stay armed.
 #[cfg(test)]
-fn take_root_sidecar_fault_at_open(path: &Path) -> bool {
-    let Ok(mut armed) = ROOT_SIDECAR_FAULT_AT_OPEN.lock() else {
+pub(super) fn take_path_fault(faults: &Mutex<Vec<PathBuf>>, path: &Path) -> bool {
+    let Ok(mut armed) = faults.lock() else {
         return false;
     };
     let Some(index) = armed.iter().position(|armed_path| armed_path == path) else {
@@ -1500,7 +1501,7 @@ impl AuditWriter {
         #[cfg(all(not(test), feature = "test-helpers"))]
         let append_fault = AppendFault::default();
         #[cfg(test)]
-        let fail_root_sidecar_repair = take_root_sidecar_fault_at_open(&path);
+        let fail_root_sidecar_repair = take_path_fault(&ROOT_SIDECAR_FAULT_AT_OPEN, &path);
 
         let carriers = match opened {
             OpenedCarriers::Held { carriers, .. } => carriers,
@@ -5041,10 +5042,7 @@ fn is_lineage_tmp(stem: &str, name: &str) -> bool {
 /// here.
 fn check_forced_rotation_create_failure(path: &Path) -> io::Result<()> {
     #[cfg(test)]
-    if let Ok(mut force_path) = FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH.lock()
-        && force_path.as_deref() == Some(path)
-    {
-        *force_path = None;
+    if take_path_fault(&ROTATION_CREATE_FAILURE_PATHS, path) {
         return Err(io::Error::other(
             "test fault: forced rotation create failure",
         ));
@@ -7310,7 +7308,9 @@ fn refuse_partial_last_entry(active_file: &File, log_path: &Path) -> Result<(), 
         return Err(WriterError::IntegrityViolation(
             super::verify::VerifyError::PartialRotation {
                 state,
-                recovery_hint: "cut off the incomplete entry".to_owned(),
+                recovery_hint: "check your payments and copy the audit folder before you cut off \
+                                the incomplete entry"
+                    .to_owned(),
             },
         ));
     }
@@ -10345,7 +10345,7 @@ mod tests {
             ),
             (
                 refused_open("audit.jsonl", Some(b"{\"torn")),
-                "cut off the incomplete entry",
+                "check your payments and copy the audit folder before you cut off the incomplete entry",
             ),
             (
                 refused_open("audit.jsonl.20260101T000000000", None),
@@ -12063,9 +12063,10 @@ mod tests {
         let large_content = vec![0u8; ROTATION_THRESHOLD_BYTES as usize];
         fs::write(&path, &large_content).unwrap();
 
-        if let Ok(mut force_path) = FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH.lock() {
-            *force_path = Some(path.clone());
-        }
+        ROTATION_CREATE_FAILURE_PATHS
+            .lock()
+            .unwrap()
+            .push(path.clone());
         let err = writer
             .write_entry(make_entry())
             .expect_err("forced post-rename create failure must be surfaced");
@@ -12648,7 +12649,8 @@ mod tests {
             format!(
                 "audit log integrity violation: audit.partial_rotation: partial handoff write: last \
                  entry in audit.jsonl is unparseable (file size 41 bytes, partial entry starts at \
-                 byte 3); cut off the incomplete entry; see {AUDIT_RECOVERY_GUIDE}"
+                 byte 3); check your payments and copy the audit folder before you cut off the \
+                 incomplete entry; see {AUDIT_RECOVERY_GUIDE}"
             )
         );
         match error {
@@ -15088,9 +15090,10 @@ mod tests {
         writer.write_entry(make_entry()).unwrap();
 
         let _threshold = super::super::rotation::test_seam::set_rotation_threshold(&path, 1);
-        if let Ok(mut force_path) = FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH.lock() {
-            *force_path = Some(path.clone());
-        }
+        ROTATION_CREATE_FAILURE_PATHS
+            .lock()
+            .unwrap()
+            .push(path.clone());
         let err = writer
             .write_entry(make_entry())
             .expect_err("the forced post-rename create failure must be surfaced");
